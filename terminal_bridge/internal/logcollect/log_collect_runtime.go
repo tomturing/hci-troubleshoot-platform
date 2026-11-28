@@ -89,7 +89,8 @@ type runtimeMetricStamp struct {
 
 var runtimeMetricStamps sync.Map // task_id -> runtimeMetricStamp
 
-func intPtr(v int) *int       { return &v }
+func intPtr(v int) *int { return &v }
+
 func int64Ptr(v int64) *int64 { return &v }
 
 func isAcliUploadInProgress(uploadState string) bool {
@@ -151,11 +152,10 @@ func serializeHostsDetail(hosts []acliout.Host) []map[string]any {
 //   - 本地 bridge 正在执行 P2 拉取/上传 → S5 + uploading + recoverable=true
 //   - 节点 running 且未开始上传 → S4 + collecting + recoverable=true
 //   - 节点 running 且已有上传中信号 → S5 + uploading + recoverable=true
-//   - 节点 completed：
-//       * P1 直传上传中 → S5 + uploading
-//       * P1 直传已报成功 → S6 + completed（等待 log-server 权威落盘核验）
-//       * P1 直传报错 → S5 + completed + recoverable=true（不误杀，保留补传/核验机会）
-//       * P2 中转 → S5 + completed（等待/进行本地中转上传）
+//   - 节点 completed（P1 上传中）→ S5 + uploading
+//   - 节点 completed（P1 已报成功）→ S6 + completed（等待 log-server 权威落盘核验）
+//   - 节点 completed（P1 报错）→ S5 + completed + recoverable=true（保留补传/核验机会）
+//   - 节点 completed（P2 中转）→ S5 + completed（等待/进行本地中转上传）
 //   - 节点 abnormal → S4 + failed + recoverable=false（不可自愈，推进失败终态）
 //   - 节点 none / unknown → S4 + status="" + recoverable=true（不臆断失败）
 func ClassifyRuntimeFromProgress(
