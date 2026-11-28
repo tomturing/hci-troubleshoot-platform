@@ -192,6 +192,8 @@ jobs:
             "log_collect_scenario"
             # 2026-11-14：acli 插件管理两张规格表（环境表/下发任务表已随链路收口 D1 删除）
             "acli_plugin" "acli_plugin_spec"
+            # 2026-11-29（数据库设计 v7.71）：日志收集工单多客户端登记与唯一生效接管表
+            "case_log_collect_client"
           )
           DEPRECATED_TABLES=(
             "kb_chunk" "kb_document" "kb_sop_node" "kb_synonym"

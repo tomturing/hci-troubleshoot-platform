@@ -75,6 +75,10 @@ class Settings(BaseSettings):
     # 票据有效期要盖住「采集 30 分钟 + 上传 2 小时」的最坏情况，同时短到
     # 泄露后无法长期复用。12 小时与 P1 采集窗口同量级。
     LOG_COLLECT_P1_TICKET_TTL_HOURS: int = 12
+    # HTP 与 log-server 定期状态对账周期与批量上限（每 30s 刷新全量非结束工单）
+    LOG_COLLECT_RECONCILE_INTERVAL_SECONDS: int = 30
+    LOG_COLLECT_RECONCILE_BATCH_SIZE: int = 50
+    LOG_COLLECT_RECONCILE_LOOKBACK_DAYS: int = 7
 
     # DSH 诊断会话归档：只读挂载 DSH 容器内 $DSH_HOME/sessions 的副本。
     # 目录不存在时（未部署 DSH / 未配挂载）静默跳过，不能让工单详情接口因此 500。

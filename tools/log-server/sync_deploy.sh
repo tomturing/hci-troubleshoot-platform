@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 将权威源码目录 backend/log-server/ 同步部署到 5888 日志服务器（192.168.0.2:/acli）
+# 将权威源码目录 backend/log-server/ 同步部署到 log-server 日志服务器（192.168.0.2:/acli）
 #
 # 安全门禁（缺一不可）：
 #   1. 本地先跑 backend/log-server/tests/unit 单元测试；

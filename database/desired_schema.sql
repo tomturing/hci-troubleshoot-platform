@@ -3866,6 +3866,9 @@ CREATE TABLE IF NOT EXISTS log_collect_task (
     archive_deleted boolean NOT NULL DEFAULT false,
     archive_deleted_at timestamptz,
     archive_deleted_by varchar(64),
+    task_source varchar(32) NOT NULL DEFAULT 'platform',
+    current_stage varchar(8),
+    archive_bind_key varchar(128),
     detail jsonb NOT NULL DEFAULT '{}'::jsonb,
     error_code varchar(64),
     error_message text,
@@ -3884,7 +3887,9 @@ CREATE TABLE IF NOT EXISTS log_collect_task (
     CONSTRAINT ck_log_collect_pull_offset CHECK ((pull_offset_bytes IS NULL) OR (pull_offset_bytes >= 0)),
     CONSTRAINT ck_log_collect_relay_status CHECK ((relay_status)::text = ANY ((ARRAY['none'::character varying, 'pending'::character varying, 'running'::character varying, 'success'::character varying, 'failed'::character varying])::text[])),
     CONSTRAINT ck_log_collect_delivery_status CHECK ((delivery_status)::text = ANY ((ARRAY['none'::character varying, 'queued'::character varying, 'pulling'::character varying, 'uploading'::character varying, 'relaying'::character varying, 'delivered'::character varying, 'failed'::character varying])::text[])),
-    CONSTRAINT ck_log_collect_integrity_state CHECK ((integrity_state)::text = ANY ((ARRAY['unverified'::character varying, 'verified'::character varying])::text[]))
+    CONSTRAINT ck_log_collect_integrity_state CHECK ((integrity_state)::text = ANY ((ARRAY['unverified'::character varying, 'verified'::character varying])::text[])),
+    CONSTRAINT ck_log_collect_task_source CHECK ((task_source)::text = ANY ((ARRAY['platform'::character varying, 'manual_log_server'::character varying, 'adopted_acli'::character varying])::text[])),
+    CONSTRAINT ck_log_collect_current_stage CHECK ((current_stage IS NULL) OR ((current_stage)::text = ANY ((ARRAY['S1'::character varying, 'S2'::character varying, 'S3'::character varying, 'S4'::character varying, 'S5'::character varying, 'S6'::character varying])::text[])))
 );
 
 COMMENT ON TABLE log_collect_task IS '日志收集任务表 — 承载 acli log_collect 的控制面状态，执行发生在 terminal_bridge';
@@ -3917,6 +3922,9 @@ COMMENT ON COLUMN log_collect_task.delivery_attempts IS '交付尝试次数；�
 COMMENT ON COLUMN log_collect_task.delivery_error IS '最近一次交付失败原因（原样保留 bridge/平台返回，不加工成模糊文案）';
 COMMENT ON COLUMN log_collect_task.relay_chunk_size IS 'P3 段③ 服务端返回的分片大小（10 MiB），续传时用于定位分片';
 COMMENT ON COLUMN log_collect_task.relay_updated_at IS 'P3 段③ 状态最近更新时间';
+COMMENT ON COLUMN log_collect_task.task_source IS '任务来源：platform（平台发起）/ manual_log_server（log-server Web 手动上传回填）/ adopted_acli（节点任务接管）';
+COMMENT ON COLUMN log_collect_task.current_stage IS '客户侧当前阶段快照：S1–S6（进行中阶段显式标记）';
+COMMENT ON COLUMN log_collect_task.archive_bind_key IS '与 log-server 归档件一对一绑定的跨改名稳定键（sha256:<hex> 或 stat:<size>:<mtime_ns>）';
 
 CREATE INDEX IF NOT EXISTS idx_log_collect_task_case
     ON log_collect_task (case_id, created_at DESC);
@@ -3925,6 +3933,54 @@ CREATE INDEX IF NOT EXISTS idx_log_collect_task_case
 CREATE UNIQUE INDEX IF NOT EXISTS uq_log_collect_task_active_case
     ON log_collect_task (case_id)
     WHERE ((status)::text <> ALL ((ARRAY['completed'::character varying, 'failed'::character varying, 'cancelled'::character varying])::text[]));
+
+-- 同一工单内同一份 log-server 物理归档件最多绑定一条任务记录，防并发回填重复建行。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_log_collect_task_case_archive_bind_key
+    ON log_collect_task (case_id, archive_bind_key)
+    WHERE (archive_bind_key IS NOT NULL);
+
+-- ------------------------------------------------------------
+-- 表: case_log_collect_client  [模块: case-service]
+-- 说明: 工单与日志收集客户端的多对一登记表。用户可能换浏览器/换设备继续任务，
+--       本表记录工单对接过的全部客户端信息，并通过部分唯一索引保证同一工单
+--       任意时刻最多只有一个唯一生效客户端（is_active=true）。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS case_log_collect_client (
+    id uuid NOT NULL DEFAULT gen_random_uuid(),
+    case_id varchar(20) NOT NULL,
+    client_id varchar(255) NOT NULL,
+    client_epoch integer NOT NULL DEFAULT 1,
+    is_active boolean NOT NULL DEFAULT false,
+    ssh_host varchar(128),
+    ssh_port integer,
+    ssh_user varchar(64),
+    bridge_version varchar(64),
+    user_agent text,
+    client_ip inet,
+    takeover_reason varchar(64),
+    trace_id varchar(64),
+    last_seen_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT case_log_collect_client_pkey PRIMARY KEY (id),
+    CONSTRAINT fk_case_log_collect_client_case FOREIGN KEY (case_id) REFERENCES "case" (case_id) ON DELETE CASCADE,
+    CONSTRAINT uq_case_log_collect_client_pair UNIQUE (case_id, client_id),
+    CONSTRAINT ck_case_log_collect_client_epoch CHECK (client_epoch >= 1),
+    CONSTRAINT ck_case_log_collect_client_port CHECK ((ssh_port IS NULL) OR (ssh_port BETWEEN 1 AND 65535))
+);
+
+COMMENT ON TABLE case_log_collect_client IS '工单日志收集客户端登记表 — 记录全部对接客户端并标记唯一生效客户端（支持跨端 SSH 验真接管）';
+COMMENT ON COLUMN case_log_collect_client.client_epoch IS '工单级单调递增接管代际号（fencing token）';
+COMMENT ON COLUMN case_log_collect_client.is_active IS '是否为当前工单唯一生效客户端（由部分唯一索引物理保证）';
+COMMENT ON COLUMN case_log_collect_client.ssh_host IS '最近一次验证通过的 HCI 目标主机地址';
+COMMENT ON COLUMN case_log_collect_client.trace_id IS '唯一调用链标识，贯穿接管与状态同步日志';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_case_log_collect_active_client
+    ON case_log_collect_client (case_id)
+    WHERE (is_active = true);
+
+CREATE INDEX IF NOT EXISTS idx_case_log_collect_client_case
+    ON case_log_collect_client (case_id, is_active DESC, last_seen_at DESC);
 
 -- ------------------------------------------------------------
 -- 表: log_collect_scenario  [模块: case-service]

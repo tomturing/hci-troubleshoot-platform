@@ -238,6 +238,9 @@ export const OBSERVABILITY_CONTRACT = {
     "log_collect_evidence_report_total",
     "log_collect_evidence_tls_relaxed_total",
     "log_collect_trace_fallback_total",
+    "log_collect_reconcile_total",
+    "log_collect_manual_backfill_total",
+    "log_collect_client_takeover_total",
     "log_collect_error_view_total"
   ],
   "trace": {
@@ -252,6 +255,7 @@ export const OBSERVABILITY_CONTRACT = {
     ],
     "required_in_tables": [
       "log_collect_task",
+      "case_log_collect_client",
       "bridge_execution_logs",
       "log_collect_artifact_manifest",
       "log_collect_network_probe",

@@ -39,10 +39,12 @@ from .log_collect_display_generated import (
     CONCLUSION_LABELS,
     CONCLUSION_TONES,
     CONDITION_LABELS,
+    CUSTOMER_STAGE_ORDER,
     DELIVERY_BAND_END,
     FAULT_ATTRIBUTION,
     FAULT_CATALOG,
     FAULT_DEFAULT_CODE,
+    LIFECYCLE_LABELS,
     MIN_ARCHIVE_BYTES,
     NETWORK_GRADE_LABELS,
     PHASE_LABELS,
@@ -50,6 +52,7 @@ from .log_collect_display_generated import (
     STAGE_STATUS_LABELS,
     STAGES,
     STALL_SECONDS,
+    TASK_SOURCE_LABELS,
     THRESHOLDS,
     TRANSFER_STAGE_LABELS,
     UPLOAD_MODE_LABELS,
@@ -800,6 +803,15 @@ def _build_stages(
     else:
         statuses["S6"] = "unknown"
 
+    # log-server Web 手动上传回填任务：未经过内网 S1–S4 节点采集流程，前四阶段标为未启用，
+    # S5/S6 直接以云端归档事实为准。
+    if str(_get(task, "task_source") or "platform") == "manual_log_server":
+        for key in ("S1", "S2", "S3", "S4"):
+            statuses[key] = "skipped"
+        if delivered and evidence_ok:
+            statuses["S5"] = "success"
+            statuses["S6"] = "success"
+
     # S7 只回答「证据有没有回传到平台」，不回答「包内容好不好读」：
     # 后者由 artifact 质量（quality/reason）单独表达。混在一起时，一条 1MB
     # 的加密包会永远显示「证据回传失败」，而字节其实早就到齐了（Q2026110302166）。
@@ -854,6 +866,7 @@ def _conclusion(
     quality: str,
     delivered: bool,
     evidence_ok: bool,
+    task_source: str = "platform",
 ) -> str:
     if status == "cancelled" or delivery_status == "cancelled":
         return "cancelled"
@@ -867,6 +880,9 @@ def _conclusion(
     if phase != "settled":
         return "pending"
     if delivered:
+        # log-server 手动上传任务没有经过 bridge 内容清单探测，以云端落盘归档为权威完成标准。
+        if task_source == "manual_log_server" and evidence_ok:
+            return "success"
         return "success" if evidence_ok and quality == "ok" else "partial"
     # 交付已登记但没被拉走/传完：可续传的中间态，不是失败
     # （Q2026111301229：包在节点上、delivery_status=queued，被判「失败」自相矛盾）
@@ -874,6 +890,26 @@ def _conclusion(
         return "unfinished"
     # 已结束但从未交付（Q2026111201130 的形态）：不能显示「进行中」。
     return "failed"
+
+
+def _derive_current_stage(
+    task: Any,
+    customer_stages: list[dict[str, Any]],
+    *,
+    lifecycle: str,
+) -> str | None:
+    """推导客户侧当前所处的 S1–S6 阶段键。"""
+    explicit = str(_get(task, "current_stage") or "").strip().upper()
+    if lifecycle == "running" and explicit in CUSTOMER_STAGE_ORDER:
+        return explicit
+    for st in customer_stages:
+        if st["status"] in ("running", "waiting"):
+            return st["key"]
+    if lifecycle == "ended":
+        for st in reversed(customer_stages):
+            if st["status"] in ("success", "failed"):
+                return st["key"]
+    return explicit if explicit in CUSTOMER_STAGE_ORDER else None
 
 
 def _build_conditions(
@@ -986,6 +1022,7 @@ def derive(
     if effective_probes is None and isinstance(detail.get("network_probes"), list):
         effective_probes = detail["network_probes"]
     network = _network_payload(effective_probes, _get(task, "upload_mode"))
+    task_source = str(_get(task, "task_source") or "platform")
     conclusion = _conclusion(
         status=status,
         delivery_status=delivery_status,
@@ -993,6 +1030,7 @@ def derive(
         quality=quality,
         delivered=delivered,
         evidence_ok=evidence_ok,
+        task_source=task_source,
     )
     stages, fault_attribution = _build_stages(
         task,
@@ -1007,6 +1045,10 @@ def derive(
         network=network,
         trace_id=trace_id,
     )
+    customer_stage_set = set(CUSTOMER_STAGE_ORDER)
+    customer_stages = [item for item in stages if item["key"] in customer_stage_set]
+    lifecycle = "running" if conclusion == "pending" else "ended"
+    current_stage = _derive_current_stage(task, customer_stages, lifecycle=lifecycle)
     # 采集告警与交付结论正交：交付成功仍写 success，但客户需要知道「包可能不全」。
     # 这里只输出规范码与展示文案；证据原文/file/line 留在 detail.collect_alerts，
     # 由 admin-ui 的任务进展展示给专家，不进客户视图。
@@ -1030,6 +1072,11 @@ def derive(
         "display": {
             "phase": phase,
             "phase_label": PHASE_LABELS[phase],
+            "lifecycle": lifecycle,
+            "lifecycle_label": LIFECYCLE_LABELS[lifecycle],
+            "current_stage": current_stage,
+            "task_source": task_source,
+            "task_source_label": TASK_SOURCE_LABELS.get(task_source, TASK_SOURCE_LABELS["platform"]),
             "conclusion": conclusion,
             "conclusion_label": CONCLUSION_LABELS[conclusion],
             "conclusion_tone": CONCLUSION_TONES[conclusion],
@@ -1053,6 +1100,7 @@ def derive(
                 str(_get(task, "upload_mode") or ""), UPLOAD_MODE_LABELS["unknown"]
             ),
             "stages": stages,
+            "customer_stages": customer_stages,
             "fault_attribution": fault_attribution,
             "collect_alert": collect_alert,
             "trace_id": trace_id,

@@ -172,6 +172,12 @@ STAGE_STATUS_LABELS = {   'success': '成功',
     'unknown': '未知',
     'skipped': '未启用'}
 
+TASK_SOURCE_LABELS = {'platform': '平台发起', 'manual_log_server': '日志服务器手动上传', 'adopted_acli': '节点任务接管'}
+
+LIFECYCLE_LABELS = {'running': '进行中', 'ended': '已结束'}
+
+CUSTOMER_STAGE_ORDER = ["S1", "S2", "S3", "S4", "S5", "S6"]
+
 FAULT_CATALOG = {   'LC-HCI-001': {   'component': 'hci',
                       'stage': 'S1',
                       'problem': 'SSH连接失败',
@@ -2293,6 +2299,7 @@ FAULT_MATCHERS = [   {   'code': 'LC-HTP-004',
 FAULT_ATTRIBUTION = {   'customer_format': '{component_label}：{problem}；{action}',
     'default_code': 'LC-HTP-002',
     'stage_order': ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8'],
+    'customer_stage_order': ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'],
     'fields': [   'code',
                   'scope',
                   'scope_label',

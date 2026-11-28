@@ -2,9 +2,9 @@
 
 用法（在平台仓库本机执行，需先 scp 现网 app.py 到临时路径）：
 
-    uv run --no-project python tools/log-server-5888/build_patch.py \
+    uv run --no-project python tools/log-server/build_patch.py \
         --baseline /tmp/acli_app_baseline.py \
-        --output tools/log-server-5888/app.py.patch
+        --output tools/log-server/app.py.patch
 
 为什么不让人工手写 diff：补丁要打到生产单进程上传服务上，行号/上下文
 错一行就可能让 5888 起不来；由 difflib 从真实基线生成，再用
