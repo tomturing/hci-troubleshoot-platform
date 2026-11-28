@@ -46,22 +46,22 @@ type RuntimeStatePayload struct {
 // InspectActiveResult 是 `log_action=inspect_active` 的响应结构，用于在 HTP 显示
 // 「进行中」且 log-server 尚未收到归档/上传会话时，由本地 bridge 精确区分 S4 还是 S5。
 type InspectActiveResult struct {
-	TaskID        string              `json:"task_id,omitempty"`
-	DetectedStage string              `json:"detected_stage"` // S4 | S5 | S6 | failed | unknown
-	NodeState     string              `json:"node_state"`
-	StatusText    string              `json:"status_text,omitempty"`
-	Percent       int                 `json:"percent"`
-	Done          int                 `json:"done"`
-	Total         int                 `json:"total"`
-	UploadState   string              `json:"upload_state,omitempty"`
-	UploadError   string              `json:"upload_error,omitempty"`
-	ArchivePath   string              `json:"archive_path,omitempty"`
-	ArchiveSize   int64               `json:"archive_size,omitempty"`
-	ArchiveExists *bool               `json:"archive_exists,omitempty"`
-	Hosts         []acliout.Host      `json:"hosts,omitempty"`
-	RuntimePushed bool                `json:"runtime_pushed"`
-	Recoverable   bool                `json:"recoverable"`
-	ObservedAt    string              `json:"observed_at"`
+	TaskID        string         `json:"task_id,omitempty"`
+	DetectedStage string         `json:"detected_stage"` // S4 | S5 | S6 | failed | unknown
+	NodeState     string         `json:"node_state"`
+	StatusText    string         `json:"status_text,omitempty"`
+	Percent       int            `json:"percent"`
+	Done          int            `json:"done"`
+	Total         int            `json:"total"`
+	UploadState   string         `json:"upload_state,omitempty"`
+	UploadError   string         `json:"upload_error,omitempty"`
+	ArchivePath   string         `json:"archive_path,omitempty"`
+	ArchiveSize   int64          `json:"archive_size,omitempty"`
+	ArchiveExists *bool          `json:"archive_exists,omitempty"`
+	Hosts         []acliout.Host `json:"hosts,omitempty"`
+	RuntimePushed bool           `json:"runtime_pushed"`
+	Recoverable   bool           `json:"recoverable"`
+	ObservedAt    string         `json:"observed_at"`
 }
 
 const (
