@@ -119,6 +119,10 @@ class LogCollectTask(Base, TimestampMixin, TraceableMixin):
     script_sha256 = Column(JSONB, nullable=True)
     script_hosts = Column(JSONB, nullable=True)
     script_restore_status = Column(String(16), nullable=False, default="none", server_default="'none'")
+    # 三域状态机扩展字段：来源（含 log-server 手工上传补录）、S1-S6 显式阶段与跨改名稳定的归档物理绑定键
+    task_source = Column(String(32), nullable=False, default="platform", server_default="'platform'")
+    current_stage = Column(String(8), nullable=True)
+    archive_bind_key = Column(String(128), nullable=True)
     detail = Column(JSONB, nullable=False, default=dict)
     error_code = Column(String(64), nullable=True)
     error_message = Column(Text, nullable=True)
@@ -127,6 +131,32 @@ class LogCollectTask(Base, TimestampMixin, TraceableMixin):
 
     def __repr__(self) -> str:
         return f"<LogCollectTask(task_id={self.task_id}, case_id={self.case_id}, status={self.status})>"
+
+
+class CaseLogCollectClient(Base, TimestampMixin, TraceableMixin):
+    """工单日志收集客户端登记表：记录全部对接客户端并标记唯一生效客户端。"""
+
+    __tablename__ = "case_log_collect_client"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, server_default="gen_random_uuid()")
+    case_id = Column(String(20), ForeignKey("case.case_id", ondelete="CASCADE"), nullable=False, index=True)
+    client_id = Column(String(255), nullable=False)
+    client_epoch = Column(Integer, nullable=False, default=1, server_default="1")
+    is_active = Column(Boolean, nullable=False, default=False, server_default="false")
+    ssh_host = Column(String(128), nullable=True)
+    ssh_port = Column(Integer, nullable=True)
+    ssh_user = Column(String(64), nullable=True)
+    bridge_version = Column(String(64), nullable=True)
+    user_agent = Column(Text, nullable=True)
+    client_ip = Column(INET, nullable=True)
+    takeover_reason = Column(String(64), nullable=True)
+    last_seen_at = Column(DateTime(timezone=True), nullable=False, server_default="now()")
+
+    def __repr__(self) -> str:
+        return (
+            f"<CaseLogCollectClient(case_id={self.case_id}, client_id={self.client_id}, "
+            f"is_active={self.is_active}, epoch={self.client_epoch})>"
+        )
 
 
 class LogCollectCustomScenario(Base):

@@ -92,6 +92,15 @@
     "bridge_relay": "P2 经平台中转",
     "unknown": "未定"
   },
+  "task_source": {
+    "platform": "平台发起",
+    "manual_log_server": "日志服务器手动上传",
+    "adopted_acli": "节点任务接管"
+  },
+  "lifecycle": {
+    "running": "进行中",
+    "ended": "已结束"
+  },
   "size": {
     "units": [
       "B",
@@ -276,6 +285,14 @@
       "S6",
       "S7",
       "S8"
+    ],
+    "customer_stage_order": [
+      "S1",
+      "S2",
+      "S3",
+      "S4",
+      "S5",
+      "S6"
     ],
     "fields": [
       "code",
@@ -3678,6 +3695,7 @@
       "db_column": "trace_id",
       "required_in_tables": [
         "log_collect_task",
+        "case_log_collect_client",
         "bridge_execution_logs",
         "log_collect_artifact_manifest",
         "log_collect_network_probe",
@@ -3718,6 +3736,9 @@
       "log_collect_evidence_report_total",
       "log_collect_evidence_tls_relaxed_total",
       "log_collect_trace_fallback_total",
+      "log_collect_reconcile_total",
+      "log_collect_manual_backfill_total",
+      "log_collect_client_takeover_total",
       "log_collect_error_view_total"
     ],
     "forbidden_words": [

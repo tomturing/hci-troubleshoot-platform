@@ -45,6 +45,7 @@ from ..schemas.log_collect_evidence import (
     NetworkProbeAck,
     NetworkProbeIn,
     ProcessLogIn,
+    RuntimeStateIn,
     TransferMetricIn,
 )
 from ..services.log_collect_evidence_service import (
@@ -781,5 +782,154 @@ async def put_failure_snapshot(
         payload.reason,
         payload.host,
         len(payload.files),
+    )
+    return EvidenceAck(task_id=task_id)
+
+
+@router.post("/tasks/{task_id}/runtime-state", response_model=EvidenceAck)
+async def put_runtime_state(
+    task_id: UUID,
+    payload: RuntimeStateIn = Body(...),
+    x_evidence_ticket: str = Header(default="", alias="X-Evidence-Ticket"),
+    x_bridge_version: str = Header(default="", alias=BRIDGE_VERSION_HEADER),
+    service: Any = Depends(get_log_collect_service),
+) -> EvidenceAck:
+    """terminal_bridge 后台持续推送运行态（S1–S6 / 进度 / 不可自愈失败判定）。
+
+    第一性原理：
+    - 即使浏览器关闭或切换设备，只要本地 terminal_bridge 与 HCI 会话存活，仍可持续更新 HTP DB；
+    - 终态铁律：已由 log-server 归档确认 delivered 或用户手动 cancelled 的任务不可逆转；
+    - 失败铁律：可自愈（recoverable=True）的瞬时错误绝不置 failed，仅记录可观测性快照；
+      仅当 recoverable=False 且 status='failed' 时才推进失败终态。
+    """
+    if not tickets.verify(str(task_id), x_evidence_ticket):
+        raise _unauthorized()
+    await _require_task(service, task_id)
+    await _record_bridge_version(service, task_id, x_bridge_version)
+
+    session = service.repository.session
+    row_result = await session.execute(
+        text(
+            """
+            SELECT status, progress, delivery_status, current_stage,
+                   archive_path, archive_size, archive_sha256, detail, trace_id
+            FROM log_collect_task
+            WHERE task_id = :task_id
+            FOR UPDATE
+            """
+        ),
+        {"task_id": str(task_id)},
+    )
+    row = row_result.mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    cur_status = str(row["status"] or "")
+    cur_delivery = str(row["delivery_status"] or "")
+    trace_id = str(row["trace_id"] or get_current_trace_id() or "")
+
+    # 终态铁律：已归档完成或已手动取消的任务绝不允许被迟到的运行态覆盖
+    if cur_status == "cancelled" or (cur_status == "completed" and cur_delivery == "delivered"):
+        logger.info(
+            "log_collect.runtime_state_ignored task_id=%s cur_status=%s cur_delivery=%s stage=%s trace_id=%s",
+            task_id,
+            cur_status,
+            cur_delivery,
+            payload.stage,
+            trace_id,
+        )
+        return EvidenceAck(task_id=task_id, ignored=True, reason="terminal_protected")
+
+    now = datetime.now(UTC)
+    detail = dict(row["detail"] or {})
+    detail["runtime_state"] = {
+        "stage": payload.stage,
+        "status": payload.status,
+        "progress": payload.progress,
+        "recoverable": payload.recoverable,
+        "source": payload.source,
+        "observed_at": payload.observed_at or now.isoformat(),
+        "reported_at": now.isoformat(),
+    }
+    if payload.hosts_detail is not None:
+        detail["hosts"] = payload.hosts_detail
+
+    # 计算目标状态与进度（单调不回退；可自愈错误不置 failed）
+    next_status = cur_status
+    next_error_code = None
+    next_error_message = None
+    mark_finished = False
+
+    if payload.status == "failed":
+        if payload.recoverable:
+            # 可自愈异常不算失败：保留运行态，把瞬时原因记入观测字段供界面展示重试状态
+            detail["last_recoverable_error"] = {
+                "stage": payload.stage,
+                "error_code": payload.error_code,
+                "error_message": payload.error_message,
+                "at": now.isoformat(),
+            }
+        else:
+            next_status = "failed"
+            next_error_code = payload.error_code
+            next_error_message = payload.error_message
+            mark_finished = True
+    elif (
+        payload.status is not None
+        and cur_status != "failed"
+        and payload.status
+        in ("pending", "probing", "installing", "collecting", "packaging", "uploading", "completed")
+    ):
+        # 仅推进到非终态阶段或采集完成态（completed 仍需等待 log-server S6 归档核验）
+        next_status = payload.status
+
+    cur_progress = int(row["progress"] or 0)
+    next_progress = max(cur_progress, payload.progress) if payload.progress is not None else cur_progress
+    next_archive_path = payload.archive_path or row["archive_path"]
+    next_archive_size = payload.archive_size if payload.archive_size is not None else row["archive_size"]
+    next_archive_sha = payload.archive_sha256 or row["archive_sha256"]
+
+    await session.execute(
+        text(
+            """
+            UPDATE log_collect_task
+            SET status = :status,
+                progress = :progress,
+                current_stage = :stage,
+                archive_path = :archive_path,
+                archive_size = :archive_size,
+                archive_sha256 = :archive_sha256,
+                error_code = COALESCE(:error_code, error_code),
+                error_message = COALESCE(:error_message, error_message),
+                detail = CAST(:detail AS jsonb),
+                finished_at = CASE WHEN :mark_finished THEN COALESCE(finished_at, CURRENT_TIMESTAMP) ELSE finished_at END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = :task_id
+            """
+        ),
+        {
+            "task_id": str(task_id),
+            "status": next_status,
+            "progress": next_progress,
+            "stage": payload.stage,
+            "archive_path": next_archive_path,
+            "archive_size": next_archive_size,
+            "archive_sha256": next_archive_sha,
+            "error_code": next_error_code,
+            "error_message": next_error_message,
+            "detail": json.dumps(detail, ensure_ascii=False),
+            "mark_finished": mark_finished,
+        },
+    )
+    await session.commit()
+    logger.info(
+        "log_collect.runtime_state task_id=%s stage=%s status=%s progress=%s recoverable=%s source=%s trace_id=%s",
+        task_id,
+        payload.stage,
+        next_status,
+        next_progress,
+        payload.recoverable,
+        payload.source,
+        trace_id,
     )
     return EvidenceAck(task_id=task_id)

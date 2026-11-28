@@ -72,6 +72,11 @@ class LogCollectDisplay(BaseModel):
 
     phase: str = Field(description="当前环节：queued/collecting/fetching/uploading/relaying/verifying/settled")
     phase_label: str
+    lifecycle: str = Field(default="running", description="二分生命周期：running（进行中）/ ended（已结束）")
+    lifecycle_label: str = Field(default="进行中")
+    current_stage: str | None = Field(default=None, description="客户侧当前所处阶段：S1–S6")
+    task_source: str = Field(default="platform", description="任务来源：platform/manual_log_server/adopted_acli")
+    task_source_label: str = Field(default="平台发起")
     conclusion: str = Field(
         description="业务结论：pending/success/partial/unfinished/failed/cancelled"
     )
@@ -86,6 +91,10 @@ class LogCollectDisplay(BaseModel):
     )
     upload_mode_label: str | None = None
     stages: list[LogCollectStage] = Field(default_factory=list)
+    customer_stages: list[LogCollectStage] = Field(
+        default_factory=list,
+        description="客户侧 S1–S6 阶段时间线（隐藏 S7 证据回传与 S8 结论呈现）",
+    )
     fault_attribution: LogCollectFaultAttribution | None = None
     trace_id: str | None = None
 

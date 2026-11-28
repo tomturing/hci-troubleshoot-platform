@@ -383,6 +383,9 @@ class LogCollectTaskResponse(BaseModel):
     delivery_attempts: int = 0
     delivery_error: str | None = None
     detail: dict = Field(default_factory=dict)
+    task_source: str = "platform"
+    current_stage: str | None = None
+    archive_bind_key: str | None = None
     error_code: str | None = None
     error_message: str | None = None
     created_by: str

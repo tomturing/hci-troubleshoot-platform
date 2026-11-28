@@ -295,6 +295,19 @@ export const STAGE_STATUS_LABELS = {
   "waiting": "等待中"
 } as const
 
+export const TASK_SOURCE_LABELS = {
+  "adopted_acli": "节点任务接管",
+  "manual_log_server": "日志服务器手动上传",
+  "platform": "平台发起"
+} as const
+
+export const LIFECYCLE_LABELS = {
+  "ended": "已结束",
+  "running": "进行中"
+} as const
+
+export const CUSTOMER_STAGE_ORDER = ["S1", "S2", "S3", "S4", "S5", "S6"] as const
+
 export const FAULT_CATALOG = {
   "LC-5888-001": {
     "action": "请联系管理员核对日志服务器鉴权配置",
@@ -3519,6 +3532,14 @@ export const FAULT_MATCHERS = [
 export const FAULT_ATTRIBUTION = {
   "api_field_case": "snake_case",
   "customer_format": "{component_label}：{problem}；{action}",
+  "customer_stage_order": [
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6"
+  ],
   "default_code": "LC-HTP-002",
   "fields": [
     "code",
