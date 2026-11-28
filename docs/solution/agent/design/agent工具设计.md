@@ -2,7 +2,7 @@
 status: active
 category: solution
 audience: developer
-last_updated: 2026-11-05
+last_updated: 2026-11-29
 owner: team
 ---
 
@@ -1190,6 +1190,7 @@ sequenceDiagram
 
 | 日期 | 版本 | 变更内容 | 关联事件文档 |
 |------|------|---------|------------|
+| 2026-11-29 | v3.11 | `frontend/customer/src/stores/chat.ts` 接入日志收集三域状态机工单级控制面（`syncLogCollectCaseEntry` / `takeoverLogCollectCase` 与 `logCollectCaseState` / `logCollectClients` / `logCollectActiveTicket` 状态），在工单入口与跨浏览器/换设备 SSH 验真后同步 HTP 权威任务视图与唯一生效客户端状态，配合 `terminal_bridge` 的 `inspect_active` 完成后台持续运行态接管 | — |
 | 2026-11-27 | v3.10 | §8.2 加固 `fitTerminal` 与 `sendSSHResize` 最小尺寸门禁（`cols≥20`、`rows≥4` 且拒绝隐藏/极窄容器），修复侧栏折叠或展开动画初期误发 `cols=2` 导致提示符拆成 2 字符竖排的问题 | — |
 | 2026-11-27 | v3.9 | §8.2 补充 Customer UI SSH 终端双模式（模式一 Agent 协作 / 模式二实时交互终端）、`ssh_resize` PTY 窗口尺寸同步协议及安全脱敏历史录制契约 | — |
 | 2026-11-23 | v3.8 | §2.3 补会话自愈：门禁只解决「用户没连」，不解决「连过但会话中途没了」；`stores/chat.ts` 内存保留最近一次连接凭据，探测命中 `LC-ENV-006` 时静默重建会话再重试一次，桥侧同步用 `lastAuth` 后台重连 | [SSH 会话整体保活](../../../solution/events/2026-11-23-会话整体保活.md) |

@@ -220,6 +220,24 @@ func handleLogCollectTransfer(b *session.Hub,
 			"stage": progress.Stage, "pulled_bytes": progress.PulledBytes,
 			"uploaded_parts": progress.UploadedParts, "part_count": progress.PartCount,
 		})
+		// 对抗性审查：仅不可自愈的数据/体积/缺包错误落 failed（recoverable=false）；
+		// 网络与分片超时等可重试错误保持 recoverable=true，不把任务判死。
+		if rtCfg, ok := EvidenceFor(taskID); ok {
+			unrecoverable := code == logcontract.ErrTransferTooLarge ||
+				code == logcontract.ErrTransferChecksum ||
+				code == logcontract.ErrTransferArchiveMissing
+			go func(cfg EvidenceConfig) {
+				_, _ = ReportRuntimeState(context.Background(), cfg, RuntimeStatePayload{
+					Stage:        "S5",
+					Status:       "failed",
+					Recoverable:  !unrecoverable,
+					UploadMode:   "bridge_relay",
+					ErrorCode:    code,
+					ErrorMessage: sshx.TruncateString(message, 1000),
+					Source:       "bridge_relay",
+				})
+			}(rtCfg)
+		}
 		return fmt.Errorf("%s", message)
 	}
 

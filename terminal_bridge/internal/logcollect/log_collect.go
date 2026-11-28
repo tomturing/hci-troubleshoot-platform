@@ -514,6 +514,35 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 				watchScriptRestore(b, s, scriptState, traceID, msg.CaseID, msg.NodeIP, cui)
 			}
 		}
+		// 三域状态机后台持续上报：下发成功后即由 bridge 独立协程持续回写 HTP DB，
+		// 浏览器关闭或换设备都不中断；明确不可自愈的 create 失败立即回写 failed。
+		if rtCfg, ok := EvidenceFor(msg.ExecID); ok {
+			if status == "ok" {
+				go func(cfg EvidenceConfig) {
+					_, _ = ReportRuntimeState(context.Background(), cfg, RuntimeStatePayload{
+						Stage:       "S3",
+						Status:      "collecting",
+						Progress:    intPtr(0),
+						Recoverable: true,
+						UploadMode:  cfg.UploadMode,
+						Source:      "bridge_runner",
+					})
+				}(rtCfg)
+				StartRuntimeWatcher(b, s, reconnect, rtCfg)
+			} else {
+				go func(cfg EvidenceConfig, errCode, errMsg string) {
+					_, _ = ReportRuntimeState(context.Background(), cfg, RuntimeStatePayload{
+						Stage:        "S3",
+						Status:       "failed",
+						Recoverable:  false,
+						UploadMode:   cfg.UploadMode,
+						ErrorCode:    errCode,
+						ErrorMessage: sshx.TruncateString(errMsg, 1000),
+						Source:       "bridge_runner",
+					})
+				}(rtCfg, code, firstNonEmpty(failure, strings.TrimSpace(sshx.TruncateString(safeOutput, 500))))
+			}
+		}
 
 	case "progress":
 		output, exitCode, err := s.RunCommandPty(ctx, logCollectAcliInvoke("log_collect progress"), logCollectProgressTimeout)
@@ -598,6 +627,18 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 				code = logcontract.ErrPlugProgressDegr
 			}
 		}
+		// 顺带向 HTP 异步推送本次观测到的运行态快照，确保前端手动/轮询查到的最新进展立刻落库。
+		if err == nil && exitCode == 0 {
+			if rtCfg, ok := EvidenceForByCase(msg.ExecID, msg.CaseID); ok {
+				rtPayload := ClassifyRuntimeFromProgress(progress, rtCfg.UploadMode, false, "acli_progress")
+				if rtPayload.Status != "" {
+					go func(cfg EvidenceConfig, p RuntimeStatePayload) {
+						_, _ = ReportRuntimeState(context.Background(), cfg, p)
+					}(rtCfg, rtPayload)
+				}
+			}
+		}
+
 		models.SendMsg(ws, models.OutMessage{
 			Type: "log_collect_result", CaseID: msg.CaseID, LogAction: action,
 			Status: status, ExitCode: exitCode, LogData: progress, Raw: output, ErrorCode: code,
@@ -721,6 +762,8 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 		outcome = "ok"
 
 	case "cancel":
+		// 取消任务时立刻停止后台运行态观测协程，避免后续迟到上报
+		StopRuntimeWatcher(msg.ExecID)
 		output, exitCode, err := s.RunCommandPty(ctx, logCollectAcliInvoke("log_collect cancel"), logCollectCancelTimeout)
 		status := "ok"
 		code := ""
@@ -790,6 +833,31 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 			"status": restoreStatus, "error_type": restoreErrType, "message": restoreErrMsg,
 		})
 
+	case "inspect_active":
+		// 三域状态机 S4/S5 精确探测：当 HTP 显示进行中且 log-server 无归档/会话时，
+		// 由 bridge 查询节点 acli 并立即把最新阶段（S4 采集打包 / S5 交付传输）推回 HTP DB；
+		// 携带新票据时同步拉起后台持续上报协程（支撑跨浏览器/换设备接管）。
+		inspected, rawOut, inspectErr := handleInspectActive(b, ctx, s, msg, cui, traceID, reconnect)
+		inspectStatus := "ok"
+		inspectCode := ""
+		if inspectErr != nil {
+			inspectStatus = "error"
+			inspectCode = logcontract.ExecErrorCode(inspectErr, 1)
+		} else {
+			outcome = "ok"
+		}
+		models.SendMsg(ws, models.OutMessage{
+			Type: "log_collect_result", CaseID: msg.CaseID, LogAction: action,
+			Status: inspectStatus, LogData: inspected, Raw: rawOut, ErrorCode: inspectCode,
+			Message: errString(inspectErr), TraceID: traceID, CustomUI: cui,
+			TicketNo: msg.TicketNo,
+		})
+		evidence.Emit("INFO", "log_collect.inspect_active", "活跃任务 S4/S5 阶段探测完成", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			"task_id": msg.ExecID, "detected_stage": inspected.DetectedStage,
+			"node_state": inspected.NodeState, "percent": inspected.Percent,
+			"runtime_pushed": inspected.RuntimePushed, "recoverable": inspected.Recoverable,
+		})
+
 	case "capabilities":
 		// 能力探测：旧桥对未知 action 会明确返回 invalid_action，前端据此 fail-closed，
 		// 避免把 spc_files 静默忽略后按节点原清单收集（最危险的"看起来成功了"）。
@@ -807,20 +875,23 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 				"acli_plugin_sync":     true,
 				// 平台据此决定是否下发 script_files：旧桥不认识会静默忽略，
 				// 那会让场景引用的脚本在节点上不存在，采集直接少采。
-				"platform_scripts": true,
+				"platform_scripts":   true,
+				"runtime_state_push": true,
+				"inspect_active":     true,
 			},
 			TraceID: traceID, CustomUI: cui,
 		})
 		evidence.Emit("INFO", "log_collect.capabilities", "日志收集能力探测", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
 			"multi_slot_spc": true, "spc_max_slots": len(logCollectModules),
 			"log_collect_evidence": true, "acli_plugin_sync": true,
+			"runtime_state_push": true, "inspect_active": true,
 		})
 
 	default:
 		models.SendMsg(ws, models.OutMessage{
 			Type: "log_collect_result", CaseID: msg.CaseID, LogAction: action,
 			Status: "error", ErrorType: "invalid_action", ErrorCode: logcontract.ErrPlugInvalidAction,
-			Message: "log_action 仅支持 probe / create / progress / cancel / stat / transfer / restore_spc / capabilities",
+			Message: "log_action 仅支持 probe / create / progress / cancel / stat / transfer / restore_spc / restore_script / inspect_active / capabilities",
 			TraceID: traceID, CustomUI: cui,
 		})
 	}

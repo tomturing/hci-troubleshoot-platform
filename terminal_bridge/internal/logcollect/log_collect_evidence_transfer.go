@@ -53,6 +53,8 @@ func (transferReporter) ReportTransferMetric(ctx context.Context, taskID string,
 			"task_id": cfg.TaskID, "seq": metric.Seq, "error": err.Error(),
 		})
 	}
+	// 顺带按 10s 节流向 HTP 刷新 S5 运行态，保证 P2 后台中转期间数据库阶段与进度实时更新。
+	ReportTransferRuntimeStateThrottled(ctx, cfg, metric)
 }
 
 func (transferReporter) MetricInterval() time.Duration { return EvidenceMetricInterval }

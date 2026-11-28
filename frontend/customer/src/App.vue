@@ -308,7 +308,7 @@ onBeforeUnmount(() => {
         <div class="main-head">
           <div class="main-head-inner">
             <span class="main-head-title">
-              {{ chatStore.currentCase?.case_id || '未绑定工单' }}
+              {{ chatStore.currentCase?.case_id || chatStore.logCollectCaseId || '未绑定工单' }}
             </span>
             <span v-if="chatStore.currentCase?.title" class="main-head-sub">
               {{ chatStore.currentCase.title }}
@@ -324,7 +324,11 @@ onBeforeUnmount(() => {
               placement="bottom"
             >
               <el-tag class="main-head-tag" type="warning" size="small" effect="light">
-                日志收集进行中 · 与排障 Agent 不联动
+                {{
+                  chatStore.logCollectCaseState === 'running'
+                    ? '日志收集进行中 · 与排障 Agent 不联动'
+                    : '日志收集模式 · 与排障 Agent 不联动'
+                }}
               </el-tag>
             </el-tooltip>
           </div>
