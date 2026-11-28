@@ -200,7 +200,7 @@ async function submit() {
 
     <p v-if="errorMessage" class="lc-case-error">{{ errorMessage }}</p>
     <p class="lc-case-hint">
-      换设备或清理过浏览器缓存时，旧工单可能不属于当前客户端，需要在原浏览器中操作。
+      支持跨浏览器/换设备接管：只要登录同一目标 HCI 的 SSH 会话，点击「确定」即可同步云端归档状态并接管处理。
       已结单工单可以指定，日志将归档但不改变工单状态。
     </p>
     <template #footer>

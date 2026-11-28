@@ -208,13 +208,24 @@ export interface LogCollectFaultView {
 export interface LogCollectDisplayView {
   phase: string
   phase_label: string
+  /** 二分生命周期：running（S1–S6 进行中）| ended（完成/失败/取消） */
+  lifecycle?: 'running' | 'ended'
+  lifecycle_label?: string
+  /** 显式运行阶段（S1–S6） */
+  current_stage?: 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | null
+  /** 任务来源：platform | manual_log_server | adopted_acli */
+  task_source?: 'platform' | 'manual_log_server' | 'adopted_acli'
+  task_source_label?: string
   conclusion: string
   conclusion_label: string
   conclusion_tone: string
   conditions: Array<{ key: string; label: string }>
   progress_percent: number | null
   upload_mode_label?: string | null
+  /** 完整 S1–S8 阶段条（admin-ui 展示全量） */
   stages?: LogCollectStageView[]
+  /** 客户侧 S1–S6 阶段条（custom-ui 隐藏 S7/S8） */
+  customer_stages?: LogCollectStageView[]
   fault_attribution?: LogCollectFaultView | null
   /**
    * 采集告警：与 conclusion 正交（交付成功也可能有）。
@@ -418,6 +429,12 @@ export interface LogCollectTask {
   artifact?: ArtifactEvidence | null
   transfer?: TransferEvidence | null
   network?: NetworkEvidence | null
+  /** 任务来源（platform | manual_log_server | adopted_acli） */
+  task_source?: 'platform' | 'manual_log_server' | 'adopted_acli' | null
+  /** 显式运行阶段（S1–S6） */
+  current_stage?: 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | null
+  /** log-server 跨改名稳定归档绑定键 */
+  archive_bind_key?: string | null
   /** 只在创建响应出现：透传给 bridge 用于上报证据，绑定 task_id、24h。 */
   evidence_ticket?: string | null
 }
@@ -495,6 +512,80 @@ export interface ClaimCaseResult {
   already_owned: boolean
   /** 随工单一起转移到当前身份的采集任务数 */
   tasks_moved: number
+}
+
+/** 工单关联客户端登记信息（唯一生效客户端 + 全部历史对接客户端）。 */
+export interface CaseClientInfo {
+  client_id: string
+  client_epoch: number
+  is_active: boolean
+  ssh_host?: string | null
+  ssh_port?: number | null
+  ssh_user?: string | null
+  bridge_version?: string | null
+  user_agent?: string | null
+  client_ip?: string | null
+  takeover_reason?: string | null
+  trace_id?: string | null
+  last_seen_at?: string | null
+  created_at?: string | null
+}
+
+export interface CaseSyncEntryRequest {
+  ssh_host?: string | null
+  ssh_port?: number | null
+  ssh_user?: string | null
+  ssh_verified?: boolean
+  bridge_version?: string | null
+}
+
+export interface CaseSyncEntryResponse {
+  case_id: string
+  case_exists: boolean
+  case_state: 'blank' | 'running' | 'ended'
+  checked_at: string
+  log_server_status: string
+  needs_node_probe: boolean
+  reconcile: {
+    promoted_count?: number
+    backfilled_count?: number
+    session_updated_count?: number
+  }
+  active_client?: CaseClientInfo | null
+  clients: CaseClientInfo[]
+  is_active_client: boolean
+  active_task_evidence_ticket?: string | null
+  tasks: LogCollectTask[]
+  summary: {
+    total?: number
+    running?: number
+    ended?: number
+  }
+  trace_id: string
+}
+
+export interface CaseTakeoverRequest {
+  ssh_host: string
+  ssh_port?: number | null
+  ssh_user: string
+  ssh_verified: true
+  bridge_version?: string | null
+}
+
+export interface CaseTakeoverResponse {
+  case_id: string
+  client_epoch: number
+  active_client?: CaseClientInfo | null
+  clients: CaseClientInfo[]
+  active_task_evidence_ticket?: string | null
+  trace_id: string
+}
+
+export interface CaseClientsResponse {
+  case_id: string
+  active_client?: CaseClientInfo | null
+  clients: CaseClientInfo[]
+  is_active_client: boolean
 }
 
 
@@ -739,6 +830,28 @@ export const logCollectApi = {
 
   async getRelay(taskId: string): Promise<RelaySnapshot> {
     const { data } = await client.get(`/log-collect/tasks/${taskId}/relay`)
+    return data
+  },
+
+  /**
+   * 工单入口全链路快检（HTP ↔ log-server 对账 + 手工归档自动补录 + 多客户端状态）。
+   */
+  async syncCaseEntry(caseId: string, payload: CaseSyncEntryRequest = {}): Promise<CaseSyncEntryResponse> {
+    const { data } = await client.post(`/log-collect/cases/${encodeURIComponent(caseId)}/sync-entry`, payload)
+    return data
+  },
+
+  /**
+   * 多客户端 SSH 验真接管：原子切换工单唯一生效客户端并递增 client_epoch。
+   */
+  async takeoverCase(caseId: string, payload: CaseTakeoverRequest): Promise<CaseTakeoverResponse> {
+    const { data } = await client.post(`/log-collect/cases/${encodeURIComponent(caseId)}/takeover`, payload)
+    return data
+  },
+
+  /** 查询工单全部对接客户端与当前唯一生效客户端。 */
+  async getCaseClients(caseId: string): Promise<CaseClientsResponse> {
+    const { data } = await client.get(`/log-collect/cases/${encodeURIComponent(caseId)}/clients`)
     return data
   },
 }

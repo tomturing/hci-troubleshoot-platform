@@ -862,6 +862,7 @@ export function buildLogCollectMessage(
     | 'transfer'
     | 'restore_spc'
     | 'restore_script'
+    | 'inspect_active'
     | 'capabilities',
   options: LogCollectMessageOptions = {},
 ): string {
