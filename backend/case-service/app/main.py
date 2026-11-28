@@ -25,6 +25,7 @@ from app.routes import (
     environments,
     log_collect,
     log_collect_admin_tasks,
+    log_collect_cases,
     log_collect_custom_scenarios,
     log_collect_default_scenarios,
     log_collect_evidence,
@@ -53,6 +54,7 @@ async def lifespan(app: FastAPI):
     cases.set_database_manager(database_manager)
     environments.set_database_manager(database_manager)
     log_collect.set_database_manager(database_manager)
+    log_collect_cases.set_database_manager(database_manager)
     log_collect_scenarios.set_database_manager(database_manager)
     log_collect_custom_scenarios.set_database_manager(database_manager)
     log_collect_default_scenarios.set_database_manager(database_manager)
@@ -103,6 +105,7 @@ app.include_router(acli_plugins.sync_router)
 app.include_router(cases.router)
 app.include_router(environments.router)
 app.include_router(log_collect.router)
+app.include_router(log_collect_cases.router)
 # 数据面直连：/api/direct/log-collect-uploads 必须绕过 API Gateway（1 MiB 限制）。
 app.include_router(log_collect.upload_router)
 # 证据数据面：/api/direct/log-collect/tasks/... 与测速端点，同样绕过网关。
