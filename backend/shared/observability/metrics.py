@@ -428,3 +428,24 @@ LOG_COLLECT_TRACE_FALLBACK_TOTAL = Counter(
     "日志收集任务缺少唯一调用链的次数",
     labelnames=["reason"],
 )
+
+# log-server 三域对账指标（入口快检 + 周期批量刷新）
+LOG_COLLECT_RECONCILE_TOTAL = Counter(
+    "hci_log_collect_reconcile_total",
+    "日志收集与 log-server 状态对账结果计数",
+    labelnames=["trigger", "outcome"],
+)
+
+# log-server 手工上传归档自动补录计数
+LOG_COLLECT_MANUAL_BACKFILL_TOTAL = Counter(
+    "hci_log_collect_manual_backfill_total",
+    "log-server 手动上传归档自动回填到 HTP 的任务计数",
+    labelnames=["trigger"],
+)
+
+# 工单多客户端接管计数
+LOG_COLLECT_CLIENT_TAKEOVER_TOTAL = Counter(
+    "hci_log_collect_client_takeover_total",
+    "日志收集工单客户端接管次数",
+    labelnames=["reason"],
+)

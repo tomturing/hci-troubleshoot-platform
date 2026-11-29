@@ -1,4 +1,20 @@
-# 5888 `/upload_progress` 端点部署与回滚 SOP
+# log-server 日志服务器部署与回滚 SOP
+
+> **权威源码位置（2026-11-28 起）**：日志服务器源码已正式纳管至本仓库 [`backend/log-server/`](../../backend/log-server/)，不再通过零散 patch 维护。
+> 同步发布到 `192.168.0.2:/acli` 请优先使用 [`sync_deploy.sh`](./sync_deploy.sh)（内置本地单元测试、远端 `preflight_restart.py` 硬门禁、临时目录校验、逐文件摘要核对与失败自动回滚）：
+>
+> **2026-11-29 起**：下文“三、交付物”中的 `app.py.patch` / `apply.sh` / `build_patch.py`
+> 属于历史补丁阶段产物，**仅保留用于回滚与追溯，不再是发布权威**；新改动一律改
+> `backend/log-server/` 并使用 `sync_deploy.sh`。
+>
+> ```bash
+> # 门禁与 SHA256 预览（不改远端）
+> bash tools/log-server/sync_deploy.sh --dry-run
+> # 正式同步到 192.168.0.2:/acli
+> bash tools/log-server/sync_deploy.sh
+> ```
+>
+> 下文保留历史 `/upload_progress` 补丁阶段的操作记录与踩坑经验，供运维排障参考。
 
 ## 一、为什么需要它
 
@@ -33,7 +49,7 @@ P1 直传由节点上的 acli 自己调用 `/init_upload`，平台从来没有 `
 | 文件 | 用途 |
 |---|---|
 | `upload_progress.snippet.py` | 权威端点源码（人类可读），与 patch 内容逐字一致 |
-| `app.py.patch` | **唯一权威交付物**，针对基线 `0f4764e` 的 unified diff |
+| `app.py.patch` | 历史补丁基线（2026-11-29 起 deprecated，仅回滚/追溯用），针对基线 `0f4764e` 的 unified diff |
 | `build_patch.py` | 从真实基线 + snippet 生成 diff，避免手写行号出错 |
 | `apply.sh` | 幂等落地：基线 sha256 校验 → dry-run → 备份 → apply → `py_compile`，失败自动回滚 |
 | `rollback.sh` | 从最近备份恢复并校验回到基线 |
@@ -55,12 +71,12 @@ PR 负责托管补丁与 SOP，现网 `/acli` 另做一次本地 commit，消息
 
 ```bash
 # 0. 生成本地 PR 的权威 diff（改了 snippet 必须重跑）
-uv run --no-project python tools/log-server-5888/build_patch.py \
-  --baseline /tmp/acli_app_baseline.py --output tools/log-server-5888/app.py.patch
-patch --dry-run -p1 -d /tmp < tools/log-server-5888/app.py.patch   # 需先把基线放到 /tmp/app.py
+uv run --no-project python tools/log-server/build_patch.py \
+  --baseline /tmp/acli_app_baseline.py --output tools/log-server/app.py.patch
+patch --dry-run -p1 -d /tmp < tools/log-server/app.py.patch   # 需先把基线放到 /tmp/app.py
 
 # 1. 传补丁与工具（只传必要文件，不传源码副本）
-scp tools/log-server-5888/{app.py.patch,apply.sh,rollback.sh,verify_endpoint.py,preflight_restart.py} 192.168.0.2:/tmp/
+scp tools/log-server/{app.py.patch,apply.sh,rollback.sh,verify_endpoint.py,preflight_restart.py} 192.168.0.2:/tmp/
 
 # 2. 重启前硬门禁：allowed=true 才继续
 ssh 192.168.0.2 '/acli/.venv/bin/python /tmp/preflight_restart.py'

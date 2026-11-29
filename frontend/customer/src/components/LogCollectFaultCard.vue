@@ -1,11 +1,13 @@
 <script setup lang="ts">
 /**
- * 客户侧「一眼定界」卡：三段五组件 + 首个异常点 + S1-S8 阶段条。
+ * 客户侧「一眼定界」卡：三段五组件 + 首个异常点 + S1-S6 阶段条。
  *
- * 数据全部来自服务端 derive() 派生的 display，组件不自行判断结论；
- * 独立成文件是为了让真浏览器验收页能直接挂载同一份产品 UI 逐场景截图，
- * 而不是另画一个与产品无关的示意页。
+ * 第一性原理：
+ *   - custom-ui 只展示客户关心的 S1-S6（环境探测 → 工具就绪 → 任务下发 → 采集打包 → 交付传输 → 归档校验）；
+ *   - S7（证据回传）与 S8（结论呈现）仅保留在 admin-ui 供排障与管理侧审计；
+ *   - 数据全部来自服务端 derive() 派生的 display，组件不自行判断结论。
  */
+import { computed } from 'vue'
 import type { LogCollectDisplayView } from '@/api/logCollect'
 
 const props = withDefaults(
@@ -16,6 +18,13 @@ const props = withDefaults(
   }>(),
   { display: null, showFault: true },
 )
+
+/** 客户侧阶段条仅展示 S1-S6：优先使用后端派生的 customer_stages，旧响应兜底过滤 S7/S8。 */
+const visibleStages = computed(() => {
+  const customer = props.display?.customer_stages
+  if (customer?.length) return customer
+  return (props.display?.stages ?? []).filter((item) => item.key !== 'S7' && item.key !== 'S8')
+})
 </script>
 
 <template>
@@ -37,10 +46,10 @@ const props = withDefaults(
       调用链ID：{{ display?.trace_id || '—' }}（截图反馈请一并带上）
     </div>
   </div>
-  <!-- S1-S8 阶段条：异常段高亮，客户一眼看清卡在哪一段 -->
-  <div v-if="display?.stages?.length" class="lc-stage-bar">
+  <!-- S1-S6 阶段条：异常段高亮，客户一眼看清卡在哪一段（S7/S8 仅在 admin-ui 展示） -->
+  <div v-if="visibleStages.length" class="lc-stage-bar">
     <div
-      v-for="stage in display?.stages ?? []"
+      v-for="stage in visibleStages"
       :key="stage.key"
       class="lc-stage"
       :class="`lc-stage--${stage.status}`"

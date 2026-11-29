@@ -58,6 +58,10 @@ from ..services.log_collect_date_placeholders import validate_item_placeholders
 from ..services.log_collect_default_scenario_service import LogCollectDefaultScenarioService
 from ..services.log_collect_evidence_service import LogCollectEvidenceTicket
 from ..services.log_collect_node_path import expected_node_archive_path
+from ..services.log_collect_reconcile_service import (
+    LogCollectReconcileService,
+    authorize_task_access,
+)
 from ..services.log_collect_relay_service import (
     LogCollectRelayService,
     SangforRelayClient,
@@ -437,23 +441,42 @@ async def reconcile_p1_archives_once(
     return verified_count
 
 
-async def reconcile_relays_loop(*, interval: float = 60.0) -> None:
-    """周期接管：只在启动跑一次是不够的。
+async def reconcile_running_cases_once() -> dict[str, int]:
+    """每轮后台对账入口：通过 log-server 批量状态接口刷新所有非结束工单。"""
+    if database_manager is None or not settings.LOG_COLLECT_RELAY_URL:
+        return {"cases_checked": 0, "promoted": 0, "backfilled": 0, "sessions_updated": 0}
+    async for session in database_manager.get_session():
+        reconcile_svc = LogCollectReconcileService(
+            session,
+            audit_session_factory=database_manager.async_session_factory,
+        )
+        result = await reconcile_svc.reconcile_running_cases_once()
+        await session.commit()
+        return result
+    return {"cases_checked": 0, "promoted": 0, "backfilled": 0, "sessions_updated": 0}
+
+
+async def reconcile_relays_loop(*, interval: float | None = None) -> None:
+    """周期接管与全量非结束工单 log-server 快速对账循环（默认 30s）。
 
     滚动发布的实际顺序是「新 Pod 先起来 → 旧 Pod 在 grace period 内把 running
-    交还成 pending」。启动那一刻新实例看到的还是旧实例持有的 running（租约未过期，
-    不会抢），而旧实例稍后才写 pending —— 此后没有任何代码再看一眼，
-    任务就永久停在 pending：界面一直转圈、前端只轮询 relay_status，
-    既不报错也不重试（2026-11-04 Q2026110400024 卡在 228/723 共 43 分钟，
-    正是当天 case-service 发布造成的）。
+    交还成 pending」。同时，HTP 需要持续刷新全部非结束工单在 log-server 上的
+    归档与会话进度，避免客户关闭页面后状态永远停留在进行中。
     """
+    effective_interval = float(
+        interval if interval is not None else settings.LOG_COLLECT_RECONCILE_INTERVAL_SECONDS
+    )
     while True:
         await reconcile_relays_once()
+        try:
+            await reconcile_running_cases_once()
+        except Exception:  # noqa: BLE001 - 批量对账异常绝不能中断代传循环
+            logger.exception("日志收集周期 log-server 批量对账异常")
         try:
             await reconcile_p1_archives_once()
         except Exception:  # noqa: BLE001 - P1 后台复核失败绝不能中断代传循环
             logger.exception("P1 后台归档复核异常")
-        await asyncio.sleep(interval)
+        await asyncio.sleep(effective_interval)
 
 
 async def shutdown_relays(*, wait_seconds: float = 120.0) -> None:
@@ -652,6 +675,29 @@ async def create_task(
         # 这里不查活跃任务（session 已失效），前端可用"查看任务状态"重新拉取。
         raise _problem("LC-PLUGIN-007", "该工单已有进行中的日志收集任务") from exc
 
+    # 登记发起客户端为当前工单的唯一生效客户端，支撑后续跨浏览器/换设备接管与审计
+    try:
+        reconcile_svc = LogCollectReconcileService(
+            service.repository.session,
+            audit_session_factory=database_manager.async_session_factory if database_manager else None,
+        )
+        await reconcile_svc.upsert_client(
+            payload.case_id,
+            client_id,
+            make_active=True,
+            ssh_host=payload.origin_node_ip,
+            reason="task_created",
+            trace_id=task.trace_id,
+        )
+    except Exception:  # noqa: BLE001 - 客户端登记失败不阻断任务创建
+        logger.warning(
+            "log_collect.register_creator_client_failed case_id=%s task_id=%s trace_id=%s",
+            payload.case_id,
+            task.task_id,
+            task.trace_id,
+            exc_info=True,
+        )
+
     # 请求级事实必须留痕：任务表存的是服务端归一化后的结果，回答不了
     # "用户当时选的是 P1 还是 P2、探测到了什么"。审计写失败不影响建任务。
     if database_manager is not None:
@@ -745,8 +791,11 @@ async def create_task(
     _attach_display(response, task)
     _attach_p1_ticket(response, tickets)
     # 证据票据只在创建时签发：bridge 用它上报探测/速率/包内容/进程日志，
-    # 票据绑定 task_id，不能跨任务复用，也不随后续轮询响应反复下发。
-    response.evidence_ticket = LogCollectEvidenceTicket().issue(str(task.task_id))
+    # 票据绑定 task_id 与创建者身份，接管后旧票据立即失效（client_epoch 由接管侧签发）。
+    response.evidence_ticket = LogCollectEvidenceTicket().issue(
+        str(task.task_id),
+        client_id=task.created_by,
+    )
     return response
 
 
@@ -1452,9 +1501,33 @@ async def list_tasks(
     client_id: str = Depends(get_client_id),
     service: LogCollectService = Depends(get_log_collect_service),
 ):
-    """按工单查询任务列表（倒序），只返回当前身份创建的任务。"""
+    """按工单查询任务列表（倒序）。
+
+    若当前身份是该工单唯一生效客户端（通过同目标 HCI SSH 接管），返回该工单下全部任务
+    （支持多任务切换与手动上传归档查看）；否则按创建者隔离，防止陌生身份越权枚举。
+    """
     await verify_case_exists(case_id, service.repository.session)
-    items, total = await service.list_tasks(case_id, created_by=client_id, limit=limit, offset=offset)
+    is_active = False
+    session = getattr(getattr(service, "repository", None), "session", None)
+    if session is not None:
+        try:
+            active_res = await session.execute(
+                text(
+                    "SELECT 1 FROM case_log_collect_client "
+                    "WHERE case_id = :case_id AND client_id = :client_id AND is_active = true LIMIT 1"
+                ),
+                {"case_id": case_id, "client_id": client_id},
+            )
+            first_fn = getattr(active_res, "first", None)
+            is_active = bool(callable(first_fn) and first_fn() is not None)
+        except Exception:  # noqa: BLE001 - 客户端活跃态查询异常时保守退回按创建者过滤
+            is_active = False
+    items, total = await service.list_tasks(
+        case_id,
+        created_by=None if is_active else client_id,
+        limit=limit,
+        offset=offset,
+    )
     archive_verified = await _case_archive_verified(case_id, service.repository.session)
     responses = [
         _to_response(item, case_archive_verified=archive_verified)
@@ -1533,16 +1606,18 @@ async def cancel_task(
 
 
 async def _owned_task(task_id: UUID, client_id: str, service: LogCollectService):
-    """任务按创建者鉴权：跨客户端复用同一工单号时，彼此不可见/不可操作。
+    """任务访问鉴权：允许任务创建者，或已通过同目标 HCI SSH 接管的工单唯一生效客户端。
 
-    与工单归属解耦后，同一 case_id 下可以同时存在多个客户端各自的任务；
-    非创建者统一 404，避免泄露任务存在性。
+    陌生身份统一返回 404，避免泄露任务存在性（BOLA 防护）。
     """
     try:
         task = await service.get_task(task_id)
     except TaskNotFoundError as exc:
         raise _problem(TaskNotFoundError.code, "Task not found") from exc
-    if task.created_by != client_id:
+    if task.created_by == client_id:
+        return task
+    session = getattr(getattr(service, "repository", None), "session", None)
+    if session is None or not await authorize_task_access(session, task, client_id):
         raise _problem(TaskNotFoundError.code, "Task not found")
     return task
 

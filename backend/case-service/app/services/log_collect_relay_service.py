@@ -102,14 +102,36 @@ class SangforRelayClient:
         # 两端必须按顺序切换，否则会立刻 401（见事件文档"切换顺序"）。
         self.token = (token or "").strip()
 
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}"} if self.token else {}
+    def _headers(self, *, trace_id: str | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if trace_id:
+            headers["X-Request-ID"] = trace_id
+        return headers
 
-    async def init_upload(self, client: httpx.AsyncClient, filename: str, file_size: int) -> tuple[str, int]:
+    async def init_upload(
+        self,
+        client: httpx.AsyncClient,
+        filename: str,
+        file_size: int,
+        *,
+        upload_source: str | None = None,
+        task_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> tuple[str, int]:
+        files: dict[str, tuple[None, str]] = {
+            "filename": (None, filename),
+            "file_size": (None, str(file_size)),
+        }
+        if upload_source:
+            files["upload_source"] = (None, upload_source)
+        if task_id:
+            files["task_id"] = (None, task_id)
         response = await client.post(
             f"{self.base_url}/init_upload",
-            files={"filename": (None, filename), "file_size": (None, str(file_size))},
-            headers=self._headers(),
+            files=files,
+            headers=self._headers(trace_id=trace_id),
         )
         response.raise_for_status()
         data = response.json()
@@ -191,6 +213,56 @@ class SangforRelayClient:
             headers=self._headers(),
         )
         if response.status_code == 404:
+            return "unsupported", None
+        response.raise_for_status()
+        data = response.json()
+        return "ok", data if isinstance(data, dict) else None
+
+    async def case_status(
+        self,
+        client: httpx.AsyncClient,
+        case_id: str,
+        *,
+        ticket: str = "",
+        trace_id: str | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """查询单个工单在 log-server 上的完整状态（全部归档件 + 全部未过期会话 + 停滞判定）。
+
+        404 返回 ``("unsupported", None)``，允许平台先于 log-server 发布并平滑降级。
+        """
+        headers = self._headers(trace_id=trace_id)
+        if ticket:
+            headers["Authorization"] = f"Bearer {ticket}"
+        response = await client.get(
+            f"{self.base_url}/case_status",
+            params={"case_id": case_id},
+            headers=headers,
+        )
+        if response.status_code == 404:
+            return "unsupported", None
+        response.raise_for_status()
+        data = response.json()
+        return "ok", data if isinstance(data, dict) else None
+
+    async def batch_case_status(
+        self,
+        client: httpx.AsyncClient,
+        case_ids: list[str],
+        *,
+        trace_id: str | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """批量查询工单在 log-server 上的完整状态（供 HTP 后台定期对账，单次最多 50 个）。
+
+        404/403 返回 ``("unsupported", None)``，确保旧版 log-server 或未配全局 token 时安全降级。
+        """
+        if not case_ids:
+            return "ok", {"items": {}, "count": 0}
+        response = await client.post(
+            f"{self.base_url}/cases/status/batch",
+            json={"case_ids": case_ids[:50]},
+            headers=self._headers(trace_id=trace_id),
+        )
+        if response.status_code in (403, 404):
             return "unsupported", None
         response.raise_for_status()
         data = response.json()

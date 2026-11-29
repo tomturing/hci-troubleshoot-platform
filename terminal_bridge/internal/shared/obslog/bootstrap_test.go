@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeLogFile(t *testing.T, path string, entries []LogEntry) {
@@ -82,6 +83,10 @@ func TestBootstrapFromEnvEnablesUploader(t *testing.T) {
 	t.Setenv(envLogUploadEndpoint, "http://127.0.0.1:1/api/bridge-logs/direct")
 	t.Setenv(envLogUploadToken, "cluster-internal-token")
 	u := newLogUploader()
+	// 必须在测试结束前停掉 worker 与补传协程：两者都按当前的 DefaultHub.LogDir
+	// 解析落盘路径，遗留协程会把进度文件写进**后续测试**的临时目录，与
+	// t.TempDir 的 RemoveAll 竞争（CI 上已命中 "directory not empty"）。
+	t.Cleanup(u.Stop)
 	if !u.BootstrapFromEnv() {
 		t.Fatal("注入端点与令牌后必须启用直传")
 	}
@@ -96,6 +101,46 @@ func TestBootstrapFromEnvEnablesUploader(t *testing.T) {
 	}
 	if instance != DefaultHub.InstanceID {
 		t.Fatalf("实例号必须取自 DefaultHub，实际 %q", instance)
+	}
+}
+
+func TestStoppedUploaderDoesNotWriteIntoLaterLogDir(t *testing.T) {
+	t.Setenv(envLogUploadEndpoint, "http://127.0.0.1:1/api/bridge-logs/direct")
+	t.Setenv(envLogUploadToken, "cluster-internal-token")
+
+	u := newLogUploader()
+	if !u.BootstrapFromEnv() {
+		t.Fatal("注入端点与令牌后必须启用直传")
+	}
+	u.Stop()
+	u.Stop() // 幂等：清理路径可能被调用两次
+	if u.enabled() {
+		t.Fatal("Stop 之后不得再持有直传凭据")
+	}
+
+	// Stop 之后切换日志目录：任何仍活着的协程都会把进度文件写到这里，
+	// 与 t.TempDir 的 RemoveAll 竞争。
+	dir := t.TempDir()
+	withLogDir(t, dir)
+	writeLogFile(t, filepath.Join(dir, "bridge-20260101-eeee5555.log"), []LogEntry{
+		{Seq: 1, EventID: "e1", Event: "bridge.startup"},
+	})
+	u.notify()
+
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("读目录失败: %v", err)
+		}
+		if len(entries) != 1 {
+			names := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			t.Fatalf("Stop 后仍有协程写入日志目录: %v", names)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

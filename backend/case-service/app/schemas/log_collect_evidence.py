@@ -117,6 +117,45 @@ class EvidenceAck(BaseModel):
     task_id: UUID | None = None
     id: str | None = None
     duplicate: bool = False
+    ignored: bool = False
+    reason: str | None = None
+
+
+class RuntimeStateIn(BaseModel):
+    """terminal_bridge 后台持续推送的运行态快照（S1–S6 + 进度 + 可自愈判定）。
+
+    核心规则：
+    - ``recoverable=True`` 的瞬时错误（网络重试、SSH 自动重连等）绝不将任务标为 failed，
+      仅记录 ``detail.last_recoverable_error`` 并保持当前运行阶段；
+    - 仅当 ``recoverable=False`` 且 ``status='failed'``（且任务未被云端归档确认 delivered）时，
+      才推进为不可自愈的失败终态。
+    """
+
+    stage: Literal["S1", "S2", "S3", "S4", "S5", "S6"]
+    status: Literal[
+        "pending",
+        "probing",
+        "installing",
+        "collecting",
+        "packaging",
+        "uploading",
+        "completed",
+        "failed",
+    ] | None = None
+    progress: int | None = Field(default=None, ge=0, le=100)
+    recoverable: bool = Field(
+        default=True,
+        description="异常是否可自愈；true 表示仍在重试/等待中，严禁判失败",
+    )
+    upload_mode: Literal["acli_direct", "bridge_relay"] | None = None
+    archive_path: str | None = Field(default=None, max_length=512)
+    archive_size: int | None = Field(default=None, ge=0)
+    archive_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    error_code: str | None = Field(default=None, max_length=64)
+    error_message: str | None = Field(default=None, max_length=1024)
+    source: Literal["acli_progress", "bridge_relay", "inspect_active", "bridge_runner"] = "acli_progress"
+    hosts_detail: list[dict[str, Any]] | None = Field(default=None, max_length=256)
+    observed_at: str | None = Field(default=None, max_length=64)
 
 
 class NetworkProbeAck(EvidenceAck):

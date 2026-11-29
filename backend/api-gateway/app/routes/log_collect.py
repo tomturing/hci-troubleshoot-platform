@@ -112,6 +112,42 @@ async def proxy_log_collect(
     return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
 
 
+@router.api_route("/cases{path:path}", methods=["GET", "POST"])
+async def proxy_log_collect_cases(
+    request: Request,
+    path: str = "",
+    client_id: str = Depends(require_user),
+) -> Response:
+    """代理工单级日志收集控制面（入口快检 /sync-entry、跨端接管 /takeover、客户端列表 /clients）。
+
+    按客户身份重签后转发至 case-service，透传唯一调用链 X-Trace-ID，保持 1 MiB 请求体上限。
+    """
+    body = await request.body()
+    _ensure_body_size(request, body)
+
+    url = f"{settings.CASE_SERVICE_URL.rstrip('/')}/api/log-collect/cases{path}"
+    try:
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS) as client:
+            upstream = await client.request(
+                request.method,
+                url,
+                content=body or None,
+                headers=_signed_headers(request, client_id),
+                params=dict(request.query_params),
+            )
+    except httpx.RequestError as exc:
+        logger.error(
+            event="log_collect_cases_proxy_error",
+            message=str(exc),
+            path=path,
+            method=request.method,
+        )
+        raise HTTPException(status_code=503, detail="Case Service unavailable") from exc
+
+    response_headers = {name: upstream.headers[name] for name in FORWARDED_RESPONSE_HEADERS if name in upstream.headers}
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
+
+
 @router.get("/default-scenario-manifests")
 async def proxy_default_scenario_manifests(
     request: Request,

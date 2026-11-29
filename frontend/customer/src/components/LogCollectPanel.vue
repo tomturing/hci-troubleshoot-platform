@@ -1288,20 +1288,34 @@ function historyLabel(task: LogCollectTask): string {
         `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
       : '时间未记录'
   const path =
-    task.upload_mode === 'acli_direct'
-      ? 'P1'
-      : task.upload_mode === 'bridge_relay'
-        ? 'P2'
-        : '路径未记录'
-  return `${time} · ${RESULT_STATUS_TEXT[task.status] ?? task.status} · ${path}`
+    task.task_source === 'manual_log_server' || task.display?.task_source === 'manual_log_server'
+      ? '手工归档'
+      : task.upload_mode === 'acli_direct'
+        ? 'P1'
+        : task.upload_mode === 'bridge_relay'
+          ? 'P2'
+          : '路径未记录'
+  const statusLabel =
+    task.display?.conclusion_label ||
+    RESULT_STATUS_TEXT[task.status] ||
+    task.status
+  return `${time} · ${statusLabel} · ${path}`
 }
 
-/** 切换展示记录：归档状态与上传入口都基于"当前展示的那条"，切换后必须重新对账 */
+/** 切换展示记录：支持在多任务间自由切换查看详情或继续处理进行中任务 */
 function switchDisplayTask(taskId: string) {
-  if (taskId === resultTask.value?.task_id) return
+  const currentId = viewMode.value === 'result' ? resultTask.value?.task_id : currentTask.value?.task_id
+  if (taskId === currentId) return
   const task = historyTasks.value.find((item) => item.task_id === taskId)
   if (!task) return
+  // 若目标任务属于进行中的采集/传输态（非已完成等待归档），切回表单态继续跟进
+  if (!TERMINAL_TASK_STATUSES.includes(task.status)) {
+    viewMode.value = 'form'
+    void resumeTask(task.task_id)
+    return
+  }
   showResult(task)
+  resumeAutoSync(task)
   // 主流程在跑时它自己就是对账者：这里再发一次会与它抢写同一行（见 mainFlowActive）。
   if (sshConnected.value && !mainFlowActive.value) {
     void syncNodeState({ applyPatches: true, silent: true, source: 'manual' })
@@ -1309,6 +1323,12 @@ function switchDisplayTask(taskId: string) {
 }
 
 const resultDeliveryText = computed(() => {
+  if (
+    resultTask.value?.task_source === 'manual_log_server' ||
+    resultTask.value?.display?.task_source === 'manual_log_server'
+  ) {
+    return '日志服务器 Web 手动上传归档'
+  }
   if (resultMode.value === 'acli_direct') return 'P1 直传日志服务器'
   if (resultMode.value === 'bridge_relay') return 'P2 经平台中转'
   return '未记录'
@@ -1475,6 +1495,33 @@ async function claimOwnership() {
     if (sshConnected.value) void syncNodeState({ applyPatches: true, silent: true, source: 'manual' })
   } catch (error: any) {
     ElMessage.warning(error?.message || '认领失败，请稍后重试')
+  }
+}
+
+/**
+ * 跨浏览器/换设备 SSH 验真一键接管：校验已登录目标 HCI 后切换为唯一生效客户端，
+ * 并通知本地 bridge 拉起后台运行态持续上报。
+ */
+async function handleTakeoverCase() {
+  if (typeof chatStore.takeoverLogCollectCase !== 'function') {
+    await claimOwnership()
+    return
+  }
+  if (!sshConnected.value) {
+    await requestSshConnect()
+    return
+  }
+  try {
+    await chatStore.takeoverLogCollectCase()
+    ElMessage.success('已接管工单并切换为当前唯一生效客户端')
+    await restoreTaskState(true)
+    const activeTask =
+      historyTasks.value.find((t) => !isTaskEnded(t)) ?? currentTask.value ?? resultTask.value
+    if (activeTask && !isTaskEnded(activeTask) && chatStore.logCollectActiveTicket) {
+      void inspectActiveOnNode(activeTask, chatStore.logCollectActiveTicket)
+    }
+  } catch (error: any) {
+    ElMessage.warning(error?.message || '接管失败，请确认已登录该工单对应的 HCI 节点')
   }
 }
 
@@ -1750,6 +1797,7 @@ const resultCleanupTip = computed(() => {
 const hasPinnedAlerts = computed(
   () =>
     chatStore.logCollectCaseOwned === false ||
+    chatStore.logCollectIsActiveClient === false ||
     prepareState.value === 'failed' ||
     Boolean(acliFailure.value) ||
     // 阶段二结论同样属于“必须让用户看到的结论”：它不阻断采集，但它是插件收敛的
@@ -2350,6 +2398,8 @@ function sendAndWait(
     | 'restore_spc'
     // 能力探测：旧桥不认识 spc_files，必须先确认再启用平台清单
     | 'capabilities'
+    // 三域状态机 S4/S5 阶段探测与后台持续上报接管
+    | 'inspect_active'
     | 'delivery_submit'
     | 'delivery_status'
     | 'delivery_resume'
@@ -2473,6 +2523,59 @@ const TASK_STATUS_STAGE: Record<string, Stage> = {
 const TERMINAL_TASK_STATUSES = ['completed', 'failed', 'cancelled']
 
 /**
+ * 三域状态机二分终态判定：
+ * - 已结束（ended）：`completed + 已交付（log-server 归档确认）`、`failed`、`cancelled`；
+ * - 进行中（running）：其余全部状态（含 `status=completed` 但 `delivery_status!=delivered`
+ *   等待 log-server 归档校验的在途任务，如 Q2026112701015），自动刷新严禁提前停止。
+ */
+function isTaskEnded(task?: LogCollectTask | null): boolean {
+  if (!task) return false
+  if (task.display?.lifecycle === 'ended') return true
+  if (task.display?.lifecycle === 'running') return false
+  if (task.status === 'cancelled' || task.status === 'failed') return true
+  return task.status === 'completed' && hasDeliveryEvidence(task)
+}
+
+/**
+ * 当 HTP 显示任务进行中且 log-server 尚无归档与在途会话时（needs_node_probe=true），
+ * 调用本地 bridge 的 `inspect_active` 精确区分 S4 采集打包 / S5 交付传输，
+ * 并由 bridge 将结果直接推回 HTP 数据库，随后刷新本地权威视图。
+ */
+async function inspectActiveOnNode(task: LogCollectTask, evidenceTicket?: string | null) {
+  if (!sshConnected.value || mainFlowActive.value) return
+  const targetNode = nodeIp.value || task.origin_node_ip
+  if (!targetNode) return
+  try {
+    const ws = await openSocket()
+    await sendAndWait(
+      ws,
+      'inspect_active',
+      {
+        nodeIp: targetNode,
+        ticketNo: props.caseId,
+        execId: task.task_id,
+        evidenceTicket: evidenceTicket || task.evidence_ticket || undefined,
+        platformUrl: window.location.origin,
+        remoteUrl: task.remote_url || undefined,
+        evidenceTLSInsecure: platformCertTrusted(window.location.origin),
+        traceId: `lc-${props.caseId}-${task.task_id}`,
+      },
+      25000,
+    )
+    const latest = await logCollectApi.getTask(task.task_id).catch(() => null)
+    if (latest) {
+      const idx = historyTasks.value.findIndex((item) => item.task_id === latest.task_id)
+      if (idx >= 0) historyTasks.value.splice(idx, 1, latest)
+      if (currentTask.value?.task_id === latest.task_id) currentTask.value = latest
+      if (resultTask.value?.task_id === latest.task_id) resultTask.value = latest
+      lastRefreshAt.value = new Date()
+    }
+  } catch {
+    // 尽力而为：旧版 bridge 不支持 inspect_active 时静默降级为常规 syncNodeState
+  }
+}
+
+/**
  * 轮询平台快照展示已有任务。
  *
  * 不驱动 bridge：任务可能是其他客户端发起的（同一工单号），这里只读状态；
@@ -2529,8 +2632,12 @@ async function resumeTask(taskId: string) {
 function evidenceStillPending(task?: LogCollectTask | null): boolean {
   if (!task || !TERMINAL_TASK_STATUSES.includes(task.status)) return false
   if (task.delivery_status !== 'delivered') return false
+  const stages = task.display?.customer_stages ?? task.display?.stages ?? []
+  const s6 = stages.find((item) => item.key === 'S6')
+  if (s6?.status === 'waiting' || s6?.status === 'running') return true
   const s7 = task.display?.stages?.find((item) => item.key === 'S7')
   if (s7?.status === 'success' || s7?.status === 'skipped') return false
+  if (!s7) return false
   const settledRaw = task.finished_at || task.updated_at
   const settled = settledRaw ? Date.parse(settledRaw) : NaN
   if (!Number.isFinite(settled)) return false
@@ -2595,30 +2702,47 @@ function stopAutoSync() {
 async function triggerAutoSync() {
   // 定时器可能在主流程启动前就排好了这一跳：进函数再判一次，防止迟到的对账抢先写库。
   if (mainFlowActive.value) return
-  // 结果态的展示数据源是 resultTask，不是 currentTask：只对账节点而不重读它，
-  // S7 会永久停在打开面板那一帧（实测「等待中」，必须重进工单才变成功）。
-  // 平台侧证据是异步写进来的，这里必须自己把最新快照取回来。
-  if (viewMode.value === 'result') {
-    const taskId = resultTask.value?.task_id
-    if (taskId) {
-      const latest = await logCollectApi.getTask(taskId).catch(() => null)
-      if (latest && resultTask.value?.task_id === taskId) {
-        resultTask.value = latest
-        currentTask.value = latest
+  // 第一性原理：HTP 数据库是 custom-ui 的唯一权威展示源。
+  // 无论当前在结果态还是表单态、无论 SSH 是否在线，每次自动刷新都必须从 HTP 拉取最新任务快照，
+  // 让后端 30s 对账转正的「已完成」或 bridge 后台推送的进度立刻上屏。
+  const activeTaskId =
+    (viewMode.value === 'result' ? resultTask.value?.task_id : currentTask.value?.task_id) ||
+    resultTask.value?.task_id ||
+    currentTask.value?.task_id
+  if (activeTaskId) {
+    const latest = await logCollectApi.getTask(activeTaskId).catch(() => null)
+    if (latest) {
+      const idx = historyTasks.value.findIndex((item) => item.task_id === latest.task_id)
+      if (idx >= 0) historyTasks.value.splice(idx, 1, latest)
+      if (resultTask.value?.task_id === activeTaskId) resultTask.value = latest
+      if (currentTask.value?.task_id === activeTaskId) currentTask.value = latest
+      lastRefreshAt.value = new Date()
+      // 进行中任务在 HTP 已转正为终态（如 log-server 归档确认 delivered）→ 立即切到结果态展示权威结论
+      if (viewMode.value !== 'result' && isTaskEnded(latest)) {
+        showResult(latest)
+      } else if (viewMode.value === 'result' && resultTask.value?.task_id === activeTaskId) {
+        stage.value = hasDeliveryEvidence(latest) ? 'done' : 'idle'
+      }
+      if ('logCollectCaseState' in chatStore) {
+        chatStore.logCollectCaseState = historyTasks.value.some((item) => !isTaskEnded(item)) || !isTaskEnded(latest)
+          ? 'running'
+          : 'ended'
       }
     }
   }
-  const action = await syncNodeState({ applyPatches: true, silent: true, source: 'auto' })
+  const action = sshConnected.value
+    ? await syncNodeState({ applyPatches: true, silent: true, source: 'auto' })
+    : null
   const task = resultTask.value ?? currentTask.value
-  if (!task || !TERMINAL_TASK_STATUSES.includes(task.status)) {
-    // 还在跑：每次都是新事实，预算随时清零。
+  if (!task || !isTaskEnded(task)) {
+    // 进行中（含采集完成但尚待 log-server S6 归档校验）：永不消耗终态预算，保持高频刷新。
     terminalPollTicks = 0
     lastTerminalSignature = ''
+    const runningInterval = observeMode.value ? OBSERVE_POLL_INTERVAL_MS : POLL_INTERVAL
+    if (runningInterval !== autoSyncInterval) startAutoSync(runningInterval)
     return
   }
-  // 「证据还没到」是另一回事：短窗口内必须加密刷新，否则页面会永久停在
-  // 「证据回传失败」那一帧（Q2026110302166 证据比终态晚 31s 才落库）。
-  // 这个窗口本身有界（EVIDENCE_WAIT_WINDOW_MS），不消耗终态预算。
+  // 「证据还没到」是另一回事：短窗口内必须加密刷新，否则页面会永久停在旧帧。
   if (evidenceStillPending(task)) {
     terminalPollTicks = 0
     lastTerminalSignature = terminalSignature(task, action)
@@ -2651,11 +2775,10 @@ async function triggerAutoSync() {
 function resumeAutoSync(task?: LogCollectTask | null) {
   terminalPollTicks = 0
   lastTerminalSignature = ''
-  // 非终态下区分两种节奏：主流程刚下发时 5s（用户正盯着），
-  // 前台预算耗尽转观察后 15s（没人等了，降频即可）。
+  // 非结束态（S1–S6 进行中，含等待 S6 归档校验）一律按高频刷新，不受 SSH 断开影响
   const runningInterval = observeMode.value ? OBSERVE_POLL_INTERVAL_MS : POLL_INTERVAL
   startAutoSync(
-    task && TERMINAL_TASK_STATUSES.includes(task.status)
+    task && isTaskEnded(task)
       ? terminalSyncInterval(task)
       : runningInterval,
   )
@@ -2696,17 +2819,41 @@ const lastRefreshText = computed(() => {
  */
 async function refreshProgress(silent = false) {
   if (refreshingProgress.value) return
-  const taskId = currentTask.value?.task_id || resumedTaskId.value
-  if (!taskId) {
-    if (!silent && !sshConnected.value) ElMessage.info('当前没有可查询的采集任务')
-    // 平台上没有任务记录时，对账仍能发现"节点有游离任务"
-    if (sshConnected.value) await syncNodeState({ applyPatches: false, silent })
-    return
-  }
   refreshingProgress.value = true
   try {
-    const latest = await logCollectApi.getTask(taskId)
+    // 优先触发工单级 HTP ↔ log-server 全链路快检（自动补录手工归档 + 权威转正已归档任务）
+    const entryRes =
+      typeof chatStore.syncLogCollectCaseEntry === 'function'
+        ? await chatStore.syncLogCollectCaseEntry(props.caseId)
+        : null
+    if (entryRes?.tasks?.length) {
+      historyTotal.value = entryRes.tasks.length
+      historyTasks.value = entryRes.tasks.slice(0, 20)
+    }
+
+    const taskId =
+      (viewMode.value === 'result' ? resultTask.value?.task_id : currentTask.value?.task_id) ||
+      currentTask.value?.task_id ||
+      resultTask.value?.task_id ||
+      resumedTaskId.value ||
+      entryRes?.tasks?.[0]?.task_id
+
+    if (!taskId) {
+      lastRefreshAt.value = new Date()
+      if (!silent && !sshConnected.value) ElMessage.info('当前工单暂无日志收集任务')
+      if (sshConnected.value) await syncNodeState({ applyPatches: false, silent })
+      return
+    }
+
+    const latest =
+      entryRes?.tasks?.find((item) => item.task_id === taskId) ??
+      (await logCollectApi.getTask(taskId))
     currentTask.value = latest
+    if (viewMode.value === 'result' || isTaskEnded(latest)) {
+      resultTask.value = latest
+    }
+    const idx = historyTasks.value.findIndex((item) => item.task_id === latest.task_id)
+    if (idx >= 0) historyTasks.value.splice(idx, 1, latest)
     // 基线跟着任务走：本地为空时（换端接管）从任务记录恢复
     if (!baselineReportHash.value) baselineReportHash.value = baselineFromTask()
     // completed → done 只在"真的交付了"时成立：stage=done 的文案是「日志已归档」，
@@ -2716,16 +2863,23 @@ async function refreshProgress(silent = false) {
         ? 'idle'
         : (TASK_STATUS_STAGE[latest.status] ?? stage.value)
     if (latest.error_message) errorMessage.value = latest.error_message
+    if (viewMode.value !== 'result' && isTaskEnded(latest)) {
+      showResult(latest)
+    }
+    lastRefreshAt.value = new Date()
 
     if (!sshConnected.value) {
-      if (!silent) ElMessage.warning('SSH 会话已断开，节点侧进度不可用；已刷新平台任务状态')
-      lastRefreshAt.value = new Date()
+      resumeAutoSync(resultTask.value ?? currentTask.value)
+      if (!silent) ElMessage.success('已从平台刷新最新任务状态（SSH 未连接，仅显示云端状态）')
       return
     }
     // 主流程在跑时它自己就是对账者：这里再发一次会与它抢写同一行（见 mainFlowActive）。
     if (mainFlowActive.value) {
-      lastRefreshAt.value = new Date()
       return
+    }
+    // 若 HTP 提示 log-server 尚未收到上传/归档，先调用 bridge inspect_active 区分 S4/S5
+    if (entryRes?.needs_node_probe && !isTaskEnded(latest)) {
+      await inspectActiveOnNode(latest, entryRes.active_task_evidence_ticket)
     }
     // 与自动刷新同一个入口：任何时刻两者的结论必须一致
     const action = await syncNodeState({ applyPatches: true, silent, source: 'manual' })
@@ -2783,25 +2937,48 @@ async function restoreTaskState(force = false) {
     return
   }
   try {
-    const list = await logCollectApi.listTasks(props.caseId, 10)
-    historyTotal.value = list.total ?? list.items?.length ?? 0
-    const items = list.items ?? []
+    // 优先执行入口全链路快检（HTP ↔ log-server 自动对账 + 手工归档自动补录），
+    // 兼容测试/旧后端未提供 syncCaseEntry 时平滑回退到 listTasks。
+    const entryRes =
+      typeof chatStore.syncLogCollectCaseEntry === 'function'
+        ? await chatStore.syncLogCollectCaseEntry(props.caseId)
+        : null
+    let items: LogCollectTask[] = []
+    if (entryRes) {
+      items = entryRes.tasks ?? []
+      historyTotal.value = entryRes.summary?.total ?? items.length
+    } else {
+      const list = await logCollectApi.listTasks(props.caseId, 20)
+      historyTotal.value = list.total ?? list.items?.length ?? 0
+      items = list.items ?? []
+      if ('logCollectCaseState' in chatStore) {
+        chatStore.logCollectCaseState = !items.length
+          ? 'blank'
+          : items.some((item) => !isTaskEnded(item))
+            ? 'running'
+            : 'ended'
+      }
+    }
+    historyTasks.value = items.slice(0, 20)
+    lastRefreshAt.value = new Date()
+
     const running = items.find((item) => !TERMINAL_TASK_STATUSES.includes(item.status))
     if (running) {
       viewMode.value = 'form'
       await resumeTask(running.task_id)
+      if (entryRes?.needs_node_probe && sshConnected.value) {
+        void inspectActiveOnNode(running, entryRes.active_task_evidence_ticket)
+      }
       ElMessage.info('已接管进行中的采集任务，进度每 5 秒自动刷新')
       return
     }
-    // 展示"最近一条终态任务"，而不是"任意一条 completed"：
-    // 用户刚发起的那次尝试（哪怕失败）才是他要看的结论。取任意 completed 会让
-    // 几小时前的旧任务顶掉刚失败的新任务，连交付路径看起来都"变了"
-    // （Q2026102701193：用户选 P2 建的任务 failed，面板却展示早上那条 P1 的
-    //  "已由插件直传"，于是用户质疑"我明明选的 P2"）。
+    // 展示"最近一条任务"（含 completed 待归档核验任务、已完成手工归档任务或失败任务）
     const latest = pickDisplayTask(items)
     if (latest) {
-      historyTasks.value = items.slice(0, 5)
       showResult(latest)
+      if (entryRes?.needs_node_probe && !isTaskEnded(latest) && sshConnected.value) {
+        void inspectActiveOnNode(latest, entryRes.active_task_evidence_ticket)
+      }
       // 完成 ≠ 已交付：结果态也必须对账一次，否则"包还在节点上、平台没产物"
       // 的任务永远拿不到「上传到平台」，用户只剩"重新采集"这一条错路。
       if (sshConnected.value) void syncNodeState({ applyPatches: true, silent: true, source: 'open' })
@@ -5714,28 +5891,37 @@ onBeforeUnmount(() => {
       子项一样必须禁止收缩，否则提示会在这个"新家"里被压成一条缝。
     -->
     <div v-if="hasPinnedAlerts" class="lc-alerts">
-      <!-- 跨身份复用他人工单：采集不阻断，但日志回传/录像回放必定被归属校验拒绝 -->
+      <!-- 跨浏览器/换设备接管提示：只要登录同一目标 HCI 的 SSH 即允许原子切换唯一生效客户端 -->
       <el-alert
-        v-if="chatStore.logCollectCaseOwned === false"
+        v-if="chatStore.logCollectCaseOwned === false || chatStore.logCollectIsActiveClient === false"
         type="warning"
         :closable="false"
         show-icon
-        title="该工单属于其他会话身份"
+        :title="
+          chatStore.logCollectIsActiveClient === false && chatStore.logCollectActiveClient
+            ? '当前工单由其他客户端接管中'
+            : '该工单属于其他会话身份'
+        "
       >
         <div class="lc-claim">
           <p class="lc-claim-text">
-            采集可以继续，但日志回传与终端录像回放会被平台按归属拒绝。如果这是你自己上一段会话（换浏览器、清
-            Cookie、换机器）留下的工单，认领到当前身份即可继续上传；否则请换用本人名下的工单号。
+            当前页面可实时查看 HTP 最新任务进展。如需在本浏览器/设备继续操作（补交付、续传或下发新任务），
+            只要已通过 SSH 登录同一目标 HCI 节点，点击下方「接管并继续」即可切换为唯一生效客户端。
           </p>
           <div class="lc-claim-actions">
-            <!--
-              只提示不给出路时，用户唯一的选择是重新采集——而重采会覆盖节点上
-              那份还没交付的包（Q2026111301229，454MB）。认领是显式、可审计的动作。
-            -->
+            <el-button
+              v-if="typeof chatStore.takeoverLogCollectCase === 'function'"
+              size="small"
+              type="primary"
+              :loading="Boolean(chatStore.logCollectTakingOver)"
+              @click="handleTakeoverCase"
+            >
+              {{ sshConnected ? '接管并继续' : '登录目标 HCI 后接管' }}
+            </el-button>
             <el-button
               v-if="chatStore.logCollectCaseClaimable"
               size="small"
-              type="primary"
+              :type="typeof chatStore.takeoverLogCollectCase === 'function' ? 'default' : 'primary'"
               :loading="chatStore.logCollectClaiming"
               @click="claimOwnership"
             >
@@ -5919,11 +6105,10 @@ onBeforeUnmount(() => {
           更换
         </el-button>
         <span class="lc-spacer"></span>
-        <span v-if="viewMode === 'form' && lastRefreshText" class="lc-refresh-time">
+        <span v-if="lastRefreshText" class="lc-refresh-time">
           {{ lastRefreshText }}
         </span>
         <el-button
-          v-if="viewMode === 'form'"
           text
           size="small"
           :loading="refreshingProgress"
@@ -6018,7 +6203,7 @@ onBeforeUnmount(() => {
           :conditions="resultTask.display?.conditions ?? []"
         />
         <p class="lc-hint">
-          当前客户端在本工单下共 {{ historyTotal }} 条收集记录；已完成的任务不会被覆盖，重新收集会新建一条任务。
+          本工单共 {{ historyTotal }} 条收集记录<span v-if="(chatStore.logCollectClients?.length ?? 0) > 1">（已对接 {{ chatStore.logCollectClients.length }} 个客户端{{ chatStore.logCollectIsActiveClient ? ' · 当前为唯一生效客户端' : '' }}）</span>；已完成的任务不会被覆盖，重新收集会新建一条任务。
         </p>
         <!--
           必须能切换查看：同一工单经常有多条记录，用户要能确认"面板说的是哪一次"。
@@ -6136,6 +6321,19 @@ onBeforeUnmount(() => {
           show-icon
           :title="`以下参数来自平台任务记录（发起节点 ${currentTask?.origin_node_ip ?? '—'}）：任务进行中不可修改，结束后可「重新收集」`"
         />
+        <!-- 多任务切换条：进行中表单态同样可随时切换查看该工单下其他历史/进行中任务 -->
+        <div v-if="historyTasks.length > 1" class="lc-history">
+          <span class="lc-hint">工单任务：</span>
+          <el-button
+            v-for="item in historyTasks"
+            :key="`form-hist-${item.task_id}`"
+            size="small"
+            :type="item.task_id === currentTask?.task_id ? 'primary' : 'default'"
+            @click="switchDisplayTask(item.task_id)"
+          >
+            {{ historyLabel(item) }}
+          </el-button>
+        </div>
 
         <!--
           准备状态的唯一出口：用户在填表之前就能看见"能不能收、可选什么"。

@@ -13,7 +13,13 @@ import {
   resolveWorkspaceLayout,
   rightWidthRange,
 } from '@/utils/workspaceLayout'
-import { logCollectApi, type ActiveTaskSummary } from '@/api/logCollect'
+import {
+  logCollectApi,
+  type ActiveTaskSummary,
+  type CaseClientInfo,
+  type CaseSyncEntryResponse,
+  type LogCollectTask,
+} from '@/api/logCollect'
 import { CLAIM_BLOCKED_REASON_TEXT } from '@/utils/logCollectOwnership'
 import { checkBridgeBeforeOpen, createBridgeSocket, getBridgeUrl, buildConnectMessage, buildInputMessage, buildResizeMessage, buildInjectCommandMessage, buildDisconnectMessage, stripAnsi, parseJsonOutput, buildAgentExecMessage, buildAgentExecProcessMessage, buildVmConsoleOpMessage, parseAgentExecResult, buildSftpMessage, parseSftpListPayload, parseSftpTransferPayload, type BridgeStatus, type TerminalWsMessage, type OutputFilterSpec, type SftpEntry, type SftpTransferPayload } from '@/api/terminal'
 import {
@@ -904,6 +910,16 @@ export const useChatStore = defineStore('chat', () => {
   const logCollectActiveTask = ref<ActiveTaskSummary | null>(null)
   // 接管查看：刷新/重进后要恢复的任务 ID（面板据此轮询平台状态）
   const logCollectResumeTaskId = ref<string | null>(null)
+  // 三域状态机工单级权威视图（来自 POST /api/log-collect/cases/{case_id}/sync-entry）
+  const logCollectCaseState = ref<'blank' | 'running' | 'ended' | null>(null)
+  const logCollectActiveClient = ref<CaseClientInfo | null>(null)
+  const logCollectClients = ref<CaseClientInfo[]>([])
+  const logCollectIsActiveClient = ref<boolean>(true)
+  const logCollectActiveTicket = ref<string | null>(null)
+  const logCollectNeedsNodeProbe = ref<boolean>(false)
+  const logCollectEntryTasks = ref<LogCollectTask[]>([])
+  const logCollectSyncingEntry = ref<boolean>(false)
+  const logCollectTakingOver = ref<boolean>(false)
   // 最近一次成功登录的 HCI 主机（面板「发起节点」自动填充；不含任何凭据）
   const lastSshHost = ref<string>(readLastSshHost())
 
@@ -1197,6 +1213,10 @@ export const useChatStore = defineStore('chat', () => {
       logCollectCaseClaimBlockedReason.value =
         result.owned === false ? (result.claim_blocked_reason ?? null) : null
       logCollectClaimedTasks.value = 0
+      // 紧接着执行入口全链路快检（HTP ↔ log-server 对账 + 手工归档自动补录 + SSH 验真自动接管唯一生效客户端）
+      if (typeof logCollectApi.syncCaseEntry === 'function') {
+        await syncLogCollectCaseEntry(result.case_id)
+      }
       logCollectCaseDialogVisible.value = false
       // 面板打开即占用左栏，同侧的历史工单必须让位
       showHistoryDrawer.value = false
@@ -1261,6 +1281,96 @@ export const useChatStore = defineStore('chat', () => {
     logCollectCaseClaimable.value = false
     logCollectCaseClaimBlockedReason.value = null
     logCollectClaimedTasks.value = 0
+    logCollectCaseState.value = null
+    logCollectActiveClient.value = null
+    logCollectClients.value = []
+    logCollectIsActiveClient.value = true
+    logCollectActiveTicket.value = null
+    logCollectNeedsNodeProbe.value = false
+    logCollectEntryTasks.value = []
+  }
+
+  /**
+   * 工单入口全链路快检（POST /api/log-collect/cases/{case_id}/sync-entry）。
+   *
+   * 第一性原理：HTP 数据库是 custom-ui 的唯一展示数据源；接入时先由服务端完成
+   * HTP ↔ log-server 对账（自动补录手工归档、转正已归档任务），并在已登录同目标 HCI
+   * SSH 时自动激活当前客户端为唯一生效客户端。
+   */
+  async function syncLogCollectCaseEntry(caseId: string): Promise<CaseSyncEntryResponse | null> {
+    if (!caseId || typeof logCollectApi.syncCaseEntry !== 'function') return null
+    logCollectSyncingEntry.value = true
+    try {
+      const sshCfg = sshCurrentConfig.value
+      const sshVerified = sshConnectionState.value === 'connected' && Boolean(sshCfg?.host)
+      const data = await logCollectApi.syncCaseEntry(caseId, {
+        ssh_host: sshVerified ? sshCfg?.host ?? null : null,
+        ssh_port: sshVerified ? sshCfg?.port ?? 22 : null,
+        ssh_user: sshVerified ? sshCfg?.username ?? null : null,
+        ssh_verified: sshVerified,
+        bridge_version: bridgeVersion.value || null,
+      })
+      logCollectCaseState.value = data.case_state
+      logCollectActiveClient.value = data.active_client ?? null
+      logCollectClients.value = data.clients ?? []
+      logCollectIsActiveClient.value = data.is_active_client
+      logCollectActiveTicket.value = data.active_task_evidence_ticket ?? null
+      logCollectNeedsNodeProbe.value = Boolean(data.needs_node_probe)
+      logCollectEntryTasks.value = data.tasks ?? []
+      // 当前客户端已是工单唯一生效客户端时，清除旧跨身份告警
+      if (data.is_active_client) {
+        logCollectCaseOwned.value = true
+        logCollectCaseClaimable.value = false
+        logCollectCaseClaimBlockedReason.value = null
+      }
+      return data
+    } catch {
+      // 旧版后端或暂不可用时静默回退到常规 listTasks，不阻断面板打开
+      return null
+    } finally {
+      logCollectSyncingEntry.value = false
+    }
+  }
+
+  /**
+   * 跨浏览器/换设备 SSH 验真一键接管工单（POST /api/log-collect/cases/{case_id}/takeover）。
+   */
+  async function takeoverLogCollectCase(): Promise<void> {
+    const caseId = logCollectCaseId.value
+    if (!caseId) throw new Error('当前没有绑定工单')
+    const sshCfg = sshCurrentConfig.value
+    if (sshConnectionState.value !== 'connected' || !sshCfg?.host || !sshCfg?.username) {
+      throw new Error('请先通过 SSH 登录该工单对应的目标 HCI 节点后再接管')
+    }
+    logCollectTakingOver.value = true
+    try {
+      const data = await logCollectApi.takeoverCase(caseId, {
+        ssh_host: sshCfg.host,
+        ssh_port: sshCfg.port ?? 22,
+        ssh_user: sshCfg.username,
+        ssh_verified: true,
+        bridge_version: bridgeVersion.value || null,
+      })
+      logCollectActiveClient.value = data.active_client ?? null
+      logCollectClients.value = data.clients ?? []
+      logCollectIsActiveClient.value = true
+      logCollectActiveTicket.value = data.active_task_evidence_ticket ?? null
+      logCollectCaseOwned.value = true
+      logCollectCaseClaimable.value = false
+      logCollectCaseClaimBlockedReason.value = null
+    } catch (e: any) {
+      const status = e?.response?.status
+      const detail = e?.response?.data?.detail
+      const msg = typeof detail === 'string' ? detail : ''
+      if (status === 403) {
+        throw new Error(msg || '当前 SSH 登录的 HCI 主机不属于该工单目标节点，请登录对应节点后重试')
+      }
+      if (status === 404) throw new Error('工单不存在，请确认工单号')
+      if (status === 401) throw new Error('身份已失效，请刷新页面后重试')
+      throw new Error(msg || '接管工单失败，请稍后重试')
+    } finally {
+      logCollectTakingOver.value = false
+    }
   }
 
   /** 接管查看已有任务（409 后"查看任务状态"或刷新恢复）。 */
@@ -4985,6 +5095,17 @@ export const useChatStore = defineStore('chat', () => {
     openLogCollectCaseDialog,
     closeLogCollectCaseDialog,
     confirmLogCollectCase,
+    syncLogCollectCaseEntry,
+    takeoverLogCollectCase,
+    logCollectCaseState,
+    logCollectActiveClient,
+    logCollectClients,
+    logCollectIsActiveClient,
+    logCollectActiveTicket,
+    logCollectNeedsNodeProbe,
+    logCollectEntryTasks,
+    logCollectSyncingEntry,
+    logCollectTakingOver,
     dismissLogCollectGuide,
     // 本地日志补采（诊断未完成时的兜底通道）
     bridgeLogUploadHint,

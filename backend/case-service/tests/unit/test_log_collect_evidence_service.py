@@ -123,6 +123,11 @@ class FakeSession:
     async def execute(self, sql, params):
         text = str(sql)
         self.calls.append((text, params))
+        if "SELECT t.created_by" in text:
+            # 默认无 active client：保持旧测试的“首次采集”语义
+            return FakeResult(
+                first={"created_by": "client-test", "active_client_id": None, "active_client_epoch": None}
+            )
         if "FROM log_collect_task WHERE task_id" in text and "SELECT" in text:
             return FakeResult(rows=[{"task_id": TASK_ID, "case_id": "Q2026111200624", "trace_id": "tr-1"}])
         if "RETURNING" in text:
