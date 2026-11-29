@@ -42,7 +42,7 @@ dsh_cockpit-rules/
 `DSH_SESSION_BI_RULE_PACKAGE_ROOT`、`DSH_SESSION_BI_RULE_SOURCE_ROOT` 或
 `DSH_SESSION_BI_ANALYSIS_ROOT` 覆盖。规则内容更新时应保留版本目录，不要覆盖已有版本。
 
-Session BI 0.2.0 继续由运营人员手工导入和选择默认规则版本；规则包中的 `assets/` 会物化到版本分析目录，但不会注入模型上下文，也不能由模型任意执行。
+Session BI 0.2.1 继续由运营人员手工导入和选择默认规则版本；规则包中的 `assets/` 会物化到版本分析目录，但不会注入模型上下文，也不能由模型任意执行。
 
 ## 本地 bundle 开发
 
@@ -53,8 +53,8 @@ Session BI 0.2.0 继续由运营人员手工导入和选择默认规则版本；
 | v1 / `DSH_PLUGIN_PACKAGES` | `deepseek-harness-wecom-0.1.37.tgz` | 普通 DSH 的企业微信通道（完整 userid）及 Web 工单模板识别 |
 | v1 / `DSH_PLUGIN_PACKAGES` | `ip-redactor-0.1.4.tgz` | 旧 DSH 的诊断输出 IP 脱敏插件 |
 | v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `wecom-0.1.37.tgz` | 新 DSH 的企业微信通道（字段顺序无关的任务信封） |
-| v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `session-bi-0.2.1.tgz` | 会话运营台账、规则种子、默认版本与 Web 工单绑定 |
-| v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `hci-weknora-diagnosis-bundle-0.3.0.tgz` | 大包定向取证、知识核验与持久案件报告 |
+| v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `session-bi-0.2.1.tgz` | 会话运营台账、手工规则 assets、诊断案件视图与 Web 工单绑定 |
+| v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `hci-weknora-diagnosis-bundle-0.3.1.tgz` | 大包定向取证、知识核验与持久案件报告 |
 | v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `ip-redactor-0.1.4.tgz` | 诊断输出 IP 脱敏插件 |
 
 这些 tgz 是构建上下文中的不可变本地制品；部署 values 必须使用精确文件名，禁止在
@@ -64,13 +64,13 @@ Session BI 0.2.0 继续由运营人员手工导入和选择默认规则版本；
 > 旧 DSH 实例（v1）的 IP 脱敏自 0.1.4 起与离线实例共用 `ip-redactor-0.1.4.tgz`，
 > 不再使用早期的 `dsh-ip-redactor-0.1.3.tgz`。
 
-> `hci-weknora-diagnosis-bundle-0.3.0.tgz` 是标准 npm pack 制品（`package/` 结构），
+> `hci-weknora-diagnosis-bundle-0.3.1.tgz` 是标准 npm pack 制品（`package/` 结构），
 > 可直接由 `DSH_PLUGIN_PACKAGES` 安装；其依赖 `@wxg-prc-cpg/dsh-weknora@0.1.0`
 > 已随 `bundleDependencies` 打进 tgz，安装时不再从 registry 解析。不要把上游发布的「离线整包」
 > （`hci-weknora-diagnosis-offline-*`，解包后是目录里再嵌 tgz）放进本目录：它没有
 > 包根 `package.json`，`dsh plugin add` 会装成无 manifest 的 `0.0.0` 合成包后失败。
 >
-> 0.3.0 在 Preset 内启用 `workflow-ptc`（`provider: fork`、2 并发 / 20 总数）与
+> 0.3.1 在 Preset 内启用 `workflow-ptc`（`provider: fork`、2 并发 / 20 总数）与
 > `tool-workflow`（`enableRunInBackground: false`）。自 0.2.6 起 Bundle 不再使用 Harness 的
 > `taskDrivenUse` 配置字段，而是在 `agent/created` 时用同名 `tool:workflow` 系统提示段覆盖
 > 通用用法，因此镜像固定的 `@deepseek-ai/dsh@0.2.1-rc.3` 即可满足（`agent/created` 与
@@ -79,7 +79,7 @@ Session BI 0.2.0 继续由运营人员手工导入和选择默认规则版本；
 > 返回的案例候选必须先经 `hci_kb_read_document` 回读才能进入报告，未知案例 ID、未链接案例号
 > 或与正文 URL 对不上的链接会被门禁拒绝。
 > Web 新会话的工单绑定依赖 `session-bi-0.2.1`，升级 Bundle 时必须同步升级 Session BI。
-> 0.3.0 同时提供 pattern 优先的大文件取证、精确案例文档查找和 `/api/hci-cases*` 持久案件/报告/Outbox 接口；正常部署禁止回退到公共 `/data/tickets` 根目录。
+> 0.3.1 同时提供 pattern 优先的大文件取证、精确案例文档查找和 `/api/hci-cases*` 持久案件/报告/Outbox 接口；正常部署禁止回退到公共 `/data/tickets` 根目录。
 
 > `wecom-0.1.37.tgz` 支持字段顺序无关的 v2 任务信封；`deepseek-harness-wecom-0.1.37.tgz` 是普通实例的 v1 包。两者均显示完整企微 userid，且是不同包名，不能装进同一个 profile。
 
