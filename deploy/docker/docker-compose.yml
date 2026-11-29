@@ -560,13 +560,15 @@ services:
       DSH_LLM_MODEL: ${DSH_OFFLINE_LLM_MODEL:-qwen3.8-flash}
       DSH_PERMISSION_MODE: ${DSH_OFFLINE_PERMISSION_MODE:-danger-full-access}
       DSH_COMPOSE_WORKFLOW_ENABLED: "true"
-      DSH_PLUGIN_PACKAGES: ${DSH_OFFLINE_PLUGIN_PACKAGES:-/opt/dsh-plugins/wecom-0.1.36.tgz /opt/dsh-plugins/session-bi-0.1.29.tgz /opt/dsh-plugins/hci-weknora-diagnosis-bundle-0.2.11.tgz /opt/dsh-plugins/ip-redactor-0.1.4.tgz}
+      DSH_PLUGIN_PACKAGES: ${DSH_OFFLINE_PLUGIN_PACKAGES:-/opt/dsh-plugins/wecom-0.1.37.tgz /opt/dsh-plugins/session-bi-0.2.0.tgz /opt/dsh-plugins/hci-weknora-diagnosis-bundle-0.3.0.tgz /opt/dsh-plugins/ip-redactor-0.1.4.tgz}
       # 插件读取的容器内变量；值分别来自新实例独立的 DSH_OFFLINE_* 配置。
       WECOM_BOT_ID: ${DSH_OFFLINE_WECOM_BOT_ID:-}
       WECOM_BOT_SECRET: ${DSH_OFFLINE_WECOM_BOT_SECRET:-}
       WECOM_WORKSPACE_ROOT: ${DSH_OFFLINE_WECOM_WORKSPACE_ROOT:-/data/tickets}
       WECOM_RULE_WORKSPACE_ROOT: ${DSH_OFFLINE_WECOM_RULE_WORKSPACE_ROOT:-/home/dsh/.dsh/session-bi/work-ticket-rules}
       WECOM_AGENT_PRESET: ${DSH_OFFLINE_WECOM_AGENT_PRESET:-hci-weknora}
+      HCI_ALLOW_FALLBACK_SUPPORT_ROOT: ${DSH_OFFLINE_ALLOW_FALLBACK_SUPPORT_ROOT:-false}
+      HCI_CASE_DB: ${DSH_OFFLINE_CASE_DB:-/home/dsh/.dsh/hci-cases/cases.db}
       # WeKnora bundle 的服务地址和运行范围；Key/智能体 ID 由本地 .env 注入。
       WEKNORA_BASE_URL: ${DSH_OFFLINE_WEKNORA_BASE_URL:-http://weknora-app:8080/api/v1}
       WEKNORA_API_KEY: ${DSH_OFFLINE_WEKNORA_API_KEY:-}

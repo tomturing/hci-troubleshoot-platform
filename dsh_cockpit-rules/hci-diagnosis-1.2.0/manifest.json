@@ -1,0 +1,7 @@
+{
+  "packageId": "hci-diagnosis",
+  "version": "1.2.0",
+  "description": "统一普通与离线 DSH 的定向取证、覆盖语义、知识核验和结构化报告规则",
+  "createdAt": 1795900000000,
+  "source": "zip-upload"
+}
