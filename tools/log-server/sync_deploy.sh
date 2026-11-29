@@ -59,22 +59,52 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 BACKUP_TAG="$(date +%Y%m%d%H%M%S)"
-echo "[4/5] 远端备份并同步文件（备份标签: ${BACKUP_TAG}）..."
-ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/.backup/${BACKUP_TAG}/templates"
+STAGE_DIR="${REMOTE_DIR}/.stage-${BACKUP_TAG}"
+echo "[4/5] 上传到远端临时目录并做语法/摘要校验（备份标签: ${BACKUP_TAG}）..."
+ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR} && mkdir -p ${STAGE_DIR}/templates"
 for rel in "${RUNTIME_FILES[@]}"; do
-  ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/${rel} ]; then cp -p ${REMOTE_DIR}/${rel} ${REMOTE_DIR}/.backup/${BACKUP_TAG}/${rel}; fi"
-  scp -q "${SRC_DIR}/${rel}" "${REMOTE_HOST}:${REMOTE_DIR}/${rel}"
+  scp -q "${SRC_DIR}/${rel}" "${REMOTE_HOST}:${STAGE_DIR}/${rel}"
 done
 
-echo "[5/5] 远端语法校验（失败自动回滚）..."
-if ! ssh "${REMOTE_HOST}" "${REMOTE_DIR}/.venv/bin/python -m py_compile ${REMOTE_DIR}/app.py ${REMOTE_DIR}/archive_index.py ${REMOTE_DIR}/process_upload.py ${REMOTE_DIR}/session_reaper.py ${REMOTE_DIR}/lifecycle_clean.py"; then
-  echo "ERROR: 远端语法校验失败，自动回滚到备份 ${BACKUP_TAG}..." >&2
-  for rel in "${RUNTIME_FILES[@]}"; do
-    ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/.backup/${BACKUP_TAG}/${rel} ]; then cp -p ${REMOTE_DIR}/.backup/${BACKUP_TAG}/${rel} ${REMOTE_DIR}/${rel}; fi"
-  done
+# 先在临时目录校验，失败时远端运行文件一个字节都没动过。
+if ! ssh "${REMOTE_HOST}" "cd ${STAGE_DIR} && ${REMOTE_DIR}/.venv/bin/python -m py_compile app.py archive_index.py process_upload.py session_reaper.py lifecycle_clean.py"; then
+  echo "ERROR: 待发布文件语法校验失败，已放弃，远端运行文件未修改。" >&2
+  ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR}" || true
   exit 1
 fi
 
-echo "同步完成。请按需执行自然轮换生效："
+# 校验落盘摘要，避免 scp 中途截断后仍被当作成功。
+for rel in "${RUNTIME_FILES[@]}"; do
+  local_sum="$(sha256sum "${SRC_DIR}/${rel}" | awk '{print $1}')"
+  remote_sum="$(ssh "${REMOTE_HOST}" "sha256sum ${STAGE_DIR}/${rel} | awk '{print \$1}'")"
+  if [[ "${local_sum}" != "${remote_sum}" ]]; then
+    echo "ERROR: ${rel} 上传后摘要不一致（local=${local_sum} remote=${remote_sum}），已放弃。" >&2
+    ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR}" || true
+    exit 1
+  fi
+done
+
+echo "[5/5] 备份并原子替换运行文件（失败自动回滚）..."
+ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/.backup/${BACKUP_TAG}/templates"
+for rel in "${RUNTIME_FILES[@]}"; do
+  ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/${rel} ]; then cp -p ${REMOTE_DIR}/${rel} ${REMOTE_DIR}/.backup/${BACKUP_TAG}/${rel}; fi"
+done
+
+rollback() {
+  echo "ERROR: 远端替换失败，自动回滚到备份 ${BACKUP_TAG}..." >&2
+  for rel in "${RUNTIME_FILES[@]}"; do
+    ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/.backup/${BACKUP_TAG}/${rel} ]; then cp -p ${REMOTE_DIR}/.backup/${BACKUP_TAG}/${rel} ${REMOTE_DIR}/${rel}; fi" || true
+  done
+  ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR}" || true
+  exit 1
+}
+
+for rel in "${RUNTIME_FILES[@]}"; do
+  # 同目录 mv 是原子替换；跨目录（templates/）已在远端用同一路径 mv。
+  ssh "${REMOTE_HOST}" "mv -f ${STAGE_DIR}/${rel} ${REMOTE_DIR}/${rel}" || rollback
+done
+ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR}" || true
+
+echo "同步完成（远端摘要已逐文件核对）。请按需执行自然轮换生效："
 echo "  scp ${SCRIPT_DIR}/roll_workers.py ${REMOTE_HOST}:/tmp/"
 echo "  ssh ${REMOTE_HOST} '${REMOTE_DIR}/.venv/bin/python /tmp/roll_workers.py'"

@@ -56,6 +56,8 @@ async def test_put_network_probe_sql_has_no_unbound_quality_param(monkeypatch):
     service = SimpleNamespace(repository=SimpleNamespace(session=session))
     monkeypatch.setattr(ev.tickets, "verify", lambda tid, tok: True)
     monkeypatch.setattr(ev.tickets, "issue", lambda pid, probe=False: "probe-ticket")
+    # 本用例只验证 SQL 绑定参数，不验证多客户端写权限。
+    monkeypatch.setattr(ev, "authorize_evidence_writer", AsyncMock(return_value=(True, "ok")))
 
     payload = NetworkProbeIn(
         target="log_server",

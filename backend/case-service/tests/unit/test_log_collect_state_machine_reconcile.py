@@ -19,10 +19,15 @@ import pytest
 from app.domain.log_collect_display import derive
 from app.routes import log_collect_cases, log_collect_evidence
 from app.security.auth import get_client_id
-from app.services.log_collect_evidence_service import LogCollectEvidenceTicket
+from app.services.log_collect_evidence_service import (
+    LogCollectEvidenceTicket,
+    authorize_evidence_writer,
+    resolve_runtime_stage,
+)
 from app.services.log_collect_reconcile_service import (
     LogCollectReconcileService,
     archive_bind_key_of,
+    is_strong_archive_bind,
     is_task_ended,
     match_archives_to_tasks,
     select_session_for_task,
@@ -59,6 +64,8 @@ def _make_task(**overrides):
         "archive_bind_key": None,
         "detail": {},
         "trace_id": "trace-sm-001",
+        "error_code": None,
+        "error_message": None,
         "created_by": "client-a",
         "created_at": now - timedelta(minutes=5),
         "updated_at": now,
@@ -238,14 +245,24 @@ def test_derive_exposes_customer_stages_s1_to_s6_and_manual_success() -> None:
 
 
 class _FakeRuntimeSession:
-    def __init__(self, row: dict):
+    def __init__(self, row: dict, active_client: dict | None = None):
         self.row = dict(row)
+        self.active_client = active_client
         self.updates: list[dict] = []
         self.committed = False
 
     async def execute(self, stmt, params=None):
         sql = str(stmt)
         params = params or {}
+        if "SELECT t.created_by" in sql:
+            res = MagicMock()
+            active = self.active_client or {}
+            res.mappings.return_value.first.return_value = {
+                "created_by": self.row.get("created_by", "client-a"),
+                "active_client_id": active.get("client_id"),
+                "active_client_epoch": active.get("client_epoch"),
+            }
+            return res
         if "SELECT task_id, case_id" in sql:
             res = MagicMock()
             res.mappings.return_value.all.return_value = [
@@ -517,3 +534,241 @@ def test_takeover_and_clients_route_guards(monkeypatch) -> None:
 
     outsider = client.get(f"/api/log-collect/cases/{case_id}/clients")
     assert outsider.status_code == 404
+
+
+# ── 6. 2026-11-29 加固：票据绑定身份、failed 强绑定转正、时间窗上界、阶段单调 ──────
+
+
+def test_evidence_ticket_binds_client_and_keeps_legacy_compat() -> None:
+    """v2 票据携带 client_id/epoch；旧两段式票据仍可验但身份未知。"""
+    ticket = LogCollectEvidenceTicket()
+    bound = ticket.issue("task-1", client_id="client-a", client_epoch=3)
+    claims = ticket.verify("task-1", bound)
+    assert claims is not None
+    assert claims.client_id == "client-a"
+    assert claims.client_epoch == 3
+    # 票据绑定 task_id，换任务必须失败
+    assert ticket.verify("task-2", bound) is None
+    # 篡改签名必须失败
+    tampered = bound[:-1] + ("0" if bound[-1] != "0" else "1")
+    assert ticket.verify("task-1", tampered) is None
+
+    legacy = ticket.issue("task-1")
+    legacy_claims = ticket.verify("task-1", legacy)
+    assert legacy_claims is not None
+    assert legacy_claims.client_id is None
+    assert legacy_claims.client_epoch is None
+
+
+@pytest.mark.asyncio
+async def test_authorize_evidence_writer_rejects_displaced_client() -> None:
+    """接管后旧客户端的票据必须被拒；epoch 落后的同身份票据也必须被拒。"""
+
+    class _Session:
+        def __init__(self, row: dict):
+            self.row = row
+
+        async def execute(self, stmt, params=None):
+            res = MagicMock()
+            res.mappings.return_value.first.return_value = self.row
+            return res
+
+    base_row = {"created_by": "client-a", "active_client_id": "client-b", "active_client_epoch": 2}
+    ticket = LogCollectEvidenceTicket()
+    old_claims = ticket.verify("t1", ticket.issue("t1", client_id="client-a", client_epoch=1))
+    assert old_claims is not None
+    allowed, reason = await authorize_evidence_writer(_Session(base_row), "t1", old_claims)
+    assert allowed is False and reason == "not_active_client"
+
+    epoch_claims = ticket.verify("t1", ticket.issue("t1", client_id="client-b", client_epoch=1))
+    assert epoch_claims is not None
+    allowed, reason = await authorize_evidence_writer(_Session(base_row), "t1", epoch_claims)
+    assert allowed is False and reason == "stale_client_epoch"
+
+    current_claims = ticket.verify("t1", ticket.issue("t1", client_id="client-b", client_epoch=2))
+    assert current_claims is not None
+    allowed, _ = await authorize_evidence_writer(_Session(base_row), "t1", current_claims)
+    assert allowed is True
+
+    # 尚无 active client（首次采集）时保持兼容
+    allowed, _ = await authorize_evidence_writer(
+        _Session({"created_by": "client-a", "active_client_id": None, "active_client_epoch": None}),
+        "t1",
+        old_claims,
+    )
+    assert allowed is True
+
+
+@pytest.mark.asyncio
+async def test_failed_task_recovers_from_strong_archive_without_duplicate_row() -> None:
+    """平台写 failed 但 log-server 有强绑定归档：原地转正，不补录第二条手工任务。"""
+    case_id = "Q2026112900021"
+    failed = _make_task(
+        case_id=case_id,
+        status="failed",
+        delivery_status="none",
+        upload_mode="bridge_relay",
+        archive_size=4096,
+        error_code="LC-HTP-003",
+        error_message="平台未给出可识别的错误码",
+    )
+    archive = {
+        "stored_name": f"{case_id}.zip",
+        "size": 4096,
+        "mtime_iso": datetime.now(UTC).isoformat(),
+        "sha256": "f" * 64,
+        "archive_bind_key": f"sha256:{'f' * 64}",
+        "upload_source": "p2_relay",
+        "task_id": str(failed.task_id),
+    }
+    svc = LogCollectReconcileService(AsyncMock())
+    svc.task_repo.list_by_case = AsyncMock(return_value=([failed], 1))
+
+    res = await svc.apply_log_server_snapshot(
+        case_id, {"archives": [archive], "sessions": []}, trigger="test"
+    )
+    assert res["promoted_task_ids"] == [str(failed.task_id)]
+    assert res["backfilled_count"] == 0
+    assert failed.status == "completed"
+    assert failed.delivery_status == "delivered"
+    assert failed.error_code is None
+    assert failed.relay_status == "success"
+    assert failed.integrity_state == "verified"
+    assert failed.detail["recovered_from_failed"]["bind_strength"] == "strong"
+
+
+def test_failed_task_requires_strong_or_known_source_for_weak_bind() -> None:
+    """来源未知的归档不能把 failed 翻成成功；来源明确且体积一致才允许弱匹配。"""
+    now = datetime.now(UTC)
+    failed = _make_task(
+        status="failed",
+        created_at=now - timedelta(minutes=5),
+        archive_size=1000,
+    )
+    unknown = {
+        "stored_name": "Q2026112900001.zip",
+        "size": 1000,
+        "mtime_iso": now.isoformat(),
+        "sha256": "e" * 64,
+        "archive_bind_key": f"sha256:{'e' * 64}",
+        "upload_source": "unknown",
+    }
+    matched, unmatched = match_archives_to_tasks([failed], [unknown])
+    assert matched == []
+    assert len(unmatched) == 1
+
+    known = {**unknown, "upload_source": "p2_relay", "archive_bind_key": f"sha256:{'d' * 64}"}
+    matched, unmatched = match_archives_to_tasks([failed], [known])
+    assert len(matched) == 1 and matched[0][0].task_id == failed.task_id
+    assert unmatched == []
+
+
+def test_weak_time_window_has_upper_bound() -> None:
+    """上一轮任务不得把下一轮任务的归档算成自己的（时间窗必须有上界）。"""
+    t0 = datetime.now(UTC) - timedelta(hours=1)
+    legacy = _make_task(
+        status="completed",
+        delivery_status="delivered",
+        created_at=t0,
+        archive_size=5000,
+    )
+    current = _make_task(
+        status="uploading",
+        delivery_status="uploading",
+        created_at=t0 + timedelta(minutes=10),
+        archive_size=5000,
+    )
+    archive = {
+        "stored_name": "Q2026112900001.zip",
+        "size": 5000,
+        "mtime_iso": (t0 + timedelta(minutes=12)).isoformat(),
+        "sha256": "c" * 64,
+        "archive_bind_key": f"sha256:{'c' * 64}",
+        "upload_source": "p2_relay",
+    }
+    matched, _ = match_archives_to_tasks([legacy, current], [archive])
+    assert [task.task_id for task, _ in matched] == [current.task_id]
+    assert is_strong_archive_bind(legacy, archive) is False
+
+
+def test_select_session_for_task_picks_latest_candidate() -> None:
+    now = datetime.now(UTC)
+    task = _make_task(created_at=now - timedelta(minutes=5))
+    sessions = [
+        {"upload_id": "older", "start_time": (now - timedelta(minutes=4)).isoformat(), "status": "uploading"},
+        {"upload_id": "newer", "start_time": (now - timedelta(minutes=1)).isoformat(), "status": "uploading"},
+    ]
+    hit = select_session_for_task(task, sessions)
+    assert hit is not None and hit["upload_id"] == "newer"
+
+
+def test_resolve_runtime_stage_blocks_regression_but_allows_terminal_failure() -> None:
+    assert resolve_runtime_stage(
+        current_stage="S6", incoming_stage="S4", incoming_status="collecting", recoverable=True
+    ) == ("S6", True)
+    assert resolve_runtime_stage(
+        current_stage="S6", incoming_stage="S5", incoming_status="uploading", recoverable=True
+    ) == ("S6", True)
+    assert resolve_runtime_stage(
+        current_stage="S4", incoming_stage="S5", incoming_status="uploading", recoverable=True
+    ) == ("S5", False)
+    # 不可自愈失败必须能落在真实失败阶段，用于定界
+    assert resolve_runtime_stage(
+        current_stage="S6", incoming_stage="S4", incoming_status="failed", recoverable=False
+    ) == ("S4", False)
+
+
+def test_runtime_state_rejects_displaced_client_and_ignores_regression() -> None:
+    """接管后旧票据 401；阶段回退与过期观测只记 ignored，不写库。"""
+    tid = uuid4()
+    row = {
+        "task_id": str(tid),
+        "case_id": "Q2026112900031",
+        "status": "completed",
+        "progress": 100,
+        "delivery_status": "none",
+        "current_stage": "S6",
+        "archive_path": None,
+        "archive_size": None,
+        "archive_sha256": None,
+        "detail": {},
+        "trace_id": "trace-rt-002",
+        "created_by": "client-a",
+    }
+    session = _FakeRuntimeSession(row, active_client={"client_id": "client-b", "client_epoch": 2})
+    client = _build_evidence_client(session)
+
+    old_ticket = LogCollectEvidenceTicket().issue(str(tid), client_id="client-a", client_epoch=1)
+    rejected = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": old_ticket},
+        json={"stage": "S6", "status": "completed", "progress": 100},
+    )
+    assert rejected.status_code == 401
+
+    new_ticket = LogCollectEvidenceTicket().issue(str(tid), client_id="client-b", client_epoch=2)
+    regressed = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": new_ticket},
+        json={"stage": "S4", "status": "collecting", "progress": 40},
+    )
+    assert regressed.status_code == 200
+    assert regressed.json()["ignored"] is True
+    assert regressed.json()["reason"] == "stage_regressed"
+    assert session.row["current_stage"] == "S6"
+    assert session.row["progress"] == 100
+
+    session.row["detail"] = {"runtime_state": {"observed_at": datetime.now(UTC).isoformat()}}
+    stale = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": new_ticket},
+        json={
+            "stage": "S6",
+            "status": "completed",
+            "progress": 100,
+            "observed_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert stale.status_code == 200
+    assert stale.json()["ignored"] is True
+    assert stale.json()["reason"] == "stale_observation"

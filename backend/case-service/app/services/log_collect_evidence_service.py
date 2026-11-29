@@ -7,11 +7,16 @@ bridge 就能把 608 字节空壳包标成成功——那正是 Q2026111200624 �
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import re
 import time
+from dataclasses import dataclass
 from typing import Any
+
+from sqlalchemy import text
 
 from ..config import settings
 from ..domain.log_collect_display_generated import ARTIFACT_REASON_CODES, MIN_ARCHIVE_BYTES
@@ -22,12 +27,30 @@ _TICKET_TTL_SECONDS = 24 * 3600
 _PROBE_TICKET_TTL_SECONDS = 600
 _MAX_BANDWIDTH_BYTES = 4 * 1024 * 1024
 
+# S1–S6 阶段序：服务端据此拒绝迟到的低阶快照，避免阶段条在 S6 与 S4 之间跳变。
+_STAGE_RANK = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S5": 5, "S6": 6}
+
+
+@dataclass(frozen=True)
+class EvidenceTicketClaims:
+    """证据票据声明。``client_id``/``client_epoch`` 缺省表示旧版票据（仅绑定 task_id）。"""
+
+    bound_id: str
+    expires_at: int
+    client_id: str | None = None
+    client_epoch: int | None = None
+
 
 class LogCollectEvidenceTicket:
     """短期票据：绑定 ``bound_id``（task_id 或 probe_id），不依赖任何存储元数据。
 
     为什么不复用上传令牌：``verify_token`` 要读会话 meta 里的代际，
     而网络探测发生在采集下发之前，会话根本不存在；硬复用会全部 401。
+
+    2026-11-29 起新签票据额外携带 ``client_id`` 与 ``client_epoch``（v2 前缀）：
+    多客户端接管后，旧客户端的票据必须立刻失效，否则 ``client_epoch`` 只是
+    数据库里的一个装饰数字，而不是 fencing token。旧版两段式票据继续可验，
+    但语义上等同「任务创建者」——由写入方按 active client 再判一次。
     """
 
     @staticmethod
@@ -35,24 +58,129 @@ class LogCollectEvidenceTicket:
         raw = settings.LOG_COLLECT_UPLOAD_SECRET or settings.INTERNAL_API_TOKEN
         return hashlib.sha256(f"log-collect-evidence:{raw}".encode()).digest()
 
-    def issue(self, bound_id: str, *, probe: bool = False) -> str:
+    def issue(
+        self,
+        bound_id: str,
+        *,
+        probe: bool = False,
+        client_id: str | None = None,
+        client_epoch: int | None = None,
+    ) -> str:
         ttl = _PROBE_TICKET_TTL_SECONDS if probe else _TICKET_TTL_SECONDS
         expires_at = int(time.time()) + ttl
-        signature = hmac.new(self._secret(), f"evidence:{bound_id}:{expires_at}".encode(), hashlib.sha256).hexdigest()
-        return f"{expires_at}.{signature}"
+        cid = (client_id or "").strip()
+        if cid:
+            epoch = int(client_epoch or 0)
+            encoded = base64.urlsafe_b64encode(cid.encode("utf-8")).decode("ascii").rstrip("=")
+            payload = f"evidence:{bound_id}:{expires_at}:{cid}:{epoch}"
+            prefix = f"v2.{expires_at}.{encoded}.{epoch}"
+        else:
+            payload = f"evidence:{bound_id}:{expires_at}"
+            prefix = str(expires_at)
+        signature = hmac.new(self._secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{prefix}.{signature}"
 
-    def verify(self, bound_id: str, token: str) -> bool:
-        expires_text, _, signature = token.partition(".")
+    def verify(self, bound_id: str, token: str) -> EvidenceTicketClaims | None:
+        """验签并返回声明；签名、格式或有效期不合法一律返回 ``None``。"""
+        parts = (token or "").split(".")
+        client_id: str | None = None
+        client_epoch: int | None = None
+        if len(parts) == 2:
+            expires_text, signature = parts
+            payload = f"evidence:{bound_id}:{expires_text}"
+        elif len(parts) == 5 and parts[0] == "v2":
+            _, expires_text, encoded, epoch_text, signature = parts
+            if not epoch_text.isdigit():
+                return None
+            try:
+                padded = encoded + "=" * (-len(encoded) % 4)
+                client_id = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+            except (binascii.Error, UnicodeDecodeError, ValueError):
+                return None
+            if not client_id:
+                return None
+            client_epoch = int(epoch_text)
+            payload = f"evidence:{bound_id}:{expires_text}:{client_id}:{client_epoch}"
+        else:
+            return None
         if not expires_text.isdigit() or not signature:
-            return False
-        if int(expires_text) < int(time.time()):
-            return False
-        expected = hmac.new(
-            self._secret(),
-            f"evidence:{bound_id}:{expires_text}".encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        return hmac.compare_digest(signature, expected)
+            return None
+        expires_at = int(expires_text)
+        if expires_at < int(time.time()):
+            return None
+        expected = hmac.new(self._secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            return None
+        return EvidenceTicketClaims(
+            bound_id=str(bound_id),
+            expires_at=expires_at,
+            client_id=client_id,
+            client_epoch=client_epoch,
+        )
+
+
+async def authorize_evidence_writer(
+    session: Any,
+    task_id: Any,
+    claims: EvidenceTicketClaims,
+) -> tuple[bool, str]:
+    """判定票据持有者是否仍有权写该任务证据。
+
+    规则（与接管语义对齐）：
+    - 工单尚无 active client（首次采集、接管表未建立）→ 放行，保持向旧流程兼容；
+    - 有 active client 时，写入者必须是它；旧版票据按 ``task.created_by`` 认人；
+    - v2 票据若带非 0 epoch，必须等于当前 active epoch；epoch=0 表示「创建时签发」，
+      允许同一客户端的后续接管继续使用，但被其他客户端顶掉后立即失效。
+    """
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT t.created_by,
+                       c.client_id AS active_client_id,
+                       c.client_epoch AS active_client_epoch
+                FROM log_collect_task t
+                LEFT JOIN case_log_collect_client c
+                       ON c.case_id = t.case_id AND c.is_active = true
+                WHERE t.task_id = :task_id
+                LIMIT 1
+                """
+            ),
+            {"task_id": str(task_id)},
+        )
+    ).mappings().first()
+    if row is None:
+        return False, "task_missing"
+    active_client_id = row["active_client_id"]
+    if active_client_id is None:
+        return True, "no_active_client"
+    writer = claims.client_id or row["created_by"]
+    if writer != active_client_id:
+        return False, "not_active_client"
+    if claims.client_epoch not in (None, 0) and int(claims.client_epoch) != int(row["active_client_epoch"] or 0):
+        return False, "stale_client_epoch"
+    return True, "ok"
+
+
+def resolve_runtime_stage(
+    *,
+    current_stage: str | None,
+    incoming_stage: str,
+    incoming_status: str | None,
+    recoverable: bool,
+) -> tuple[str, bool]:
+    """解析应落库的阶段，返回 ``(stage, regressed)``。
+
+    不可自愈失败允许落在当前失败阶段（用于定界）；其余写入只允许阶段前进。
+    迟到的 S4 快照不能把已经 S6 的任务改回 S4——那会让客户看到阶段条倒退。
+    """
+    incoming = str(incoming_stage or "").upper()
+    if incoming_status == "failed" and not recoverable:
+        return incoming, False
+    current = str(current_stage or "").upper()
+    if _STAGE_RANK.get(incoming, 0) < _STAGE_RANK.get(current, 0):
+        return current, True
+    return incoming, False
 
 
 def derive_manifest_quality(

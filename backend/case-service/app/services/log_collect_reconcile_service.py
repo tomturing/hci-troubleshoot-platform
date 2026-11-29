@@ -119,6 +119,22 @@ def archive_bind_key_of(archive: Mapping[str, Any]) -> str:
     return f"stat:{size}:{mtime_ns}"[:128]
 
 
+def is_strong_archive_bind(task: Any, archive: Mapping[str, Any]) -> bool:
+    """归档是否由强事实绑定到任务（task_id / upload_id / sha256）。
+
+    强绑定才允许改写平台已写下的 failed 终态：时间窗属于启发式，
+    只能用于「在途任务首次认领归档」，不能用于翻案。
+    """
+    tid = str(_get(task, "task_id") or "")
+    if tid and str(archive.get("task_id") or "") == tid:
+        return True
+    relay_uid = str(_get(task, "relay_upload_id") or "")
+    if relay_uid and str(archive.get("upload_id") or "") == relay_uid:
+        return True
+    expected_sha = str(_get(task, "archive_sha256") or _get(task, "object_sha256") or "").strip().lower()
+    return bool(expected_sha) and str(archive.get("sha256") or "").strip().lower() == expected_sha
+
+
 def match_archives_to_tasks(
     tasks: Sequence[Any],
     archives: Sequence[Mapping[str, Any]],
@@ -129,12 +145,11 @@ def match_archives_to_tasks(
     - ``matched_pairs``：需要绑定并转正为已完成的 ``(task, archive)`` 列表；
     - ``unmatched_archives``：未对应任何平台任务的归档件（如 log-server Web 手动上传），待自动补录。
 
-    匹配优先级（强 → 弱）：
-    1. 已经通过 ``archive_bind_key`` 绑定过的任务直接占位，绝不重复匹配；
-    2. 归档元数据里的 ``task_id`` 精确命中；
-    3. 归档元数据里的 ``upload_id`` 精确命中任务的 ``relay_upload_id``；
-    4. 时间戳窗口匹配：``archive_mtime >= task.created_at - 60s``（排除 ``web_manual`` 归档，
-       避免手工上传抢占正在跑的平台任务！若多份候选则优先体积接近、次选时间最接近）。
+    匹配分两轮，强事实永远优先：
+    1. 第一轮只做 ``task_id`` / ``upload_id`` / ``sha256`` 精确匹配（历史已交付、失败、
+       在途任务同场竞争），避免时间窗把别人的归档抢走；
+    2. 第二轮才允许时间窗弱匹配，且必须有界：归档时间不得晚于同工单「下一轮任务」
+       的创建时间，否则会把后续轮次的结果算到旧任务头上。
     """
     bound_keys: set[str] = set()
     for task in tasks:
@@ -142,7 +157,6 @@ def match_archives_to_tasks(
         if key:
             bound_keys.add(key)
 
-    # 已存在归档件池（过滤掉已绑定的）
     available: list[tuple[str, Mapping[str, Any]]] = []
     seen_keys: set[str] = set()
     for arch in archives:
@@ -153,45 +167,62 @@ def match_archives_to_tasks(
         if bkey not in bound_keys:
             available.append((bkey, arch))
 
-    # 需要核查归档的任务：所有未结束且尚未绑定 archive_bind_key 的任务，按创建时间升序对齐
+    def _created(task: Any) -> datetime | None:
+        return _parse_iso_dt(_get(task, "created_at"))
+
     pending_tasks = sorted(
         [
             t
             for t in tasks
             if not is_task_ended(t) and not str(_get(t, "archive_bind_key") or "").strip()
         ],
-        key=lambda t: _parse_iso_dt(_get(t, "created_at")) or datetime.min.replace(tzinfo=UTC),
+        key=lambda t: _created(t) or datetime.min.replace(tzinfo=UTC),
     )
-
-    # 同时考虑已有「已完成且已交付但尚未写 archive_bind_key」的历史任务（避免把历史平台任务归档误当手工上传补录！）
+    # failed 也参与对账：log-server 有强绑定的归档时，failed 必须能被纠正（Q2026110600940 形态）。
+    failed_tasks = sorted(
+        [
+            t
+            for t in tasks
+            if str(_get(t, "status") or "").strip().lower() == "failed"
+            and not str(_get(t, "archive_bind_key") or "").strip()
+        ],
+        key=lambda t: _created(t) or datetime.min.replace(tzinfo=UTC),
+    )
+    # 历史「已完成且已交付」任务：只补齐 bind_key 占位，绝不改终态，避免被当成手工补录。
     legacy_delivered_tasks = [
         t
         for t in tasks
         if is_task_ended(t)
         and str(_get(t, "status") or "") == "completed"
-        and str(_get(t, "delivery_status") or "") == "delivered"
+        and str(_get(t, "delivery_status") or "none") == "delivered"
         and not str(_get(t, "archive_bind_key") or "").strip()
     ]
 
     used_keys: set[str] = set()
     matched: list[tuple[Any, Mapping[str, Any]]] = []
+    matched_ids: set[int] = set()
 
-    def _claim_for_task(task: Any) -> Mapping[str, Any] | None:
+    def _weak_upper_bound(task: Any) -> datetime:
+        """弱匹配上界：不得越过同工单下一轮任务的开始时间。"""
+        created = _created(task)
+        later = [c for c in (_created(other) for other in tasks if other is not task) if c and created and c > created]
+        if later:
+            return min(later) + timedelta(seconds=ARCHIVE_CLOCK_SKEW_SECONDS)
+        return datetime.now(UTC) + timedelta(seconds=ARCHIVE_CLOCK_SKEW_SECONDS)
+
+    def _claim_for_task(task: Any, *, allow_weak: bool, weak_requires_known_source: bool) -> Mapping[str, Any] | None:
         tid = str(_get(task, "task_id") or "")
         relay_uid = str(_get(task, "relay_upload_id") or "")
-        created_at = _parse_iso_dt(_get(task, "created_at"))
+        created_at = _created(task)
         expected_size = int(_get(task, "archive_size") or _get(task, "object_size") or 0)
         expected_sha = str(_get(task, "archive_sha256") or _get(task, "object_sha256") or "").lower()
 
-        # 1. task_id 精确命中
         for bkey, arch in available:
             if bkey in used_keys:
                 continue
             if tid and str(arch.get("task_id") or "") == tid:
                 used_keys.add(bkey)
                 return arch
-
-        # 2. relay_upload_id 精确命中
         if relay_uid:
             for bkey, arch in available:
                 if bkey in used_keys:
@@ -199,8 +230,6 @@ def match_archives_to_tasks(
                 if str(arch.get("upload_id") or "") == relay_uid:
                     used_keys.add(bkey)
                     return arch
-
-        # 3. sha256 精确命中（例如 P2 已算过 object_sha256 的历史任务）
         if expected_sha:
             for bkey, arch in available:
                 if bkey in used_keys:
@@ -209,20 +238,26 @@ def match_archives_to_tasks(
                     used_keys.add(bkey)
                     return arch
 
-        # 4. 时间窗匹配（仅匹配非明确 web_manual 来源的归档，避免手工上传误转正正在跑的平台任务）
-        if created_at is None:
+        if not allow_weak or created_at is None:
             return None
         earliest = created_at - timedelta(seconds=ARCHIVE_CLOCK_SKEW_SECONDS)
+        latest = _weak_upper_bound(task)
         candidates: list[tuple[int, float, str, Mapping[str, Any]]] = []
         for bkey, arch in available:
             if bkey in used_keys:
                 continue
-            if str(arch.get("upload_source") or "").lower() == "web_manual":
+            source = str(arch.get("upload_source") or "").lower()
+            if source == "web_manual":
+                continue
+            if weak_requires_known_source and source not in {"p1_ticket", "acli_direct", "p2_relay"}:
                 continue
             arch_time = _parse_iso_dt(arch.get("mtime_iso") or arch.get("finished_at") or arch.get("mtime"))
-            if arch_time is None or arch_time < earliest:
+            if arch_time is None or arch_time < earliest or arch_time > latest:
                 continue
             arch_size = int(arch.get("size") or 0)
+            # 有期望体积时必须一致：体积不符的弱匹配没有资格改写终态。
+            if expected_size > 0 and arch_size != expected_size:
+                continue
             size_penalty = 0 if (expected_size > 0 and arch_size == expected_size) else 1
             delta = abs((arch_time - created_at).total_seconds())
             candidates.append((size_penalty, delta, bkey, arch))
@@ -233,17 +268,27 @@ def match_archives_to_tasks(
         used_keys.add(best_key)
         return best_arch
 
-    # 先让历史已交付任务认领自己的存量归档（只占位不改终态，防止被当成手工上传重复建行）
-    for legacy in legacy_delivered_tasks:
-        hit = _claim_for_task(legacy)
-        if hit is not None:
-            matched.append((legacy, hit))
+    # 第一轮：强绑定，历史已交付 / 失败 / 在途同场竞争。
+    for group in (legacy_delivered_tasks, failed_tasks, pending_tasks):
+        for task in group:
+            hit = _claim_for_task(task, allow_weak=False, weak_requires_known_source=False)
+            if hit is not None:
+                matched.append((task, hit))
+                matched_ids.add(id(task))
 
-    # 再为当前未结束任务认领归档
-    for task in pending_tasks:
-        hit = _claim_for_task(task)
-        if hit is not None:
-            matched.append((task, hit))
+    # 第二轮：时间窗补齐。历史交付与在途可宽松；failed 只接受来源明确的归档。
+    for group, requires_known in (
+        (legacy_delivered_tasks, False),
+        (failed_tasks, True),
+        (pending_tasks, False),
+    ):
+        for task in group:
+            if id(task) in matched_ids:
+                continue
+            hit = _claim_for_task(task, allow_weak=True, weak_requires_known_source=requires_known)
+            if hit is not None:
+                matched.append((task, hit))
+                matched_ids.add(id(task))
 
     unmatched = [arch for bkey, arch in available if bkey not in used_keys]
     return matched, unmatched
@@ -271,13 +316,18 @@ def select_session_for_task(
     if created_at is None:
         return None
     earliest = created_at - timedelta(seconds=ARCHIVE_CLOCK_SKEW_SECONDS)
+    candidates: list[tuple[datetime, Mapping[str, Any]]] = []
     for sess in sessions:
         if str(sess.get("upload_source") or "").lower() == "web_manual":
             continue
         start_dt = _parse_iso_dt(sess.get("start_time"))
         if start_dt is not None and start_dt >= earliest:
-            return sess
-    return None
+            candidates.append((start_dt, sess))
+    if not candidates:
+        return None
+    # 同一任务可能因重试留下多个未过期会话：必须取最新一轮，否则会拿旧进度覆盖新状态。
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 
 def verify_ssh_host_for_takeover(ssh_host: str, tasks: Sequence[Any]) -> tuple[bool, str]:
@@ -424,6 +474,12 @@ class LogCollectReconcileService:
         trace_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], int]:
         """登记客户端并在需要时原子切换为唯一生效客户端（行锁串行化 + 单调递增 epoch）。"""
+        # 首次登记时表里没有行，FOR UPDATE 锁不住任何东西；按工单号取事务级 advisory lock，
+        # 保证两个并发首登不会同时插入 is_active=true（部分唯一索引会直接抛 500）。
+        await self.session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"log_collect_case:{case_id}"},
+        )
         # 行锁该工单已有客户端记录，避免并发接管时触发唯一索引冲突
         locked = await self.session.execute(
             text(
@@ -580,6 +636,13 @@ class LogCollectReconcileService:
             "manual_archive": True,
             "upload_source": upload_source,
             "stored_name": stored_name,
+            # 手工归档没有经过平台下发：采集时间范围、目标节点、模块都不可知。
+            # 表列是 NOT NULL，只能落占位值，但必须在 detail 里明说「这是未知」，
+            # 否则统计与筛选会把 0.0.0.0 / 空模块当成真实采集参数。
+            "collection_window_unknown": True,
+            "origin_node_ip_unknown": True,
+            "targets_unknown": True,
+            "params_note": "手工上传归档未经过平台下发，采集时间范围/目标节点/模块不可知，不做猜测",
             "p1_archive_check": {
                 "verified": True,
                 "reason": "manual_log_server_archive",
@@ -603,10 +666,10 @@ class LogCollectReconcileService:
                     integrity_state, task_source, current_stage, archive_bind_key,
                     detail, trace_id, created_by, created_at, updated_at, finished_at
                 ) VALUES (
-                    :case_id, CAST('0.0.0.0' AS inet), ARRAY['other']::text[], :arch_date, :arch_date, ARRAY['all']::text[],
-                    'completed', 100, 'acli_direct',
+                    :case_id, CAST('0.0.0.0' AS inet), ARRAY[]::text[], :arch_date, :arch_date, ARRAY[]::text[],
+                    'completed', 100, 'none',
                     :archive_path, :archive_size, :archive_sha256,
-                    'success', 'delivered', :finished_at,
+                    'none', 'delivered', :finished_at,
                     :integrity_state, 'manual_log_server', 'S6', :archive_bind_key,
                     CAST(:detail AS jsonb), :trace_id, :created_by, :created_at, CURRENT_TIMESTAMP, :finished_at
                 )
@@ -654,6 +717,12 @@ class LogCollectReconcileService:
     ) -> dict[str, Any]:
         """把 log-server `/case_status` 快照权威合入 HTP 数据库（转正已归档 + 刷新在途进度 + 补录手动归档）。"""
         tid = (trace_id or uuid4().hex)[:64]
+        # 同一工单的对账必须串行：入口快检与 30s 周期对账可能同时认领同一份归档，
+        # 没有临界区时会撞 uq_log_collect_task_case_archive_bind_key 并整笔回滚。
+        await self.session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"log_collect_case:{case_id}"},
+        )
         archives = snapshot.get("archives") if isinstance(snapshot.get("archives"), list) else []
         sessions = snapshot.get("sessions") if isinstance(snapshot.get("sessions"), list) else []
         checked_at = datetime.now(UTC)
@@ -677,8 +746,11 @@ class LogCollectReconcileService:
             arch_sha = str(arch.get("sha256") or "").strip().lower() or None
             arch_time = _parse_iso_dt(arch.get("mtime_iso") or arch.get("finished_at") or arch.get("mtime")) or checked_at
             stored_name = str(arch.get("stored_name") or f"{case_id}.zip")
+            source = str(arch.get("upload_source") or "").strip().lower()
+            strong = is_strong_archive_bind(task, arch)
+            status_now = str(_get(task, "status") or "").strip().lower()
 
-            if is_task_ended(task):
+            if is_task_ended(task) and status_now != "failed":
                 # 历史已交付任务只补齐 archive_bind_key（防重复回填），绝不改动既有终态
                 task.archive_bind_key = bind_key
                 if arch_sha and not task.archive_sha256:
@@ -686,8 +758,27 @@ class LogCollectReconcileService:
                 bound_legacy_ids.append(str(task.task_id))
                 continue
 
-            # 非结束任务在 log-server 已落盘归档 → 权威转正为已完成！
+            # failed 任务只有在强绑定（或来源明确 + 体积一致的弱匹配）时才会走到这里：
+            # log-server 有归档而平台写 failed，说明失败结论是错的，必须纠正而不是另建一条任务。
             detail = dict(task.detail or {})
+            if status_now == "failed":
+                detail["recovered_from_failed"] = {
+                    "recovered_at": checked_at.isoformat(),
+                    "error_code": str(_get(task, "error_code") or ""),
+                    "error_message": str(_get(task, "error_message") or "")[:500],
+                    "bind_strength": "strong" if strong else "weak",
+                }
+                task.error_code = None
+                task.error_message = None
+                logger.info(
+                    "log_collect.reconcile_failed_recovered case_id=%s task_id=%s bind_key=%s strong=%s trigger=%s trace_id=%s",
+                    case_id,
+                    task.task_id,
+                    bind_key,
+                    strong,
+                    trigger,
+                    tid,
+                )
             detail["p1_archive_check"] = {
                 "verified": True,
                 "reason": "matched_log_server_archive",
@@ -695,7 +786,8 @@ class LogCollectReconcileService:
                 "stored_name": stored_name,
                 "archived_size": arch_size,
                 "sha256": arch_sha,
-                "upload_source": arch.get("upload_source") or "unknown",
+                "upload_source": source or "unknown",
+                "bind_strength": "strong" if strong else "weak",
                 "checked_at": checked_at.isoformat(),
                 "source": f"reconcile_{trigger}",
             }
@@ -704,7 +796,17 @@ class LogCollectReconcileService:
             task.progress = 100
             task.current_stage = "S6"
             task.delivery_status = "delivered"
-            task.relay_status = "success"
+            # 传输方式只在缺失时按归档来源补；relay_status 只对 P2 记 success，
+            # 否则 P1 直传会被统计口径误算成中继成功。
+            if not str(_get(task, "upload_mode") or "").strip() or str(_get(task, "upload_mode")) == "none":
+                if source in {"p1_ticket", "acli_direct"}:
+                    task.upload_mode = "acli_direct"
+                elif source == "p2_relay":
+                    task.upload_mode = "bridge_relay"
+            if str(_get(task, "upload_mode") or "") == "bridge_relay" or source == "p2_relay":
+                task.relay_status = "success"
+            else:
+                task.relay_status = "none"
             task.delivery_finished_at = task.delivery_finished_at or arch_time
             task.finished_at = task.finished_at or arch_time
             task.archive_bind_key = bind_key
@@ -712,15 +814,19 @@ class LogCollectReconcileService:
                 task.archive_size = arch_size
             if arch_sha:
                 task.archive_sha256 = arch_sha
-                task.integrity_state = "verified"
+                # 只有强绑定才敢把完整性标成 verified；时间窗弱匹配只说明“包在”，不证明“是这份包”。
+                if strong:
+                    task.integrity_state = "verified"
             task.detail = detail
             promoted_ids.append(str(task.task_id))
             logger.info(
-                "log_collect.reconcile_promoted case_id=%s task_id=%s stored_name=%s bind_key=%s trigger=%s trace_id=%s",
+                "log_collect.reconcile_promoted case_id=%s task_id=%s stored_name=%s bind_key=%s strong=%s from_failed=%s trigger=%s trace_id=%s",
                 case_id,
                 task.task_id,
                 stored_name,
                 bind_key,
+                strong,
+                status_now == "failed",
                 trigger,
                 tid,
             )
@@ -949,10 +1055,43 @@ class LogCollectReconcileService:
         lookback_days: int | None = None,
         timeout_seconds: float = 15.0,
     ) -> dict[str, int]:
-        """批量查询所有非结束工单在 log-server 上的归档与上传进度并刷新 HTP 数据库。"""
+        """批量查询所有非结束工单在 log-server 上的归档与上传进度并刷新 HTP 数据库。
+
+        多副本部署时，每 30 秒只允许一个实例真正扫描：日志服务器批量接口与数据库写入
+        都不便宜，重复扫描还会让同一份归档被两个事务同时认领。会话级 advisory lock
+        在连接断开时自动释放，不需要额外的租约表。
+        """
         if not settings.LOG_COLLECT_RELAY_URL:
             return {"cases_checked": 0, "promoted": 0, "backfilled": 0, "sessions_updated": 0}
+        lock_key = "log_collect_reconcile_loop"
+        acquired = (
+            await self.session.execute(
+                text("SELECT pg_try_advisory_lock(hashtext(:lock_key))"),
+                {"lock_key": lock_key},
+            )
+        ).scalar()
+        if not acquired:
+            logger.info("log_collect.periodic_reconcile_skipped reason=peer_holds_lock")
+            return {"cases_checked": 0, "promoted": 0, "backfilled": 0, "sessions_updated": 0}
+        try:
+            return await self._reconcile_running_cases_locked(
+                batch_size=batch_size,
+                lookback_days=lookback_days,
+                timeout_seconds=timeout_seconds,
+            )
+        finally:
+            await self.session.execute(
+                text("SELECT pg_advisory_unlock(hashtext(:lock_key))"),
+                {"lock_key": lock_key},
+            )
 
+    async def _reconcile_running_cases_locked(
+        self,
+        *,
+        batch_size: int | None = None,
+        lookback_days: int | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> dict[str, int]:
         limit = max(1, min(50, int(batch_size or settings.LOG_COLLECT_RECONCILE_BATCH_SIZE)))
         days = max(1, int(lookback_days or settings.LOG_COLLECT_RECONCILE_LOOKBACK_DAYS))
         tid = f"reconcile-{uuid4().hex[:12]}"
@@ -966,9 +1105,12 @@ class LogCollectReconcileService:
                   AND (
                       status NOT IN ('completed', 'failed', 'cancelled')
                       OR (status = 'completed' AND delivery_status <> 'delivered')
+                      -- failed 也需要有限窗口回查：平台写 failed 但 log-server 已归档时，
+                      -- 只有强绑定才能翻案（Q2026110600940 的形态），不能永久停在错误终态。
+                      OR (status = 'failed' AND updated_at >= NOW() - INTERVAL '1 day')
                   )
                 GROUP BY case_id
-                ORDER BY MAX(updated_at) DESC
+                ORDER BY MIN(updated_at) ASC
                 LIMIT :limit
                 """
             ),

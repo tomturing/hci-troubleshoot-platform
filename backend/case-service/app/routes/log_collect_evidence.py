@@ -52,9 +52,11 @@ from ..services.log_collect_evidence_service import (
     MAX_BANDWIDTH_BYTES,
     LogCollectEvidenceTicket,
     artifact_reason_code,
+    authorize_evidence_writer,
     derive_manifest_quality,
     probe_grade,
     reconcile_manifest_hosts,
+    resolve_runtime_stage,
 )
 from .log_collect import get_log_collect_service
 
@@ -72,6 +74,34 @@ MAX_PROCESS_LOG_TASK_BYTES = int(THRESHOLDS["max_process_log_task_bytes"])
 
 def _unauthorized() -> HTTPException:
     return HTTPException(status_code=401, detail="证据票据无效或已过期")
+
+
+async def _verify_task_writer(service: Any, task_id: UUID, token: str) -> None:
+    """验签 + 判定票据持有者仍是该工单唯一生效客户端；不通过一律 401。"""
+    claims = tickets.verify(str(task_id), token)
+    if claims is None:
+        raise _unauthorized()
+    allowed, reason = await authorize_evidence_writer(service.repository.session, task_id, claims)
+    if not allowed:
+        logger.warning(
+            "log_collect.evidence_ticket_rejected task_id=%s writer=%s epoch=%s reason=%s",
+            task_id,
+            claims.client_id or "-",
+            claims.client_epoch if claims.client_epoch is not None else "-",
+            reason,
+        )
+        raise _unauthorized()
+
+
+def _parse_observed_at(value: Any) -> datetime | None:
+    """解析 bridge 上报的观测时间；无法解析时返回 None（按“未提供”处理）。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 async def _require_task(service: Any, task_id: UUID) -> dict[str, Any]:
@@ -146,8 +176,7 @@ async def put_metric(
     service: Any = Depends(get_log_collect_service),
 ) -> EvidenceAck:
     """一条传输样本；``(task_id, seq)`` 幂等。"""
-    if not tickets.verify(str(task_id), x_evidence_ticket):
-        raise _unauthorized()
+    await _verify_task_writer(service, task_id, x_evidence_ticket)
     task = await _require_task(service, task_id)
     session = service.repository.session
     # 交付期间每 2 秒一条，正好覆盖"等待/拉取/上传"全程；
@@ -206,8 +235,7 @@ async def put_network_probe(
     service: Any = Depends(get_log_collect_service),
 ) -> NetworkProbeAck:
     """一次探测结果；分级由平台按丢包/RTT/抖动推导，不信任客户端 grade。"""
-    if not tickets.verify(str(task_id), x_evidence_ticket):
-        raise _unauthorized()
+    await _verify_task_writer(service, task_id, x_evidence_ticket)
     task = await _require_task(service, task_id)
     # 探测是每个任务的第一个证据请求，最能代表"是谁在跑这份采集"。
     bridge_version = _clean_bridge_version(payload.bridge_version) or _clean_bridge_version(
@@ -298,8 +326,7 @@ async def put_process_log(
     service: Any = Depends(get_log_collect_service),
 ) -> EvidenceAck:
     """一条节点采集进程日志（gzip 字节落库，正文由管理端单独读取）。"""
-    if not tickets.verify(str(task_id), x_evidence_ticket):
-        raise _unauthorized()
+    await _verify_task_writer(service, task_id, x_evidence_ticket)
     path = payload.path
     # 目录为空时上报目录哨兵路径（status=empty、无正文），用于区分「没日志」与「没回传」；
     # 其余记录仍严格限定 today/acli 下的 .log，避免放宽后任意文件被写入。
@@ -470,8 +497,7 @@ async def put_artifact_manifest(
     service: Any = Depends(get_log_collect_service),
 ) -> EvidenceAck:
     """包内容探测清单；质量由中央目录事实推导，并回写任务证据快照。"""
-    if not tickets.verify(str(task_id), x_evidence_ticket):
-        raise _unauthorized()
+    await _verify_task_writer(service, task_id, x_evidence_ticket)
     # P1 直传任务没有 transfer-metrics 流，清单是他们唯一的"交付前"证据，
     # 版本挂在这里才能覆盖直传场景。
     await _record_bridge_version(service, task_id, x_bridge_version)
@@ -656,8 +682,7 @@ async def put_evidence_error(
 
     已收到成功清单的任务不再接受失败陈述：旧失败不能覆盖新成功。
     """
-    if not tickets.verify(str(task_id), x_evidence_ticket):
-        raise _unauthorized()
+    await _verify_task_writer(service, task_id, x_evidence_ticket)
     task = await _require_task(service, task_id)
     await _record_bridge_version(service, task_id, x_bridge_version)
     session = service.repository.session
@@ -751,8 +776,7 @@ async def put_failure_snapshot(
 
     只写 evidence 容器（服务端 single-writer），不碰任务状态与交付字段。
     """
-    if not tickets.verify(str(task_id), x_evidence_ticket):
-        raise _unauthorized()
+    await _verify_task_writer(service, task_id, x_evidence_ticket)
     await _require_task(service, task_id)
     await _record_bridge_version(service, task_id, x_bridge_version)
     session = service.repository.session
@@ -802,8 +826,7 @@ async def put_runtime_state(
     - 失败铁律：可自愈（recoverable=True）的瞬时错误绝不置 failed，仅记录可观测性快照；
       仅当 recoverable=False 且 status='failed' 时才推进失败终态。
     """
-    if not tickets.verify(str(task_id), x_evidence_ticket):
-        raise _unauthorized()
+    await _verify_task_writer(service, task_id, x_evidence_ticket)
     await _require_task(service, task_id)
     await _record_bridge_version(service, task_id, x_bridge_version)
 
@@ -842,13 +865,43 @@ async def put_runtime_state(
 
     now = datetime.now(UTC)
     detail = dict(row["detail"] or {})
+    previous_state = detail.get("runtime_state") if isinstance(detail.get("runtime_state"), dict) else {}
+    incoming_observed = _parse_observed_at(payload.observed_at) or now
+    previous_observed = _parse_observed_at(previous_state.get("observed_at"))
+    if previous_observed is not None and incoming_observed < previous_observed:
+        # 乱序/重试的旧快照不得覆盖新快照：进度有 max，但阶段与状态没有。
+        logger.info(
+            "log_collect.runtime_state_stale task_id=%s incoming=%s previous=%s trace_id=%s",
+            task_id,
+            incoming_observed.isoformat(),
+            previous_observed.isoformat(),
+            trace_id,
+        )
+        return EvidenceAck(task_id=task_id, ignored=True, reason="stale_observation")
+
+    next_stage, regressed = resolve_runtime_stage(
+        current_stage=str(row["current_stage"] or ""),
+        incoming_stage=payload.stage,
+        incoming_status=payload.status,
+        recoverable=payload.recoverable,
+    )
+    if regressed and payload.status != "failed":
+        logger.info(
+            "log_collect.runtime_state_regressed task_id=%s current=%s incoming=%s trace_id=%s",
+            task_id,
+            row["current_stage"],
+            payload.stage,
+            trace_id,
+        )
+        return EvidenceAck(task_id=task_id, ignored=True, reason="stage_regressed")
+
     detail["runtime_state"] = {
-        "stage": payload.stage,
+        "stage": next_stage,
         "status": payload.status,
         "progress": payload.progress,
         "recoverable": payload.recoverable,
         "source": payload.source,
-        "observed_at": payload.observed_at or now.isoformat(),
+        "observed_at": incoming_observed.isoformat(),
         "reported_at": now.isoformat(),
     }
     if payload.hosts_detail is not None:
@@ -896,6 +949,7 @@ async def put_runtime_state(
             SET status = :status,
                 progress = :progress,
                 current_stage = :stage,
+                upload_mode = COALESCE(:upload_mode, upload_mode),
                 archive_path = :archive_path,
                 archive_size = :archive_size,
                 archive_sha256 = :archive_sha256,
@@ -911,7 +965,8 @@ async def put_runtime_state(
             "task_id": str(task_id),
             "status": next_status,
             "progress": next_progress,
-            "stage": payload.stage,
+            "stage": next_stage,
+            "upload_mode": payload.upload_mode,
             "archive_path": next_archive_path,
             "archive_size": next_archive_size,
             "archive_sha256": next_archive_sha,
@@ -925,7 +980,7 @@ async def put_runtime_state(
     logger.info(
         "log_collect.runtime_state task_id=%s stage=%s status=%s progress=%s recoverable=%s source=%s trace_id=%s",
         task_id,
-        payload.stage,
+        next_stage,
         next_status,
         next_progress,
         payload.recoverable,

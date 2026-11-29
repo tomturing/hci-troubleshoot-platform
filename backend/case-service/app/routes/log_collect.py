@@ -791,8 +791,11 @@ async def create_task(
     _attach_display(response, task)
     _attach_p1_ticket(response, tickets)
     # 证据票据只在创建时签发：bridge 用它上报探测/速率/包内容/进程日志，
-    # 票据绑定 task_id，不能跨任务复用，也不随后续轮询响应反复下发。
-    response.evidence_ticket = LogCollectEvidenceTicket().issue(str(task.task_id))
+    # 票据绑定 task_id 与创建者身份，接管后旧票据立即失效（client_epoch 由接管侧签发）。
+    response.evidence_ticket = LogCollectEvidenceTicket().issue(
+        str(task.task_id),
+        client_id=task.created_by,
+    )
     return response
 
 
