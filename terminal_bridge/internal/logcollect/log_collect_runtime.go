@@ -65,7 +65,8 @@ type InspectActiveResult struct {
 }
 
 const (
-	runtimeWatchMaxDuration  = 2 * time.Hour
+	// 2 小时会截断大集群的长采集/长交付；观测协程应随任务终态退出，而不是固定墙钟。
+	runtimeWatchMaxDuration  = 6 * time.Hour
 	runtimePushTimeout       = 5 * time.Second
 	runtimeMetricMinInterval = 10 * time.Second
 )
@@ -404,8 +405,12 @@ func runRuntimeWatcherLoop(
 			payload := ClassifyRuntimeFromProgress(prog, cfg.UploadMode, false, "acli_progress")
 			if payload.Status == "" {
 				consecutiveNone++
-				// 连续多次回报无任务且超过 2 分钟，说明节点侧任务已清理/结束，退出观测避免空转
-				if consecutiveNone >= 12 {
+				// acli 重启/升级期间 progress 可能连续多轮解析不到任务；5 分钟仍无事实才退出，
+				// 退出时留 WARN 事件，避免「协程悄悄停了」只能靠事后猜。
+				if consecutiveNone >= 30 {
+					evidence.Emit("WARN", "log_collect.runtime_watcher_idle_stopped", "连续 5 分钟无任务状态，停止后台观测", cfg.TraceID, cfg.CaseID, cfg.NodeIP, cfg.CustomUI, map[string]any{
+						"task_id": cfg.TaskID, "consecutive_none": consecutiveNone,
+					})
 					StopRuntimeWatcher(cfg.TaskID)
 					return
 				}

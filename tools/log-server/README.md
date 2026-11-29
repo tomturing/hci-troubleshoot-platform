@@ -1,7 +1,11 @@
 # log-server 日志服务器部署与回滚 SOP
 
 > **权威源码位置（2026-11-28 起）**：日志服务器源码已正式纳管至本仓库 [`backend/log-server/`](../../backend/log-server/)，不再通过零散 patch 维护。
-> 同步发布到 `192.168.0.2:/acli` 请优先使用 [`sync_deploy.sh`](./sync_deploy.sh)（内置本地单元测试、远端 `preflight_restart.py` 硬门禁、时间戳备份与 `py_compile` 自动回滚）：
+> 同步发布到 `192.168.0.2:/acli` 请优先使用 [`sync_deploy.sh`](./sync_deploy.sh)（内置本地单元测试、远端 `preflight_restart.py` 硬门禁、临时目录校验、逐文件摘要核对与失败自动回滚）：
+>
+> **2026-11-29 起**：下文“三、交付物”中的 `app.py.patch` / `apply.sh` / `build_patch.py`
+> 属于历史补丁阶段产物，**仅保留用于回滚与追溯，不再是发布权威**；新改动一律改
+> `backend/log-server/` 并使用 `sync_deploy.sh`。
 >
 > ```bash
 > # 门禁与 SHA256 预览（不改远端）
@@ -45,7 +49,7 @@ P1 直传由节点上的 acli 自己调用 `/init_upload`，平台从来没有 `
 | 文件 | 用途 |
 |---|---|
 | `upload_progress.snippet.py` | 权威端点源码（人类可读），与 patch 内容逐字一致 |
-| `app.py.patch` | **唯一权威交付物**，针对基线 `0f4764e` 的 unified diff |
+| `app.py.patch` | 历史补丁基线（2026-11-29 起 deprecated，仅回滚/追溯用），针对基线 `0f4764e` 的 unified diff |
 | `build_patch.py` | 从真实基线 + snippet 生成 diff，避免手写行号出错 |
 | `apply.sh` | 幂等落地：基线 sha256 校验 → dry-run → 备份 → apply → `py_compile`，失败自动回滚 |
 | `rollback.sh` | 从最近备份恢复并校验回到基线 |

@@ -135,14 +135,24 @@ def _resolve_trace_id(x_trace_id: str | None, x_request_id: str | None) -> str:
     return (x_trace_id or x_request_id or get_current_trace_id() or "").strip()
 
 
-def _issue_active_ticket(tasks: list[Any], *, is_active_client: bool) -> str | None:
-    """仅为当前唯一生效客户端签发活跃任务的直连上报票据。"""
+def _issue_active_ticket(
+    tasks: list[Any],
+    *,
+    is_active_client: bool,
+    client_id: str,
+    client_epoch: int | None,
+) -> str | None:
+    """仅为当前唯一生效客户端签发活跃任务的直连上报票据（绑定身份与 epoch）。"""
     if not is_active_client:
         return None
     active_task = next((t for t in tasks if not is_task_ended(t)), None)
     if active_task is None:
         return None
-    return LogCollectEvidenceTicket().issue(str(active_task.task_id))
+    return LogCollectEvidenceTicket().issue(
+        str(active_task.task_id),
+        client_id=client_id,
+        client_epoch=client_epoch,
+    )
 
 
 @router.post("/{case_id}/sync-entry", response_model=CaseSyncEntryResponse)
@@ -191,7 +201,13 @@ async def sync_case_entry(
     if task_responses:
         await _attach_node_archive_path(task_responses, session, validated_case_id)
 
-    active_ticket = _issue_active_ticket(tasks, is_active_client=bool(result["is_active_client"]))
+    active_client = result["active_client"]
+    active_ticket = _issue_active_ticket(
+        tasks,
+        is_active_client=bool(result["is_active_client"]),
+        client_id=client_id,
+        client_epoch=int(active_client["client_epoch"]) if active_client else None,
+    )
 
     return CaseSyncEntryResponse(
         case_id=result["case_id"],
@@ -261,7 +277,12 @@ async def takeover_case(
         reason="ssh_verified_takeover",
         trace_id=trace_id or None,
     )
-    active_ticket = _issue_active_ticket(tasks, is_active_client=True)
+    active_ticket = _issue_active_ticket(
+        tasks,
+        is_active_client=True,
+        client_id=client_id,
+        client_epoch=epoch,
+    )
     return CaseTakeoverResponse(
         case_id=validated_case_id,
         client_epoch=epoch,
