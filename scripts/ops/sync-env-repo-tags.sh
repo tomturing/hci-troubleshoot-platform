@@ -67,8 +67,9 @@ if [[ ! -f "$VALUES_FILE" ]]; then
 fi
 
 # DSH 独立于平台业务 values 维护，镜像 tag 写入 dsh-values.yaml；其余服务仍写入
-# 环境主 values.yaml。这样旧 DSH 与离线 DSH 可以共同继承 dsh.image.tag，插件组合
-# 则分别由 dsh-values.yaml / dsh-offline-values.yaml 覆盖。
+# 环境主 values.yaml。离线 DSH 是独立 Application，只读 dsh-offline-values.yaml，
+# 不继承这里的 tag：它的 packages 与 image.tag 必须在同一次提交里一起切换，因此
+# 刻意不在本脚本自动回写——只回写 tag 会让 Pod 落到已删除旧 tgz 的新镜像上。
 DSH_VALUES_FILE="${ENV_REPO_PATH}/environments/${TARGET_ENV}/dsh-values.yaml"
 
 # WeKnora 同样独立于平台业务 values：chart 是 vendored 的第三方 chart，

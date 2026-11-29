@@ -164,6 +164,26 @@ mappings:
     dynamic_values: true
     comparison: identity
 
+  - id: offline.allow_fallback_support_root
+    compose_env: DSH_OFFLINE_ALLOW_FALLBACK_SUPPORT_ROOT
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.HCI_ALLOW_FALLBACK_SUPPORT_ROOT]
+    rendered_env: [HCI_ALLOW_FALLBACK_SUPPORT_ROOT]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
+  - id: offline.case_db
+    compose_env: DSH_OFFLINE_CASE_DB
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.HCI_CASE_DB]
+    rendered_env: [HCI_CASE_DB]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
   - id: offline.weknora_base_url
     compose_env: DSH_OFFLINE_WEKNORA_BASE_URL
     compose_service: dsh-offline

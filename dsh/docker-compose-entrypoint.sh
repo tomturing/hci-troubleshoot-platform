@@ -45,7 +45,7 @@ if [ "${DSH_COMPOSE_WORKFLOW_ENABLED:-false}" = "true" ]; then
   disabled: false
   config:
     provider: fork-inflight
-    maxConcurrentAgents: 3
+    maxConcurrentAgents: 2
     maxTotalAgents: 20
 - id: tool-workflow
   name: '@deepseek-ai/dsh-tool-workflow'
