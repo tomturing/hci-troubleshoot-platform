@@ -60,6 +60,9 @@ func (u *logUploader) SeedFromLocalLogs(maxFiles, maxEntries int) int {
 	// 半截 JSON，被当成"无进度"而全量重扫。
 	u.seedMu.Lock()
 	defer u.seedMu.Unlock()
+	if u.stoppedNow() {
+		return 0
+	}
 	if !u.enabled() {
 		return 0
 	}
@@ -91,6 +94,11 @@ func (u *logUploader) SeedFromLocalLogs(maxFiles, maxEntries int) int {
 	seeded := 0
 	currentEnd := int64(0)
 	for i := start; i < len(files); i++ {
+		// 停止后不得再写进度文件：进度/水位都落在"此刻"的日志目录，
+		// 测试切换目录后写入会与 TempDir 清理竞争。
+		if u.stoppedNow() {
+			return seeded
+		}
 		f := files[i]
 		// 已扫完的旧文件跳过；当前文件永远重扫（只读新增尾部）。
 		if f.path != current && progress.DoneBefore > 0 && f.mod.UnixNano() < progress.DoneBefore {
@@ -134,6 +142,9 @@ func (u *logUploader) SeedFromLocalLogs(maxFiles, maxEntries int) int {
 
 func (u *logUploader) logSeeded(seeded int, watermark uint64, pending bool) {
 	if seeded == 0 && !pending {
+		return
+	}
+	if u.stoppedNow() {
 		return
 	}
 	Emit("INFO", "log_upload.seeded", "已从本地日志文件补传未上传区间", "", "", "", "", map[string]any{
@@ -424,6 +435,9 @@ func (u *logUploader) loadSeedProgress() seedProgress {
 }
 
 func (u *logUploader) saveSeedProgress(progress seedProgress) {
+	if u.stoppedNow() {
+		return
+	}
 	path := u.seedProgressPath()
 	if path == "" {
 		return

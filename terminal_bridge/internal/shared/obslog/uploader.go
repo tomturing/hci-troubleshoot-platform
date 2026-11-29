@@ -131,6 +131,16 @@ type logUploader struct {
 	started          bool
 	wake             chan struct{}
 	attempt          int
+	// 生命周期：stopCh 关闭后 run 与补传协程立即退出，wg 保证 Stop 返回时
+	// 不再有协程会往"当前日志目录"写文件。
+	//
+	// 为什么必须有：两者都用进程级的 DefaultHub.LogDir 解析落盘路径，
+	// 只要协程活着，就会把进度/outbox 写进**此刻**的目录。测试里切换目录即
+	// t.TempDir，Cleanup 的 RemoveAll 与新写入竞争会报 "directory not empty"。
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	stopped  bool
+	wg       sync.WaitGroup
 	// relaxed 记录"已确认平台使用自签证书、允许跳过校验"的 endpoint。
 	//
 	// 只记忆进程生命周期：重启后第一次会多一次握手失败，随后自愈。
@@ -151,12 +161,60 @@ var LogUpload = newLogUploader()
 func newLogUploader() *logUploader {
 	return &logUploader{
 		wake:          make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
 		maxBytes:      int64(bruntime.EnvIntOrDefault("HCI_BRIDGE_LOG_OUTBOX_MAX_BYTES", defaultLogOutboxMaxBytes)),
 		segmentBytes:  outboxSegmentBytes,
 		relaxed:       make(map[string]bool),
 		persistOK:     true,
 		segEntryIndex: make(map[string]uint64),
 	}
+}
+
+// stoppedNow 报告生命周期是否已结束。不持锁：stopCh 关闭是单向且可见的。
+func (u *logUploader) stoppedNow() bool {
+	select {
+	case <-u.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// spawn 启动受生命周期管理的后台协程：Stop 之后不再启动，且 Stop 会等已启动的退出。
+//
+// Add 与 Stop 的 Wait 必须在同一把锁下互斥，否则会触发 WaitGroup 的
+// "Add called concurrently with Wait"。
+func (u *logUploader) spawn(fn func()) {
+	u.Mu.Lock()
+	if u.stopped {
+		u.Mu.Unlock()
+		return
+	}
+	u.wg.Add(1)
+	u.Mu.Unlock()
+	go func() {
+		defer u.wg.Done()
+		fn()
+	}()
+}
+
+// Stop 终止发送 worker 与补传协程，并等到它们真正退出后返回（测试/进程退出用）。
+//
+// 终态语义：停止即清空凭据，后续 configure 一律被忽略，避免"停了又被唤醒"
+// 继续往当时的日志目录写入。生产进程不需要调用它（进程退出即结束）。
+//
+// 注意：worker 若正卡在一次上传里，Stop 会等这次 HTTP 完成（最长 30s 超时）；
+// 退避等待可被打断，不会等满 60s。
+func (u *logUploader) Stop() {
+	u.stopOnce.Do(func() {
+		u.Mu.Lock()
+		u.stopped = true
+		u.token = ""
+		u.endpoint = ""
+		close(u.stopCh)
+		u.Mu.Unlock()
+	})
+	u.wg.Wait()
 }
 
 // configure 接收前端下发的直传凭据并启动 worker。
@@ -173,6 +231,10 @@ func (u *logUploader) configureWithSource(token, endpoint, caseID, instance, sou
 		return
 	}
 	u.Mu.Lock()
+	if u.stopped {
+		u.Mu.Unlock()
+		return
+	}
 	changed := u.token != token
 	u.token = strings.TrimSpace(token)
 	u.endpoint = strings.TrimSpace(endpoint)
@@ -192,15 +254,17 @@ func (u *logUploader) configureWithSource(token, endpoint, caseID, instance, sou
 		"endpoint": endpoint, "instance": instance, "token_changed": changed, "source": source,
 	})
 	if needStart {
-		go u.run()
+		u.spawn(u.run)
 	}
 	// L1：令牌到手即补"水位之后"的全部本地历史（含令牌启用前的旧历史）。
 	// 异步执行：历史可能很大，预算内分轮续扫，不阻塞令牌 ack 与启动；
 	// env 旋钮保留，解释为单轮预算（文件数不再限制扫描范围）。
-	go u.SeedFromLocalLogs(
-		bruntime.EnvIntOrDefault("HCI_BRIDGE_LOG_SEED_FILES", DefaultSeedMaxFiles),
-		bruntime.EnvIntOrDefault("HCI_BRIDGE_LOG_SEED_ENTRIES", DefaultSeedMaxEntries),
-	)
+	u.spawn(func() {
+		u.SeedFromLocalLogs(
+			bruntime.EnvIntOrDefault("HCI_BRIDGE_LOG_SEED_FILES", DefaultSeedMaxFiles),
+			bruntime.EnvIntOrDefault("HCI_BRIDGE_LOG_SEED_ENTRIES", DefaultSeedMaxEntries),
+		)
+	})
 	u.notify()
 }
 
@@ -309,6 +373,8 @@ func (u *logUploader) run() {
 	defer ticker.Stop()
 	for {
 		select {
+		case <-u.stopCh:
+			return
 		case <-u.wake:
 		case <-ticker.C:
 		}
@@ -320,7 +386,12 @@ func (u *logUploader) run() {
 				Emit("WARN", "log_upload.failed", "桥日志直传失败，稍后重试", "", "", "", "", map[string]any{
 					"error": err.Error(), "backoff_seconds": int(delay.Seconds()), "queued": u.queueLen(),
 				})
-				time.Sleep(delay)
+				// 退避必须可被打断：否则 Stop 要等满 60s 才返回。
+				select {
+				case <-u.stopCh:
+					return
+				case <-time.After(delay):
+				}
 				break
 			}
 			if sent == 0 {
@@ -329,6 +400,9 @@ func (u *logUploader) run() {
 		}
 		// L1：补传预算用尽后续扫；当前文件有新内容（崩溃窗口/令牌前条目）时也重扫。
 		// 水位 + maxQueuedSeq 双重去重，重扫不会重复入队。
+		if u.stoppedNow() {
+			return
+		}
 		if u.seedPending() {
 			u.SeedFromLocalLogs(0, 0)
 		}
