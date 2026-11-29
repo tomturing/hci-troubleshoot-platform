@@ -53,7 +53,7 @@ Session BI 0.2.0 继续由运营人员手工导入和选择默认规则版本；
 | v1 / `DSH_PLUGIN_PACKAGES` | `deepseek-harness-wecom-0.1.37.tgz` | 普通 DSH 的企业微信通道（完整 userid）及 Web 工单模板识别 |
 | v1 / `DSH_PLUGIN_PACKAGES` | `ip-redactor-0.1.4.tgz` | 旧 DSH 的诊断输出 IP 脱敏插件 |
 | v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `wecom-0.1.37.tgz` | 新 DSH 的企业微信通道（字段顺序无关的任务信封） |
-| v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `session-bi-0.2.0.tgz` | 会话运营台账、规则种子、默认版本与 Web 工单绑定 |
+| v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `session-bi-0.2.1.tgz` | 会话运营台账、规则种子、默认版本与 Web 工单绑定 |
 | v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `hci-weknora-diagnosis-bundle-0.3.0.tgz` | 大包定向取证、知识核验与持久案件报告 |
 | v2 / `DSH_OFFLINE_PLUGIN_PACKAGES` | `ip-redactor-0.1.4.tgz` | 诊断输出 IP 脱敏插件 |
 
@@ -78,7 +78,7 @@ Session BI 0.2.0 继续由运营人员手工导入和选择默认规则版本；
 > 下划线转义，并要求报告中任何独立出现的原始案例 ID 都渲染为原文链接；0.2.11 起 quick agent
 > 返回的案例候选必须先经 `hci_kb_read_document` 回读才能进入报告，未知案例 ID、未链接案例号
 > 或与正文 URL 对不上的链接会被门禁拒绝。
-> Web 新会话的工单绑定依赖 `session-bi-0.2.0`，升级 Bundle 时必须同步升级 Session BI。
+> Web 新会话的工单绑定依赖 `session-bi-0.2.1`，升级 Bundle 时必须同步升级 Session BI。
 > 0.3.0 同时提供 pattern 优先的大文件取证、精确案例文档查找和 `/api/hci-cases*` 持久案件/报告/Outbox 接口；正常部署禁止回退到公共 `/data/tickets` 根目录。
 
 > `wecom-0.1.37.tgz` 支持字段顺序无关的 v2 任务信封；`deepseek-harness-wecom-0.1.37.tgz` 是普通实例的 v1 包。两者均显示完整企微 userid，且是不同包名，不能装进同一个 profile。
