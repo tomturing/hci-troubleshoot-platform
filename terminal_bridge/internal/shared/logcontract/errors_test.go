@@ -62,7 +62,7 @@ func normalizeRetryable(value any) string {
 func TestErrorCatalogMatchesGoMeta(t *testing.T) {
 	catalog := loadErrorCatalog(t)
 	// COLLECT：采集期告警（LC-COLLECT-001 等），交付成功也可能存在。
-	codePattern := regexp.MustCompile(`^LC-(ENV|INSTALL|EXEC|PLUGIN|SPC|SCRIPT|TRANSFER|PLATFORM|COLLECT)-\d{3}$`)
+	codePattern := regexp.MustCompile(`^LC-(ENV|INSTALL|EXEC|PLUGIN|SPC|SCRIPT|TRANSFER|PLATFORM|COLLECT|BRIDGE)-\d{3}$`)
 
 	seen := make(map[string]bool, len(catalog.Errors))
 	for _, item := range catalog.Errors {

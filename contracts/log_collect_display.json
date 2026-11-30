@@ -1205,6 +1205,36 @@
       "http_status": 200,
       "scope": "local"
     },
+    "LC-BRIDGE-007": {
+      "component": "bridge",
+      "stage": "S3",
+      "problem": "terminal_bridge.exe 版本过旧，本次失败由旧版判定逻辑造成",
+      "action": "请从平台下载最新版 terminal_bridge.exe 安装到发起节点，重启桥接程序后重试。节点目录无需改动。",
+      "tone": "error",
+      "admin_detail": "case_log_collect_client.bridge_version 低于修复版本，且错误码属于已知由旧版桥误判/阻断的集合。只在这些条件同时成立时改判，避免把真实节点问题甩给版本。detail.bridge_version_attribution 记录了原码、版本与命中规则。",
+      "evidence": "case_log_collect_client.bridge_version、detail.bridge_version_attribution、bridge_execution_logs",
+      "kind": "runtime",
+      "check": [
+        "在工单详情确认当前桥版本与平台分发版本不一致。",
+        "升级后重新发起采集，确认错误码不再出现。"
+      ],
+      "fix": [
+        "下载最新版 terminal_bridge.exe 并安装到发起节点。",
+        "重启桥接程序后重新连接工单。",
+        "重新发起日志收集，无需改动节点场景清单目录。"
+      ],
+      "match_keywords": [
+        "桥接端版本过旧导致采集失败",
+        "terminal_bridge.exe 版本过旧"
+      ],
+      "title_zh": "桥接端版本过旧导致采集失败",
+      "layer": "BRIDGE",
+      "business_stage": "create",
+      "owner": "customer",
+      "retryable": "manual",
+      "http_status": 409,
+      "scope": "local"
+    },
     "LC-ENV-001": {
       "kind": "runtime",
       "layer": "ENV",

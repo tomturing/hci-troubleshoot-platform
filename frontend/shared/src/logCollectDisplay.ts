@@ -575,6 +575,36 @@ export const FAULT_CATALOG = {
     "title_zh": "任务下发失败",
     "tone": "error"
   },
+  "LC-BRIDGE-007": {
+    "action": "请从平台下载最新版 terminal_bridge.exe 安装到发起节点，重启桥接程序后重试。节点目录无需改动。",
+    "admin_detail": "case_log_collect_client.bridge_version 低于修复版本，且错误码属于已知由旧版桥误判/阻断的集合。只在这些条件同时成立时改判，避免把真实节点问题甩给版本。detail.bridge_version_attribution 记录了原码、版本与命中规则。",
+    "business_stage": "create",
+    "check": [
+      "在工单详情确认当前桥版本与平台分发版本不一致。",
+      "升级后重新发起采集，确认错误码不再出现。"
+    ],
+    "component": "bridge",
+    "evidence": "case_log_collect_client.bridge_version、detail.bridge_version_attribution、bridge_execution_logs",
+    "fix": [
+      "下载最新版 terminal_bridge.exe 并安装到发起节点。",
+      "重启桥接程序后重新连接工单。",
+      "重新发起日志收集，无需改动节点场景清单目录。"
+    ],
+    "http_status": 409,
+    "kind": "runtime",
+    "layer": "BRIDGE",
+    "match_keywords": [
+      "桥接端版本过旧导致采集失败",
+      "terminal_bridge.exe 版本过旧"
+    ],
+    "owner": "customer",
+    "problem": "terminal_bridge.exe 版本过旧，本次失败由旧版判定逻辑造成",
+    "retryable": "manual",
+    "scope": "local",
+    "stage": "S3",
+    "title_zh": "桥接端版本过旧导致采集失败",
+    "tone": "error"
+  },
   "LC-COLLECT-001": {
     "action": "包已送达，但可能缺少个别日志；请重新收集一次以获取完整日志",
     "admin_detail": "节点 collection_log.log 出现 `failed add ... to tar ... [Errno 5] Input/output error`；tarfile.add 已写 header 但 copyfileobj 中途失败，后续条目接在残数据后，导致内层 tgz 出现坏块（GNU tar: Skipping to next header）。证据原文、文件名与行号见 detail.collect_alerts[].evidence；完整上下文在 log_collect_process_log.content_gz。",
