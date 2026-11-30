@@ -1327,6 +1327,12 @@ const resultDeliveryText = computed(() => {
     resultTask.value?.task_source === 'manual_log_server' ||
     resultTask.value?.display?.task_source === 'manual_log_server'
   ) {
+    const uploadSource = String((resultTask.value?.detail as Record<string, unknown> | undefined)?.upload_source ?? '')
+      .trim()
+      .toLowerCase()
+    if (uploadSource && uploadSource !== 'web_manual') {
+      return '日志服务器归档（来源未知）'
+    }
     return '日志服务器 Web 手动上传归档'
   }
   if (resultMode.value === 'acli_direct') return 'P1 直传日志服务器'

@@ -72,15 +72,19 @@ async def lifespan(app: FastAPI):
     # 必须周期执行而不是只在启动跑一次：滚动更新时新 Pod 先启动、
     # 旧 Pod 在 grace period 内才把 running 交还成 pending，启动那一刻
     # 根本看不到它（2026-11-04 Q2026110400024 因此卡在 228/723 共 43 分钟）。
+    # 三条后台周期循环独立调度，避免 log-server 慢响应阻塞 P2 代传或 P1 复核：
     relay_reconcile = asyncio.create_task(log_collect.reconcile_relays_loop())
+    running_cases_reconcile = asyncio.create_task(log_collect.reconcile_running_cases_loop())
+    p1_archives_reconcile = asyncio.create_task(log_collect.reconcile_p1_archives_loop())
 
     yield
 
     # 关闭
     logger.info(event="service_stopping", message=f"Stopping {settings.SERVICE_NAME}")
-    relay_reconcile.cancel()
-    with suppress(asyncio.CancelledError):
-        await relay_reconcile
+    for bg_task in (relay_reconcile, running_cases_reconcile, p1_archives_reconcile):
+        bg_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await bg_task
     # 必须在关库之前交还租约：pending 是「下一个实例该接管」的唯一凭据；
     # 若进程被 SIGKILL 写不进去，则由租约过期兼底。
     await log_collect.shutdown_relays()

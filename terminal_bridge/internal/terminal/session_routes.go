@@ -20,7 +20,8 @@ import (
 // 终端域只表达「会话已建立，请补做还原」这一意图。反过来 import 会立刻产生
 // 域间依赖边，撞 import 门禁禁令 5（基线已清空）。nil 表示不接（测试或未启用）。
 type SessionDeps struct {
-	RecoverSpcRestore func(hub *session.Hub, s *sshx.SSHSession, traceID, caseID, nodeIP, customUI string)
+	RecoverSpcRestore      func(hub *session.Hub, s *sshx.SSHSession, traceID, caseID, nodeIP, customUI string)
+	RecoverRuntimeWatchers func(hub *session.Hub, s *sshx.SSHSession, traceID, caseID, nodeIP, customUI string)
 }
 
 // SessionRoutes 返回会话族路由：连接建立、键盘输入、命令注入、重连续传、
@@ -111,6 +112,10 @@ func handleConnect(ctx *wsctx.Context, msg models.InMessage, deps SessionDeps) {
 	// 不能阻塞连接回包；无意图时几乎零开销。
 	if deps.RecoverSpcRestore != nil {
 		go deps.RecoverSpcRestore(ctx.Hub, sess, msg.TraceID, msg.CaseID, msg.NodeIP, ctx.CUI)
+	}
+	// bridge 重启后自动恢复同节点/同工单的后台运行态观测协程，避免用户关闭页面后 S4 进度断更。
+	if deps.RecoverRuntimeWatchers != nil {
+		go deps.RecoverRuntimeWatchers(ctx.Hub, sess, msg.TraceID, msg.CaseID, msg.NodeIP, ctx.CUI)
 	}
 
 	caseID := msg.CaseID
