@@ -14,6 +14,14 @@ type contractError struct {
 }
 
 var contractErrors = map[string]contractError{
+	"LC-BRIDGE-007": {
+		Title:     "桥接端版本过旧导致采集失败",
+		Problem:   "terminal_bridge.exe 版本过旧，本次失败由旧版判定逻辑造成",
+		Action:    "请从平台下载最新版 terminal_bridge.exe 安装到发起节点，重启桥接程序后重试。节点目录无需改动。",
+		Layer:     "BRIDGE",
+		Component: "bridge",
+		Stage:     "S3",
+	},
 	"LC-COLLECT-001": {
 		Title:     "部分日志未收全",
 		Problem:   "采集过程中读取部分文件时出错，压缩包可能不完整",

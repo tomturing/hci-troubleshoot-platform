@@ -6,6 +6,11 @@ export interface LogCollectErrorHint {
 }
 
 const HINTS: Record<string, LogCollectErrorHint> = {
+  "LC-BRIDGE-007": {
+    title: "桥接端版本过旧导致采集失败",
+    check: ["在工单详情确认当前桥版本与平台分发版本不一致。", "升级后重新发起采集，确认错误码不再出现。"],
+    fix: ["下载最新版 terminal_bridge.exe 并安装到发起节点。", "重启桥接程序后重新连接工单。", "重新发起日志收集，无需改动节点场景清单目录。"],
+  },
   "LC-COLLECT-001": {
     title: "部分日志未收全",
     check: ["查看任务详情的「采集告警」一行，确认是否提示“部分日志未收全”。", "记录错误码 LC-COLLECT-001 与工单号，便于支持定位。"],

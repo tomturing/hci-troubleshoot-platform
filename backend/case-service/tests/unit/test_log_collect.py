@@ -520,7 +520,7 @@ class TestErrorCatalog:
         catalog = load_error_catalog()
         # COLLECT：采集期告警（LC-COLLECT-001 等），交付成功也可能存在。
         pattern = re.compile(
-            r"^LC-(ENV|INSTALL|EXEC|PLUGIN|SPC|SCRIPT|TRANSFER|PLATFORM|COLLECT)-\d{3}$"
+            r"^LC-(ENV|INSTALL|EXEC|PLUGIN|SPC|SCRIPT|TRANSFER|PLATFORM|COLLECT|BRIDGE)-\d{3}$"
         )
         for code, meta in catalog.items():
             assert pattern.match(code), code

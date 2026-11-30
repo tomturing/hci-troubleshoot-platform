@@ -184,6 +184,10 @@ const (
 	// 采集已终态、交付会话却从未被执行（僵尸会话）。区别于 011：这是确定的
 	// 交付缺失事实，处置动作明确（补交付），不需要人工归因。
 	ErrPlatDeliveryAbandoned = "LC-PLATFORM-013"
+
+	// 旧版 bridge 的判定逻辑误判导致采集失败，由 case-service 在保存边界改判产生。
+	// 只用于「版本确旧 + 错误码确属已修复集合」，客户唯一的处置动作是升级 exe。
+	ErrBridgeVersionOutdated = "LC-BRIDGE-007"
 )
 
 // errorMeta 与 JSON 目录字段一一对应（retryable 统一为字符串：true/false/manual）。
@@ -195,6 +199,8 @@ type errorMeta struct {
 }
 
 var logCollectErrorMeta = map[string]errorMeta{
+	ErrBridgeVersionOutdated: {"BRIDGE", "customer", "manual", "create"},
+
 	ErrPlatDeliveryInFlight: {"PLATFORM", "customer", "true", "api"},
 
 	ErrEnvArchUnsupported: {"ENV", "customer", "false", "probe"},

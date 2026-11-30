@@ -20,6 +20,17 @@
   },
   "errors": [
     {
+      "code": "LC-BRIDGE-007",
+      "layer": "BRIDGE",
+      "stage": "create",
+      "title_zh": "桥接端版本过旧导致采集失败",
+      "owner": "customer",
+      "retryable": "manual",
+      "http_status": 409,
+      "user_hint": "请从平台下载最新版 terminal_bridge.exe 安装到发起节点，重启桥接程序后重试。节点目录无需改动。",
+      "ops_hint": "case_log_collect_client.bridge_version 低于修复版本，且错误码属于已知由旧版桥误判/阻断的集合。只在这些条件同时成立时改判，避免把真实节点问题甩给版本。detail.bridge_version_attribution 记录了原码、版本与命中规则。"
+    },
+    {
       "code": "LC-ENV-001",
       "layer": "ENV",
       "stage": "probe",

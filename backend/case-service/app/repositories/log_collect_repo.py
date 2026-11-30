@@ -31,6 +31,25 @@ class LogCollectTaskRepository:
         result = await self.session.execute(select(LogCollectTask).where(LogCollectTask.task_id == task_id))
         return result.scalar_one_or_none()
 
+    async def get_active_bridge_version(self, case_id: str) -> str | None:
+        """取该工单当前活跃客户端上报的桥版本。
+
+        bridge_hello 是老功能，旧 exe 也会上报，所以这是识别「现场跑的是旧版」的
+        唯一可靠来源：detail.bridge_version 只有走到证据路由才会写，create 前就被
+        拒绝的任务拿不到它（Q2026113000105 实测）。按 last_seen 倒序而不按 is_active，
+        避免活跃标记尚未切换时漏判；白名单在 service 层做。
+        """
+        result = await self.session.execute(
+            text(
+                "SELECT bridge_version FROM case_log_collect_client "
+                "WHERE case_id = :case_id AND bridge_version IS NOT NULL "
+                "ORDER BY is_active DESC, last_seen_at DESC LIMIT 1"
+            ),
+            {"case_id": case_id},
+        )
+        row = result.first()
+        return str(row[0]) if row and row[0] else None
+
     async def get_active_by_case(self, case_id: str) -> LogCollectTask | None:
         """返回该工单的活跃任务（同一工单最多一个，见部分唯一索引）。"""
         result = await self.session.execute(

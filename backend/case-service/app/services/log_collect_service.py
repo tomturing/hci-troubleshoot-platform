@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -41,6 +42,38 @@ from .log_collect_error_attribution import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 旧版桥误判改判：错误码 → 修复该误判的首个桥版本。
+# 只登记「已确认由旧版探测逻辑误判、且新 exe 已修复」的码；一条都不能靠猜。
+# 2026-11-30 Q2026111600505 / Q2026113000105：v2.36.0-28-g2dd1d13d 的 spc 探测用
+# find 匹配两个目录且 exit 1，被误判成 LC-SPC-001「场景清单目录缺失」，引导客户
+# 去节点核对目录；#1535 改为固定路径 + 缺失即建后不再出现。故此处只列 LC-SPC-001。
+BRIDGE_VERSION_FIXED_CODES: dict[str, str] = {"LC-SPC-001": "2.37.0"}
+BRIDGE_VERSION_OUTDATED_CODE = "LC-BRIDGE-007"
+
+_BRIDGE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+
+
+def _clean_bridge_version(raw: str | None) -> str:
+    """只接受 ``vX.Y.Z[-suffix]`` 形态；脏值返回空，交给调用方 fail-open。"""
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip()
+    return value if _BRIDGE_VERSION_RE.match(value) else ""
+
+
+def _is_bridge_version_below(version: str, fixed_in: str) -> bool:
+    """按数字逐段比较主版本，忽略 -N-g<sha> 之类的构建后缀。
+
+    不按字符串比：``2.9.0`` 字典序大于 ``2.37.0`` 会漏判。两个入参都已通过
+    白名单，这里只做确定性的三段数字比较。
+    """
+    actual = _BRIDGE_VERSION_RE.match(version)
+    expected = _BRIDGE_VERSION_RE.match(fixed_in)
+    if not actual or not expected:
+        return False
+    return tuple(int(g) for g in actual.groups()) < tuple(int(g) for g in expected.groups())
+
 
 # probe 快照入库上限：探测失败原因里会夹 acli 原始日志行，不设上限会让 detail 无界增长。
 _PROBE_SNAPSHOT_MAX_BYTES = 8192
@@ -593,6 +626,9 @@ class LogCollectService:
         # 第一性原理：失败可归因是平台的责任，不是每个调用点的自觉。因此在保存
         # 边界做确定性补全——只补空、绝不覆盖上游更精确的包装码。
         self.attribute_failure(task)
+        # 桥版本归因必须在 attribute_failure 之后：后者只补空码，前者在已有关联码上
+        # 做「旧版误判 → 升级提示」的精确改判，两者职责不重叠。
+        await self.attribute_bridge_version(task)
 
         # ── 产物证据快照：终态必须回答「有没有可用日志」────────────────────
         # 与迁移 065 同一口径（无包/过小判 invalid），但作用在新产生的行上；
@@ -655,6 +691,48 @@ class LogCollectService:
             getattr(task, "task_id", ""),
             code,
             "collect" if collect_failed else "delivery",
+        )
+
+    async def attribute_bridge_version(self, task) -> None:
+        """旧版桥误判改判：只有「版本确旧 + 错误码确属已知旧版缺陷」才换码。
+
+        第一性原理：客户能自己解决的问题只有一个——升级 exe。但这个结论必须建立在
+        两个同时成立的事实上，否则就是把真实节点故障甩给版本：
+          1. ``case_log_collect_client.bridge_version`` 低于修复版本（旧 exe 也上报）；
+          2. 当前错误码在 ``BRIDGE_VERSION_FIXED_CODES`` 中——这些码对应的缺陷已在
+             新 exe 修复，旧版报出它们属于误判，新版报出则是真实问题、不得改判。
+        版本缺失、格式非法、比较失败一律 fail-open（不改判），与前端版本提示同一原则。
+        改判只发生在保存边界，历史任务不会被静默重写；审计写进 detail 便于对账。
+        """
+        if getattr(task, "status", None) != "failed" or not getattr(task, "case_id", None):
+            return
+        original = str(getattr(task, "error_code", "") or "")
+        if not original or original not in BRIDGE_VERSION_FIXED_CODES:
+            return
+
+        raw_version = await self.repository.get_active_bridge_version(str(task.case_id))
+        version = _clean_bridge_version(raw_version)
+        if not version or not _is_bridge_version_below(version, BRIDGE_VERSION_FIXED_CODES[original]):
+            return
+
+        detail = dict(getattr(task, "detail", None) or {})
+        detail["bridge_version_attribution"] = {
+            "from": original,
+            "to": BRIDGE_VERSION_OUTDATED_CODE,
+            "bridge_version": version,
+            "fixed_in": BRIDGE_VERSION_FIXED_CODES[original],
+            "source": "case_log_collect_client.bridge_version",
+        }
+        task.detail = detail
+        task.error_code = BRIDGE_VERSION_OUTDATED_CODE
+        LogCollectService._observe_attribution(
+            task, source="bridge_version_derived", code=BRIDGE_VERSION_OUTDATED_CODE
+        )
+        logger.info(
+            "task.error_code_bridge_version_derived task_id=%s from=%s version=%s",
+            getattr(task, "task_id", ""),
+            original,
+            version,
         )
 
     async def begin_delivery(self, task_id) -> LogCollectTask:
