@@ -53,7 +53,9 @@ func prepareScriptScenario(b *session.Hub,
 	}
 	targets, all, err := spcTargetSet(msg.IPs, hosts)
 	if err != nil {
-		return nil, &spcRejection{ErrType: "script_hosts_unknown", Message: err.Error()}
+		// 与 spc 扇出共用同一个目标解析：清单为空要给「手填 IP」的精确码，
+		// 不能因为走的是脚本链路就一律说成「目标主机非法」。
+		return nil, &spcRejection{ErrType: spcTargetErrType(err, "script_hosts_unknown"), Message: err.Error()}
 	}
 
 	codes := make([]string, 0, len(files))
@@ -555,7 +557,7 @@ func handleScriptRestore(b *session.Hub, ctx context.Context, s *sshx.SSHSession
 		}
 		targets, _, err := spcTargetSet(msg.IPs, hosts)
 		if err != nil {
-			return nil, "script_hosts_unknown", err.Error()
+			return nil, spcTargetErrType(err, "script_hosts_unknown"), err.Error()
 		}
 		plan.Targets = targets
 		plan.LocalIPs = SpcLocalAddresses(s, ctx)

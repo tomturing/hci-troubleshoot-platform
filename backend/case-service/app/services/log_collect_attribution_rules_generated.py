@@ -97,4 +97,7 @@ ATTRIBUTION_RULES: tuple[tuple[str, str], ...] = (
     ("探测命令不可用", "LC-ENV-009"),
     ("no-session", "LC-TRANSFER-015"),
     ("节点命令连续", "LC-TRANSFER-015"),
+    ("节点清单为空", "LC-SPC-012"),
+    ("非法主机 IP", "LC-PLUGIN-004"),
+    ("未指定目标主机", "LC-PLUGIN-004"),
 )

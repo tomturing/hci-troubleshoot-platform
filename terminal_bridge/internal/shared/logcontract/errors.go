@@ -88,6 +88,10 @@ const (
 	// 主机键互斥（B3）：另一条链路正在同一台上写场景。不是环境故障，
 	// 等它完成重试即可，因此 retryable=true，责任在桥侧串行化而非客户。
 	ErrSpcHostBusy = "LC-SPC-011"
+	// ips=all 时节点枚举返回空：不知道要写哪些节点，就只能停在 create 之前。
+	// 此前该分支没有规范码，平台按文案推导又匹配不到规则，最终落到「失败原因未
+	// 归因」（LC-PLATFORM-011），客户看到的是平台故障而不是自己该手动填 IP。
+	ErrSpcHostsUnknown = "LC-SPC-012"
 
 	// ── SCRIPT：收集脚本覆写（create 之前的逐台写入）──────────────────────────
 	// 与 SPC 分开成层：失败点是 script/ 目录与脚本内容，不是场景清单；
@@ -258,6 +262,8 @@ var logCollectErrorMeta = map[string]errorMeta{
 	ErrSpcFileMissing:    {"SPC", "customer", "manual", "create"},
 	ErrSpcAggregate:      {"SPC", "customer", "manual", "create"},
 	ErrSpcHostBusy:       {"SPC", "platform", "true", "create"},
+	// 空清单是客户既能自证也能自解的问题（手填 IP 立刻可重试），所以归 customer/manual。
+	ErrSpcHostsUnknown: {"SPC", "customer", "manual", "create"},
 
 	ErrPlugInvalidTicket: {"PLUGIN", "platform", "false", "create"},
 	ErrPlugInvalidModule: {"PLUGIN", "platform", "false", "create"},
@@ -349,6 +355,11 @@ func ValidationErrorCode(errType string) string {
 		return ErrSpcDirMissing
 	case "spc_dir_ambiguous":
 		return ErrSpcDirAmbiguous
+	// 节点枚举为空与「IP 写错」是两种完全不同的原因：前者要手填 IP 或修节点 acli，
+	// 后者是输入非法。spcTargetSet 已用 spcTargetError 分别给出 invalid_ips 与
+	// spc_hosts_unknown，这里按短名各自落到精确码，避免把输入错误说成平台故障。
+	case "spc_hosts_unknown":
+		return ErrSpcHostsUnknown
 	case "backup_failed", "backup_mismatch":
 		return ErrSpcBackupFailed
 	case "write_failed", "write_rejected", "verify_mismatch":

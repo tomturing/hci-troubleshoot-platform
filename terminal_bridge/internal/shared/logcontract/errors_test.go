@@ -111,6 +111,9 @@ func TestValidationErrorCodeMapping(t *testing.T) {
 		"invalid_task_id":    ErrPlugInvalidTaskID,
 		"spc_dir_missing":    ErrSpcDirMissing,
 		"spc_dir_ambiguous":  ErrSpcDirAmbiguous,
+		// 节点枚举为空必须落到专属码：此前没有分支，平台只能按文案兜底成
+		// LC-PLATFORM-011「失败原因未归因」，把客户的配置问题显示成平台故障。
+		"spc_hosts_unknown":  ErrSpcHostsUnknown,
 		"backup_failed":      ErrSpcBackupFailed,
 		"write_rejected":     ErrSpcWriteFailed,
 		"host_auth_failed":   ErrSpcSSHAuthFailed,

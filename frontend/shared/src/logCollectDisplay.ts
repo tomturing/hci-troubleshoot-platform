@@ -329,7 +329,7 @@ export const FAULT_CATALOG = {
     "tone": "error"
   },
   "LC-5888-002": {
-    "action": "请检查节点到5888的网络，或改用P2平台中转",
+    "action": "请检查节点到 5888 的网络连通性；P2 平台中转同样经由该端口，切换交付路径不能绕过。",
     "admin_detail": "probe.log_server_reachable=false 或 network_probe target=log_server reachable=false；注意 P2 代传落点仍是同一个 5888。",
     "check": [],
     "component": "log_server",
@@ -2642,6 +2642,34 @@ export const FAULT_CATALOG = {
     "stage": "S3",
     "title_zh": "目标节点场景写入进行中",
     "tone": "warning"
+  },
+  "LC-SPC-012": {
+    "action": "请在采集目标里手动填写节点 IP 后重试；若需自动枚举，请确认发起节点的 acli 能正常列出集群节点。",
+    "admin_detail": "create 阶段解析 ips=all 时 SpcNodeList 返回空（桥侧 error_type=spc_hosts_unknown）。与 LC-PLATFORM-011 的区别：后者是文案匹配不到任何规则的兜底码；本码是已定位到「节点清单为空」的精确原因，处置动作是手填 IP 或修复节点 acli 枚举能力。",
+    "business_stage": "create",
+    "check": [
+      "在发起节点用 acli 查询集群节点列表（node list），确认是否返回节点。",
+      "确认该节点 acli 已安装，且能正常连接集群与日志服务器。"
+    ],
+    "component": "bridge",
+    "evidence": "bridge_execution_logs 的 log_collect.config_rejected（error_type=spc_hosts_unknown）、log_collect.probe.hosts_count",
+    "fix": [
+      "改为手动填写目标节点 IP 后重新下发采集。",
+      "若 acli 节点枚举持续为空，请检查 acli 安装与集群注册状态后重试。"
+    ],
+    "http_status": 409,
+    "kind": "runtime",
+    "layer": "SPC",
+    "match_keywords": [
+      "节点清单为空"
+    ],
+    "owner": "customer",
+    "problem": "节点清单获取失败，无法把「全部节点」展开为具体 IP",
+    "retryable": "manual",
+    "scope": "intranet",
+    "stage": "S3",
+    "title_zh": "节点清单为空",
+    "tone": "error"
   },
   "LC-TRANSFER-001": {
     "action": "未找到采集产物，可能已被清理。",

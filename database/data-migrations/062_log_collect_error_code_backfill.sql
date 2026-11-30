@@ -130,7 +130,13 @@ INSERT INTO lc_error_rules (ord, needle, code) VALUES
         -- 放表尾的原因同 89/90：needle 足够长，不会被"超时/会话"等泛规则抢占；
         -- 若将来文案改成只保留"无响应"，必须把它前移到 LC-EXEC-002 之前。
         (91, 'no-session', 'LC-TRANSFER-015'),
-        (92, '节点命令连续', 'LC-TRANSFER-015');
+        (92, '节点命令连续', 'LC-TRANSFER-015'),
+        -- 93：ips=all 时节点枚举为空。此前无规则可匹配，失败全落 LC-PLATFORM-011
+        -- 被显示成"平台故障"；实际处置是手填目标 IP 或修节点 acli 枚举能力。
+        (93, '节点清单为空', 'LC-SPC-012'),
+        -- 94/95：同一函数里的输入校验分支，按"输入非法"归因而不是未归因。
+        (94, '非法主机 IP', 'LC-PLUGIN-004'),
+        (95, '未指定目标主机', 'LC-PLUGIN-004');
 
 WITH targets AS (
     SELECT

@@ -590,6 +590,14 @@ var contractErrors = map[string]contractError{
 		Component: "bridge",
 		Stage:     "S3",
 	},
+	"LC-SPC-012": {
+		Title:     "节点清单为空",
+		Problem:   "节点清单获取失败，无法把「全部节点」展开为具体 IP",
+		Action:    "请在采集目标里手动填写节点 IP 后重试；若需自动枚举，请确认发起节点的 acli 能正常列出集群节点。",
+		Layer:     "SPC",
+		Component: "bridge",
+		Stage:     "S3",
+	},
 	"LC-TRANSFER-001": {
 		Title:     "压缩包不存在",
 		Problem:   "压缩包不存在",
