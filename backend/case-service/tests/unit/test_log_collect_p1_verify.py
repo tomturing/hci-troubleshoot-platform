@@ -448,6 +448,10 @@ class TestBackgroundP1Reconcile:
             updated.append((tid, patch, server_authoritative))
 
         monkeypatch.setattr(lc_route.LogCollectService, "update_task", _fake_update)
+        # 本用例只验证交付转正；内容清单由专门的用例覆盖，这里避免真实打 5888。
+        monkeypatch.setattr(
+            lc_route, "record_log_server_manifest", AsyncMock(return_value="ok")
+        )
 
         count = await reconcile_p1_archives_once()
         assert count == 1
@@ -504,6 +508,9 @@ class TestBackgroundP1Reconcile:
             updated.append((tid, patch, server_authoritative))
 
         monkeypatch.setattr(lc_route.LogCollectService, "update_task", _fake_update)
+        monkeypatch.setattr(
+            lc_route, "record_log_server_manifest", AsyncMock(return_value="ok")
+        )
 
         count = await reconcile_p1_archives_once()
         assert count == 1

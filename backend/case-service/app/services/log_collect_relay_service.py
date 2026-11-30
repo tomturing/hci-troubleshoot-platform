@@ -200,6 +200,48 @@ class SangforRelayClient:
         response.raise_for_status()
         return response.json()
 
+    async def archive_manifest(
+        self,
+        client: httpx.AsyncClient,
+        filename: str,
+        *,
+        stored_name: str = "",
+        size: int | None = None,
+        size_mode: str = "exact",
+        ticket: str = "",
+    ) -> tuple[str, dict[str, Any]]:
+        """读归档件的中央目录事实（条目数 / 总字节 / 条目列表）。
+
+        为什么必须由 5888 回答：内容核验原先靠客户机 bridge 去读 HCI 节点上的
+        临时包，但 P1 直传成功后 acli 会立刻自删该包，探测必然读到"文件不存在"，
+        正常交付因此被误判成"包内容无法读取"。归档件是同一份字节的持久副本，
+        保留期内不随节点清理消失，是内容事实唯一可靠的来源。
+
+        定位：``stored_name`` 精确优先；没有时用 ``size`` 匹配——同工单重采会把
+        旧包改存成 ``Qxxx-时间戳.zip``，规范名只指向最新一份，只有体积能把本任务
+        的包挑回来。
+
+        返回 ``(state, data)``：``unsupported`` 表示旧版 5888 没有该端点。
+        404 在这里就地降级而不抛异常，让平台可以先于 5888 发布——升级窗口
+        不该把一批正常交付打成"有疑点"。
+        """
+        headers = {"Authorization": f"Bearer {ticket}"} if ticket else self._headers()
+        params: dict[str, str] = {"filename": filename}
+        if stored_name:
+            params["stored_name"] = stored_name
+        elif size is not None:
+            params["size"] = str(int(size))
+            params["size_mode"] = size_mode
+        response = await client.get(
+            f"{self.base_url}/archive_manifest",
+            params=params,
+            headers=headers,
+        )
+        if response.status_code == 404:
+            return "unsupported", {}
+        response.raise_for_status()
+        return "ok", response.json()
+
     async def upload_progress(self, client: httpx.AsyncClient, filename: str) -> tuple[str, dict[str, Any] | None]:
         """按产物名查 P1 直传的真实进度（5888 新增的只读端点）。
 
