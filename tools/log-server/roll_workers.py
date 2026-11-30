@@ -13,13 +13,18 @@ import ``app.py``。因此连续打免鉴权的轻量 ``/healthz`` 就能让 4 �
 
 对抗性约束：
 - 只在 preflight 已给出 ``allowed=true`` 之后运行；
-- 每轮用 20 次独立连接探测新端点，必须 20/20 命中才算全部 worker 已换；
+- 验收判据是 ``/healthz`` 回报的 ``build``（= app.py 的 mtime）：20 次独立连接
+  必须 20/20 都等于磁盘上这份文件的 build，才算全部 worker 已换；
+- 另外仍用端点探针兜底（``PROBE_PATH``），确认新功能真的在，但**不拿它当主判据**
+  ——2026-11-30 部署时探针用的端点早已存在，旧 worker 也能 20/20 "命中"，
+  脚本因此误报成功，而新端点实际仍 20/20 返回 404；
 - 有请求上限与超时，失败时明确报错，绝不静默宣布成功。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -30,6 +35,7 @@ from datetime import datetime
 
 BASE = "http://127.0.0.1:5888"
 PROBE_PATH = "/upload_progress?filename=Q2026111099999.zip"
+APP_PATH = "/acli/app.py"
 MAX_ROUNDS = 6000
 CHECK_EVERY = 200
 HIT_TARGET = 20
@@ -45,6 +51,38 @@ def fetch(path: str, headers: dict[str, str] | None = None) -> tuple[int, str]:
         return exc.code, exc.read().decode("utf-8", "replace")
     except Exception as exc:
         return -1, str(exc)
+
+
+def expected_build() -> str | None:
+    """磁盘上这份代码的 build 标记（= app.py 的 mtime），与 /healthz 同源同算法。"""
+    try:
+        return str(int(os.stat(APP_PATH).st_mtime))
+    except OSError:
+        return None
+
+
+def build_hits(expected: str) -> tuple[int, list[str]]:
+    """20 次独立连接，统计有多少个 worker 已经在跑这份代码。
+
+    为什么用 build 而不是"探一个本次新增的端点"：2026-11-30 部署时探针用的是
+    ``/upload_progress``（早已存在），4 个 worker 全是旧代码却 20/20 "命中"，
+    脚本据此宣布成功；实际新端点仍 20/20 返回 404。
+    """
+    hits = 0
+    seen: list[str] = []
+    for _ in range(HIT_TARGET):
+        code, body = fetch("/healthz")
+        if code != 200:
+            seen.append(f"http:{code}")
+            continue
+        try:
+            build = str(json.loads(body).get("build") or "")
+        except (ValueError, AttributeError):
+            build = ""
+        seen.append(build or "none")
+        if build == expected:
+            hits += 1
+    return hits, seen
 
 
 def local_token() -> str:
@@ -72,8 +110,12 @@ def probe_hits(headers: dict[str, str]) -> int:
 
 def main() -> int:
     started = time.monotonic()
+    expected = expected_build()
+    if not expected:
+        raise SystemExit(f"读不到 {APP_PATH} 的 mtime，无法确定目标 build，终止")
+
     headers = {"Authorization": f"Bearer {local_token()}"}
-    before = probe_hits(headers)
+    before, seen_before = build_hits(expected)
     hits = before
     rounds = 0
     for rounds in range(1, MAX_ROUNDS + 1):
@@ -82,26 +124,36 @@ def main() -> int:
             print(f"healthz 异常 status={code}，停止轮换", file=sys.stderr)
             break
         if rounds % CHECK_EVERY == 0:
-            hits = probe_hits(headers)
+            hits, seen = build_hits(expected)
             if hits == HIT_TARGET:
                 break
     else:
-        hits = probe_hits(headers)
+        hits, seen = build_hits(expected)
 
+    # 端点兜底校验：build 只证明"代码换了"，再用本次要验的端点确认功能真的在。
+    probe_ok = probe_hits(headers)
     report = {
         "checked_at": datetime.now().astimezone().isoformat(),
         "trace_id": f"roll-5888-{uuid.uuid4().hex[:12]}",
+        "expected_build": expected,
+        "builds_seen_before": sorted(set(seen_before)),
         "healthz_rounds": rounds,
-        "probe_hits_before": before,
-        "probe_hits_after": hits,
+        "build_hits_before": before,
+        "build_hits_after": hits,
+        "probe_path": PROBE_PATH,
+        "probe_hits": probe_ok,
         "hit_target": HIT_TARGET,
         "elapsed_sec": round(time.monotonic() - started, 1),
-        "all_workers_reloaded": hits == HIT_TARGET,
+        "all_workers_reloaded": hits == HIT_TARGET and probe_ok == HIT_TARGET,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     print(
         "\n结论："
-        + ("4 个 worker 均已加载新端点" if report["all_workers_reloaded"] else "仍有 worker 跑旧代码，需人工介入")
+        + (
+            "4 个 worker 均已加载本次代码"
+            if report["all_workers_reloaded"]
+            else "仍有 worker 跑旧代码（或端点未生效），需人工介入"
+        )
     )
     return 0 if report["all_workers_reloaded"] else 1
 
