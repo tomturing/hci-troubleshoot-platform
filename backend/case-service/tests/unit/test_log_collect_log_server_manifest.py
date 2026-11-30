@@ -314,7 +314,8 @@ async def test_reconcile_picks_size_source_and_strictness(monkeypatch):
             return rows
 
     class _Session:
-        async def execute(self, *_args, **_kwargs):
+        async def execute(self, stmt, *_args, **_kwargs):
+            statements.append(str(stmt))
             return _Result()
 
     class _DB:
@@ -322,6 +323,7 @@ async def test_reconcile_picks_size_source_and_strictness(monkeypatch):
             yield _Session()
 
     calls: list[dict] = []
+    statements: list[str] = []
 
     async def _fake_record(_client, _http, **kwargs):
         calls.append(kwargs)
@@ -340,3 +342,7 @@ async def test_reconcile_picks_size_source_and_strictness(monkeypatch):
     assert got["t-p1"] == (300, "exact")
     assert got["t-p2"] == (250, "exact")
     assert got["t-node"] == (400, "at_least")
+    # ``unsupported``（旧版 5888 没有端点）必须留在候选集里，靠 next_at 6 小时节流。
+    # 若被 SQL 排除，5888 升级上来后没有任何轮次会回头接上这批任务。
+    assert "'unsupported'" not in statements[0]
+    assert "gave_up" in statements[0] and "done" in statements[0]

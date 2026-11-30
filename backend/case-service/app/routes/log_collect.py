@@ -594,8 +594,11 @@ async def reconcile_log_server_manifests_once(
                         )
                       )
                   AND created_at >= NOW() - (:lookback_days * INTERVAL '1 day')
+                  -- unsupported 必须留在候选里：它表示"旧版 5888 还没有该端点"，
+                  -- 6 小时的 next_at 才是它真正的节流阀。若在这里排除，等 5888
+                  -- 升级上来就再没有任何轮次会回头接上这批任务（2026-11-30 修正）。
                   AND COALESCE(detail -> 'manifest_probe' ->> 'state', '')
-                      NOT IN ('unsupported', 'gave_up', 'done')
+                      NOT IN ('gave_up', 'done')
                   AND (
                         detail -> 'manifest_probe' ->> 'next_at' IS NULL
                         OR (detail -> 'manifest_probe' ->> 'next_at')::timestamptz <= NOW()
