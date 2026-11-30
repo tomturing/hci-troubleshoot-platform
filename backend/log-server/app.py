@@ -120,6 +120,15 @@ BATCH_STATUS_MAX_CASES = int(os.environ.get('ACLI_BATCH_STATUS_MAX_CASES', '50')
 ALLOWED_UPLOAD_SOURCES = frozenset({'p1_ticket', 'acli_direct', 'p2_relay', 'web_manual', 'unknown'})
 TASK_ID_PATTERN = r'[A-Za-z0-9._-]{1,64}'
 
+# 本次代码版本标记：app.py 自身的 mtime。部署用同目录 mv 原子替换，文件一变
+# mtime 就变；worker 不 preload，换文件后新 worker 重新 import 才会拿到新值。
+# 用途：`/healthz` 回报它，轮换脚本据此判断"这个 worker 加载的是哪一版代码"，
+# 不再依赖"本次新增了哪个端点"这种一错就静默误报成功的约定。
+try:
+    _BUILD_ID = str(int(os.path.getmtime(os.path.abspath(__file__))))
+except OSError:  # pragma: no cover - 只在文件系统异常时发生
+    _BUILD_ID = 'unknown'
+
 # 上传鉴权 Token（P3 安全项）。
 # 仅当显式设置 ACLI_UPLOAD_TOKEN 时启用鉴权；未设置则保持向后兼容（无鉴权）。
 # 启用后前端页面会自动注入该 token，所有上传/状态接口需携带
@@ -2108,14 +2117,19 @@ def upload_progress():
 
 @app.route('/healthz', methods=['GET'])
 def healthz():
-    """探活端点：只回报进程存活与目录可写，不做任何重活。
+    """探活端点：只回报进程存活、目录可写与本次代码版本，不做任何重活。
 
-    systemd / 监控探活需要它：`/` 是渲染模板的页面，用它探活既慢又会刷访问日志。
+    ``build`` 是 app.py 自身的 mtime，用来判断"这个 worker 加载的是哪一版代码"。
+    为什么需要：5888 靠 ``max_requests`` 自然轮换让新代码生效，但轮换是逐个
+    worker 完成的；2026-11-30 部署时 ``roll_workers.py`` 拿一个**早就存在**的
+    端点做探针，在 4 个 worker 全都还是旧代码时就报了"已全部加载"。有了 build，
+    验收判据不再依赖"本次新增了哪个端点"这种易错约定。
     """
     writable = all(os.access(p, os.W_OK) for p in
                    (UPLOAD_FOLDER, TEMP_FOLDER, SESSION_STORE))
     return jsonify({'status': 'ok' if writable else 'degraded',
-                    'writable': writable}), (200 if writable else 503)
+                    'writable': writable,
+                    'build': _BUILD_ID}), (200 if writable else 503)
 
 
 @app.errorhandler(404)
