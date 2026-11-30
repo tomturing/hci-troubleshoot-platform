@@ -176,10 +176,12 @@ def test_multi_archive_metadata_preserved_across_rename(log_server_env: dict) ->
     assert arch_data["upload_source"] == "p2_relay"
     assert arch_data["task_id"] == "task-uuid-002"
     assert arch_data["archive_bind_key"] == f"sha256:{second_sha}"
+    assert arch_data["archived_on_disk"] is True
+    assert "target_path" not in arch_data
 
 
 def test_upload_progress_archive_fallback_returns_cached_sha256(log_server_env: dict) -> None:
-    """会话被清理后，/upload_progress 兜底归档应 O(1) 带出 digest.sha256。"""
+    """会话被清理后，/upload_progress 兜底归档应 O(1) 带出 digest.sha256 且不暴露宿主机绝对路径。"""
     case_id = "Q2026112800003"
     payload = b"archive-fallback-digest-test"
     expected_sha = hashlib.sha256(payload).hexdigest()
@@ -194,6 +196,9 @@ def test_upload_progress_archive_fallback_returns_cached_sha256(log_server_env: 
     assert data["found"] is True
     assert data["status"] == "done"
     assert data["progress"] == 100
+    assert data["archived_on_disk"] is True
+    assert data["stored_name"] == f"{case_id}.zip"
+    assert "target_path" not in data
     assert data["digest"] == {"sha256": expected_sha, "size": len(payload)}
 
 

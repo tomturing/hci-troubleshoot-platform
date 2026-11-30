@@ -916,6 +916,7 @@ export const useChatStore = defineStore('chat', () => {
   const logCollectClients = ref<CaseClientInfo[]>([])
   const logCollectIsActiveClient = ref<boolean>(true)
   const logCollectRequiresTakeover = ref<boolean>(false)
+  const logCollectEntryDeniedReason = ref<string | null>(null)
   const logCollectActiveTicket = ref<string | null>(null)
   const logCollectNeedsNodeProbe = ref<boolean>(false)
   const logCollectEntryTasks = ref<LogCollectTask[]>([])
@@ -1287,6 +1288,7 @@ export const useChatStore = defineStore('chat', () => {
     logCollectClients.value = []
     logCollectIsActiveClient.value = true
     logCollectRequiresTakeover.value = false
+    logCollectEntryDeniedReason.value = null
     logCollectActiveTicket.value = null
     logCollectNeedsNodeProbe.value = false
     logCollectEntryTasks.value = []
@@ -1317,6 +1319,7 @@ export const useChatStore = defineStore('chat', () => {
       logCollectClients.value = data.clients ?? []
       logCollectIsActiveClient.value = data.is_active_client
       logCollectRequiresTakeover.value = Boolean(data.requires_takeover)
+      logCollectEntryDeniedReason.value = null
       logCollectActiveTicket.value = data.active_task_evidence_ticket ?? null
       logCollectNeedsNodeProbe.value = Boolean(data.needs_node_probe)
       logCollectEntryTasks.value = data.tasks ?? []
@@ -1325,11 +1328,25 @@ export const useChatStore = defineStore('chat', () => {
       }
       return data
     } catch (e: any) {
-      const status = e?.response?.status
-      if (status === 403 || status === 404) {
-        console.warn('[log-collect] sync-entry 被服务端拒绝', { caseId, status })
+      const status = Number(e?.response?.status ?? 0)
+      if (status === 401 || status === 403) {
+        // 401/403 属于明确鉴权/权限拒绝：绝不能静默回退到 listTasks 并显示「暂无任务」，
+        // 否则用户会误判工单为空并重新建任务撞互斥。
+        const detail = typeof e?.response?.data?.detail === 'string' ? e.response.data.detail : ''
+        const reason =
+          status === 401
+            ? '当前会话身份已失效，请刷新页面后重试'
+            : detail || '当前客户端无权查看该工单任务，请确认工单归属或切换身份后重试'
+        logCollectEntryDeniedReason.value = reason
+        console.warn('[log-collect] sync-entry 被服务端拒绝', { caseId, status, reason })
+        throw new Error(reason)
       }
-      // 旧版后端或暂不可用时回退到常规 listTasks，不阻断面板打开
+      if (status === 404 || status === 405) {
+        // 兼容旧版后端未部署 /sync-entry 或非壳工单 404 防枚举，交由上层按既有口径处理
+        console.warn('[log-collect] sync-entry 返回 404/405，按兼容路径回退', { caseId, status })
+        return null
+      }
+      // 网络/5xx 瞬时异常时回退到常规 listTasks，不阻断面板打开
       return null
     } finally {
       logCollectSyncingEntry.value = false
@@ -5112,6 +5129,7 @@ export const useChatStore = defineStore('chat', () => {
     logCollectClients,
     logCollectIsActiveClient,
     logCollectRequiresTakeover,
+    logCollectEntryDeniedReason,
     logCollectActiveTicket,
     logCollectNeedsNodeProbe,
     logCollectEntryTasks,

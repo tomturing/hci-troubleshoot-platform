@@ -3008,8 +3008,11 @@ async function restoreTaskState(force = false) {
       return
     }
     if (viewMode.value === 'result') viewMode.value = 'form'
-  } catch {
-    // 恢复失败不影响新任务下发
+  } catch (err: any) {
+    // 401/403 明确拒绝不能静默吞掉，避免用户误以为「暂无任务」并重复下发撞互斥
+    if (chatStore.logCollectEntryDeniedReason) {
+      ElMessage.warning(err?.message || chatStore.logCollectEntryDeniedReason)
+    }
   }
 }
 

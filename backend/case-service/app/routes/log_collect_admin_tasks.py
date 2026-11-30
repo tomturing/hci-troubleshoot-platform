@@ -479,8 +479,9 @@ def _map_progress(
     digest = data.get("digest")
     sha = digest.get("sha256") if isinstance(digest, dict) else data.get("sha256")
     status = str(data.get("status") or "")
-    target = data.get("target_path")
-    if state == "query" and status == "done" and target:
+    target = data.get("target_path") or data.get("stored_name")
+    archived_on_disk = bool(target or data.get("archived_on_disk"))
+    if state == "query" and status == "done" and archived_on_disk:
         state = "done"
     elif state == "query":
         state = "uploading" if status == "uploading" else "no_record"
@@ -512,7 +513,9 @@ def _archive_as_progress_data(archive: dict[str, Any] | None) -> dict[str, Any] 
         return None
     return {
         "status": "done",
-        "target_path": archive.get("target_path"),
+        "target_path": archive.get("target_path") or archive.get("stored_name"),
+        "stored_name": archive.get("stored_name"),
+        "archived_on_disk": bool(archive.get("archived_on_disk", True)),
         "sha256": archive.get("sha256"),
         "finished_at": archive.get("finished_at"),
         "uploaded_size": archive.get("size"),
