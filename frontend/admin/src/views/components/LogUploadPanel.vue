@@ -257,6 +257,16 @@ function toneToTag(tone: string | undefined): 'success' | 'warning' | 'danger' |
   return 'info'
 }
 
+/** 交付事实是独立于采集结论的维度：已交付绿、失败红、待补交付橙、在途蓝、未开始/取消灰。
+ * 不复用「环节 / 结论」的语气色，避免两种事实被同一种颜色混淆。 */
+function deliveryTagType(status: string): 'success' | 'primary' | 'warning' | 'danger' | 'info' {
+  if (status === 'delivered') return 'success'
+  if (status === 'failed') return 'danger'
+  if (status === 'queued') return 'warning'
+  if (status === 'pulling' || status === 'uploading' || status === 'relaying') return 'primary'
+  return 'info'
+}
+
 /**
  * 没有证据时说清楚「为什么没有」，而不是拿 0/100 或绿色成功顶替。
  * 判据与 custom-ui 共用同一份契约：未进入该环节 ≠ 桥接端版本较旧 ≠ 上报失败。
@@ -581,6 +591,7 @@ const summaryCells = computed(() => [
       <div class="upload-toolbar">
         <!-- 周期切换即查询：选择后直接走与「查询」同一函数，避免用户忘记点按钮看到旧数据。 -->
         <el-select v-model="filters.days" style="width: 120px" @change="search">
+          <el-option :value="1" label="当天" />
           <el-option :value="7" label="近 7 天" />
           <el-option :value="14" label="近 14 天" />
           <el-option :value="30" label="近 30 天" />
@@ -649,14 +660,16 @@ const summaryCells = computed(() => [
         <el-table-column label="工单号" width="165">
           <template #default="{ row }"><code class="upload-code">{{ row.case_id }}</code></template>
         </el-table-column>
-        <el-table-column label="客户 / client_id" min-width="180">
+        <el-table-column label="创建 / 完成" width="140">
           <template #default="{ row }">
-            <div>{{ row.customer_name || '未关联客户' }}</div>
-            <div class="upload-sub">{{ row.client_id || '—' }}</div>
+            <div class="upload-sub">{{ formatTime(row.created_at) }}</div>
+            <div class="upload-sub">{{ formatTime(row.finished_at) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="发起节点" width="130">
-          <template #default="{ row }"><span class="upload-sub">{{ row.origin_node_ip || '—' }}</span></template>
+        <el-table-column label="错误" min-width="140">
+          <template #default="{ row }">
+            <span class="upload-sub">{{ row.error_code || row.error_message || '—' }}</span>
+          </template>
         </el-table-column>
         <el-table-column label="交付路径" width="100">
           <template #default="{ row }">
@@ -706,7 +719,9 @@ const summaryCells = computed(() => [
         </el-table-column>
         <el-table-column label="交付事实" width="100">
           <template #default="{ row }">
-            <el-tag size="small" type="info">{{ DELIVERY_TEXT[row.delivery_status] ?? row.delivery_status }}</el-tag>
+            <el-tag size="small" :type="deliveryTagType(row.delivery_status)">
+              {{ DELIVERY_TEXT[row.delivery_status] ?? row.delivery_status }}
+            </el-tag>
           </template>
         </el-table-column>
         <el-table-column label="最近核验" width="140">
@@ -716,16 +731,14 @@ const summaryCells = computed(() => [
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="创建 / 完成" width="140">
+        <el-table-column label="客户 / client_id" min-width="180">
           <template #default="{ row }">
-            <div class="upload-sub">{{ formatTime(row.created_at) }}</div>
-            <div class="upload-sub">{{ formatTime(row.finished_at) }}</div>
+            <div>{{ row.customer_name || '未关联客户' }}</div>
+            <div class="upload-sub">{{ row.client_id || '—' }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="错误" min-width="140">
-          <template #default="{ row }">
-            <span class="upload-sub">{{ row.error_code || row.error_message || '—' }}</span>
-          </template>
+        <el-table-column label="发起节点" width="130">
+          <template #default="{ row }"><span class="upload-sub">{{ row.origin_node_ip || '—' }}</span></template>
         </el-table-column>
         <el-table-column label="操作" width="80" fixed="right">
           <template #default="{ row }">
@@ -745,7 +758,15 @@ const summaryCells = computed(() => [
       />
     </el-card>
 
-    <el-drawer v-model="detailVisible" title="日志收集任务详情（只读）" size="46%" destroy-on-close>
+    <!-- 左缘拖拽手柄由 el-drawer 的 resizable 提供：不自建 mousedown 监听，
+         否则会与组件内部 size / isResizing 状态互相重置。 -->
+    <el-drawer
+      v-model="detailVisible"
+      title="日志收集任务详情（只读）"
+      size="46%"
+      resizable
+      destroy-on-close
+    >
       <template v-if="detailTask">
         <el-descriptions :column="1" size="small" border>
           <el-descriptions-item label="任务 ID">{{ detailTask.task_id }}</el-descriptions-item>

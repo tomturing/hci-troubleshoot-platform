@@ -380,6 +380,18 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
+  it('详情抽屉启用左缘拖拽调宽手柄，不自建拖拽逻辑', async () => {
+    const wrapper = await mountPanel()
+    const button = wrapper.findAll('button').find((item) => item.text() === '详情')
+    await button!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+    const drawer = wrapper.findComponent({ name: 'ElDrawer' })
+    expect(drawer.props('resizable')).toBe(true)
+    expect(drawer.find('.el-drawer__dragger').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('单任务详情的完整 detail 回写抽屉，逐台明细来自桥端上报而非无人写入的 detail 键', async () => {
     api.getAdminTask.mockResolvedValue({
       ...doneTask,
@@ -487,20 +499,53 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
-  it('周期下拉含「全部」，切换后立即查询且无需点查询按钮', async () => {
+  it('周期下拉含「当天」与「全部」，切换后立即查询且无需点查询按钮', async () => {
     const wrapper = await mountPanel()
     api.listAdminTasks.mockClear()
     const daysSelect = wrapper.findAllComponents({ name: 'ElSelect' })[0]
     expect(daysSelect).toBeTruthy()
     const labels = daysSelect.findAllComponents({ name: 'ElOption' }).map((item) => item.props('label'))
-    expect(labels).toEqual(['近 7 天', '近 14 天', '近 30 天', '全部'])
+    expect(labels).toEqual(['当天', '近 7 天', '近 14 天', '近 30 天', '全部'])
 
     // 真实 Element Plus 顺序：先写回 v-model，再抛 change。
+    await daysSelect.vm.$emit('update:modelValue', 1)
+    await daysSelect.vm.$emit('change', 1)
+    await flushPromises()
+    expect(api.listAdminTasks).toHaveBeenCalledTimes(1)
+    expect(api.listAdminTasks.mock.calls[0][0]).toMatchObject({ days: 1, page: 1 })
+
+    api.listAdminTasks.mockClear()
     await daysSelect.vm.$emit('update:modelValue', 0)
     await daysSelect.vm.$emit('change', 0)
     await flushPromises()
     expect(api.listAdminTasks).toHaveBeenCalledTimes(1)
     expect(api.listAdminTasks.mock.calls[0][0]).toMatchObject({ days: 0, page: 1 })
+    wrapper.unmount()
+  })
+
+  it('列顺序：创建 / 完成与错误紧随工单号，客户 / client_id 与发起节点后置', async () => {
+    const wrapper = await mountPanel()
+    const headers = wrapper.findAll('.el-table__header th').map((item) => item.text().trim())
+    const indexOf = (label: string) => headers.findIndex((item) => item === label)
+    expect(indexOf('创建 / 完成')).toBe(1)
+    expect(indexOf('错误')).toBe(2)
+    expect(indexOf('客户 / client_id')).toBeGreaterThan(indexOf('最近核验'))
+    expect(indexOf('发起节点')).toBeGreaterThan(indexOf('客户 / client_id'))
+    wrapper.unmount()
+  })
+
+  it('交付事实按交付状态着色，在途蓝、已交付绿，不被结论语气色覆盖', async () => {
+    const wrapper = await mountPanel()
+    const headers = wrapper.findAll('.el-table__header th').map((item) => item.text().trim())
+    const factIndex = headers.indexOf('交付事实')
+    const factTags = wrapper.findAll('.el-table__body tbody tr').map((row) => {
+      const cell = row.findAll('td')[factIndex]
+      return cell?.find('.el-tag')
+    })
+    expect(factTags[0]?.text().trim()).toBe('上传中')
+    expect(factTags[0]?.classes()).toContain('el-tag--primary')
+    expect(factTags[1]?.text().trim()).toBe('已交付')
+    expect(factTags[1]?.classes()).toContain('el-tag--success')
     wrapper.unmount()
   })
 
