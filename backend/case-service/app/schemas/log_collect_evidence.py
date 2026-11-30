@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 Stage = Literal["waiting", "fetching", "uploading", "relaying"]
 ProbeTarget = Literal["log_server", "platform_data"]
-Source = Literal["node_zip", "platform_object"]
+Source = Literal["node_zip", "platform_object", "log_server"]
 
 
 class TransferMetricIn(BaseModel):

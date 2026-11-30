@@ -16,16 +16,16 @@ from __future__ import annotations
 
 import inspect
 
-from app.routes.log_collect_evidence import put_artifact_manifest
+from app.services.log_collect_evidence_service import persist_artifact_manifest
 
 
 def _update_sql() -> str:
-    """取出该函数里那条任务行更新的 SQL（含 WHERE），并剥掉 SQL 注释。
+    """取出清单落库函数里那条任务行更新的 SQL（含 WHERE），并剥掉 SQL 注释。
 
-    必须剥注释：本次修复的注释里就写了历史条件原文，若把注释算进来，
-    「WHERE 不得含 artifact_quality」这类断言会被注释正文误判。
+    写入路径已从证据路由搬到服务层（bridge 与 5888 两个来源共用同一条语句），
+    断言语义不变：快照无条件写、质量仍受 CASE 保护。
     """
-    source = inspect.getsource(put_artifact_manifest)
+    source = inspect.getsource(persist_artifact_manifest)
     start = source.index("UPDATE log_collect_task")
     end = source.index('"""', start)
     sql = source[start:end]
