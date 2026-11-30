@@ -346,3 +346,49 @@ async def test_reconcile_picks_size_source_and_strictness(monkeypatch):
     # 若被 SQL 排除，5888 升级上来后没有任何轮次会回头接上这批任务。
     assert "'unsupported'" not in statements[0]
     assert "gave_up" in statements[0] and "done" in statements[0]
+
+
+@pytest.mark.asyncio
+async def test_size_pinned_archive_with_newer_mtime_is_accepted(env):
+    """体积已精确匹配时，mtime 变新不能拦——归档被复制/搬移就会这样。
+
+    实测（2026-11-09 磁盘事故后）：Q2026110600988 12.8GB、Q2026110601684 26GB、
+    Q2026110700095 的归档 mtime 比交付晚约两天，体积却分毫不差、同工单也只有
+    一个包。按 mtime 拦下只会把它们重新打回「有疑点」。
+    """
+    from datetime import UTC, datetime
+
+    state = await record_log_server_manifest(
+        _client(manifest=_manifest_payload(size=4096, mtime=1_800_000_000)),
+        None,
+        task_id=TASK_ID,
+        case_id=CASE_ID,
+        stored_name="",
+        expected_size=4096,
+        expected_hosts=[],
+        size_mode="exact",
+        not_after=datetime(2026, 11, 6, 17, 17, tzinfo=UTC),
+    )
+    assert state == "ok"
+    assert env.persisted["archive_size"] == 4096
+    assert env.persisted["evidence_extra"]["archive_mtime_after_delivery"] is True
+
+
+@pytest.mark.asyncio
+async def test_archive_newer_without_size_pin_still_blocks(env):
+    """没有体积可钉时（退回最新一份），mtime 变新仍要拦：那才是真代际风险。"""
+    from datetime import UTC, datetime
+
+    state = await record_log_server_manifest(
+        _client(manifest=_manifest_payload(mtime=1_800_000_000)),
+        None,
+        task_id=TASK_ID,
+        case_id=CASE_ID,
+        stored_name=f"{CASE_ID}.zip",
+        expected_size=None,
+        expected_hosts=[],
+        not_after=datetime(2026, 11, 6, 17, 17, tzinfo=UTC),
+    )
+    assert state == "mismatch"
+    assert env.persisted == {}
+    assert env.db.probes[-1]["reason"] == "archive_binding_mismatch"

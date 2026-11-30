@@ -398,6 +398,10 @@ async def record_log_server_manifest(
     绑定规则：``stored_name`` 给出时只接受完全一致的那一份；体积给出时必须相等；
     5888 回传了 ``task_id`` 时必须与本任务一致。宁可留"未核验"，也不能拿同工单
     其它批次的包给这次任务背书。
+
+    ``not_after`` 只在"没有体积可钉"时才作为代际上界拦人（归档 mtime 明显晚于
+    交付时间 → 可能读到后续批次）。体积已精确匹配时它只落一条审计标记，因为
+    归档被搬移/复制同样会让 mtime 变新，而体积分毫不差。
     """
     filename = archive_filename_for(case_id)
     try:
@@ -487,17 +491,31 @@ async def record_log_server_manifest(
     )
     # 代际上界：补偿历史单时，规范名可能已被同工单后续批次覆盖。若归档件的
     # mtime 明显晚于本任务交付完成时间，说明读到的不是本次产物，不能拿它背书。
+    #
+    # 但 mtime 只在"没有更硬的证据"时才有判别力：体积已精确匹配时，这一条是
+    # 冗余的，而且会误伤——归档件被运维复制/搬移过（2026-11-09 磁盘事故后
+    # Q2026110600988 12.8GB、Q2026110601684 26GB 等 3 单的 mtime 比交付晚
+    # 了两天，体积却分毫不差、同工单也只有这一个包）。此时只记录证据不拦。
+    resolved_by_size = bool(not stored_name and expected_size is not None)
     mtime = data.get("mtime")
-    if (
+    archive_newer = (
         not binding_mismatch
         and not_after is not None
         and isinstance(mtime, (int, float))
         and int(mtime) > int(not_after.timestamp()) + 3600
-    ):
+    )
+    if archive_newer and not resolved_by_size:
         binding_mismatch = True
         logger.warning(
             "log_collect.manifest_archive_newer task=%s case=%s stored=%s mtime=%s not_after=%s",
             task_id, case_id, archived_name, mtime, not_after.isoformat(),
+        )
+    elif archive_newer:
+        logger.info(
+            "log_collect.manifest_archive_newer_but_size_pinned task=%s case=%s stored=%s "
+            "mtime=%s not_after=%s expected_size=%s",
+            task_id, case_id, archived_name, mtime,
+            not_after.isoformat(), expected_size,
         )
     if binding_mismatch:
         # 归档件与本次任务对不上（同工单另一批次的包）：不做结论，按退避重试，
@@ -519,6 +537,16 @@ async def record_log_server_manifest(
 
     entries = data.get("entries") if isinstance(data.get("entries"), list) else []
     readable = bool(data.get("readable"))
+    evidence_extra = {
+        "stored_name": archived_name or stored_name,
+        "mtime": data.get("mtime"),
+        "reader": data.get("reader") or "zip central directory",
+        "binding": "size+stored_name+task_id",
+        "probe": "log_server",
+    }
+    if archive_newer:
+        # 归档被搬移/复制过：mtime 晚于交付，但体积已精确对齐，保留审计痕迹。
+        evidence_extra["archive_mtime_after_delivery"] = True
     async for session in database_manager.get_session():
         service = LogCollectService(LogCollectTaskRepository(session))
         task = await service.get_task(task_id)
@@ -534,13 +562,7 @@ async def record_log_server_manifest(
             entry_total_bytes=int(data.get("entry_total_bytes") or 0),
             has_encrypted=bool(data.get("has_encrypted")),
             readable=readable,
-            evidence_extra={
-                "stored_name": archived_name or stored_name,
-                "mtime": data.get("mtime"),
-                "reader": data.get("reader") or "zip central directory",
-                "binding": "stored_name+task_id+size",
-                "probe": "log_server",
-            },
+            evidence_extra=evidence_extra,
             expected_hosts=expected_hosts,
             trace_id=trace_id,
         )
