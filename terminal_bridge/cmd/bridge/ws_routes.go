@@ -25,7 +25,8 @@ func init() {
 	// 会话族：SPC 还原意图属采集域语义，由装配层注入，终端域只表达意图。
 	// 这一处注入是 A5 的关键——没有它，ssh_connect 归位就会产生终端域→采集域的边。
 	app.RegisterWSRoutes(terminal.SessionRoutes(terminal.SessionDeps{
-		RecoverSpcRestore: logcollect.RecoverSpcRestoreIntents,
+		RecoverSpcRestore:      logcollect.RecoverSpcRestoreIntents,
+		RecoverRuntimeWatchers: logcollect.RecoverPersistedRuntimeWatchers,
 	}))
 
 	// 已归位的域：消息类型由域自己声明（Routes()），这里只做汇总登记。

@@ -1602,7 +1602,9 @@ def _serialize_case_session(data, now_ts):
         'idle_seconds': idle_seconds,
         'stalled': stalled,
         'error': data.get('error'),
-        'target_path': data.get('target_path'),
+        # 外部响应严禁暴露宿主机物理绝对路径，仅返回文件名与是否已落盘标记
+        'stored_name': os.path.basename(data.get('target_path') or '') or None,
+        'archived_on_disk': bool(data.get('target_path')),
         'digest': data.get('digest'),
         'upload_source': data.get('upload_source') or 'unknown',
         'task_id': data.get('task_id'),
@@ -1676,7 +1678,7 @@ def archive_status():
         'status': 'archived',
         'filename': filename,
         'stored_name': latest['stored_name'],
-        'target_path': latest['target_path'],
+        'archived_on_disk': True,
         'size': latest['size'],
         'mtime': latest['mtime'],
         'finished_at': datetime.fromtimestamp(latest['mtime']).isoformat(),
@@ -1807,7 +1809,8 @@ def _latest_archived(filename):
         return None
     latest = archives[0]
     return {
-        'path': latest['target_path'],
+        'stored_name': latest['stored_name'],
+        'archived_on_disk': True,
         'size': latest['size'],
         'mtime_iso': latest['mtime_iso'],
         'sha256': latest['sha256'],
@@ -1891,7 +1894,8 @@ def upload_progress():
             'received_chunks': None,
             'chunk_total': None,
             'error': None,
-            'target_path': archived['path'],
+            'stored_name': archived['stored_name'],
+            'archived_on_disk': True,
             'digest': (
                 {'sha256': archived['sha256'], 'size': archived['size']}
                 if archived.get('sha256')
@@ -1922,7 +1926,8 @@ def upload_progress():
         'received_chunks': received,
         'chunk_total': best.get('chunk_total'),
         'error': best.get('error'),
-        'target_path': best.get('target_path'),
+        'stored_name': os.path.basename(best.get('target_path') or '') or None,
+        'archived_on_disk': bool(best.get('target_path')),
         'digest': best.get('digest'),
         'start_time': _unix_to_utc_iso(best.get('start_time')),
         'last_updated': best.get('last_updated'),

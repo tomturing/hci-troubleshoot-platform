@@ -1327,6 +1327,12 @@ const resultDeliveryText = computed(() => {
     resultTask.value?.task_source === 'manual_log_server' ||
     resultTask.value?.display?.task_source === 'manual_log_server'
   ) {
+    const uploadSource = String((resultTask.value?.detail as Record<string, unknown> | undefined)?.upload_source ?? '')
+      .trim()
+      .toLowerCase()
+    if (uploadSource && uploadSource !== 'web_manual') {
+      return '日志服务器归档（来源未知）'
+    }
     return '日志服务器 Web 手动上传归档'
   }
   if (resultMode.value === 'acli_direct') return 'P1 直传日志服务器'
@@ -3002,8 +3008,11 @@ async function restoreTaskState(force = false) {
       return
     }
     if (viewMode.value === 'result') viewMode.value = 'form'
-  } catch {
-    // 恢复失败不影响新任务下发
+  } catch (err: any) {
+    // 401/403 明确拒绝不能静默吞掉，避免用户误以为「暂无任务」并重复下发撞互斥
+    if (chatStore.logCollectEntryDeniedReason) {
+      ElMessage.warning(err?.message || chatStore.logCollectEntryDeniedReason)
+    }
   }
 }
 

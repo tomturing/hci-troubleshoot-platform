@@ -312,6 +312,7 @@ func StopRuntimeWatcher(taskID string) {
 		}
 	}
 	runtimeMetricStamps.Delete(tid)
+	deleteRuntimeWatcherRecord(tid)
 }
 
 // StartRuntimeWatcher 启动任务级后台协程，持续通过 acli progress 观测节点状态并推送至 HTP DB。
@@ -333,6 +334,8 @@ func StartRuntimeWatcher(b *session.Hub, s *sshx.SSHSession, reconnect Reconnect
 	ctx, cancel := context.WithTimeout(context.Background(), runtimeWatchMaxDuration)
 	entry := &runtimeWatcherEntry{cancel: cancel}
 	runtimeWatchers.Store(tid, entry)
+	// 落盘记录活跃观测任务，bridge 异常重启并在同节点重连 SSH 后自动恢复上报。
+	saveRuntimeWatcherRecord(cfg)
 
 	go runRuntimeWatcherLoop(ctx, entry, b, s, reconnect, cfg)
 }

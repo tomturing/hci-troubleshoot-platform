@@ -30,9 +30,11 @@ import httpx
 from shared.observability.metrics import (
     LOG_COLLECT_CLIENT_TAKEOVER_TOTAL,
     LOG_COLLECT_MANUAL_BACKFILL_TOTAL,
+    LOG_COLLECT_RECONCILE_STARVED_CASES,
     LOG_COLLECT_RECONCILE_TOTAL,
 )
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
@@ -294,22 +296,34 @@ def match_archives_to_tasks(
     return matched, unmatched
 
 
+_ENDED_SESSION_STATUSES = frozenset(
+    {"completed", "finished", "cancelled", "canceled", "aborted", "expired", "failed"}
+)
+
+
+def _is_active_upload_session(sess: Mapping[str, Any]) -> bool:
+    """排除已结束/已取消的残留会话元数据，仅允许活跃上传会话刷新 S5/S6 进度。"""
+    status = str(sess.get("status") or "").strip().lower()
+    return status not in _ENDED_SESSION_STATUSES
+
+
 def select_session_for_task(
     task: Any,
     sessions: Sequence[Mapping[str, Any]],
 ) -> Mapping[str, Any] | None:
-    """为指定未结束任务选出最相关的 log-server 会话（优先 task_id / upload_id，其次时间窗最新）。"""
-    if not sessions:
+    """为指定未结束任务选出最相关的活跃 log-server 会话（优先 task_id / upload_id，其次时间窗最新）。"""
+    active_sessions = [s for s in sessions if _is_active_upload_session(s)]
+    if not active_sessions:
         return None
     tid = str(_get(task, "task_id") or "")
     relay_uid = str(_get(task, "relay_upload_id") or "")
     created_at = _parse_iso_dt(_get(task, "created_at"))
 
-    for sess in sessions:
+    for sess in active_sessions:
         if tid and str(sess.get("task_id") or "") == tid:
             return sess
     if relay_uid:
-        for sess in sessions:
+        for sess in active_sessions:
             if str(sess.get("upload_id") or "") == relay_uid:
                 return sess
 
@@ -317,7 +331,7 @@ def select_session_for_task(
         return None
     earliest = created_at - timedelta(seconds=ARCHIVE_CLOCK_SKEW_SECONDS)
     candidates: list[tuple[datetime, Mapping[str, Any]]] = []
-    for sess in sessions:
+    for sess in active_sessions:
         if str(sess.get("upload_source") or "").lower() == "web_manual":
             continue
         start_dt = _parse_iso_dt(sess.get("start_time"))
@@ -777,7 +791,8 @@ class LogCollectReconcileService:
         arch_size = int(archive.get("size") or 0) or None
         arch_sha256 = str(archive.get("sha256") or "").strip().lower() or None
         stored_name = str(archive.get("stored_name") or f"{case_id}.zip")
-        upload_source = str(archive.get("upload_source") or "web_manual")
+        # 未知来源绝不伪造成 web_manual，展示层按 upload_source 区分「手动上传」与「来源未知」
+        upload_source = str(archive.get("upload_source") or "unknown").strip().lower() or "unknown"
 
         detail_doc = {
             "manual_archive": True,
@@ -802,45 +817,55 @@ class LogCollectReconcileService:
                 "source": f"reconcile_{trigger}",
             },
         }
-        result = await self.session.execute(
-            text(
-                """
-                INSERT INTO log_collect_task (
-                    case_id, origin_node_ip, modules, date_from, date_to, ips,
-                    status, progress, upload_mode,
-                    archive_path, archive_size, archive_sha256,
-                    relay_status, delivery_status, delivery_finished_at,
-                    integrity_state, task_source, current_stage, archive_bind_key,
-                    detail, trace_id, created_by, created_at, updated_at, finished_at
-                ) VALUES (
-                    :case_id, CAST('0.0.0.0' AS inet), ARRAY[]::text[], :arch_date, :arch_date, ARRAY[]::text[],
-                    'completed', 100, 'none',
-                    :archive_path, :archive_size, :archive_sha256,
-                    'none', 'delivered', :finished_at,
-                    :integrity_state, 'manual_log_server', 'S6', :archive_bind_key,
-                    CAST(:detail AS jsonb), :trace_id, :created_by, :created_at, CURRENT_TIMESTAMP, :finished_at
-                )
-                ON CONFLICT (case_id, archive_bind_key) WHERE archive_bind_key IS NOT NULL
-                DO NOTHING
-                RETURNING task_id
-                """
-            ),
-            {
-                "case_id": case_id,
-                "arch_date": arch_date,
-                "archive_path": f"/sf/log/{case_id}/{stored_name}",
-                "archive_size": arch_size,
-                "archive_sha256": arch_sha256,
-                "finished_at": effective_time,
-                "integrity_state": "verified" if arch_sha256 else "unverified",
-                "archive_bind_key": bind_key,
-                "detail": json.dumps(detail_doc, ensure_ascii=False),
-                "trace_id": trace_id[:64],
-                "created_by": client_id,
-                "created_at": effective_time,
-            },
-        )
-        inserted = result.first() is not None
+        try:
+            result = await self.session.execute(
+                text(
+                    """
+                    INSERT INTO log_collect_task (
+                        case_id, origin_node_ip, modules, date_from, date_to, ips,
+                        status, progress, upload_mode,
+                        archive_path, archive_size, archive_sha256,
+                        relay_status, delivery_status, delivery_finished_at,
+                        integrity_state, task_source, current_stage, archive_bind_key,
+                        detail, trace_id, created_by, created_at, updated_at, finished_at
+                    ) VALUES (
+                        :case_id, CAST('0.0.0.0' AS inet), ARRAY[]::text[], :arch_date, :arch_date, ARRAY[]::text[],
+                        'completed', 100, 'none',
+                        :archive_path, :archive_size, :archive_sha256,
+                        'none', 'delivered', :finished_at,
+                        :integrity_state, 'manual_log_server', 'S6', :archive_bind_key,
+                        CAST(:detail AS jsonb), :trace_id, :created_by, :created_at, CURRENT_TIMESTAMP, :finished_at
+                    )
+                    ON CONFLICT (case_id, archive_bind_key) WHERE archive_bind_key IS NOT NULL
+                    DO NOTHING
+                    RETURNING task_id
+                    """
+                ),
+                {
+                    "case_id": case_id,
+                    "arch_date": arch_date,
+                    "archive_path": f"/sf/log/{case_id}/{stored_name}",
+                    "archive_size": arch_size,
+                    "archive_sha256": arch_sha256,
+                    "finished_at": effective_time,
+                    "integrity_state": "verified" if arch_sha256 else "unverified",
+                    "archive_bind_key": bind_key,
+                    "detail": json.dumps(detail_doc, ensure_ascii=False),
+                    "trace_id": trace_id[:64],
+                    "created_by": client_id,
+                    "created_at": effective_time,
+                },
+            )
+            inserted = result.first() is not None
+        except IntegrityError:
+            logger.info(
+                "log_collect.manual_archive_backfill_conflict case_id=%s bind_key=%s trace_id=%s",
+                case_id,
+                bind_key,
+                trace_id,
+            )
+            await self.session.rollback()
+            return False
         if inserted:
             LOG_COLLECT_MANUAL_BACKFILL_TOTAL.labels(trigger=trigger).inc()
             logger.info(
@@ -1036,7 +1061,24 @@ class LogCollectReconcileService:
                 ):
                     backfilled_count += 1
 
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except IntegrityError:
+            # 极端并发下若出现 archive_bind_key 唯一索引冲突，按幂等回滚而非 500
+            logger.warning(
+                "log_collect.apply_snapshot_integrity_conflict case_id=%s trigger=%s trace_id=%s",
+                case_id,
+                trigger,
+                tid,
+            )
+            await self.session.rollback()
+            return {
+                "promoted_task_ids": [],
+                "bound_legacy_task_ids": [],
+                "session_updated_task_ids": [],
+                "backfilled_count": 0,
+                "needs_node_probe": needs_node_probe,
+            }
         return {
             "promoted_task_ids": promoted_ids,
             "bound_legacy_task_ids": bound_legacy_ids,
@@ -1110,6 +1152,8 @@ class LogCollectReconcileService:
 
         # 只有「HTP 无任务记录」或「存在非结束任务」时才向 log-server 发起快检
         if not existing_tasks or has_running:
+            # 发起外部 HTTP 前先结束只读事务，避免 10s 网络等待期间连接长期处于 idle in transaction
+            await self.session.commit()
             log_server_state, snapshot = await self._probe_log_server_case(validated_case_id, trace_id=tid)
             if log_server_state == "ok" and snapshot is not None:
                 reconcile_result = await self.apply_log_server_snapshot(
@@ -1244,86 +1288,130 @@ class LogCollectReconcileService:
         batch_size: int | None = None,
         lookback_days: int | None = None,
         timeout_seconds: float = 15.0,
+        max_pages: int = 4,
     ) -> dict[str, int]:
         limit = max(1, min(50, int(batch_size or settings.LOG_COLLECT_RECONCILE_BATCH_SIZE)))
+        pages = max(1, min(10, int(max_pages)))
+        scan_cap = limit * pages
         days = max(1, int(lookback_days or settings.LOG_COLLECT_RECONCILE_LOOKBACK_DAYS))
         tid = f"reconcile-{uuid4().hex[:12]}"
 
+        # 多取 1 条或聚合总待扫工单数，精确统计本轮未能覆盖的积压工单数 starved_cases
         rows = await self.session.execute(
             text(
                 """
-                SELECT case_id
-                FROM log_collect_task
-                WHERE created_at >= NOW() - (:days * INTERVAL '1 day')
-                  AND (
-                      status NOT IN ('completed', 'failed', 'cancelled')
-                      OR (status = 'completed' AND delivery_status <> 'delivered')
-                      -- failed 也需要有限窗口回查：平台写 failed 但 log-server 已归档时，
-                      -- 只有强绑定才能翻案（Q2026110600940 的形态），不能永久停在错误终态。
-                      OR (status = 'failed' AND updated_at >= NOW() - INTERVAL '1 day')
-                  )
-                GROUP BY case_id
-                ORDER BY MIN(updated_at) ASC
-                LIMIT :limit
+                WITH candidates AS (
+                    SELECT case_id, MIN(updated_at) AS oldest_updated_at
+                    FROM log_collect_task
+                    WHERE created_at >= NOW() - (:days * INTERVAL '1 day')
+                      AND (
+                          status NOT IN ('completed', 'failed', 'cancelled')
+                          OR (status = 'completed' AND delivery_status <> 'delivered')
+                          -- failed 也需要有限窗口回查：平台写 failed 但 log-server 已归档时，
+                          -- 只有强绑定才能翻案（Q2026110600940 的形态），不能永久停在错误终态。
+                          OR (status = 'failed' AND updated_at >= NOW() - INTERVAL '1 day')
+                      )
+                    GROUP BY case_id
+                )
+                SELECT case_id, COUNT(*) OVER () AS total_candidates
+                FROM candidates
+                ORDER BY oldest_updated_at ASC
+                LIMIT :scan_cap
                 """
             ),
-            {"days": days, "limit": limit},
+            {"days": days, "scan_cap": scan_cap},
         )
-        case_ids = [str(r[0]) for r in rows.all() if CASE_ID_RE.fullmatch(str(r[0] or ""))]
-        if not case_ids:
-            return {"cases_checked": 0, "promoted": 0, "backfilled": 0, "sessions_updated": 0}
+        raw_rows = rows.all()
+        # 结束只读查询事务，避免后续 log-server 批量 HTTP 请求期间长期占用 idle in transaction
+        await self.session.commit()
 
-        snapshots: dict[str, dict[str, Any]] = {}
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds, connect=5.0)) as http:
-                state, batch_data = await self.relay_client.batch_case_status(
-                    http, case_ids, trace_id=tid
-                )
-                if state == "ok" and isinstance(batch_data, dict):
-                    raw_items = batch_data.get("items") or {}
-                    if isinstance(raw_items, dict):
-                        snapshots = {
-                            cid: item for cid, item in raw_items.items() if isinstance(item, dict)
-                        }
-                elif state == "unsupported":
-                    LOG_COLLECT_RECONCILE_TOTAL.labels(trigger="periodic", outcome="unsupported").inc()
-                    return {"cases_checked": 0, "promoted": 0, "backfilled": 0, "sessions_updated": 0}
-        except httpx.HTTPError as exc:
-            LOG_COLLECT_RECONCILE_TOTAL.labels(trigger="periodic", outcome="degraded").inc()
-            logger.warning("log_collect.periodic_reconcile_failed trace_id=%s error=%s", tid, exc)
-            return {"cases_checked": 0, "promoted": 0, "backfilled": 0, "sessions_updated": 0}
+        total_candidates = int(raw_rows[0][1]) if raw_rows and len(raw_rows[0]) > 1 else len(raw_rows)
+        case_ids = [str(r[0]) for r in raw_rows if CASE_ID_RE.fullmatch(str(r[0] or ""))]
+        starved_cases = max(0, total_candidates - len(case_ids))
+        LOG_COLLECT_RECONCILE_STARVED_CASES.set(starved_cases)
+        if starved_cases > 0:
+            logger.warning(
+                "log_collect.periodic_reconcile_starved total=%s scanned=%s starved=%s trace_id=%s",
+                total_candidates,
+                len(case_ids),
+                starved_cases,
+                tid,
+            )
+        if not case_ids:
+            return {
+                "cases_checked": 0,
+                "promoted": 0,
+                "backfilled": 0,
+                "sessions_updated": 0,
+                "starved_cases": 0,
+            }
 
         promoted = 0
         backfilled = 0
         sessions_updated = 0
-        for cid, snap in snapshots.items():
-            res = await self.apply_log_server_snapshot(
-                cid,
-                snap,
-                trigger="periodic",
-                client_id="system:log-server-reconcile",
-                trace_id=tid,
-            )
-            promoted += len(res["promoted_task_ids"])
-            backfilled += int(res["backfilled_count"])
-            sessions_updated += len(res["session_updated_task_ids"])
+        checked_total = 0
+
+        # 按 batch_size（<=50）分页调用 log-server，每页先事务外 HTTP、再开短事务落库提交
+        for offset in range(0, len(case_ids), limit):
+            page_ids = case_ids[offset : offset + limit]
+            snapshots: dict[str, dict[str, Any]] = {}
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds, connect=5.0)) as http:
+                    state, batch_data = await self.relay_client.batch_case_status(
+                        http, page_ids, trace_id=tid
+                    )
+                    if state == "ok" and isinstance(batch_data, dict):
+                        raw_items = batch_data.get("items") or {}
+                        if isinstance(raw_items, dict):
+                            snapshots = {
+                                cid: item for cid, item in raw_items.items() if isinstance(item, dict)
+                            }
+                    elif state == "unsupported":
+                        LOG_COLLECT_RECONCILE_TOTAL.labels(trigger="periodic", outcome="unsupported").inc()
+                        return {
+                            "cases_checked": checked_total,
+                            "promoted": promoted,
+                            "backfilled": backfilled,
+                            "sessions_updated": sessions_updated,
+                            "starved_cases": starved_cases,
+                        }
+            except httpx.HTTPError as exc:
+                LOG_COLLECT_RECONCILE_TOTAL.labels(trigger="periodic", outcome="degraded").inc()
+                logger.warning("log_collect.periodic_reconcile_failed trace_id=%s error=%s", tid, exc)
+                break
+
+            checked_total += len(snapshots)
+            for cid, snap in snapshots.items():
+                res = await self.apply_log_server_snapshot(
+                    cid,
+                    snap,
+                    trigger="periodic",
+                    client_id="system:log-server-reconcile",
+                    trace_id=tid,
+                )
+                promoted += len(res["promoted_task_ids"])
+                backfilled += int(res["backfilled_count"])
+                sessions_updated += len(res["session_updated_task_ids"])
+            await self.session.commit()
 
         outcome = "archived" if (promoted > 0 or backfilled > 0) else "running"
         LOG_COLLECT_RECONCILE_TOTAL.labels(trigger="periodic", outcome=outcome).inc()
         if promoted or backfilled or sessions_updated:
             logger.info(
-                "log_collect.periodic_reconcile_done cases=%s promoted=%s backfilled=%s sessions=%s trace_id=%s",
-                len(snapshots),
+                "log_collect.periodic_reconcile_done cases=%s promoted=%s backfilled=%s sessions=%s starved=%s trace_id=%s",
+                checked_total,
                 promoted,
                 backfilled,
                 sessions_updated,
+                starved_cases,
                 tid,
             )
         return {
-            "cases_checked": len(snapshots),
+            "cases_checked": checked_total,
             "promoted": promoted,
             "backfilled": backfilled,
             "sessions_updated": sessions_updated,
+            "starved_cases": starved_cases,
         }
 
 

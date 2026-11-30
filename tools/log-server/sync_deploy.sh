@@ -84,7 +84,8 @@ for rel in "${RUNTIME_FILES[@]}"; do
   fi
 done
 
-echo "[5/5] 备份并原子替换运行文件（失败自动回滚）..."
+echo "[5/6] 备份并原子替换运行文件（失败自动回滚）..."
+REQ_BEFORE="$(ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/requirements.txt ]; then sha256sum ${REMOTE_DIR}/requirements.txt | awk '{print \$1}'; fi")"
 ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/.backup/${BACKUP_TAG}/templates"
 for rel in "${RUNTIME_FILES[@]}"; do
   ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/${rel} ]; then cp -p ${REMOTE_DIR}/${rel} ${REMOTE_DIR}/.backup/${BACKUP_TAG}/${rel}; fi"
@@ -105,6 +106,20 @@ for rel in "${RUNTIME_FILES[@]}"; do
 done
 ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR}" || true
 
-echo "同步完成（远端摘要已逐文件核对）。请按需执行自然轮换生效："
+REQ_AFTER="$(sha256sum "${SRC_DIR}/requirements.txt" | awk '{print $1}')"
+if [[ "${REQ_BEFORE}" != "${REQ_AFTER}" ]]; then
+  echo "[5.5/6] 检测到 requirements.txt 变更，同步远端 Python 依赖..."
+  ssh "${REMOTE_HOST}" "${REMOTE_DIR}/.venv/bin/pip install -q -r ${REMOTE_DIR}/requirements.txt" || rollback
+fi
+
+echo "[6/6] 上传远端契约验真脚本（verify_endpoint.py）..."
+if [[ -f "${SCRIPT_DIR}/verify_endpoint.py" ]]; then
+  scp -q "${SCRIPT_DIR}/verify_endpoint.py" "${REMOTE_HOST}:/tmp/verify_endpoint.py"
+fi
+
+echo "同步完成（远端摘要已逐文件核对）。请按需执行自然轮换并验真："
 echo "  scp ${SCRIPT_DIR}/roll_workers.py ${REMOTE_HOST}:/tmp/"
 echo "  ssh ${REMOTE_HOST} '${REMOTE_DIR}/.venv/bin/python /tmp/roll_workers.py'"
+if [[ -f "${SCRIPT_DIR}/verify_endpoint.py" ]]; then
+  echo "  ssh ${REMOTE_HOST} '${REMOTE_DIR}/.venv/bin/python /tmp/verify_endpoint.py'"
+fi

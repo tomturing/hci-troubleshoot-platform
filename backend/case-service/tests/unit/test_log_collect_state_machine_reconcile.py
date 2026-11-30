@@ -974,3 +974,123 @@ def test_runtime_state_blocks_same_stage_status_regression() -> None:
     assert res.json()["reason"] == "status_regressed"
     assert session.row["status"] == "completed"
     assert session.row["progress"] == 100
+
+
+# ── 8. 2026-11-30 P2 韧性与可观测性收口：会话过滤、未知来源文案、分页与积压指标 ──
+
+
+def test_select_session_for_task_excludes_ended_sessions() -> None:
+    """已结束/已取消/已失败的残留会话不得覆盖当前运行态进度。"""
+    now = datetime.now(UTC)
+    task = _make_task(created_at=now - timedelta(minutes=10), relay_upload_id="uid-1")
+    sessions = [
+        {"upload_id": "uid-1", "start_time": now.isoformat(), "status": "cancelled"},
+        {"upload_id": "uid-2", "start_time": (now - timedelta(minutes=1)).isoformat(), "status": "completed"},
+        {"upload_id": "uid-3", "start_time": (now - timedelta(minutes=2)).isoformat(), "status": "uploading"},
+    ]
+    hit = select_session_for_task(task, sessions)
+    assert hit is not None
+    assert hit["upload_id"] == "uid-3"
+
+    # 全部为已结束会话时返回 None
+    assert select_session_for_task(task, sessions[:2]) is None
+
+
+def test_display_differentiates_manual_web_vs_unknown_source() -> None:
+    """manual_log_server 展示标签按 detail.upload_source 区分手动上传与来源未知。"""
+    web_task = _make_task(
+        task_source="manual_log_server",
+        status="completed",
+        delivery_status="delivered",
+        upload_mode="none",
+        detail={"upload_source": "web_manual"},
+    )
+    unknown_task = _make_task(
+        task_source="manual_log_server",
+        status="completed",
+        delivery_status="delivered",
+        upload_mode="none",
+        detail={"upload_source": "unknown"},
+    )
+    assert derive(web_task)["display"]["task_source_label"] == "日志服务器手动上传"
+    assert derive(unknown_task)["display"]["task_source_label"] == "日志服务器归档（来源未知）"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_running_cases_paginates_and_tracks_starved_cases(monkeypatch) -> None:
+    """周期对账支持分页扫描、在外部 HTTP 前释放只读事务，并准确统计 starved_cases。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "LOG_COLLECT_RELAY_URL", "https://log-server.local")
+    commits: list[str] = []
+    batch_calls: list[list[str]] = []
+
+    class _Session:
+        async def execute(self, stmt, params=None):
+            sql = str(stmt)
+            res = MagicMock()
+            if "pg_try_advisory_lock" in sql:
+                res.scalar.return_value = True
+                return res
+            if "pg_advisory_unlock" in sql:
+                return res
+            if "WITH candidates AS" in sql:
+                # 模拟数据库有 5 个待扫工单，但本轮 scan_cap=4（batch_size=2, max_pages=2）
+                res.all.return_value = [
+                    ("Q2026113000001", 5),
+                    ("Q2026113000002", 5),
+                    ("Q2026113000003", 5),
+                    ("Q2026113000004", 5),
+                ]
+                return res
+            return res
+
+        async def commit(self):
+            commits.append("commit")
+
+    class _Relay:
+        async def batch_case_status(self, http, case_ids, trace_id=None):
+            # 调用外部 HTTP 前必须已经 commit 结束只读查询事务
+            assert len(commits) >= 1
+            batch_calls.append(list(case_ids))
+            return "ok", {"items": {cid: {"archives": [], "sessions": []} for cid in case_ids}}
+
+    svc = LogCollectReconcileService(_Session(), relay_client=_Relay())
+    svc.apply_log_server_snapshot = AsyncMock(
+        return_value={
+            "promoted_task_ids": [],
+            "bound_legacy_task_ids": [],
+            "session_updated_task_ids": [],
+            "backfilled_count": 0,
+            "needs_node_probe": False,
+        }
+    )
+
+    result = await svc._reconcile_running_cases_locked(batch_size=2, max_pages=2)
+    assert batch_calls == [
+        ["Q2026113000001", "Q2026113000002"],
+        ["Q2026113000003", "Q2026113000004"],
+    ]
+    assert result["cases_checked"] == 4
+    assert result["starved_cases"] == 1
+    assert len(commits) == 3  # 1 次只读释放 + 2 页短事务提交
+
+
+@pytest.mark.asyncio
+async def test_backfill_manual_archive_handles_integrity_error_idempotently() -> None:
+    """并发插入撞唯一索引抛出 IntegrityError 时应幂等回滚返回 False 而非 500。"""
+    from sqlalchemy.exc import IntegrityError
+
+    session = AsyncMock()
+    session.execute.side_effect = IntegrityError("INSERT", {}, Exception("duplicate key"))
+    svc = LogCollectReconcileService(session)
+
+    inserted = await svc._backfill_manual_archive(
+        "Q2026113000099",
+        {"stored_name": "Q2026113000099.zip", "size": 2048, "sha256": "a" * 64},
+        client_id="client-a",
+        trigger="entry",
+        trace_id="trace-ie-1",
+    )
+    assert inserted is False
+    session.rollback.assert_awaited_once()

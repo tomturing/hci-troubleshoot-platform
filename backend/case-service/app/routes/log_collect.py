@@ -457,25 +457,74 @@ async def reconcile_running_cases_once() -> dict[str, int]:
 
 
 async def reconcile_relays_loop(*, interval: float | None = None) -> None:
-    """周期接管与全量非结束工单 log-server 快速对账循环（默认 30s）。
+    """周期接管代传任务循环（独立协程，不被 log-server 慢查询阻塞）。"""
+    import time as _time
 
-    滚动发布的实际顺序是「新 Pod 先起来 → 旧 Pod 在 grace period 内把 running
-    交还成 pending」。同时，HTP 需要持续刷新全部非结束工单在 log-server 上的
-    归档与会话进度，避免客户关闭页面后状态永远停留在进行中。
-    """
+    from shared.observability.metrics import LOG_COLLECT_RECONCILE_DURATION_SECONDS
+
     effective_interval = float(
         interval if interval is not None else settings.LOG_COLLECT_RECONCILE_INTERVAL_SECONDS
     )
     while True:
-        await reconcile_relays_once()
+        started = _time.monotonic()
+        outcome = "ok"
+        try:
+            await reconcile_relays_once()
+        except Exception:  # noqa: BLE001 - 代传异常不中断循环
+            outcome = "error"
+            logger.exception("日志收集周期代传接管异常")
+        finally:
+            LOG_COLLECT_RECONCILE_DURATION_SECONDS.labels(
+                job="relays", outcome=outcome
+            ).observe(_time.monotonic() - started)
+        await asyncio.sleep(effective_interval)
+
+
+async def reconcile_running_cases_loop(*, interval: float | None = None) -> None:
+    """周期全量非结束工单 log-server 批量对账循环（独立协程）。"""
+    import time as _time
+
+    from shared.observability.metrics import LOG_COLLECT_RECONCILE_DURATION_SECONDS
+
+    effective_interval = float(
+        interval if interval is not None else settings.LOG_COLLECT_RECONCILE_INTERVAL_SECONDS
+    )
+    while True:
+        started = _time.monotonic()
+        outcome = "ok"
         try:
             await reconcile_running_cases_once()
-        except Exception:  # noqa: BLE001 - 批量对账异常绝不能中断代传循环
+        except Exception:  # noqa: BLE001 - 批量对账异常不中断循环
+            outcome = "error"
             logger.exception("日志收集周期 log-server 批量对账异常")
+        finally:
+            LOG_COLLECT_RECONCILE_DURATION_SECONDS.labels(
+                job="running_cases", outcome=outcome
+            ).observe(_time.monotonic() - started)
+        await asyncio.sleep(effective_interval)
+
+
+async def reconcile_p1_archives_loop(*, interval: float | None = None) -> None:
+    """周期 P1 归档核验复核循环（独立协程）。"""
+    import time as _time
+
+    from shared.observability.metrics import LOG_COLLECT_RECONCILE_DURATION_SECONDS
+
+    effective_interval = float(
+        interval if interval is not None else settings.LOG_COLLECT_RECONCILE_INTERVAL_SECONDS
+    )
+    while True:
+        started = _time.monotonic()
+        outcome = "ok"
         try:
             await reconcile_p1_archives_once()
-        except Exception:  # noqa: BLE001 - P1 后台复核失败绝不能中断代传循环
+        except Exception:  # noqa: BLE001 - P1 后台复核失败不中断循环
+            outcome = "error"
             logger.exception("P1 后台归档复核异常")
+        finally:
+            LOG_COLLECT_RECONCILE_DURATION_SECONDS.labels(
+                job="p1_archives", outcome=outcome
+            ).observe(_time.monotonic() - started)
         await asyncio.sleep(effective_interval)
 
 

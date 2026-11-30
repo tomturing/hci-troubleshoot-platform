@@ -449,3 +449,17 @@ LOG_COLLECT_CLIENT_TAKEOVER_TOTAL = Counter(
     "日志收集工单客户端接管次数",
     labelnames=["reason"],
 )
+
+# 后台对账与复核耗时直方图（按子循环拆分：relays / running_cases / p1_archives）
+LOG_COLLECT_RECONCILE_DURATION_SECONDS = Histogram(
+    "hci_log_collect_reconcile_duration_seconds",
+    "日志收集后台对账/复核单轮耗时（秒）",
+    labelnames=["job", "outcome"],
+    buckets=[0.05, 0.2, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, float("inf")],
+)
+
+# 周期批量对账单轮积压未扫工单数（活跃工单超过单轮上限时告警）
+LOG_COLLECT_RECONCILE_STARVED_CASES = Gauge(
+    "hci_log_collect_reconcile_starved_cases",
+    "日志收集周期批量对账本轮尚未覆盖的积压工单数",
+)

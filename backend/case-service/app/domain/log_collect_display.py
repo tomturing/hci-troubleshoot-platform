@@ -1068,6 +1068,12 @@ def derive(
                 "collected_at": alert.get("collected_at"),
             }
 
+    task_source_label = TASK_SOURCE_LABELS.get(task_source, TASK_SOURCE_LABELS["platform"])
+    if task_source == "manual_log_server":
+        upload_source = str((detail or {}).get("upload_source") or "").strip().lower()
+        if upload_source and upload_source != "web_manual":
+            task_source_label = "日志服务器归档（来源未知）"
+
     return {
         "display": {
             "phase": phase,
@@ -1076,7 +1082,7 @@ def derive(
             "lifecycle_label": LIFECYCLE_LABELS[lifecycle],
             "current_stage": current_stage,
             "task_source": task_source,
-            "task_source_label": TASK_SOURCE_LABELS.get(task_source, TASK_SOURCE_LABELS["platform"]),
+            "task_source_label": task_source_label,
             "conclusion": conclusion,
             "conclusion_label": CONCLUSION_LABELS[conclusion],
             "conclusion_tone": CONCLUSION_TONES[conclusion],
