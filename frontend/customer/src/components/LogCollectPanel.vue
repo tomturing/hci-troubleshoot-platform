@@ -315,6 +315,10 @@ interface ProbeResult {
   hosts?: HostOption[]
   catalog_source?: 'acli_help' | 'platform_default'
   catalog_note?: string
+  /** 节点枚举失败的可读原因（bridge 已脱敏截断），优先于 catalog_note 展示 */
+  hosts_error?: string
+  /** 机器可判的失败细分：invalid_output / empty_output / command_failed */
+  hosts_error_type?: string
   /** 节点 help 真实列出的专项枚举（不补全）；展示与提交的能力边界以此为准 */
   node_modules?: string[]
   /** 日志服务器探测失败原因（bridge 原话，只做排障佐证，不参与结论） */
@@ -1413,8 +1417,8 @@ const probeIssues = computed(() => {
   return [
     {
       key: 'hosts',
-      title: '节点清单获取失败（仍可手填 all 或节点 IP）',
-      detail: probe.catalog_note || 'acli 未返回任何节点，且没有给出原因',
+      title: '节点清单获取失败，请手动填写具体节点 IP（选「全部节点」仍会失败）',
+      detail: probe.hosts_error || probe.catalog_note || 'acli 未返回任何节点，且没有给出原因',
     },
   ]
 })
@@ -3470,6 +3474,8 @@ async function handleStart() {
               modules_count: probeResult.value.modules?.length ?? 0,
               catalog_source: probeResult.value.catalog_source,
               catalog_note: probeResult.value.catalog_note,
+              hosts_error: probeResult.value.hosts_error,
+              hosts_error_type: probeResult.value.hosts_error_type,
               node_modules: probeResult.value.node_modules,
               log_server_reachable: probeResult.value.log_server_reachable,
               http_code: probeResult.value.http_code,

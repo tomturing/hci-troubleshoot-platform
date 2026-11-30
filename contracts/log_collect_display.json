@@ -2604,25 +2604,26 @@
       "scope": "intranet",
       "stage": "S3",
       "business_stage": "create",
-      "title_zh": "节点清单为空",
-      "problem": "节点清单获取失败，无法把「全部节点」展开为具体 IP",
-      "action": "请在采集目标里手动填写节点 IP 后重试；若需自动枚举，请确认发起节点的 acli 能正常列出集群节点。",
+      "title_zh": "节点清单获取失败",
+      "problem": "无法把「全部节点」展开为具体 IP：acli 节点枚举输出被校验拒绝、命令无输出，或集群未返回任何节点。",
+      "action": "请手动填写具体节点 IP 后重试；选择「全部节点」会因同一原因继续失败。",
       "check": [
-        "在发起节点用 acli 查询集群节点列表（node list），确认是否返回节点。",
-        "确认该节点 acli 已安装，且能正常连接集群与日志服务器。"
+        "在发起节点执行 acli 的 node list 子命令，确认是否返回节点；若报 Invalid option / 输出校验失败，属于 acli 与 HCI 节点数据契约不一致。",
+        "查 bridge_execution_logs 的 log_collect.probe.hosts_error：spc_hosts_invalid_output=输出被校验拒绝，spc_hosts_empty_output=命令成功但无节点，spc_hosts_command_failed=命令缺失或超时。"
       ],
       "fix": [
-        "改为手动填写目标节点 IP 后重新下发采集。",
-        "若 acli 节点枚举持续为空，请检查 acli 安装与集群注册状态后重试。"
+        "改为手动填写目标节点 IP 后重新下发采集（现场已验证可用）。",
+        "输出被校验拒绝时按 acli 字段类型容错缺陷上报，不要按客户集群无节点处理。"
       ],
-      "admin_detail": "create 阶段解析 ips=all 时 SpcNodeList 返回空（桥侧 error_type=spc_hosts_unknown）。与 LC-PLATFORM-011 的区别：后者是文案匹配不到任何规则的兜底码；本码是已定位到「节点清单为空」的精确原因，处置动作是手填 IP 或修复节点 acli 枚举能力。",
-      "evidence": "bridge_execution_logs 的 log_collect.config_rejected（error_type=spc_hosts_unknown）、log_collect.probe.hosts_count",
+      "admin_detail": "create 阶段解析 ips=all 时 SpcNodeList 返回空（桥侧 error_type=spc_hosts_unknown）。细分原因见 probe 快照 hosts_error：acli 输出校验失败（如 alert 字段 integer 与 schema 的 [string,null] 不符）会把整批节点判废，此时集群并非没有节点。与 LC-PLATFORM-011 的区别：后者是文案匹配不到任何规则的兜底码；本码是已定位到「节点清单获取失败」的精确原因。",
+      "evidence": "bridge_execution_logs 的 log_collect.config_rejected（error_type=spc_hosts_unknown）、log_collect.probe.hosts_count 与 hosts_error",
       "tone": "error",
-      "owner": "customer",
+      "owner": "platform",
       "retryable": "manual",
       "http_status": 409,
       "match_keywords": [
-        "节点清单为空"
+        "节点清单为空",
+        "节点清单获取失败"
       ]
     },
     "LC-TRANSFER-001": {
@@ -4171,6 +4172,10 @@
     {
       "needle": "节点命令连续",
       "code": "LC-TRANSFER-015"
+    },
+    {
+      "needle": "节点清单获取失败",
+      "code": "LC-SPC-012"
     },
     {
       "needle": "节点清单为空",

@@ -367,9 +367,9 @@ const HINTS: Record<string, LogCollectErrorHint> = {
     fix: ["等待进行中的写入完成后重新下发。", "不要并发下发写同一节点的自定义场景任务。"],
   },
   "LC-SPC-012": {
-    title: "节点清单为空",
-    check: ["在发起节点用 acli 查询集群节点列表（node list），确认是否返回节点。", "确认该节点 acli 已安装，且能正常连接集群与日志服务器。"],
-    fix: ["改为手动填写目标节点 IP 后重新下发采集。", "若 acli 节点枚举持续为空，请检查 acli 安装与集群注册状态后重试。"],
+    title: "节点清单获取失败",
+    check: ["在发起节点执行 acli 的 node list 子命令，确认是否返回节点；若报 Invalid option / 输出校验失败，属于 acli 与 HCI 节点数据契约不一致。", "查 bridge_execution_logs 的 log_collect.probe.hosts_error：spc_hosts_invalid_output=输出被校验拒绝，spc_hosts_empty_output=命令成功但无节点，spc_hosts_command_failed=命令缺失或超时。"],
+    fix: ["改为手动填写目标节点 IP 后重新下发采集（现场已验证可用）。", "输出被校验拒绝时按 acli 字段类型容错缺陷上报，不要按客户集群无节点处理。"],
   },
   "LC-TRANSFER-001": {
     title: "压缩包不存在",

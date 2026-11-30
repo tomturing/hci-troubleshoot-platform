@@ -131,6 +131,8 @@ class TestCreateTask:
             "hosts_count": 0,
             "catalog_source": "acli_help",
             "catalog_note": "节点清单获取失败：open /sys/fs/cgroup/cpu/cpuset.cpus",
+            "hosts_error": "acli 节点列表输出被校验拒绝：Invalid option: 12.alert: Invalid type.",
+            "hosts_error_type": "spc_hosts_invalid_output",
             "note": "curl 探测失败：000 10.006299",
             "log_server_reachable": False,
             "http_code": 0,
@@ -149,6 +151,9 @@ class TestCreateTask:
         assert task.detail["probe"]["hosts_count"] == 0
         assert task.detail["probe"]["log_server_reachable"] is False
         assert "cpuset.cpus" in task.detail["probe"]["catalog_note"]
+        # 节点清单为什么为空，必须以可读原因落库；只留 hosts_count=0 无法定责。
+        assert "12.alert" in task.detail["probe"]["hosts_error"]
+        assert task.detail["probe"]["hosts_error_type"] == "spc_hosts_invalid_output"
 
     async def test_probe_snapshot_oversize_keeps_minimal(self, service, mock_repo):
         """探测快照超限时只保留可对账的最小集合，不让 detail 无界增长。"""
@@ -156,13 +161,23 @@ class TestCreateTask:
         mock_repo.create = AsyncMock(return_value=MagicMock(spec=LogCollectTask))
 
         await service.create_task(
-            make_payload(probe={"extra": "x" * 9000, "acli_version": "1.0.0"}),
+            make_payload(
+                probe={
+                    "extra": "x" * 9000,
+                    "acli_version": "1.0.0",
+                    "hosts_error": "acli 节点列表命令成功但未返回任何节点",
+                    "hosts_error_type": "spc_hosts_empty_output",
+                }
+            ),
             "client-1",
         )
 
         task = mock_repo.create.await_args.args[0]
         assert task.detail["probe"]["truncated"] is True
         assert task.detail["probe"]["acli_version"] == "1.0.0"
+        # 超限裁剪也必须保留失败原因：否则"为什么没采到"在事后永久丢失。
+        assert task.detail["probe"]["hosts_error_type"] == "spc_hosts_empty_output"
+        assert "未返回任何节点" in task.detail["probe"]["hosts_error"]
 
     async def test_upload_mode_persisted_on_create(self, service, mock_repo):
         """交付路径必须在创建那一刻落库。

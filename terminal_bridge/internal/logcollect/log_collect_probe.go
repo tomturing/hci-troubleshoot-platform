@@ -318,6 +318,17 @@ type logCollectProbeResult struct {
 	// 版本警示（Q2026111700614：降级到 1.0.0 后 core 不在枚举内，create 必失败）。
 	NodeModules []string `json:"node_modules,omitempty"`
 	Note        string   `json:"note,omitempty"`
+	// HostsError 是节点枚举失败的可读原因（已脱敏、截断）。
+	//
+	// 为什么必须落库：节点清单为空的真实原因过去只写在节点 acli.log 里，
+	// 平台只能看到 hosts_count=0，于是「acli 把整批输出判废」被当成
+	// 「集群没有节点」。Q2026113001344 就是 alert 字段类型不一致导致
+	// 整个节点列表被丢弃，手填 IP 后才恢复。
+	HostsError string `json:"hosts_error,omitempty"`
+	// HostsErrorType 供事后聚合，取值 spc_hosts_invalid_output /
+	// spc_hosts_empty_output / spc_hosts_command_failed；与用户可见的
+	// LC-SPC-012 是「码不变、子类型细分」的关系。
+	HostsErrorType string `json:"hosts_error_type,omitempty"`
 }
 
 // ── 日志服务器连通性：有界重试 ─────────────────────────────────────────────
@@ -494,25 +505,149 @@ func probeLogCollectCatalog(s *sshx.SSHSession, ctx context.Context, result *log
 		result.CatalogNote = "acli 帮助解析失败，使用平台内置场景目录"
 	}
 
-	nodeOut, _, _ := s.RunCommandPty(ctx, logCollectAcliInvoke("--formatter json platform node list"), 8*time.Second)
+	nodeOut, nodeCode, nodeErr := s.RunCommandPty(ctx, logCollectAcliInvoke("--formatter json platform node list"), 8*time.Second)
 	result.Hosts = parseLogCollectNodeList(nodeOut)
+	failure := classifyNodeListFailure(nodeOut, nodeCode, nodeErr)
 	if len(result.Hosts) == 0 {
 		// 主命令失败不等于"没有节点"：旧版 acli（1.0.0）会因 cgroup 读取失败只输出错误行。
 		// 备选命令 `host list` 在部分构建中存在；不存在时只是多一条失败输出，
 		// 不影响主流程，也不会把"命令缺失"误报成"节点为空"。
-		if altOut, _, altErr := s.RunCommandPty(ctx, logCollectAcliInvoke("--formatter json host list"), 8*time.Second); altErr == nil {
+		if altOut, altCode, altErr := s.RunCommandPty(ctx, logCollectAcliInvoke("--formatter json host list"), 8*time.Second); altErr == nil {
 			if altHosts := parseLogCollectNodeList(altOut); len(altHosts) > 0 {
 				result.Hosts = altHosts
 				result.CatalogNote = appendProbeNote(result.CatalogNote, "节点清单取自备选命令 host list")
+			} else {
+				failure = pickNodeListFailure(failure, classifyNodeListFailure(altOut, altCode, altErr))
 			}
 		}
 	}
 	if len(result.Hosts) == 0 {
-		// 不给客户看 stderr 原文：实机会把 acli 的 JSON 运行日志、Go 栈、cgroup 路径
-		// 一起带出来，真因（节点清单拉取失败）反而被埋，还泄露实现细节。失败只在前端
-		// 提示"可手填 IP"，原始输出留在桥日志供排查。
-		result.CatalogNote = appendProbeNote(result.CatalogNote,
-			"节点清单获取失败，可手动填写 IP（详细错误见桥日志）")
+		// 失败原因必须随 probe 快照回到平台：过去只写「详细错误见桥日志」，
+		// 而桥日志里并没有这段，真因埋在节点 acli.log，平台只能猜"集群没节点"。
+		result.HostsErrorType = failure.errType
+		result.HostsError = failure.detail
+		result.CatalogNote = appendProbeNote(result.CatalogNote, failure.catalogNote())
+	}
+}
+
+// nodeListFailure 是节点枚举失败的分类结果。
+//
+// 分三类的意义：三者对用户/排障者的含义完全不同——
+// invalid_output 证明命令跑通、集群有数据，只是被 acli 校验判废；
+// empty_output 是命令成功但没有节点；command_failed 是命令本身没跑起来。
+// 过去它们都被压成一句「节点清单为空」，把工具缺陷说成了客户集群问题。
+type nodeListFailure struct {
+	errType string
+	detail  string
+}
+
+const (
+	nodeListInvalidOutput = "spc_hosts_invalid_output"
+	nodeListEmptyOutput   = "spc_hosts_empty_output"
+	nodeListCommandFailed = "spc_hosts_command_failed"
+)
+
+func classifyNodeListFailure(output string, exitCode int, runErr error) nodeListFailure {
+	text := strings.TrimSpace(output)
+	lower := strings.ToLower(text)
+	// acli 的 schema 校验失败原文形如：
+	//   Invalid option: 12.alert: Invalid type. Expected: [string,null], given: integer.
+	//   The command output verification failed.
+	for _, marker := range []string{"invalid option", "output verification failed", "does not meet the expected format"} {
+		if idx := strings.Index(lower, marker); idx >= 0 {
+			return nodeListFailure{
+				errType: nodeListInvalidOutput,
+				detail:  "acli 节点列表输出被校验拒绝：" + nodeListErrorLine(text, idx),
+			}
+		}
+	}
+	if text == "" {
+		if runErr != nil {
+			return nodeListFailure{
+				errType: nodeListCommandFailed,
+				detail:  "acli 节点列表命令未返回输出：" + truncateNodeListDetail(runErr.Error()),
+			}
+		}
+		if exitCode != 0 {
+			return nodeListFailure{
+				errType: nodeListCommandFailed,
+				detail:  fmt.Sprintf("acli 节点列表命令失败（exit=%d）", exitCode),
+			}
+		}
+		return nodeListFailure{errType: nodeListEmptyOutput, detail: "acli 节点列表命令成功但未返回任何节点"}
+	}
+	if strings.Contains(text, "{") {
+		// 有内容但解析不出节点数组：仍属"输出不可用"，不是"集群没有节点"。
+		return nodeListFailure{
+			errType: nodeListInvalidOutput,
+			detail:  "acli 节点列表输出无法解析为节点数组：" + nodeListErrorLine(text, 0),
+		}
+	}
+	if exitCode != 0 {
+		return nodeListFailure{
+			errType: nodeListCommandFailed,
+			detail:  fmt.Sprintf("acli 节点列表命令失败（exit=%d）：%s", exitCode, nodeListErrorLine(text, 0)),
+		}
+	}
+	return nodeListFailure{errType: nodeListEmptyOutput, detail: "acli 节点列表命令成功但未返回任何节点"}
+}
+
+// nodeListErrorLine 取命中位置所在行并截断：acli 会把整段 JSON、Go 栈和
+// 运行日志一起打出来，原样落库既超长也泄露实现细节。
+func nodeListErrorLine(text string, idx int) string {
+	if idx < 0 || idx > len(text) {
+		idx = 0
+	}
+	start := strings.LastIndexByte(text[:idx], '\n') + 1
+	end := strings.IndexByte(text[idx:], '\n')
+	if end < 0 {
+		end = len(text)
+	} else {
+		end += idx
+	}
+	line := strings.TrimSpace(text[start:end])
+	// 去掉内部 dcode 号（形如 [SF_DCODE 0x...]）但保留后面的错误正文：
+	// 它只是研发检索用的编码，客户会误当成处置依据，而正文才是原因。
+	for {
+		pos := strings.Index(line, "[SF_DCODE")
+		if pos < 0 {
+			break
+		}
+		if close := strings.Index(line[pos:], "]"); close >= 0 {
+			line = strings.TrimSpace(line[:pos] + line[pos+close+1:])
+			continue
+		}
+		line = strings.TrimSpace(line[:pos])
+		break
+	}
+	return truncateNodeListDetail(line)
+}
+
+func truncateNodeListDetail(value string) string {
+	return sshx.TruncateString(strings.TrimSpace(value), 200)
+}
+
+// pickNodeListFailure 在主命令与备选命令之间选信息量最大的结论：校验失败
+// 优先，否则备选命令不存在产生的 command_failed 会把"数据存在但被判废"覆盖掉。
+func pickNodeListFailure(first, second nodeListFailure) nodeListFailure {
+	rank := map[string]int{nodeListInvalidOutput: 3, nodeListEmptyOutput: 2, nodeListCommandFailed: 1}
+	if rank[second.errType] > rank[first.errType] {
+		return second
+	}
+	if strings.TrimSpace(first.detail) == "" {
+		return second
+	}
+	return first
+}
+
+func (f nodeListFailure) catalogNote() string {
+	switch f.errType {
+	case nodeListInvalidOutput:
+		return "节点清单获取失败：acli 输出校验未通过，集群可能有节点，请手动填写具体 IP"
+	case nodeListEmptyOutput:
+		return "节点清单获取失败：acli 未返回节点，请手动填写具体 IP"
+	default:
+		return "节点清单获取失败：acli 节点枚举命令执行失败，请手动填写具体 IP"
 	}
 }
 

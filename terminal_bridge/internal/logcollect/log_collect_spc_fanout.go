@@ -413,7 +413,7 @@ func spcTargetSet(ips string, hosts []logCollectHostOption) ([]string, bool, err
 			}
 		}
 		if len(targets) == 0 {
-			return nil, true, &spcTargetError{errType: "spc_hosts_unknown", msg: "节点清单为空，无法确定要写哪些节点"}
+			return nil, true, &spcTargetError{errType: "spc_hosts_unknown", msg: "节点清单获取失败，无法确定要写哪些节点"}
 		}
 		return spcDedupeIPs(targets), true, nil
 	}

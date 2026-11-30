@@ -591,9 +591,9 @@ var contractErrors = map[string]contractError{
 		Stage:     "S3",
 	},
 	"LC-SPC-012": {
-		Title:     "节点清单为空",
-		Problem:   "节点清单获取失败，无法把「全部节点」展开为具体 IP",
-		Action:    "请在采集目标里手动填写节点 IP 后重试；若需自动枚举，请确认发起节点的 acli 能正常列出集群节点。",
+		Title:     "节点清单获取失败",
+		Problem:   "无法把「全部节点」展开为具体 IP：acli 节点枚举输出被校验拒绝、命令无输出，或集群未返回任何节点。",
+		Action:    "请手动填写具体节点 IP 后重试；选择「全部节点」会因同一原因继续失败。",
 		Layer:     "SPC",
 		Component: "bridge",
 		Stage:     "S3",
