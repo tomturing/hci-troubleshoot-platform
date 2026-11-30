@@ -492,6 +492,27 @@ git -C /acli revert <commit>        # 撤销某次提交（生成反向提交）
 
 ---
 
+## 附录：/archive_manifest（归档内容清单，2026-11-30 新增）
+
+平台核验「包里有几条日志」时使用，只读、不写盘。
+
+| 项目 | 约束 |
+|---|---|
+| 方法与路径 | `GET /archive_manifest?filename=Q{13位}.zip[&stored_name=...]` |
+| 鉴权 | 与 `/archive_status` 同一套：P1 票据（绑定 filename）或全局 Bearer |
+| 读取范围 | 仅 zip 中央目录（`zipfile` seek 到 EOCD），**不解压、不现场算 sha256** |
+| 绑定 | 给了 `stored_name` 就只读那一份；改存名必须属于同一工单，否则 400 |
+| 条目上限 | 回传前 500 条；`entry_count` / `entry_total_bytes` 始终是全量 |
+| 归档不存在 | `200 {"found": false}`；**404 专门表示旧版没有该端点**，平台据此降级重试 |
+| 目录读不出来 | `200 {"status": "unreadable", "readable": false, "reason": ...}`，由平台判无效 |
+| 加密包 | 只读目录，不尝试解密，因此不受条目加密影响 |
+
+为什么由 5888 回答：P1 直传成功后 acli 会立刻自删节点包，客户机 bridge 再去读
+只能得到 `No such file or directory`；归档件是同一份字节的持久副本，是内容事实
+唯一可靠的来源。保留期按 `lifecycle_clean.py` 的 180 天合规下限执行。
+
+---
+
 ## 附录：速查表
 
 | 项目 | 值 |

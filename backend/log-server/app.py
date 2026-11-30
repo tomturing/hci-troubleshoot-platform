@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zipfile
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from logging.handlers import RotatingFileHandler
@@ -1688,6 +1689,137 @@ def archive_status():
         'task_id': latest['task_id'],
         'archive_bind_key': latest['archive_bind_key'],
     }), 200
+
+
+# 归档件内容清单的条目上限：只回答"包里有什么"，不把几十万条目的极端包撑爆内存。
+ARCHIVE_MANIFEST_MAX_ENTRIES = 500
+# 条目名回传上限：中央目录里的名字可能异常长，截断只为展示与对账，不影响计数。
+ARCHIVE_MANIFEST_NAME_MAX = 256
+# 允许的归档件名：规范名或同工单改存名（Q{13位}[-{14位时间戳}].zip）。
+STORED_NAME_PATTERN = r'Q[0-9]{13}(?:-[0-9]{14})?\.zip'
+
+
+def _resolve_archive_for_manifest(case_id, filename, stored_name):
+    """按参数定位**本次核验对应的那一份**归档件，找不到返回 None。
+
+    第一性原理：内容清单必须与交付核验指向同一个文件。同工单会因重采留下
+    ``Qxxx-时间戳.zip``，只按"最新包"取会给这次任务背书别人的包，因此
+    ``stored_name`` 给出时只接受完全一致的那一个。
+    """
+    archives = _list_case_archives(case_id)
+    if not archives:
+        return None
+    wanted = (stored_name or '').strip()
+    if not wanted:
+        return archives[0]
+    if wanted != filename and not wanted.startswith(case_id + '-'):
+        return None
+    for item in archives:
+        if item['stored_name'] == wanted:
+            return item
+    return None
+
+
+def _inspect_archive_entries(path):
+    """只读 zip 中央目录，返回 (readable, entries, entry_count, entry_total_bytes, has_encrypted, reason)。
+
+    物理事实：zip 的目录信息固定在文件尾，``zipfile`` 只会 seek 到 EOCD 再读
+    中央目录，**不会解压任何条目**。客户包全条目加密也不影响读目录，因此这里
+    不使用 ``unzip -t``：密码不对时它会把正常包报成损坏。
+    """
+    entries = []
+    entry_count = 0
+    entry_total_bytes = 0
+    has_encrypted = False
+    try:
+        with zipfile.ZipFile(path, 'r') as zf:
+            for info in zf.infolist():
+                entry_count += 1
+                entry_total_bytes += int(info.file_size or 0)
+                if info.flag_bits & 0x1:
+                    has_encrypted = True
+                if len(entries) < ARCHIVE_MANIFEST_MAX_ENTRIES:
+                    name = os.path.basename(info.filename or '')
+                    entries.append({
+                        'name': name[:ARCHIVE_MANIFEST_NAME_MAX],
+                        'size': int(info.file_size or 0),
+                        'compressed': int(info.compress_size or 0),
+                        'encrypted': bool(info.flag_bits & 0x1),
+                    })
+    except (zipfile.BadZipFile, OSError) as exc:
+        # 包在、但目录读不出来：如实回报 unreadable，由平台判"内容不可信"。
+        return False, [], 0, 0, False, f'central_directory_unreadable: {exc}'
+    return True, entries, entry_count, entry_total_bytes, has_encrypted, ''
+
+
+@app.route('/archive_manifest', methods=['GET'])
+def archive_manifest():
+    """按产物名回报归档件的**内容事实**（条目数 / 总字节 / 条目列表）。
+
+    为什么由 5888 回答：内容核验原先由客户机 bridge 去读 HCI 节点上的临时包，
+    但 P1 直传成功后 acli 会立刻自删该包，探测必然读到"文件不存在"，于是正常
+    交付被误判成"包内容无法读取"。归档件是同一份字节的持久副本，保留期内不会
+    随节点清理而消失，因此这里才是内容事实的权威来源。
+
+    边界：
+    * 只读，不解压、不现场哈希（摘要取 ``.digests.json`` 缓存）；
+    * 只接受规范名或同工单改存名，``stored_name`` 必须与本次核验一致；
+    * 找不到返回 ``200 found=false``，**不是 404**——404 留给"旧版没有该端点"，
+      平台据此区分"还没同步"与"归档不存在"，避免把升级顺序问题写成坏包。
+    """
+    filename = (request.args.get('filename') or '').strip()
+    if not validate_filename(filename):
+        return jsonify({'error': 'Invalid filename'}), 400
+    case_id = filename[: -len('.zip')]
+    stored_name = (request.args.get('stored_name') or '').strip()
+    if stored_name:
+        # 改存名必须同时满足"格式白名单"和"属于同一工单"，否则 400：
+        # 这类请求是调用方拼错了键，不能降级成 found=false 去诱导平台重试。
+        if re.fullmatch(STORED_NAME_PATTERN, stored_name) is None:
+            return jsonify({'error': 'Invalid stored_name'}), 400
+        if stored_name != filename and not stored_name.startswith(case_id + '-'):
+            return jsonify({'error': 'stored_name_mismatch'}), 400
+
+    archive = _resolve_archive_for_manifest(case_id, filename, stored_name)
+    if archive is None:
+        return jsonify({
+            'found': False,
+            'status': 'missing',
+            'filename': filename,
+            'stored_name': stored_name or None,
+        }), 200
+
+    readable, entries, entry_count, entry_total_bytes, has_encrypted, reason = (
+        _inspect_archive_entries(archive['target_path'])
+    )
+    payload = {
+        'found': True,
+        'status': 'inspected' if readable else 'unreadable',
+        'filename': filename,
+        'stored_name': archive['stored_name'],
+        'size': archive['size'],
+        'mtime': archive['mtime'],
+        'finished_at': archive['finished_at'],
+        'sha256': archive['sha256'],
+        'upload_source': archive['upload_source'],
+        'task_id': archive['task_id'],
+        'archive_bind_key': archive['archive_bind_key'],
+        'readable': readable,
+        'reader': 'zip central directory',
+        'entry_count': entry_count,
+        'entry_total_bytes': entry_total_bytes,
+        'entries': entries,
+        'has_encrypted': has_encrypted,
+        'entries_capped': entry_count > len(entries),
+    }
+    if not readable:
+        payload['reason'] = reason
+    app.logger.info(
+        f"[REQ] archive_manifest case={case_id} stored={archive['stored_name']} "
+        f"readable={readable} entries={entry_count} size={archive['size']} "
+        f"trace={_trace_id()} metric=archive_manifest_total"
+    )
+    return jsonify(payload), 200
 
 
 @app.route('/case_status', methods=['GET'])

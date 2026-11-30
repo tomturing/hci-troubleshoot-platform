@@ -11,9 +11,11 @@ import base64
 import binascii
 import hashlib
 import hmac
+import json
 import re
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -323,6 +325,167 @@ def probe_grade(*, reachable: bool, loss_rate: Any, rtt_avg_ms: Any, jitter_ms: 
     if loss is None and rtt is None and jitter is None:
         return "unknown"
     return "good"
+
+
+async def persist_artifact_manifest(
+    session: Any,
+    task: Any,
+    *,
+    source: str,
+    archive_path: str | None,
+    archive_size: int | None,
+    archive_sha256: str | None,
+    entries: list[dict[str, Any]],
+    entry_count: int,
+    entry_total_bytes: int,
+    has_encrypted: bool,
+    readable: bool,
+    evidence_extra: dict[str, Any] | None,
+    expected_hosts: list[str] | None,
+    trace_id: str = "",
+) -> dict[str, Any]:
+    """把一次产物清单落库（清单表 + 任务行快照），返回派生结论。
+
+    为什么抽成服务层：内容事实有两个来源——bridge 读节点包、平台读 5888 归档件
+    （P1 上传成功后节点包自删，只能从后者拿）。两条来源必须用**同一套**质量派生
+    与同一条写库语句，否则「同一份包、两个结论」只取决于谁先上报。
+
+    契约（勿改）：
+    * 质量一律由平台按事实推导，调用方上传的质量/结论字段必须忽略；
+    * 清单快照无条件写，质量保留「已 ok 不被更差结论覆盖」的语义。
+    """
+    quality, reason = derive_manifest_quality(
+        archive_size=archive_size,
+        entry_count=entry_count,
+        entry_total_bytes=entry_total_bytes,
+        readable=readable,
+    )
+    missing_hosts, unexpected_hosts = reconcile_manifest_hosts(
+        expected_hosts,
+        [str(entry.get("name") or "") for entry in entries if isinstance(entry, dict)],
+    )
+    if quality == "ok" and missing_hosts:
+        quality, reason = "incomplete", "missing_hosts"
+    artifact_code = artifact_reason_code(quality, reason)
+    case_id = task.get("case_id") if isinstance(task, dict) else getattr(task, "case_id", None)
+    task_id = task.get("task_id") if isinstance(task, dict) else getattr(task, "task_id", None)
+    params = {
+        "task_id": str(task_id),
+        "case_id": case_id,
+        "trace_id": trace_id,
+        "artifact_code": artifact_code,
+        "source": source,
+        "archive_path": archive_path,
+        "archive_size": archive_size,
+        "archive_sha256": archive_sha256,
+        "entry_count": entry_count,
+        "entry_total_bytes": entry_total_bytes,
+        "entries": json.dumps(entries[:500], ensure_ascii=False),
+        "has_encrypted": has_encrypted,
+        "quality": quality,
+        "reason": reason,
+        "evidence": json.dumps(
+            {
+                "min_archive_bytes": MIN_ARCHIVE_BYTES,
+                "readable": readable,
+                "declared_entries": len(entries),
+                "source": source,
+                **(evidence_extra or {}),
+            },
+            ensure_ascii=False,
+        ),
+        # 客户面板轮询只拿任务行：证据回传成功这件事必须能直接从 detail 读到，
+        # 否则 S7 只能靠 quality 猜，永远不会变成「成功」（Q2026110302166）。
+        "manifest_snapshot": json.dumps(
+            {
+                "received": True,
+                "source": source,
+                "quality": quality,
+                "reason": reason,
+                "entry_count": entry_count,
+                "entry_total_bytes": entry_total_bytes,
+                "has_encrypted": has_encrypted,
+                "readable": readable,
+                "expected_hosts": expected_hosts or [],
+                "missing_hosts": missing_hosts,
+                "unexpected_hosts": unexpected_hosts,
+                "inspected_at": datetime.now(UTC).isoformat(),
+                "trace_id": trace_id,
+            },
+            ensure_ascii=False,
+        ),
+    }
+    result = await session.execute(
+        text(
+            """
+            INSERT INTO log_collect_artifact_manifest
+                (task_id, case_id, trace_id, source, archive_path, archive_size,
+                 archive_sha256, entry_count, entry_total_bytes, entries, has_encrypted,
+                 quality, reason, evidence)
+            VALUES
+                (:task_id, :case_id, :trace_id, :source, :archive_path, :archive_size,
+                 :archive_sha256, :entry_count, :entry_total_bytes, CAST(:entries AS jsonb),
+                 :has_encrypted, :quality, :reason, CAST(:evidence AS jsonb))
+            ON CONFLICT DO NOTHING
+            RETURNING manifest_id
+            """
+        ),
+        params,
+    )
+    inserted = result.first()
+    # 重新探测（例如修复后重采）必须允许覆盖旧结论，否则质量永远锁死在第一次。
+    await session.execute(
+        text(
+            """
+            UPDATE log_collect_artifact_manifest
+            SET archive_size = :archive_size, entry_count = :entry_count,
+                entry_total_bytes = :entry_total_bytes, entries = CAST(:entries AS jsonb),
+                has_encrypted = :has_encrypted, quality = :quality, reason = :reason,
+                evidence = CAST(:evidence AS jsonb), inspected_at = CURRENT_TIMESTAMP
+            WHERE task_id = :task_id AND source = :source
+              AND COALESCE(archive_sha256, '') = COALESCE(:archive_sha256, '')
+            """
+        ),
+        params,
+    )
+    # jsonb_build_object 的参数是多态 any：绑定参数若只出现在这里，asyncpg 无法
+    # 推断类型（IndeterminateDatatypeError: could not determine data type of parameter）。
+    # quality/reason 必须显式 CAST AS text 给定类型（Q2026111700614 现场 500 根因）。
+    await session.execute(
+        text(
+            """
+            UPDATE log_collect_task
+            SET detail = (
+                    COALESCE(detail, '{}'::jsonb)
+                    || jsonb_build_object(
+                        'artifact_manifest', CAST(:manifest_snapshot AS jsonb))
+                    || CASE
+                           WHEN (detail ->> 'artifact_quality' IS DISTINCT FROM 'ok'
+                                 OR :quality = 'ok')
+                           THEN jsonb_build_object(
+                               'artifact_quality', CAST(:quality AS text),
+                               'artifact_reason', CAST(:reason AS text),
+                               'artifact_code', NULLIF(CAST(:artifact_code AS text), ''),
+                               'artifact_evidence', CAST(:evidence AS jsonb))
+                           ELSE '{}'::jsonb
+                       END
+                ) - 'evidence_error',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = :task_id
+            """
+        ),
+        params,
+    )
+    await session.commit()
+    return {
+        "quality": quality,
+        "reason": reason,
+        "artifact_code": artifact_code,
+        "missing_hosts": missing_hosts,
+        "unexpected_hosts": unexpected_hosts,
+        "id": str(inserted[0]) if inserted else None,
+        "duplicate": inserted is None,
+    }
 
 
 MAX_BANDWIDTH_BYTES = _MAX_BANDWIDTH_BYTES

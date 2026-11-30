@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from datetime import UTC, datetime
+import re
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -56,7 +58,10 @@ from ..services.log_collect_custom_scenario_service import (
 )
 from ..services.log_collect_date_placeholders import validate_item_placeholders
 from ..services.log_collect_default_scenario_service import LogCollectDefaultScenarioService
-from ..services.log_collect_evidence_service import LogCollectEvidenceTicket
+from ..services.log_collect_evidence_service import (
+    LogCollectEvidenceTicket,
+    persist_artifact_manifest,
+)
 from ..services.log_collect_node_path import expected_node_archive_path
 from ..services.log_collect_reconcile_service import (
     LogCollectReconcileService,
@@ -305,6 +310,309 @@ async def reconcile_relays_on_startup() -> None:
     await reconcile_relays_once()
 
 
+_LOG_SERVER_MANIFEST_SOURCE = "log_server"
+# 内容清单的重试节奏：先密后疏，最多 5 次；5888 升级/网络恢复后由下一轮自动接上。
+_MANIFEST_RETRY_BACKOFF_SECONDS = (60, 300, 900, 1800, 3600)
+# 旧版 5888 没有 /archive_manifest：不判坏包、不频繁打点，6 小时后再看。
+_MANIFEST_UNSUPPORTED_RECHECK_SECONDS = 6 * 3600
+_IPV4_RE = re.compile(r"^[0-9]{1,3}(?:\.[0-9]{1,3}){3}$")
+
+
+def _manifest_expected_hosts(row: dict) -> list[str]:
+    """取创建时确定的目标节点集合，用于和 sp_<ip>.tgz 对账。
+
+    ``all`` 表示集合由节点侧决定，平台不猜：返回空集合即跳过对账，
+    否则会把"目标未知"误报成"缺台"。
+    """
+    detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+    snapshot = detail.get("artifact_manifest")
+    stored = snapshot.get("expected_hosts") if isinstance(snapshot, dict) else None
+    if isinstance(stored, list) and stored:
+        return [str(item).strip() for item in stored if str(item).strip()]
+    ips = [str(item).strip() for item in (row.get("ips") or []) if str(item).strip()]
+    if ips and all(_IPV4_RE.fullmatch(ip) for ip in ips):
+        return ips
+    return []
+
+
+async def _mark_manifest_probe(
+    task_id: Any,
+    state: str,
+    *,
+    attempts: int = 0,
+    next_after: int | None = None,
+    reason: str = "",
+) -> None:
+    """把内容探测的重试状态原子合并进 detail。
+
+    只做 ``|| jsonb_build_object``：detail 是共享证据容器，读-改-写会覆盖
+    并发到达的 artifact_* 键（Q2026113000190 等 3 单就是这样丢的）。
+    """
+    if state == "retry" and attempts >= len(_MANIFEST_RETRY_BACKOFF_SECONDS):
+        state, next_after = "gave_up", None
+    now = datetime.now(UTC)
+    probe: dict[str, Any] = {"state": state, "attempts": attempts, "at": now.isoformat()}
+    if next_after is not None:
+        probe["next_at"] = (now + timedelta(seconds=next_after)).isoformat()
+    if reason:
+        probe["reason"] = reason
+    async for session in database_manager.get_session():
+        await session.execute(
+            text(
+                """
+                UPDATE log_collect_task
+                SET detail = COALESCE(detail, '{}'::jsonb)
+                             || jsonb_build_object('manifest_probe', CAST(:probe AS jsonb)),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE task_id = :task_id
+                """
+            ),
+            {"task_id": str(task_id), "probe": json.dumps(probe, ensure_ascii=False)},
+        )
+        await session.commit()
+        break
+
+
+async def record_log_server_manifest(
+    client: Any,
+    http: httpx.AsyncClient,
+    *,
+    task_id: Any,
+    case_id: str,
+    stored_name: str,
+    expected_size: int | None,
+    expected_hosts: list[str],
+    trace_id: str = "",
+    attempts: int = 0,
+    ticket: str = "",
+    size_mode: str = "exact",
+) -> str:
+    """从 5888 归档件读取内容事实并落库，返回探测状态。
+
+    时序问题（本函数存在的理由）：P1 直传成功后 acli 会立刻自删节点包，bridge
+    再去读只能得到 ``No such file or directory``；把结论建立在那个临时文件上，
+    正常交付必然被判成"包内容无法读取"。归档件是同一份字节的持久副本，因此
+    内容事实改由这里产生。
+
+    绑定规则：``stored_name`` 给出时只接受完全一致的那一份；体积给出时必须相等；
+    5888 回传了 ``task_id`` 时必须与本任务一致。宁可留"未核验"，也不能拿同工单
+    其它批次的包给这次任务背书。
+    """
+    filename = archive_filename_for(case_id)
+    try:
+        if not stored_name:
+            archive = await client.archive_status(http, filename, ticket=ticket)
+            if not archive.get("found"):
+                await _mark_manifest_probe(
+                    task_id, "retry", attempts=attempts + 1,
+                    next_after=_MANIFEST_RETRY_BACKOFF_SECONDS[
+                        min(attempts, len(_MANIFEST_RETRY_BACKOFF_SECONDS) - 1)
+                    ],
+                    reason="archive_missing",
+                )
+                return "missing"
+            stored_name = str(archive.get("stored_name") or "")
+            if expected_size is None:
+                expected_size = archive.get("size")
+        state, data = await client.archive_manifest(
+            http, filename, stored_name=stored_name, ticket=ticket
+        )
+    except httpx.HTTPError as exc:
+        await _mark_manifest_probe(
+            task_id, "retry", attempts=attempts + 1,
+            next_after=_MANIFEST_RETRY_BACKOFF_SECONDS[
+                min(attempts, len(_MANIFEST_RETRY_BACKOFF_SECONDS) - 1)
+            ],
+            reason=f"http_error:{type(exc).__name__}",
+        )
+        logger.warning(
+            "log_collect.manifest_probe_http_error task=%s case=%s stored=%s trace_id=%s error=%s",
+            task_id, case_id, stored_name, trace_id, exc,
+        )
+        return "error"
+
+    if state == "unsupported":
+        # 旧版 5888：不写任何负结论，等它升级后由补偿轮自动接上。
+        await _mark_manifest_probe(
+            task_id, "unsupported",
+            next_after=_MANIFEST_UNSUPPORTED_RECHECK_SECONDS,
+            reason="5888_endpoint_missing",
+        )
+        return "unsupported"
+    if not data.get("found"):
+        await _mark_manifest_probe(
+            task_id, "retry", attempts=attempts + 1,
+            next_after=_MANIFEST_RETRY_BACKOFF_SECONDS[
+                min(attempts, len(_MANIFEST_RETRY_BACKOFF_SECONDS) - 1)
+            ],
+            reason="archive_missing",
+        )
+        return "missing"
+
+    archived_name = str(data.get("stored_name") or "")
+    archived_size = data.get("size")
+    size_conflict = False
+    if expected_size is not None and archived_size is not None:
+        if size_mode == "exact":
+            size_conflict = int(archived_size) != int(expected_size)
+        elif size_mode == "at_least":
+            # 节点观测到的体积可能停在 zip 收尾前一刻，只允许"不小于"；
+            # 与 judge_archive 的口径保持一致（Q2026111000243 事故）。
+            size_conflict = int(archived_size) < int(expected_size)
+    binding_mismatch = (
+        (archived_name and stored_name and archived_name != stored_name)
+        or (str(data.get("task_id") or "") and str(data.get("task_id")) != str(task_id))
+        or size_conflict
+    )
+    if binding_mismatch:
+        # 归档件与本次任务对不上（同工单另一批次的包）：不做结论，按退避重试，
+        # 等规范名真正指向本次产物。
+        await _mark_manifest_probe(
+            task_id, "retry", attempts=attempts + 1,
+            next_after=_MANIFEST_RETRY_BACKOFF_SECONDS[
+                min(attempts, len(_MANIFEST_RETRY_BACKOFF_SECONDS) - 1)
+            ],
+            reason="archive_binding_mismatch",
+        )
+        logger.warning(
+            "log_collect.manifest_binding_mismatch task=%s case=%s wanted=%s got=%s "
+            "expected_size=%s archived_size=%s trace_id=%s",
+            task_id, case_id, stored_name, archived_name,
+            expected_size, archived_size, trace_id,
+        )
+        return "mismatch"
+
+    entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+    readable = bool(data.get("readable"))
+    async for session in database_manager.get_session():
+        service = LogCollectService(LogCollectTaskRepository(session))
+        task = await service.get_task(task_id)
+        persisted = await persist_artifact_manifest(
+            session,
+            task,
+            source=_LOG_SERVER_MANIFEST_SOURCE,
+            archive_path=archived_name or stored_name,
+            archive_size=archived_size,
+            archive_sha256=data.get("sha256"),
+            entries=entries,
+            entry_count=int(data.get("entry_count") or 0),
+            entry_total_bytes=int(data.get("entry_total_bytes") or 0),
+            has_encrypted=bool(data.get("has_encrypted")),
+            readable=readable,
+            evidence_extra={
+                "stored_name": archived_name or stored_name,
+                "mtime": data.get("mtime"),
+                "reader": data.get("reader") or "zip central directory",
+                "binding": "stored_name+task_id+size",
+                "probe": "log_server",
+            },
+            expected_hosts=expected_hosts,
+            trace_id=trace_id,
+        )
+        break
+    else:  # pragma: no cover - get_session 正常必然产出一轮
+        return "error"
+
+    await _mark_manifest_probe(task_id, "done", attempts=0)
+    logger.info(
+        "log_collect.manifest_from_log_server task=%s case=%s stored=%s quality=%s "
+        "reason=%s entries=%s readable=%s trace_id=%s",
+        task_id, case_id, archived_name or stored_name,
+        persisted["quality"], persisted["reason"],
+        data.get("entry_count"), readable, trace_id,
+    )
+    return "ok"
+
+
+async def reconcile_log_server_manifests_once(
+    *,
+    lookback_days: int = 30,
+    limit: int = 10,
+    timeout_seconds: float = 15.0,
+) -> int:
+    """补偿已交付但内容证据非 ok 的任务：从 5888 归档件补齐中央目录事实。
+
+    为什么需要单独一轮：P1 转正循环只选 ``delivery_status='none'``，已交付任务
+    从此不再被它看到；而节点包在上传成功后即被自删，内容证据只能事后补。
+    这一步同时覆盖：新单当场探测失败、旧版 bridge 从没上报过清单、以及
+    升级顺序期间 5888 还没有该端点的历史任务。
+    """
+    if database_manager is None or not settings.LOG_COLLECT_RELAY_URL:
+        return 0
+    candidates: list[dict] = []
+    async for session in database_manager.get_session():
+        rows = await session.execute(
+            text(
+                """
+                SELECT task_id, case_id, archive_size, object_size, ips, detail, trace_id
+                FROM log_collect_task
+                WHERE delivery_status = 'delivered'
+                  -- 只补"没有内容结论"或"被删包误判成读不出来"的任务；
+                  -- 真空壳/缺台已有正确结论，重复探测既不会改变它，也会打爆 5888。
+                  AND (
+                        detail ->> 'artifact_quality' IS NULL
+                        OR (
+                            detail ->> 'artifact_quality' = 'invalid'
+                            AND COALESCE(detail ->> 'artifact_reason', '') IN ('unreadable', 'missing')
+                        )
+                      )
+                  AND created_at >= NOW() - (:lookback_days * INTERVAL '1 day')
+                  AND COALESCE(detail -> 'manifest_probe' ->> 'state', '')
+                      NOT IN ('unsupported', 'gave_up', 'done')
+                  AND (
+                        detail -> 'manifest_probe' ->> 'next_at' IS NULL
+                        OR (detail -> 'manifest_probe' ->> 'next_at')::timestamptz <= NOW()
+                      )
+                ORDER BY created_at DESC
+                LIMIT :limit
+                """
+            ),
+            {"lookback_days": int(lookback_days), "limit": int(limit)},
+        )
+        candidates = [dict(row) for row in rows.mappings().all()]
+        break
+    if not candidates:
+        return 0
+
+    client = SangforRelayClient(
+        settings.LOG_COLLECT_RELAY_URL,
+        token=settings.LOG_COLLECT_RELAY_TOKEN,
+    )
+    filled = 0
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds, connect=5.0)) as http:
+        for row in candidates:
+            detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+            probe = detail.get("manifest_probe") if isinstance(detail.get("manifest_probe"), dict) else {}
+            attempts = int(probe.get("attempts") or 0)
+            try:
+                state = await record_log_server_manifest(
+                    client,
+                    http,
+                    task_id=row["task_id"],
+                    case_id=str(row["case_id"]),
+                    stored_name="",
+                    expected_size=row.get("object_size") or row.get("archive_size"),
+                    expected_hosts=_manifest_expected_hosts(row),
+                    trace_id=row.get("trace_id") or "",
+                    attempts=attempts,
+                    # P2 的平台对象体积是确认值，必须严格一致；P1 的 archive_size
+                    # 是采集期观测（可能停在 zip 收尾前），只要求归档件不小于它。
+                    size_mode=(
+                        "exact" if row.get("object_size")
+                        else ("at_least" if row.get("archive_size") else "none")
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - 单任务失败不拖垮整轮
+                logger.exception(
+                    "log_collect.manifest_reconcile_failed task=%s case=%s",
+                    row["task_id"], row["case_id"],
+                )
+                continue
+            if state == "ok":
+                filled += 1
+    return filled
+
+
 async def reconcile_p1_archives_once(
     *,
     lookback_hours: int = 2,
@@ -430,6 +738,26 @@ async def reconcile_p1_archives_once(
                 service = LogCollectService(LogCollectTaskRepository(session))
                 await service.update_task(task_id, patch, server_authoritative=True)
                 break
+            # 交付事实成立的那一刻顺手补齐内容事实：同一份归档件的中央目录。
+            # 这样正常 P1 在同一轮 30s 内就从"已交付"走到"已交付且内容 ok"，
+            # 不再依赖那个已经被 acli 删掉的节点临时包。
+            try:
+                await record_log_server_manifest(
+                    client,
+                    http,
+                    task_id=task_id,
+                    case_id=case_id,
+                    stored_name=str(check.get("stored_name") or ""),
+                    expected_size=archived_size,
+                    expected_hosts=_manifest_expected_hosts(row),
+                    trace_id=trace_id,
+                    ticket=ticket,
+                )
+            except Exception:  # noqa: BLE001 - 内容证据失败不能反噬交付事实
+                logger.exception(
+                    "log_collect.manifest_after_promote_failed task=%s case=%s trace_id=%s",
+                    task_id, case_id, trace_id,
+                )
             verified_count += 1
             logger.info(
                 "P1 后台归档复核转正 task=%s case=%s archived=%s trace_id=%s",
@@ -518,6 +846,9 @@ async def reconcile_p1_archives_loop(*, interval: float | None = None) -> None:
         outcome = "ok"
         try:
             await reconcile_p1_archives_once()
+            # 同一条 30s 节拍上补偿内容事实：已交付但内容非 ok 的任务（历史单、
+            # 旧版 bridge 没上报、升级期间 5888 尚无端点）都靠这一轮收敛。
+            await reconcile_log_server_manifests_once()
         except Exception:  # noqa: BLE001 - P1 后台复核失败不中断循环
             outcome = "error"
             logger.exception("P1 后台归档复核异常")
@@ -1356,6 +1687,27 @@ async def verify_p1_archive(
     # 交付终态只能由这个内部入口写：这是"经过独立事实核验"的权威调用，
     # 必须绕过公共 PATCH 的客户端写入拦截（single-writer）。
     await service.update_task(task_id, patch, server_authoritative=True)
+
+    # 交付核验通过后顺手补内容事实：读 5888 归档件的中央目录。
+    # 用户点「重新核验」的语义因此是"把交付和内容一起复核"，而不是只翻交付状态。
+    if verified:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as manifest_http:
+                await record_log_server_manifest(
+                    client,
+                    manifest_http,
+                    task_id=task_id,
+                    case_id=task.case_id,
+                    stored_name=str(check.get("stored_name") or ""),
+                    expected_size=archived_size,
+                    expected_hosts=_manifest_expected_hosts(
+                        {"detail": task.detail, "ips": task.ips}
+                    ),
+                    trace_id=task.trace_id or "",
+                    ticket=ticket,
+                )
+        except Exception:  # noqa: BLE001 - 内容证据失败不能反噬交付核验结果
+            logger.exception("log_collect.manifest_after_verify_failed task=%s", task_id)
 
     logger.info(
         "P1 归档核验 task=%s verified=%s reason=%s source=%s expected=%s archived=%s",

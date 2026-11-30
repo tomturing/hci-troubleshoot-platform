@@ -32,7 +32,6 @@ from ..domain.log_collect_alerts import (
     merge_collect_alerts,
 )
 from ..domain.log_collect_display_generated import (
-    MIN_ARCHIVE_BYTES,
     NETWORK_GRADE_LABELS,
     THRESHOLDS,
 )
@@ -51,11 +50,9 @@ from ..schemas.log_collect_evidence import (
 from ..services.log_collect_evidence_service import (
     MAX_BANDWIDTH_BYTES,
     LogCollectEvidenceTicket,
-    artifact_reason_code,
     authorize_evidence_writer,
-    derive_manifest_quality,
+    persist_artifact_manifest,
     probe_grade,
-    reconcile_manifest_hosts,
     resolve_runtime_stage,
     resolve_runtime_status,
 )
@@ -502,141 +499,29 @@ async def put_artifact_manifest(
     # P1 直传任务没有 transfer-metrics 流，清单是他们唯一的"交付前"证据，
     # 版本挂在这里才能覆盖直传场景。
     await _record_bridge_version(service, task_id, x_bridge_version)
-    quality, reason = derive_manifest_quality(
-        archive_size=payload.archive_size,
-        entry_count=payload.entry_count,
-        entry_total_bytes=payload.entry_total_bytes,
-        readable=payload.readable,
-    )
-    # 目标节点对账：中央目录 ok 只说明包能读，不代表每台都产出了 sp_<ip>.tgz。
-    # 只有把创建时的目标快照与条目名做差集，才能拦住「acli 报 6/6、实际 3 台」的假完成。
-    missing_hosts, unexpected_hosts = reconcile_manifest_hosts(
-        payload.expected_hosts,
-        [str(entry.get("name") or "") for entry in payload.entries if isinstance(entry, dict)],
-    )
-    if quality == "ok" and missing_hosts:
-        quality, reason = "incomplete", "missing_hosts"
     task = await _require_task(service, task_id)
     session = service.repository.session
-    # 空包体检的细分码：一个原因对应一个码，页面据此给出不同处置建议。
-    artifact_code = artifact_reason_code(quality, reason)
-    params = {
-        "task_id": str(task_id),
-        "case_id": task.get("case_id"),
-        "trace_id": _trace_of(task),
-        "artifact_code": artifact_code,
-        "source": payload.source,
-        "archive_path": payload.archive_path,
-        "archive_size": payload.archive_size,
-        "archive_sha256": payload.archive_sha256,
-        "entry_count": payload.entry_count,
-        "entry_total_bytes": payload.entry_total_bytes,
-        "entries": json.dumps(payload.entries[:500], ensure_ascii=False),
-        "has_encrypted": payload.has_encrypted,
-        "quality": quality,
-        "reason": reason,
-        "evidence": json.dumps(
-            {
-                "min_archive_bytes": MIN_ARCHIVE_BYTES,
-                "readable": payload.readable,
-                "declared_entries": len(payload.entries),
-                "source": payload.source,
-                **payload.evidence,
-            },
-            ensure_ascii=False,
-        ),
-        # 客户面板轮询只拿任务行：证据回传成功这件事必须能直接从 detail 读到，
-        # 否则 S7 只能靠 quality 猜，永远不会变成「成功」（Q2026110302166）。
-        "manifest_snapshot": json.dumps(
-            {
-                "received": True,
-                "source": payload.source,
-                "quality": quality,
-                "reason": reason,
-                "entry_count": payload.entry_count,
-                "entry_total_bytes": payload.entry_total_bytes,
-                "has_encrypted": payload.has_encrypted,
-                "readable": payload.readable,
-                "expected_hosts": payload.expected_hosts or [],
-                "missing_hosts": missing_hosts,
-                "unexpected_hosts": unexpected_hosts,
-                "inspected_at": datetime.now(UTC).isoformat(),
-                "trace_id": _trace_of(task),
-            },
-            ensure_ascii=False,
-        ),
-    }
-    result = await session.execute(
-        text(
-            """
-            INSERT INTO log_collect_artifact_manifest
-                (task_id, case_id, trace_id, source, archive_path, archive_size,
-                 archive_sha256, entry_count, entry_total_bytes, entries, has_encrypted,
-                 quality, reason, evidence)
-            VALUES
-                (:task_id, :case_id, :trace_id, :source, :archive_path, :archive_size,
-                 :archive_sha256, :entry_count, :entry_total_bytes, CAST(:entries AS jsonb),
-                 :has_encrypted, :quality, :reason, CAST(:evidence AS jsonb))
-            ON CONFLICT DO NOTHING
-            RETURNING manifest_id
-            """
-        ),
-        params,
+    # 质量派生、节点对账与写库统一收口在服务层：bridge 读节点包、平台读 5888
+    # 归档件，两条来源必须用同一套判据，否则同一份包会因上报先后得到两种结论。
+    persisted = await persist_artifact_manifest(
+        session,
+        task,
+        source=payload.source,
+        archive_path=payload.archive_path,
+        archive_size=payload.archive_size,
+        archive_sha256=payload.archive_sha256,
+        entries=payload.entries or [],
+        entry_count=payload.entry_count,
+        entry_total_bytes=payload.entry_total_bytes,
+        has_encrypted=payload.has_encrypted,
+        readable=payload.readable,
+        evidence_extra=payload.evidence,
+        expected_hosts=payload.expected_hosts,
+        trace_id=_trace_of(task),
     )
-    inserted = result.first()
-    # 重新探测（例如修复后重采）必须允许覆盖旧结论，否则质量永远锁死在第一次。
-    await session.execute(
-        text(
-            """
-            UPDATE log_collect_artifact_manifest
-            SET archive_size = :archive_size, entry_count = :entry_count,
-                entry_total_bytes = :entry_total_bytes, entries = CAST(:entries AS jsonb),
-                has_encrypted = :has_encrypted, quality = :quality, reason = :reason,
-                evidence = CAST(:evidence AS jsonb), inspected_at = CURRENT_TIMESTAMP
-            WHERE task_id = :task_id AND source = :source
-              AND COALESCE(archive_sha256, '') = COALESCE(:archive_sha256, '')
-            """
-        ),
-        params,
-    )
-    # jsonb_build_object 的参数是多态 any：绑定参数若只出现在这里，asyncpg 无法
-    # 推断类型（IndeterminateDatatypeError: could not determine data type of parameter）。
-    # quality/reason 必须显式 CAST AS text 给定类型（Q2026111700614 现场 500 根因）。
-    await session.execute(
-        text(
-            """
-            UPDATE log_collect_task
-            SET detail = (
-                    COALESCE(detail, '{}'::jsonb)
-                    -- 「证据是否到达」与「包内容好不好读」是两件事，必须分开写。
-                    -- 旧实现把两者塞进同一个 jsonb_build_object，再用
-                    -- `WHERE detail ->> 'artifact_quality' IS DISTINCT FROM 'ok' OR :quality = 'ok'`
-                    -- 整体挡住：一旦质量已被判过 ok，这次上报就连清单快照一起丢掉，
-                    -- 客户侧 S7 永远停在「未知」（2026-11-24 5 个任务命中）。
-                    -- 快照无条件写，质量保留"已 ok 不被更差结论覆盖"的语义。
-                    || jsonb_build_object(
-                        'artifact_manifest', CAST(:manifest_snapshot AS jsonb))
-                    || CASE
-                           WHEN (detail ->> 'artifact_quality' IS DISTINCT FROM 'ok'
-                                 OR :quality = 'ok')
-                           THEN jsonb_build_object(
-                               'artifact_quality', CAST(:quality AS text),
-                               'artifact_reason', CAST(:reason AS text),
-                               -- 空包体检细分码：NULLIF 让「未探测/正常」不落空壳键，
-                               -- 读侧只用 `detail ->> 'artifact_code'` 就能判断有没有细分码。
-                               'artifact_code', NULLIF(CAST(:artifact_code AS text), ''),
-                               'artifact_evidence', CAST(:evidence AS jsonb))
-                           ELSE '{}'::jsonb
-                       END
-                    -- 成功清单到达即作废旧的失败陈述：重试成功不该继续显示失败。
-                ) - 'evidence_error',
-                updated_at = CURRENT_TIMESTAMP
-            WHERE task_id = :task_id
-            """
-        ),
-        params,
-    )
-    await session.commit()
+    quality = persisted["quality"]
+    reason = persisted["reason"]
+    artifact_code = persisted["artifact_code"]
     # 清单可能晚于失败终态到达：失败后再补一次产物定位，用户才有「上传到平台」的入口。
     # 旁路动作，失败只记日志，不影响证据落库本身。
     if str(task.get("status") or "") in ("failed", "cancelled"):
@@ -660,8 +545,8 @@ async def put_artifact_manifest(
     )
     return EvidenceAck(
         task_id=task_id,
-        id=str(inserted[0]) if inserted else None,
-        duplicate=inserted is None,
+        id=str(persisted["id"]) if persisted["id"] else None,
+        duplicate=persisted["duplicate"],
     )
 
 
