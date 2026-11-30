@@ -206,6 +206,8 @@ class SangforRelayClient:
         filename: str,
         *,
         stored_name: str = "",
+        size: int | None = None,
+        size_mode: str = "exact",
         ticket: str = "",
     ) -> tuple[str, dict[str, Any]]:
         """读归档件的中央目录事实（条目数 / 总字节 / 条目列表）。
@@ -215,6 +217,10 @@ class SangforRelayClient:
         正常交付因此被误判成"包内容无法读取"。归档件是同一份字节的持久副本，
         保留期内不随节点清理消失，是内容事实唯一可靠的来源。
 
+        定位：``stored_name`` 精确优先；没有时用 ``size`` 匹配——同工单重采会把
+        旧包改存成 ``Qxxx-时间戳.zip``，规范名只指向最新一份，只有体积能把本任务
+        的包挑回来。
+
         返回 ``(state, data)``：``unsupported`` 表示旧版 5888 没有该端点。
         404 在这里就地降级而不抛异常，让平台可以先于 5888 发布——升级窗口
         不该把一批正常交付打成"有疑点"。
@@ -223,6 +229,9 @@ class SangforRelayClient:
         params: dict[str, str] = {"filename": filename}
         if stored_name:
             params["stored_name"] = stored_name
+        elif size is not None:
+            params["size"] = str(int(size))
+            params["size_mode"] = size_mode
         response = await client.get(
             f"{self.base_url}/archive_manifest",
             params=params,

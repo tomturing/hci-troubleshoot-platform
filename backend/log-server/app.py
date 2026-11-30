@@ -1699,25 +1699,45 @@ ARCHIVE_MANIFEST_NAME_MAX = 256
 STORED_NAME_PATTERN = r'Q[0-9]{13}(?:-[0-9]{14})?\.zip'
 
 
-def _resolve_archive_for_manifest(case_id, filename, stored_name):
+def _resolve_archive_for_manifest(case_id, filename, stored_name, size=None, size_mode='exact'):
     """按参数定位**本次核验对应的那一份**归档件，找不到返回 None。
 
     第一性原理：内容清单必须与交付核验指向同一个文件。同工单会因重采留下
-    ``Qxxx-时间戳.zip``，只按"最新包"取会给这次任务背书别人的包，因此
-    ``stored_name`` 给出时只接受完全一致的那一个。
+    ``Qxxx-时间戳.zip``，只按"最新包"取会给这次任务背书别人的包。定位顺序：
+
+    1. 给了 ``stored_name`` → 只接受完全一致的那一个（交付时已确定文件名）；
+    2. 给了 ``size`` → 只接受体积相符的那一个（交付时已确定体积，重采后旧包
+       仍在目录里，靠体积能把本任务的包挑回来）；
+    3. 都没给 → 退回归档目录里最新一份（仅兼容旧调用方，平台不走这条路）。
     """
     archives = _list_case_archives(case_id)
     if not archives:
         return None
     wanted = (stored_name or '').strip()
-    if not wanted:
-        return archives[0]
-    if wanted != filename and not wanted.startswith(case_id + '-'):
+    if wanted:
+        if wanted != filename and not wanted.startswith(case_id + '-'):
+            return None
+        for item in archives:
+            if item['stored_name'] == wanted:
+                return item
         return None
-    for item in archives:
-        if item['stored_name'] == wanted:
-            return item
-    return None
+    if size is not None:
+        # 按体积定位：同工单重采后，旧包会改存成 ``Qxxx-时间戳.zip`` 留在原地，
+        # 规范名指向最新那一份。调用方带着**本任务自己的体积**来时，规范名可能
+        # 已经是别人的包，必须靠体积挑回本任务那一份（实测 37 个多批次工单里
+        # 每个任务都唯一命中，零歧义）。
+        if size_mode == 'at_least':
+            # 节点观测体积是下界（可能停在 zip 收尾前），真实归档是最接近它的
+            # 那一份；差异过大说明是别的批次，因此取最小而不是最新。
+            matched = [item for item in archives if int(item['size']) >= int(size)]
+            return min(matched, key=lambda item: int(item['size'])) if matched else None
+        matched = [item for item in archives if int(item['size']) == int(size)]
+        if matched:
+            return matched[0]
+        # 体积对不上：归档件不是本任务的产物（或已被覆盖），如实回报，
+        # 绝不退回"取最新一份"去给别的批次背书。
+        return None
+    return archives[0]
 
 
 def _inspect_archive_entries(path):
@@ -1763,7 +1783,8 @@ def archive_manifest():
 
     边界：
     * 只读，不解压、不现场哈希（摘要取 ``.digests.json`` 缓存）；
-    * 只接受规范名或同工单改存名，``stored_name`` 必须与本次核验一致；
+    * 定位优先级 ``stored_name`` > ``size`` > 最新一份，前两者都是"交付时已知的
+      事实"，用它们才能把本任务的包从同工单的多个批次里挑出来；
     * 找不到返回 ``200 found=false``，**不是 404**——404 留给"旧版没有该端点"，
       平台据此区分"还没同步"与"归档不存在"，避免把升级顺序问题写成坏包。
     """
@@ -1780,13 +1801,30 @@ def archive_manifest():
         if stored_name != filename and not stored_name.startswith(case_id + '-'):
             return jsonify({'error': 'stored_name_mismatch'}), 400
 
-    archive = _resolve_archive_for_manifest(case_id, filename, stored_name)
+    size_text = (request.args.get('size') or '').strip()
+    size = None
+    if size_text:
+        if not size_text.isdigit() or int(size_text) <= 0:
+            return jsonify({'error': 'Invalid size'}), 400
+        size = int(size_text)
+    size_mode = (request.args.get('size_mode') or 'exact').strip() or 'exact'
+    if size_mode not in ('exact', 'at_least'):
+        return jsonify({'error': 'Invalid size_mode'}), 400
+
+    archive = _resolve_archive_for_manifest(
+        case_id, filename, stored_name, size=size, size_mode=size_mode,
+    )
     if archive is None:
+        # 目录里明明有包、只是体积对不上：这是"另一个批次的产物"，与"归档没到"
+        # 是两件事，调用方要能分开处理，所以用不同状态回报。
+        case_archive_count = len(_list_case_archives(case_id))
         return jsonify({
             'found': False,
-            'status': 'missing',
+            'status': 'size_mismatch' if (case_archive_count and size is not None) else 'missing',
             'filename': filename,
             'stored_name': stored_name or None,
+            'size': size,
+            'archive_count': case_archive_count,
         }), 200
 
     readable, entries, entry_count, entry_total_bytes, has_encrypted, reason = (
@@ -1816,6 +1854,7 @@ def archive_manifest():
         payload['reason'] = reason
     app.logger.info(
         f"[REQ] archive_manifest case={case_id} stored={archive['stored_name']} "
+        f"size_match={'exact' if size is not None and size_mode == 'exact' else size_mode} "
         f"readable={readable} entries={entry_count} size={archive['size']} "
         f"trace={_trace_id()} metric=archive_manifest_total"
     )

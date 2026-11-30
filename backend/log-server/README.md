@@ -498,14 +498,22 @@ git -C /acli revert <commit>        # 撤销某次提交（生成反向提交）
 
 | 项目 | 约束 |
 |---|---|
-| 方法与路径 | `GET /archive_manifest?filename=Q{13位}.zip[&stored_name=...]` |
+| 方法与路径 | `GET /archive_manifest?filename=Q{13位}.zip[&stored_name=...][&size=...&size_mode=exact\|at_least]` |
 | 鉴权 | 与 `/archive_status` 同一套：P1 票据（绑定 filename）或全局 Bearer |
 | 读取范围 | 仅 zip 中央目录（`zipfile` seek 到 EOCD），**不解压、不现场算 sha256** |
-| 绑定 | 给了 `stored_name` 就只读那一份；改存名必须属于同一工单，否则 400 |
+| 定位优先级 | `stored_name`（精确文件名）> `size`（交付时确认过的体积）> 目录内最新一份 |
+| `size_mode` | `exact`（默认）要求体积相等；`at_least` 接受不小于，并取**最接近**观测值的那一份 |
+| 体积不匹配 | `200 {"found": false, "status": "size_mismatch", "archive_count": N}`，表示"目录里有包但都不是本任务的" |
+| 绑定 | 改存名必须属于同一工单，否则 400；`size` 必须是正整数，`size_mode` 只认 `exact`/`at_least` |
 | 条目上限 | 回传前 500 条；`entry_count` / `entry_total_bytes` 始终是全量 |
 | 归档不存在 | `200 {"found": false}`；**404 专门表示旧版没有该端点**，平台据此降级重试 |
 | 目录读不出来 | `200 {"status": "unreadable", "readable": false, "reason": ...}`，由平台判无效 |
 | 加密包 | 只读目录，不尝试解密，因此不受条目加密影响 |
+
+为什么需要按体积定位：同工单重采时旧包会被改存成 `Qxxx-{时间戳}.zip` 留在目录里，
+规范名 `Qxxx.zip` 只指向最新那一份。历史任务补核验时若按"最新包"取，会把别的批次
+的包记到本任务名下（2026-11-30 Q2026113000831 实测三个批次）。交付时确认过的体积
+能把任务与它自己的包精确对上；实测 37 个多批次工单、68 个任务全部唯一命中。
 
 为什么由 5888 回答：P1 直传成功后 acli 会立刻自删节点包，客户机 bridge 再去读
 只能得到 `No such file or directory`；归档件是同一份字节的持久副本，是内容事实

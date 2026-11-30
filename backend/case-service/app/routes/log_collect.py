@@ -386,6 +386,7 @@ async def record_log_server_manifest(
     attempts: int = 0,
     ticket: str = "",
     size_mode: str = "exact",
+    not_after: datetime | None = None,
 ) -> str:
     """从 5888 归档件读取内容事实并落库，返回探测状态。
 
@@ -400,7 +401,8 @@ async def record_log_server_manifest(
     """
     filename = archive_filename_for(case_id)
     try:
-        if not stored_name:
+        if not stored_name and expected_size is None:
+            # 交付时既没留下文件名、也没留下体积：只能按规范名兜底（最新一份）。
             archive = await client.archive_status(http, filename, ticket=ticket)
             if not archive.get("found"):
                 await _mark_manifest_probe(
@@ -415,7 +417,11 @@ async def record_log_server_manifest(
             if expected_size is None:
                 expected_size = archive.get("size")
         state, data = await client.archive_manifest(
-            http, filename, stored_name=stored_name, ticket=ticket
+            http, filename,
+            stored_name=stored_name,
+            size=expected_size,
+            size_mode=size_mode,
+            ticket=ticket,
         )
     except httpx.HTTPError as exc:
         await _mark_manifest_probe(
@@ -440,6 +446,21 @@ async def record_log_server_manifest(
         )
         return "unsupported"
     if not data.get("found"):
+        if data.get("status") == "size_mismatch":
+            # 目录里有包、却没有一份体积等于本任务的体积：本任务的产物已被
+            # 同工单后续批次覆盖或清理，再重试也不会出现。留"未核验"，
+            # 绝不退回最新一份去给别的批次背书。
+            await _mark_manifest_probe(
+                task_id, "gave_up", attempts=attempts + 1,
+                reason="archive_size_mismatch",
+            )
+            logger.warning(
+                "log_collect.manifest_size_mismatch task=%s case=%s expected_size=%s "
+                "size_mode=%s archive_count=%s trace_id=%s",
+                task_id, case_id, expected_size, size_mode,
+                data.get("archive_count"), trace_id,
+            )
+            return "mismatch"
         await _mark_manifest_probe(
             task_id, "retry", attempts=attempts + 1,
             next_after=_MANIFEST_RETRY_BACKOFF_SECONDS[
@@ -464,6 +485,20 @@ async def record_log_server_manifest(
         or (str(data.get("task_id") or "") and str(data.get("task_id")) != str(task_id))
         or size_conflict
     )
+    # 代际上界：补偿历史单时，规范名可能已被同工单后续批次覆盖。若归档件的
+    # mtime 明显晚于本任务交付完成时间，说明读到的不是本次产物，不能拿它背书。
+    mtime = data.get("mtime")
+    if (
+        not binding_mismatch
+        and not_after is not None
+        and isinstance(mtime, (int, float))
+        and int(mtime) > int(not_after.timestamp()) + 3600
+    ):
+        binding_mismatch = True
+        logger.warning(
+            "log_collect.manifest_archive_newer task=%s case=%s stored=%s mtime=%s not_after=%s",
+            task_id, case_id, archived_name, mtime, not_after.isoformat(),
+        )
     if binding_mismatch:
         # 归档件与本次任务对不上（同工单另一批次的包）：不做结论，按退避重试，
         # 等规范名真正指向本次产物。
@@ -544,7 +579,9 @@ async def reconcile_log_server_manifests_once(
         rows = await session.execute(
             text(
                 """
-                SELECT task_id, case_id, archive_size, object_size, ips, detail, trace_id
+                SELECT task_id, case_id, archive_size, object_size, ips, detail, trace_id,
+                       delivery_finished_at, finished_at,
+                       detail -> 'p1_archive_check' ->> 'archived_size' AS p1_verified_size
                 FROM log_collect_task
                 WHERE delivery_status = 'delivered'
                   -- 只补"没有内容结论"或"被删包误判成读不出来"的任务；
@@ -584,6 +621,17 @@ async def reconcile_log_server_manifests_once(
             detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
             probe = detail.get("manifest_probe") if isinstance(detail.get("manifest_probe"), dict) else {}
             attempts = int(probe.get("attempts") or 0)
+            # 体积口径：优先用 5888 在该次交付核验时回报的归档体积（P1 直传存在
+            # p1_archive_check 里），它是平台与 5888 共同确认过的事实，可以要求
+            # 严格相等；P2 的平台对象体积同理。只有"节点自己在采集期观测到的
+            # archive_size"可能停在 zip 收尾前，退化成"不小于"。
+            expected_size, size_mode = None, "none"
+            if row.get("p1_verified_size"):
+                expected_size, size_mode = int(row["p1_verified_size"]), "exact"
+            elif row.get("object_size"):
+                expected_size, size_mode = int(row["object_size"]), "exact"
+            elif row.get("archive_size"):
+                expected_size, size_mode = int(row["archive_size"]), "at_least"
             try:
                 state = await record_log_server_manifest(
                     client,
@@ -591,16 +639,12 @@ async def reconcile_log_server_manifests_once(
                     task_id=row["task_id"],
                     case_id=str(row["case_id"]),
                     stored_name="",
-                    expected_size=row.get("object_size") or row.get("archive_size"),
+                    expected_size=expected_size,
                     expected_hosts=_manifest_expected_hosts(row),
                     trace_id=row.get("trace_id") or "",
                     attempts=attempts,
-                    # P2 的平台对象体积是确认值，必须严格一致；P1 的 archive_size
-                    # 是采集期观测（可能停在 zip 收尾前），只要求归档件不小于它。
-                    size_mode=(
-                        "exact" if row.get("object_size")
-                        else ("at_least" if row.get("archive_size") else "none")
-                    ),
+                    size_mode=size_mode,
+                    not_after=row.get("delivery_finished_at") or row.get("finished_at"),
                 )
             except Exception:  # noqa: BLE001 - 单任务失败不拖垮整轮
                 logger.exception(
