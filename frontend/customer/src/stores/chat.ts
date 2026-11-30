@@ -915,6 +915,7 @@ export const useChatStore = defineStore('chat', () => {
   const logCollectActiveClient = ref<CaseClientInfo | null>(null)
   const logCollectClients = ref<CaseClientInfo[]>([])
   const logCollectIsActiveClient = ref<boolean>(true)
+  const logCollectRequiresTakeover = ref<boolean>(false)
   const logCollectActiveTicket = ref<string | null>(null)
   const logCollectNeedsNodeProbe = ref<boolean>(false)
   const logCollectEntryTasks = ref<LogCollectTask[]>([])
@@ -1285,6 +1286,7 @@ export const useChatStore = defineStore('chat', () => {
     logCollectActiveClient.value = null
     logCollectClients.value = []
     logCollectIsActiveClient.value = true
+    logCollectRequiresTakeover.value = false
     logCollectActiveTicket.value = null
     logCollectNeedsNodeProbe.value = false
     logCollectEntryTasks.value = []
@@ -1314,18 +1316,20 @@ export const useChatStore = defineStore('chat', () => {
       logCollectActiveClient.value = data.active_client ?? null
       logCollectClients.value = data.clients ?? []
       logCollectIsActiveClient.value = data.is_active_client
+      logCollectRequiresTakeover.value = Boolean(data.requires_takeover)
       logCollectActiveTicket.value = data.active_task_evidence_ticket ?? null
       logCollectNeedsNodeProbe.value = Boolean(data.needs_node_probe)
       logCollectEntryTasks.value = data.tasks ?? []
-      // 当前客户端已是工单唯一生效客户端时，清除旧跨身份告警
       if (data.is_active_client) {
-        logCollectCaseOwned.value = true
-        logCollectCaseClaimable.value = false
-        logCollectCaseClaimBlockedReason.value = null
+        logCollectRequiresTakeover.value = false
       }
       return data
-    } catch {
-      // 旧版后端或暂不可用时静默回退到常规 listTasks，不阻断面板打开
+    } catch (e: any) {
+      const status = e?.response?.status
+      if (status === 403 || status === 404) {
+        console.warn('[log-collect] sync-entry 被服务端拒绝', { caseId, status })
+      }
+      // 旧版后端或暂不可用时回退到常规 listTasks，不阻断面板打开
       return null
     } finally {
       logCollectSyncingEntry.value = false
@@ -1335,7 +1339,10 @@ export const useChatStore = defineStore('chat', () => {
   /**
    * 跨浏览器/换设备 SSH 验真一键接管工单（POST /api/log-collect/cases/{case_id}/takeover）。
    */
-  async function takeoverLogCollectCase(): Promise<void> {
+  async function takeoverLogCollectCase(options?: {
+    probeHostIps?: string[]
+    acliVersion?: string | null
+  }): Promise<void> {
     const caseId = logCollectCaseId.value
     if (!caseId) throw new Error('当前没有绑定工单')
     const sshCfg = sshCurrentConfig.value
@@ -1344,18 +1351,21 @@ export const useChatStore = defineStore('chat', () => {
     }
     logCollectTakingOver.value = true
     try {
+      const probeHostIps = (options?.probeHostIps ?? []).filter(Boolean).slice(0, 200)
       const data = await logCollectApi.takeoverCase(caseId, {
         ssh_host: sshCfg.host,
         ssh_port: sshCfg.port ?? 22,
         ssh_user: sshCfg.username,
         ssh_verified: true,
         bridge_version: bridgeVersion.value || null,
+        probe_host_ips: probeHostIps.length ? probeHostIps : null,
+        acli_version: options?.acliVersion || null,
       })
       logCollectActiveClient.value = data.active_client ?? null
       logCollectClients.value = data.clients ?? []
       logCollectIsActiveClient.value = true
+      logCollectRequiresTakeover.value = false
       logCollectActiveTicket.value = data.active_task_evidence_ticket ?? null
-      logCollectCaseOwned.value = true
       logCollectCaseClaimable.value = false
       logCollectCaseClaimBlockedReason.value = null
     } catch (e: any) {
@@ -5101,6 +5111,7 @@ export const useChatStore = defineStore('chat', () => {
     logCollectActiveClient,
     logCollectClients,
     logCollectIsActiveClient,
+    logCollectRequiresTakeover,
     logCollectActiveTicket,
     logCollectNeedsNodeProbe,
     logCollectEntryTasks,

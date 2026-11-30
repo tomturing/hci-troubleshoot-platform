@@ -57,6 +57,7 @@ from ..services.log_collect_evidence_service import (
     probe_grade,
     reconcile_manifest_hosts,
     resolve_runtime_stage,
+    resolve_runtime_status,
 )
 from .log_collect import get_log_collect_service
 
@@ -895,6 +896,22 @@ async def put_runtime_state(
         )
         return EvidenceAck(task_id=task_id, ignored=True, reason="stage_regressed")
 
+    resolved_status, status_regressed = resolve_runtime_status(
+        current_status=cur_status,
+        incoming_status=payload.status,
+        recoverable=payload.recoverable,
+    )
+    if status_regressed:
+        logger.info(
+            "log_collect.runtime_state_status_regressed task_id=%s current=%s incoming=%s stage=%s trace_id=%s",
+            task_id,
+            cur_status,
+            payload.status,
+            next_stage,
+            trace_id,
+        )
+        return EvidenceAck(task_id=task_id, ignored=True, reason="status_regressed")
+
     detail["runtime_state"] = {
         "stage": next_stage,
         "status": payload.status,
@@ -908,7 +925,7 @@ async def put_runtime_state(
         detail["hosts"] = payload.hosts_detail
 
     # 计算目标状态与进度（单调不回退；可自愈错误不置 failed）
-    next_status = cur_status
+    next_status = resolved_status
     next_error_code = None
     next_error_message = None
     mark_finished = False
@@ -927,14 +944,6 @@ async def put_runtime_state(
             next_error_code = payload.error_code
             next_error_message = payload.error_message
             mark_finished = True
-    elif (
-        payload.status is not None
-        and cur_status != "failed"
-        and payload.status
-        in ("pending", "probing", "installing", "collecting", "packaging", "uploading", "completed")
-    ):
-        # 仅推进到非终态阶段或采集完成态（completed 仍需等待 log-server S6 归档核验）
-        next_status = payload.status
 
     cur_progress = int(row["progress"] or 0)
     next_progress = max(cur_progress, payload.progress) if payload.progress is not None else cur_progress

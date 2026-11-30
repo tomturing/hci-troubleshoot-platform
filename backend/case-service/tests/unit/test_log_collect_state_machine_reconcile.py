@@ -23,10 +23,12 @@ from app.services.log_collect_evidence_service import (
     LogCollectEvidenceTicket,
     authorize_evidence_writer,
     resolve_runtime_stage,
+    resolve_runtime_status,
 )
 from app.services.log_collect_reconcile_service import (
     LogCollectReconcileService,
     archive_bind_key_of,
+    extract_cluster_node_ips,
     is_strong_archive_bind,
     is_task_ended,
     match_archives_to_tasks,
@@ -162,16 +164,32 @@ def test_web_manual_archive_does_not_falsely_promote_running_task() -> None:
 
 
 def test_verify_ssh_host_for_takeover_rules() -> None:
-    """目标 HCI 校验：精确 IP 列表强约束、all 集群放行、空白工单放行、非法主机拒绝。"""
+    """目标 HCI 校验：精确 IP、all 集群必须命中真实集群节点集合且 403 不泄露目标 IP。"""
     specific_task = _make_task(origin_node_ip="192.168.0.180", ips=["192.168.0.180", "192.168.0.181"])
     assert verify_ssh_host_for_takeover("192.168.0.180", [specific_task])[0] is True
     assert verify_ssh_host_for_takeover("192.168.0.181", [specific_task])[0] is True
     ok, msg = verify_ssh_host_for_takeover("10.0.0.99", [specific_task])
     assert ok is False
-    assert "10.0.0.99" in msg
+    # 防 Oracle 泄露：403 文案严禁回显允许的目标节点 IP
+    assert "192.168.0.180" not in msg
+    assert "192.168.0.181" not in msg
 
-    all_task = _make_task(origin_node_ip="192.168.0.180", ips=["all"])
+    # ips=["all"] 绝不能放行任意无关 IP，必须命中 origin_node_ip / probe.host_ips / detail.hosts
+    all_task = _make_task(
+        origin_node_ip="192.168.0.180",
+        ips=["all"],
+        detail={
+            "probe": {"host_ips": ["192.168.0.180", "192.168.0.181"]},
+            "hosts": [{"ip": "192.168.0.182"}],
+        },
+    )
+    assert extract_cluster_node_ips(all_task) == {"192.168.0.180", "192.168.0.181", "192.168.0.182"}
+    assert verify_ssh_host_for_takeover("192.168.0.180", [all_task])[0] is True
+    assert verify_ssh_host_for_takeover("192.168.0.181", [all_task])[0] is True
     assert verify_ssh_host_for_takeover("192.168.0.182", [all_task])[0] is True
+    ok_all, msg_all = verify_ssh_host_for_takeover("10.99.99.99", [all_task])
+    assert ok_all is False
+    assert "192.168.0.180" not in msg_all
 
     # 仅手工上传任务或空白工单：合法主机即允许接管
     manual_task = _make_task(task_source="manual_log_server", origin_node_ip="0.0.0.0", ips=["all"])
@@ -449,9 +467,30 @@ def test_takeover_and_clients_route_guards(monkeypatch) -> None:
     )
 
     fake_session = AsyncMock()
-    exists_res = MagicMock()
-    exists_res.first.return_value = (case_id,)
-    fake_session.execute.return_value = exists_res
+    # 默认无 bridge_execution_logs 留痕，测试无证据拒接与探针指纹/留痕放行两条路径
+    empty_res = MagicMock()
+    empty_res.first.return_value = None
+    fake_session.execute.return_value = empty_res
+
+    # 壳工单跨端访问（client-b 不是原归属者）
+    monkeypatch.setattr(
+        log_collect_cases,
+        "resolve_data_access",
+        AsyncMock(
+            return_value={
+                "exists": True,
+                "owned": False,
+                "shell_case": True,
+                "task_granted": False,
+                "data_access": False,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        LogCollectReconcileService,
+        "is_client_active_or_owner",
+        AsyncMock(return_value=False),
+    )
 
     monkeypatch.setattr(
         LogCollectReconcileService,
@@ -501,18 +540,33 @@ def test_takeover_and_clients_route_guards(monkeypatch) -> None:
     app.dependency_overrides[get_client_id] = lambda: "client-b"
     client = TestClient(app)
 
-    # 非目标 HCI IP → 403 拒绝接管
+    # 非目标 HCI IP → 403 拒绝接管且不泄露允许的目标 IP
     denied = client.post(
         f"/api/log-collect/cases/{case_id}/takeover",
         json={"ssh_host": "10.0.0.99", "ssh_port": 22, "ssh_user": "admin", "ssh_verified": True},
         headers={"X-Trace-ID": "trace-takeover-deny"},
     )
     assert denied.status_code == 403
+    assert "192.168.0.180" not in denied.json()["detail"]
 
-    # 同目标 HCI IP → 200 原子切换唯一生效客户端并签发直连票据
-    ok = client.post(
+    # 裸请求只自报 ssh_verified=True、既无桥日志又无探测指纹 → 403 拒绝
+    no_evidence = client.post(
         f"/api/log-collect/cases/{case_id}/takeover",
         json={"ssh_host": "192.168.0.180", "ssh_port": 22, "ssh_user": "admin", "ssh_verified": True},
+        headers={"X-Trace-ID": "trace-takeover-no-evidence"},
+    )
+    assert no_evidence.status_code == 403
+
+    # 同目标 HCI IP + 实时探针节点列表核验通过 → 200 原子切换唯一生效客户端并签发直连票据
+    ok = client.post(
+        f"/api/log-collect/cases/{case_id}/takeover",
+        json={
+            "ssh_host": "192.168.0.180",
+            "ssh_port": 22,
+            "ssh_user": "admin",
+            "ssh_verified": True,
+            "probe_host_ips": ["192.168.0.180"],
+        },
         headers={"X-Trace-ID": "trace-takeover-1"},
     )
     assert ok.status_code == 200
@@ -523,11 +577,6 @@ def test_takeover_and_clients_route_guards(monkeypatch) -> None:
     assert body["active_task_evidence_ticket"]
 
     # 未授权客户端访问 /clients → 404 防枚举
-    monkeypatch.setattr(
-        LogCollectReconcileService,
-        "is_client_active_or_owner",
-        AsyncMock(return_value=False),
-    )
     not_seen_res = MagicMock()
     not_seen_res.first.return_value = None
     fake_session.execute.return_value = not_seen_res
@@ -772,3 +821,156 @@ def test_runtime_state_rejects_displaced_client_and_ignores_regression() -> None
     assert stale.status_code == 200
     assert stale.json()["ignored"] is True
     assert stale.json()["reason"] == "stale_observation"
+
+
+# ── 7. 2026-11-30 P0 闭环：跨端门禁脱敏、epoch 严格校验与同阶段 status 单调 ──────
+
+
+def test_evidence_ticket_refuses_zero_epoch_v2() -> None:
+    """未提供真实 epoch(>=1) 时不得签出 epoch=0 的伪 v2 票据绕过 fencing。"""
+    ticket = LogCollectEvidenceTicket()
+    degraded = ticket.issue("task-1", client_id="client-a", client_epoch=0)
+    assert not degraded.startswith("v2.")
+    claims = ticket.verify("task-1", degraded)
+    assert claims is not None
+    assert claims.client_id is None
+    assert claims.client_epoch is None
+
+
+def test_sync_entry_and_takeover_access_gate(monkeypatch) -> None:
+    """非壳业务工单跨端返回 404；壳工单未接管前 sync-entry 返回脱敏摘要且隐藏任务与节点 IP。"""
+    case_id = "Q2026113000001"
+    running_task = _make_task(case_id=case_id, origin_node_ip="192.168.0.180", ips=["all"])
+    fake_session = AsyncMock()
+
+    monkeypatch.setattr(
+        LogCollectReconcileService,
+        "is_client_active_or_owner",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        LogCollectReconcileService,
+        "sync_case_entry",
+        AsyncMock(
+            return_value={
+                "case_id": case_id,
+                "case_exists": True,
+                "case_state": "running",
+                "checked_at": datetime.now(UTC),
+                "log_server_status": "ok",
+                "needs_node_probe": True,
+                "reconcile": {"promoted_count": 0, "backfilled_count": 0, "session_updated_count": 0},
+                "active_client": {
+                    "client_id": "client-a",
+                    "client_epoch": 1,
+                    "is_active": True,
+                    "ssh_host": "192.168.0.180",
+                },
+                "clients": [{"client_id": "client-a", "client_epoch": 1, "is_active": True}],
+                "is_active_client": False,
+                "tasks": [running_task],
+                "summary": {"total": 1, "running": 1, "ended": 0},
+                "trace_id": "trace-gate-1",
+            }
+        ),
+    )
+
+    app = FastAPI()
+    app.include_router(log_collect_cases.router)
+    app.dependency_overrides[log_collect_cases._get_session] = lambda: fake_session
+    app.dependency_overrides[get_client_id] = lambda: "client-b"
+    client = TestClient(app)
+
+    # 1. 非壳正式对话工单：跨端 sync-entry 与 takeover 均 404
+    monkeypatch.setattr(
+        log_collect_cases,
+        "resolve_data_access",
+        AsyncMock(
+            return_value={
+                "exists": True,
+                "owned": False,
+                "shell_case": False,
+                "task_granted": False,
+                "data_access": False,
+            }
+        ),
+    )
+    assert client.post(f"/api/log-collect/cases/{case_id}/sync-entry", json={}).status_code == 404
+    assert (
+        client.post(
+            f"/api/log-collect/cases/{case_id}/takeover",
+            json={"ssh_host": "192.168.0.180", "ssh_port": 22, "ssh_user": "admin", "ssh_verified": True},
+        ).status_code
+        == 404
+    )
+
+    # 2. 日志壳工单：跨端未接管前 sync-entry 返回脱敏摘要，不暴露 tasks/clients/active_client
+    monkeypatch.setattr(
+        log_collect_cases,
+        "resolve_data_access",
+        AsyncMock(
+            return_value={
+                "exists": True,
+                "owned": False,
+                "shell_case": True,
+                "task_granted": False,
+                "data_access": False,
+            }
+        ),
+    )
+    redacted = client.post(f"/api/log-collect/cases/{case_id}/sync-entry", json={})
+    assert redacted.status_code == 200
+    payload = redacted.json()
+    assert payload["requires_takeover"] is True
+    assert payload["case_state"] == "running"
+    assert payload["summary"] == {"total": 1, "running": 1, "ended": 0}
+    assert payload["tasks"] == []
+    assert payload["clients"] == []
+    assert payload["active_client"] is None
+    assert payload["active_task_evidence_ticket"] is None
+
+
+def test_runtime_state_blocks_same_stage_status_regression() -> None:
+    """同阶段 S5 内 completed 不能被同秒或乱序的 uploading 写回。"""
+    assert resolve_runtime_status(
+        current_status="completed", incoming_status="uploading", recoverable=True
+    ) == ("completed", True)
+    assert resolve_runtime_status(
+        current_status="uploading", incoming_status="collecting", recoverable=True
+    ) == ("uploading", True)
+    assert resolve_runtime_status(
+        current_status="uploading", incoming_status="completed", recoverable=True
+    ) == ("completed", False)
+    assert resolve_runtime_status(
+        current_status="uploading", incoming_status="failed", recoverable=False
+    ) == ("failed", False)
+
+    tid = uuid4()
+    row = {
+        "task_id": str(tid),
+        "case_id": "Q2026113000002",
+        "status": "completed",
+        "progress": 100,
+        "delivery_status": "none",
+        "current_stage": "S5",
+        "archive_path": None,
+        "archive_size": None,
+        "archive_sha256": None,
+        "detail": {},
+        "trace_id": "trace-rt-status-mono",
+        "created_by": "client-a",
+    }
+    session = _FakeRuntimeSession(row, active_client={"client_id": "client-a", "client_epoch": 1})
+    client = _build_evidence_client(session)
+    ticket = LogCollectEvidenceTicket().issue(str(tid), client_id="client-a", client_epoch=1)
+
+    res = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": ticket},
+        json={"stage": "S5", "status": "uploading", "progress": 90},
+    )
+    assert res.status_code == 200
+    assert res.json()["ignored"] is True
+    assert res.json()["reason"] == "status_regressed"
+    assert session.row["status"] == "completed"
+    assert session.row["progress"] == 100

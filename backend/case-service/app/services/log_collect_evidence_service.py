@@ -30,6 +30,17 @@ _MAX_BANDWIDTH_BYTES = 4 * 1024 * 1024
 # S1–S6 阶段序：服务端据此拒绝迟到的低阶快照，避免阶段条在 S6 与 S4 之间跳变。
 _STAGE_RANK = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S5": 5, "S6": 6}
 
+# 同阶段运行态单调序：防止同秒碰撞或重试乱序把 S5 completed 写回 S5 uploading。
+_STATUS_RANK = {
+    "pending": 1,
+    "probing": 2,
+    "installing": 3,
+    "collecting": 4,
+    "packaging": 5,
+    "uploading": 6,
+    "completed": 7,
+}
+
 
 @dataclass(frozen=True)
 class EvidenceTicketClaims:
@@ -69,12 +80,14 @@ class LogCollectEvidenceTicket:
         ttl = _PROBE_TICKET_TTL_SECONDS if probe else _TICKET_TTL_SECONDS
         expires_at = int(time.time()) + ttl
         cid = (client_id or "").strip()
-        if cid:
-            epoch = int(client_epoch or 0)
+        epoch = int(client_epoch) if client_epoch is not None else 0
+        if cid and epoch >= 1:
             encoded = base64.urlsafe_b64encode(cid.encode("utf-8")).decode("ascii").rstrip("=")
             payload = f"evidence:{bound_id}:{expires_at}:{cid}:{epoch}"
             prefix = f"v2.{expires_at}.{encoded}.{epoch}"
         else:
+            # 未拿到真实 client_epoch（如 probe 票据或登记降级）时只签旧两段式票据，
+            # 绝不签出 epoch=0 的伪 v2 票据绕过代际 fencing。
             payload = f"evidence:{bound_id}:{expires_at}"
             prefix = str(expires_at)
         signature = hmac.new(self._secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -100,6 +113,8 @@ class LogCollectEvidenceTicket:
             if not client_id:
                 return None
             client_epoch = int(epoch_text)
+            if client_epoch < 1:
+                return None
             payload = f"evidence:{bound_id}:{expires_text}:{client_id}:{client_epoch}"
         else:
             return None
@@ -128,9 +143,9 @@ async def authorize_evidence_writer(
 
     规则（与接管语义对齐）：
     - 工单尚无 active client（首次采集、接管表未建立）→ 放行，保持向旧流程兼容；
-    - 有 active client 时，写入者必须是它；旧版票据按 ``task.created_by`` 认人；
-    - v2 票据若带非 0 epoch，必须等于当前 active epoch；epoch=0 表示「创建时签发」，
-      允许同一客户端的后续接管继续使用，但被其他客户端顶掉后立即失效。
+    - 有 active client 时，写入者必须是它；旧版两段式票据按 ``task.created_by`` 认人；
+    - 凡 v2 票据均携带真实 ``client_epoch >= 1``，必须严格等于当前 active epoch，
+      同客户端被接管或重签后旧代际票据立即失效。
     """
     row = (
         await session.execute(
@@ -157,7 +172,7 @@ async def authorize_evidence_writer(
     writer = claims.client_id or row["created_by"]
     if writer != active_client_id:
         return False, "not_active_client"
-    if claims.client_epoch not in (None, 0) and int(claims.client_epoch) != int(row["active_client_epoch"] or 0):
+    if claims.client_epoch is not None and int(claims.client_epoch) != int(row["active_client_epoch"] or 0):
         return False, "stale_client_epoch"
     return True, "ok"
 
@@ -179,6 +194,35 @@ def resolve_runtime_stage(
         return incoming, False
     current = str(current_stage or "").upper()
     if _STAGE_RANK.get(incoming, 0) < _STAGE_RANK.get(current, 0):
+        return current, True
+    return incoming, False
+
+
+def resolve_runtime_status(
+    *,
+    current_status: str | None,
+    incoming_status: str | None,
+    recoverable: bool,
+) -> tuple[str, bool]:
+    """解析应落库的运行态 status，返回 ``(status, regressed)``。
+
+    同一阶段（如 S5 内 ``completed`` 与 ``uploading``）或同秒碰撞/缺省 ``observed_at`` 时，
+    仅靠阶段序挡不住状态回退；必须对正向运行态同步强制单调不回退。
+    """
+    current = str(current_status or "").strip().lower()
+    incoming = str(incoming_status or "").strip().lower()
+    if not incoming:
+        return current, False
+    if incoming == "failed":
+        if recoverable:
+            return current, False
+        return "failed", False
+    if current == "failed":
+        # 失败态不由运行态上报翻回运行中（转正只能走 log-server 归档权威或人工操作）
+        return current, False
+    if incoming not in _STATUS_RANK:
+        return current, False
+    if _STATUS_RANK[incoming] < _STATUS_RANK.get(current, 0):
         return current, True
     return incoming, False
 

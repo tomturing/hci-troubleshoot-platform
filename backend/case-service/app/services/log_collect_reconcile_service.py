@@ -330,24 +330,77 @@ def select_session_for_task(
     return candidates[0][1]
 
 
-def verify_ssh_host_for_takeover(ssh_host: str, tasks: Sequence[Any]) -> tuple[bool, str]:
-    """校验接管客户端登录的 SSH 主机是否属于当前工单的目标 HCI。
+def _normalize_cluster_host(raw: Any) -> str | None:
+    """规范化集群节点地址，过滤 all / 0.0.0.0 / 非法字符。"""
+    cleaned = str(raw or "").strip().split("/")[0]
+    if not cleaned or len(cleaned) > 128 or cleaned.lower() == "all" or cleaned in ("0.0.0.0", "::"):
+        return None
+    try:
+        ipaddress.ip_address(cleaned)
+        return cleaned
+    except ValueError:
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,126}", cleaned):
+            return cleaned
+    return None
 
-    规则（对抗性审查收敛）：
+
+def extract_cluster_node_ips(task: Any) -> set[str]:
+    """从锚点任务提取权威目标集群节点集合（绝不因 ips=['all'] 退化为任意放行）。"""
+    allowed: set[str] = set()
+
+    def _add(val: Any) -> None:
+        normalized = _normalize_cluster_host(val)
+        if normalized:
+            allowed.add(normalized)
+
+    _add(_get(task, "origin_node_ip"))
+    for ip in _get(task, "ips") or []:
+        _add(ip)
+
+    detail = _get(task, "detail")
+    if isinstance(detail, Mapping):
+        probe = detail.get("probe")
+        if isinstance(probe, Mapping):
+            for ip in probe.get("host_ips") or []:
+                _add(ip)
+        hosts = detail.get("hosts")
+        if isinstance(hosts, Sequence) and not isinstance(hosts, (str, bytes)):
+            for item in hosts:
+                if isinstance(item, Mapping):
+                    _add(item.get("ip"))
+                else:
+                    _add(item)
+
+    for attr in ("spc_hosts", "script_hosts"):
+        host_rows = _get(task, attr)
+        if isinstance(host_rows, Sequence) and not isinstance(host_rows, (str, bytes)):
+            for item in host_rows:
+                if isinstance(item, Mapping):
+                    _add(item.get("ip"))
+                else:
+                    _add(item)
+
+    return allowed
+
+
+def verify_ssh_host_for_takeover(ssh_host: str, tasks: Sequence[Any]) -> tuple[bool, str]:
+    """校验接管客户端登录的 SSH 主机是否属于当前工单的目标 HCI 集群。
+
+    规则（第一性原理 + 对抗性审查收敛）：
     - 必须提供合法的 IP 地址或主机名；
     - 若工单暂无平台采集任务（空白工单或仅 log-server 手工上传），允许直接接管；
     - 若工单存在平台采集任务：
-      - 若存在活跃或最近任务，校验 `ssh_host` 是否匹配该任务的 `origin_node_ip` 或目标 `ips`；
-      - 当目标 `ips` 包含 `"all"` 时（覆盖集群全部节点），任何合法集群节点 IP 均允许接管。
+      - 从锚点任务聚合 ``origin_node_ip``、显式 ``ips``、``detail.probe.host_ips``、
+        ``detail.hosts`` 与 ``spc_hosts/script_hosts`` 作为目标集群白名单；
+      - ``ips=["all"]`` 表示全集群采集，绝不等价于任意 IP 通配放行；
+      - 校验失败时严禁在 403 文案中回显允许的节点 IP 列表，避免 Oracle 信息泄露。
     """
-    cleaned = (ssh_host or "").strip()
-    if not cleaned or len(cleaned) > 128:
-        return False, "缺少有效的目标 HCI 主机地址"
-    try:
-        ipaddress.ip_address(cleaned)
-    except ValueError:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,126}", cleaned):
-            return False, f"非法的 HCI 主机地址：{cleaned}"
+    cleaned = _normalize_cluster_host(ssh_host)
+    if not cleaned:
+        raw_clean = (ssh_host or "").strip()
+        if not raw_clean or len(raw_clean) > 128:
+            return False, "缺少有效的目标 HCI 主机地址"
+        return False, f"非法的 HCI 主机地址：{raw_clean}"
 
     platform_tasks = [
         t for t in tasks if str(_get(t, "task_source") or "platform") != "manual_log_server"
@@ -357,17 +410,14 @@ def verify_ssh_host_for_takeover(ssh_host: str, tasks: Sequence[Any]) -> tuple[b
 
     # 优先以当前未结束任务为目标锚点，其次取最近一条平台任务
     anchor = next((t for t in platform_tasks if not is_task_ended(t)), platform_tasks[0])
-    origin_ip = str(_get(anchor, "origin_node_ip") or "").strip().split("/")[0]
-    raw_ips = _get(anchor, "ips") or []
-    target_ips = {str(ip).strip() for ip in raw_ips if str(ip).strip()}
-    if not target_ips or "all" in target_ips:
+    allowed = extract_cluster_node_ips(anchor)
+    if not allowed:
         return True, "ok"
-    allowed = target_ips | ({origin_ip} if origin_ip and origin_ip != "0.0.0.0" else set())
     if cleaned in allowed:
         return True, "ok"
     return (
         False,
-        f"当前 SSH 登录主机 {cleaned} 不在工单目标节点集合（{', '.join(sorted(allowed))}）内，请登录对应 HCI 节点后重试",
+        "当前 SSH 登录的 HCI 节点不属于该工单目标集群，请登录原采集集群节点后重试",
     )
 
 
@@ -458,6 +508,98 @@ class LogCollectReconcileService:
         )
         return task_row.first() is not None
 
+    async def verify_bridge_ssh_evidence(
+        self,
+        case_id: str,
+        client_id: str,
+        ssh_host: str,
+        tasks: Sequence[Any],
+        *,
+        probe_host_ips: Sequence[str] | None = None,
+        acli_version: str | None = None,
+    ) -> tuple[bool, str]:
+        """跨客户端接管时，交叉核验服务端桥接留痕或集群探测指纹（不盲信自报布尔值）。
+
+        判定顺序：
+        1. 工单暂无平台任务（空白或纯手工归档）→ 放行；
+        2. ``bridge_execution_logs`` 近期（30 分钟内）存在该工单对目标 ``ssh_host`` 的
+           真实连接/探测事件（且归属当前 client_id 或兼容旧桥未填 user_id）→ 放行；
+        3. 若桥日志尚在异步上报窗口，允许用实时探测的集群成员 IP 集合或 ``acli_version``
+           与锚点任务快照交叉比对兜底；
+        4. 均未命中则拒绝，阻断无 SSH 会话的裸请求猜测内网 IP 强行接管。
+        """
+        platform_tasks = [
+            t for t in tasks if str(_get(t, "task_source") or "platform") != "manual_log_server"
+        ]
+        if not platform_tasks:
+            return True, "no_platform_task"
+
+        normalized_host = _normalize_cluster_host(ssh_host)
+        if not normalized_host:
+            return False, "缺少有效的目标 HCI 主机地址"
+
+        # 路径 1：查 bridge_execution_logs（命中 idx_bridge_execution_logs_case_time 索引）
+        try:
+            row = (
+                await self.session.execute(
+                    text(
+                        """
+                        SELECT 1
+                        FROM bridge_execution_logs
+                        WHERE case_id = :case_id
+                          AND node_ip = :node_ip
+                          AND event IN ('ssh.connected', 'log_collect.probe', 'log_collect.progress')
+                          AND (user_id = :client_id OR user_id IS NULL)
+                          AND created_at >= now() - interval '30 minutes'
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """
+                    ),
+                    {
+                        "case_id": case_id,
+                        "node_ip": normalized_host,
+                        "client_id": client_id,
+                    },
+                )
+            ).first()
+            if row is not None:
+                return True, "bridge_log_verified"
+        except Exception:  # noqa: BLE001 - 桥日志表异常时降级到指纹比对，避免静默 500
+            logger.warning(
+                "log_collect.takeover_bridge_log_query_failed case_id=%s node=%s",
+                case_id,
+                normalized_host,
+                exc_info=True,
+            )
+
+        # 路径 2：实时探测指纹交叉核验（应对刚连上 SSH 异步桥日志尚未落库的窗口）
+        anchor = next((t for t in platform_tasks if not is_task_ended(t)), platform_tasks[0])
+        allowed_ips = extract_cluster_node_ips(anchor)
+        incoming_ips = {
+            h for h in (_normalize_cluster_host(ip) for ip in (probe_host_ips or [])) if h
+        }
+        if incoming_ips and allowed_ips:
+            overlap = incoming_ips & allowed_ips
+            min_required = 2 if len(allowed_ips) >= 2 else 1
+            if normalized_host in overlap and len(overlap) >= min_required:
+                return True, "probe_hosts_verified"
+
+        anchor_detail = _get(anchor, "detail")
+        anchor_probe = anchor_detail.get("probe") if isinstance(anchor_detail, Mapping) else None
+        anchor_acli = str(
+            _get(anchor, "acli_version")
+            or (anchor_probe.get("acli_version") if isinstance(anchor_probe, Mapping) else "")
+            or ""
+        ).strip()
+        incoming_acli = str(acli_version or "").strip()
+        if anchor_acli and incoming_acli and incoming_acli == anchor_acli:
+            return True, "probe_acli_verified"
+
+        return (
+            False,
+            "未检测到当前客户端连接目标 HCI 节点的有效 SSH/探测记录，请先在终端完成连接后再接管",
+        )
+
     async def upsert_client(
         self,
         case_id: str,
@@ -499,9 +641,14 @@ class LogCollectReconcileService:
         # 如果工单还没有任何活跃客户端，首个绑定客户端自动激活
         should_activate = make_active or (current_active is None)
         if should_activate:
-            if current_active is not None and current_active["client_id"] == client_id:
+            if (
+                current_active is not None
+                and current_active["client_id"] == client_id
+                and reason != "ssh_verified_takeover"
+            ):
                 next_epoch = max(1, int(current_active["client_epoch"]))
             else:
+                # 跨客户端接管或同客户端显式重接管都必须推进 epoch，令旧代际 v2 票据立即失效
                 next_epoch = max_epoch + 1
             await self.session.execute(
                 text(
@@ -931,6 +1078,7 @@ class LogCollectReconcileService:
         bridge_version: str | None = None,
         user_agent: str | None = None,
         client_ip: str | None = None,
+        allow_client_upsert: bool = True,
         trace_id: str | None = None,
     ) -> dict[str, Any]:
         """工单入口全链路快检：按三域状态机权威规则返回工单最新完整视图。
@@ -988,21 +1136,26 @@ class LogCollectReconcileService:
         active_client: dict[str, Any] | None = None
         clients: list[dict[str, Any]] = []
         if case_exists:
-            if ssh_verified and ssh_host:
+            if allow_client_upsert and ssh_verified and ssh_host:
                 host_ok, _ = verify_ssh_host_for_takeover(ssh_host, tasks)
-                active_client, clients, _ = await self.upsert_client(
-                    validated_case_id,
-                    client_id,
-                    make_active=host_ok,
-                    ssh_host=ssh_host,
-                    ssh_port=ssh_port,
-                    ssh_user=ssh_user,
-                    bridge_version=bridge_version,
-                    user_agent=user_agent,
-                    client_ip=client_ip,
-                    reason="ssh_verified_takeover" if host_ok else "initial_bind",
-                    trace_id=tid,
-                )
+                if host_ok:
+                    # 入口快检绝不静默抢占已有的 active_client：make_active=False 仅在尚无活跃端时自动首绑，
+                    # 已有其他客户端在线时必须由用户显式点击 POST /takeover 才允许切换控制权。
+                    active_client, clients, _ = await self.upsert_client(
+                        validated_case_id,
+                        client_id,
+                        make_active=False,
+                        ssh_host=ssh_host,
+                        ssh_port=ssh_port,
+                        ssh_user=ssh_user,
+                        bridge_version=bridge_version,
+                        user_agent=user_agent,
+                        client_ip=client_ip,
+                        reason="initial_bind",
+                        trace_id=tid,
+                    )
+                else:
+                    active_client, clients = await self.list_case_clients(validated_case_id)
             else:
                 active_client, clients = await self.list_case_clients(validated_case_id)
 
