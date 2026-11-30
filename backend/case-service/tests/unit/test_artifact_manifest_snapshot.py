@@ -65,7 +65,7 @@ def test_lcam_source_check_covers_all_source_literals() -> None:
     """
     from pathlib import Path
 
-    from app.schemas.log_collect_evidence import Source
+    from app.schemas.log_collect_evidence import Quality, Source
 
     root = Path(__file__).resolve().parents[4]
     schema = (root / "database" / "desired_schema.sql").read_text(encoding="utf-8")
@@ -78,3 +78,17 @@ def test_lcam_source_check_covers_all_source_literals() -> None:
     allowed = set(Source.__args__)  # type: ignore[attr-defined]
     missing = sorted(value for value in allowed if f"'{value}'" not in line)
     assert not missing, f"ck_lcam_source 未包含来源 {missing}：{line.strip()}"
+
+    quality_line = next(
+        (text for text in schema.splitlines() if "ck_lcam_quality" in text),
+        "",
+    )
+    assert quality_line, "desired_schema.sql 缺少 ck_lcam_quality 约束"
+    # 缺台会派生 ``incomplete``，2026-11-30 漏加时同样整批落库失败。
+    quality_allowed = set(Quality.__args__)  # type: ignore[attr-defined]
+    quality_missing = sorted(
+        value for value in quality_allowed if f"'{value}'" not in quality_line
+    )
+    assert not quality_missing, (
+        f"ck_lcam_quality 未包含质量 {quality_missing}：{quality_line.strip()}"
+    )
