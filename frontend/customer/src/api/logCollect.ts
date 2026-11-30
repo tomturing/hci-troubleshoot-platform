@@ -131,6 +131,8 @@ export interface LogCollectTaskCreate {
     architecture?: string
     acli_installed?: boolean
     hosts_count?: number
+    /** 探测到的全集群节点 IP 列表：用于跨端接管时校验目标集群成员 */
+    host_ips?: string[]
     modules_count?: number
     catalog_source?: string
     catalog_note?: string
@@ -554,6 +556,8 @@ export interface CaseSyncEntryResponse {
   active_client?: CaseClientInfo | null
   clients: CaseClientInfo[]
   is_active_client: boolean
+  /** 跨客户端访问日志壳工单且尚未接管时为 true（此时隐藏任务明细与节点 IP 防泄露） */
+  requires_takeover?: boolean
   active_task_evidence_ticket?: string | null
   tasks: LogCollectTask[]
   summary: {
@@ -570,6 +574,8 @@ export interface CaseTakeoverRequest {
   ssh_user: string
   ssh_verified: true
   bridge_version?: string | null
+  probe_host_ips?: string[] | null
+  acli_version?: string | null
 }
 
 export interface CaseTakeoverResponse {

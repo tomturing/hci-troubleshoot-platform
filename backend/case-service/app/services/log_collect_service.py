@@ -224,19 +224,38 @@ def _build_task_detail(
         detail["baseline_report_hash"] = payload.baseline_report_hash
     if payload.probe:
         probe = dict(payload.probe)
+        # 清洗并保留集群探测节点 IP 列表：用于跨端接管时校验目标集群成员，
+        # 避免 ips=["all"] 退化成任意 IP 通配放行。
+        raw_host_ips = probe.get("host_ips")
+        cleaned_host_ips: list[str] = []
+        if isinstance(raw_host_ips, list):
+            seen_ips: set[str] = set()
+            for item in raw_host_ips:
+                candidate = str(item or "").strip().split("/")[0]
+                if not candidate or candidate in seen_ips or candidate in ("all", "0.0.0.0", "::"):
+                    continue
+                seen_ips.add(candidate)
+                cleaned_host_ips.append(candidate)
+                if len(cleaned_host_ips) >= 200:
+                    break
+        if cleaned_host_ips:
+            probe["host_ips"] = cleaned_host_ips
+        else:
+            probe.pop("host_ips", None)
         for key in ("catalog_note", "note"):
             value = probe.get(key)
             if isinstance(value, str) and len(value) > _PROBE_NOTE_MAX_CHARS:
                 probe[key] = value[:_PROBE_NOTE_MAX_CHARS] + "…（已截断，完整内容见 bridge 事件）"
         detail["probe"] = probe
         if len(json.dumps(detail, ensure_ascii=False, default=str)) > _PROBE_SNAPSHOT_MAX_BYTES:
-            # 超限时保留可用于对账的最小集合，不让 detail 变成大对象存储。
+            # 超限时保留可用于对账与接管校验的最小集合，不让 detail 变成大对象存储。
             detail["probe"] = {
                 "truncated": True,
                 "acli_version": probe.get("acli_version"),
                 "acli_build_time": probe.get("acli_build_time"),
                 "architecture": probe.get("architecture"),
                 "hosts_count": probe.get("hosts_count"),
+                **({"host_ips": cleaned_host_ips} if cleaned_host_ips else {}),
                 "catalog_source": probe.get("catalog_source"),
                 "log_server_reachable": probe.get("log_server_reachable"),
                 "http_code": probe.get("http_code"),

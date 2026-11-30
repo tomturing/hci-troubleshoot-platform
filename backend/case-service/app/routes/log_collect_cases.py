@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from shared.database.postgres import DatabaseManager
 from shared.observability.otel import get_current_trace_id
+from shared.security.case_access import resolve_data_access
 from sqlalchemy import text
 
 from ..schemas.log_collect import LogCollectTaskResponse
@@ -69,6 +70,16 @@ class CaseTakeoverRequest(BaseModel):
     ssh_user: str = Field(min_length=1, max_length=64, description="SSH 登录用户名")
     ssh_verified: Literal[True] = Field(description="必须已通过 SSH 登录验真才允许接管")
     bridge_version: str | None = Field(default=None, max_length=64)
+    probe_host_ips: list[str] | None = Field(
+        default=None,
+        max_length=200,
+        description="可选：当前 SSH 会话实时探测到的集群节点 IP 列表，用于无桥日志窗口交叉核验",
+    )
+    acli_version: str | None = Field(
+        default=None,
+        max_length=64,
+        description="可选：当前 SSH 会话探测到的 acli 版本号，用于交叉核验",
+    )
 
 
 class CaseClientInfo(BaseModel):
@@ -102,6 +113,10 @@ class CaseSyncEntryResponse(BaseModel):
     active_client: CaseClientInfo | None = None
     clients: list[CaseClientInfo] = Field(default_factory=list)
     is_active_client: bool = False
+    requires_takeover: bool = Field(
+        default=False,
+        description="跨客户端访问日志壳工单且尚未接管时为 true；此时隐藏任务明细与节点拓扑防信息泄露",
+    )
     active_task_evidence_ticket: str | None = Field(
         default=None,
         description="当当前客户端为唯一生效客户端且存在进行中任务时，签发给 bridge 持续上报的证据票据",
@@ -179,6 +194,17 @@ async def sync_case_entry(
         audit_session_factory=db_mgr.async_session_factory if db_mgr else None,
     )
 
+    access = await resolve_data_access(session, validated_case_id, client_id)
+    caller_authorized = True
+    if access["exists"]:
+        caller_authorized = bool(
+            access["data_access"]
+            or await reconcile_service.is_client_active_or_owner(validated_case_id, client_id)
+        )
+        # 非壳工单（正式排障对话工单）严禁跨客户端访问，按全站防枚举口径返回 404
+        if not access["shell_case"] and not caller_authorized:
+            raise HTTPException(status_code=404, detail="Case not found")
+
     result = await reconcile_service.sync_case_entry(
         validated_case_id,
         client_id,
@@ -189,8 +215,30 @@ async def sync_case_entry(
         bridge_version=body.bridge_version,
         user_agent=request.headers.get("User-Agent"),
         client_ip=request.headers.get("X-Forwarded-For") or (request.client.host if request.client else None),
+        allow_client_upsert=caller_authorized,
         trace_id=trace_id or None,
     )
+
+    # 跨客户端访问日志壳工单且尚未接管：仅返回脱敏摘要与 requires_takeover=True，
+    # 绝不暴露 origin_node_ip / 任务明细 / 客户端 IP，切断先偷看 IP 再伪造接管的攻击链。
+    if access["exists"] and not caller_authorized:
+        return CaseSyncEntryResponse(
+            case_id=result["case_id"],
+            case_exists=result["case_exists"],
+            case_state=result["case_state"],
+            checked_at=result["checked_at"],
+            log_server_status=result["log_server_status"],
+            needs_node_probe=False,
+            reconcile=result["reconcile"],
+            active_client=None,
+            clients=[],
+            is_active_client=False,
+            requires_takeover=True,
+            active_task_evidence_ticket=None,
+            tasks=[],
+            summary=result["summary"],
+            trace_id=result["trace_id"],
+        )
 
     tasks = result["tasks"]
     archive_verified = await _case_archive_verified(validated_case_id, session) if tasks else False
@@ -220,6 +268,7 @@ async def sync_case_entry(
         active_client=CaseClientInfo(**result["active_client"]) if result["active_client"] else None,
         clients=[CaseClientInfo(**c) for c in result["clients"]],
         is_active_client=result["is_active_client"],
+        requires_takeover=False,
         active_task_evidence_ticket=active_ticket,
         tasks=task_responses,
         summary=result["summary"],
@@ -237,18 +286,17 @@ async def takeover_case(
     client_id: str = Depends(get_client_id),
     session=Depends(_get_session),
 ) -> CaseTakeoverResponse:
-    """多客户端接管：校验目标 HCI SSH 登录事实后，原子切换唯一生效客户端并递增 epoch。"""
+    """多客户端接管：校验工单访问门禁、目标 HCI 集群节点与桥接留痕后，原子切换唯一生效客户端并递增 epoch。"""
     try:
         validated_case_id = validate_case_id_str(case_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # 确认工单存在（未建档工单应先走 /cases/resolve 或 /sync-entry）
-    exists = await session.execute(
-        text('SELECT case_id FROM "case" WHERE case_id = :cid LIMIT 1'),
-        {"cid": validated_case_id},
-    )
-    if exists.first() is None:
+    access = await resolve_data_access(session, validated_case_id, client_id)
+    if not access["exists"]:
+        raise HTTPException(status_code=404, detail="Case not found")
+    # 正式对话工单（非壳工单）仅允许归属者本人操作，严禁跨客户端接管
+    if not access["shell_case"] and not access["owned"]:
         raise HTTPException(status_code=404, detail="Case not found")
 
     db_mgr = database_manager or getattr(request.app.state, "database_manager", None)
@@ -262,6 +310,22 @@ async def takeover_case(
     host_ok, reason = verify_ssh_host_for_takeover(payload.ssh_host, tasks)
     if not host_ok:
         raise HTTPException(status_code=403, detail=reason)
+
+    caller_authorized = bool(
+        access["data_access"]
+        or await reconcile_service.is_client_active_or_owner(validated_case_id, client_id)
+    )
+    if not caller_authorized:
+        evidence_ok, evidence_reason = await reconcile_service.verify_bridge_ssh_evidence(
+            validated_case_id,
+            client_id,
+            payload.ssh_host,
+            tasks,
+            probe_host_ips=payload.probe_host_ips,
+            acli_version=payload.acli_version,
+        )
+        if not evidence_ok:
+            raise HTTPException(status_code=403, detail=evidence_reason)
 
     trace_id = _resolve_trace_id(x_trace_id, x_request_id)
     active_client, clients, epoch = await reconcile_service.upsert_client(

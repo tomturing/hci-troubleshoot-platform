@@ -676,12 +676,13 @@ async def create_task(
         raise _problem("LC-PLUGIN-007", "该工单已有进行中的日志收集任务") from exc
 
     # 登记发起客户端为当前工单的唯一生效客户端，支撑后续跨浏览器/换设备接管与审计
+    issued_client_epoch: int | None = None
     try:
         reconcile_svc = LogCollectReconcileService(
             service.repository.session,
             audit_session_factory=database_manager.async_session_factory if database_manager else None,
         )
-        await reconcile_svc.upsert_client(
+        _, _, issued_client_epoch = await reconcile_svc.upsert_client(
             payload.case_id,
             client_id,
             make_active=True,
@@ -791,10 +792,12 @@ async def create_task(
     _attach_display(response, task)
     _attach_p1_ticket(response, tickets)
     # 证据票据只在创建时签发：bridge 用它上报探测/速率/包内容/进程日志，
-    # 票据绑定 task_id 与创建者身份，接管后旧票据立即失效（client_epoch 由接管侧签发）。
+    # 票据同时绑定 task_id、创建者 client_id 与真实 client_epoch（>=1），
+    # 无论是跨端接管还是同端重接管，旧代际票据均立即失效。
     response.evidence_ticket = LogCollectEvidenceTicket().issue(
         str(task.task_id),
-        client_id=task.created_by,
+        client_id=task.created_by if issued_client_epoch else None,
+        client_epoch=issued_client_epoch,
     )
     return response
 

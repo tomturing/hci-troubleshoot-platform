@@ -1512,7 +1512,14 @@ async function handleTakeoverCase() {
     return
   }
   try {
-    await chatStore.takeoverLogCollectCase()
+    const probeHostIps = (probeResult.value?.hosts ?? [])
+      .map((item) => item.ip)
+      .filter((ip): ip is string => Boolean(ip))
+      .slice(0, 200)
+    await chatStore.takeoverLogCollectCase({
+      probeHostIps,
+      acliVersion: probeResult.value?.acli_version || null,
+    })
     ElMessage.success('已接管工单并切换为当前唯一生效客户端')
     await restoreTaskState(true)
     const activeTask =
@@ -1798,6 +1805,7 @@ const hasPinnedAlerts = computed(
   () =>
     chatStore.logCollectCaseOwned === false ||
     chatStore.logCollectIsActiveClient === false ||
+    chatStore.logCollectRequiresTakeover === true ||
     prepareState.value === 'failed' ||
     Boolean(acliFailure.value) ||
     // 阶段二结论同样属于“必须让用户看到的结论”：它不阻断采集，但它是插件收敛的
@@ -3446,6 +3454,10 @@ async function handleStart() {
               architecture: probeResult.value.architecture,
               acli_installed: probeResult.value.acli_installed,
               hosts_count: probeResult.value.hosts?.length ?? 0,
+              host_ips: (probeResult.value.hosts ?? [])
+                .map((item) => item.ip)
+                .filter((ip): ip is string => Boolean(ip))
+                .slice(0, 200),
               modules_count: probeResult.value.modules?.length ?? 0,
               catalog_source: probeResult.value.catalog_source,
               catalog_note: probeResult.value.catalog_note,
@@ -5893,20 +5905,32 @@ onBeforeUnmount(() => {
     <div v-if="hasPinnedAlerts" class="lc-alerts">
       <!-- 跨浏览器/换设备接管提示：只要登录同一目标 HCI 的 SSH 即允许原子切换唯一生效客户端 -->
       <el-alert
-        v-if="chatStore.logCollectCaseOwned === false || chatStore.logCollectIsActiveClient === false"
+        v-if="
+          chatStore.logCollectCaseOwned === false ||
+          chatStore.logCollectIsActiveClient === false ||
+          chatStore.logCollectRequiresTakeover === true
+        "
         type="warning"
         :closable="false"
         show-icon
         :title="
-          chatStore.logCollectIsActiveClient === false && chatStore.logCollectActiveClient
-            ? '当前工单由其他客户端接管中'
-            : '该工单属于其他会话身份'
+          chatStore.logCollectRequiresTakeover
+            ? '需要通过目标 HCI 验真接管后查看任务明细'
+            : chatStore.logCollectIsActiveClient === false && chatStore.logCollectActiveClient
+              ? '当前工单由其他客户端接管中'
+              : '该工单属于其他会话身份'
         "
       >
         <div class="lc-claim">
           <p class="lc-claim-text">
-            当前页面可实时查看 HTP 最新任务进展。如需在本浏览器/设备继续操作（补交付、续传或下发新任务），
-            只要已通过 SSH 登录同一目标 HCI 节点，点击下方「接管并继续」即可切换为唯一生效客户端。
+            <template v-if="chatStore.logCollectRequiresTakeover">
+              当前为跨浏览器/跨设备访问，系统已隐藏任务与节点拓扑明细以防泄露。请先通过 SSH 登录该工单对应的目标
+              HCI 节点，再点击下方「接管并继续」完成验真并同步完整任务列表。
+            </template>
+            <template v-else>
+              当前页面可实时查看 HTP 最新任务进展。如需在本浏览器/设备继续操作（补交付、续传或下发新任务），
+              只要已通过 SSH 登录同一目标 HCI 节点，点击下方「接管并继续」即可切换为唯一生效客户端。
+            </template>
           </p>
           <div class="lc-claim-actions">
             <el-button
