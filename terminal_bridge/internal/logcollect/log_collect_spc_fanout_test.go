@@ -4,6 +4,7 @@ package logcollect
 // 写完怎么证明、什么时候还原、还原状态怎么表达"这些会导致静默错采的判定。
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,6 +58,38 @@ func TestSpcTargetSet(t *testing.T) {
 			}
 		}
 	})
+}
+
+// 两类失败必须给出不同短名：清单为空要引导手填 IP，IP 非法要指出输入错误。
+// 共用短名会让平台只能按文案兜底，正是 Q2026113000107 显示「失败原因未归因」的根因。
+func TestSpcTargetErrorClassification(t *testing.T) {
+	cases := []struct {
+		name  string
+		ips   string
+		hosts []logCollectHostOption
+		want  string
+	}{
+		{name: "all 无清单", ips: "all", want: "spc_hosts_unknown"},
+		{name: "空值按 all 处理", ips: "", want: "spc_hosts_unknown"},
+		{name: "非法 IP", ips: "1.2.3.999", want: "invalid_ips"},
+		{name: "只有分隔符", ips: ",,", want: "invalid_ips"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := spcTargetSet(tc.ips, tc.hosts)
+			if err == nil {
+				t.Fatalf("%q 应失败", tc.ips)
+			}
+			if got := spcTargetErrType(err, "fallback"); got != tc.want {
+				t.Fatalf("%q 短名 = %s，期望 %s", tc.ips, got, tc.want)
+			}
+		})
+	}
+
+	// 非本函数产生的错误必须沿用调用点原有短名，避免把未知失败改判成空清单。
+	if got := spcTargetErrType(fmt.Errorf("其它故障"), "script_hosts_unknown"); got != "script_hosts_unknown" {
+		t.Fatalf("未知错误短名 = %s，期望沿用 fallback", got)
+	}
 }
 
 func TestSpcValidIPv4(t *testing.T) {

@@ -22,6 +22,7 @@ package logcollect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -378,6 +379,26 @@ func (s spcApplySpec) files() []spcSlotFile {
 	return []spcSlotFile{{Slot: s.Slot, Content: s.Content, SHA256: spcSHA256(s.Content)}}
 }
 
+// spcTargetError 让「清单为空」与「IP 非法」两种原因各自带上自己的校验短名。
+// 对抗性审查：两者都发生在同一个函数里，如果共用一个 spc_hosts_unknown 短名，
+// 平台就分不清「需要手填 IP」还是「输入了非法 IP」，只能退回文案兜底——而兜底
+// 正是 2026-11-30 Q2026113000107 落到「失败原因未归因」的直接原因。
+type spcTargetError struct {
+	errType string
+	msg     string
+}
+
+func (e *spcTargetError) Error() string { return e.msg }
+
+// spcTargetErrType 取短名；未来新增的未知错误仍回落到调用点原有短名，不改变旧语义。
+func spcTargetErrType(err error, fallback string) string {
+	var typed *spcTargetError
+	if errors.As(err, &typed) && typed.errType != "" {
+		return typed.errType
+	}
+	return fallback
+}
+
 // spcTargetSet 决定本次要写哪些节点。
 //
 // all 语义必须落到"节点清单"上：拿不到清单就拒绝，绝不退化成"只写发起节点"——
@@ -392,7 +413,7 @@ func spcTargetSet(ips string, hosts []logCollectHostOption) ([]string, bool, err
 			}
 		}
 		if len(targets) == 0 {
-			return nil, true, fmt.Errorf("节点清单为空，无法确定要写哪些节点")
+			return nil, true, &spcTargetError{errType: "spc_hosts_unknown", msg: "节点清单为空，无法确定要写哪些节点"}
 		}
 		return spcDedupeIPs(targets), true, nil
 	}
@@ -403,12 +424,12 @@ func spcTargetSet(ips string, hosts []logCollectHostOption) ([]string, bool, err
 			continue
 		}
 		if !spcValidIPv4(ip) {
-			return nil, false, fmt.Errorf("非法主机 IP：%s", ip)
+			return nil, false, &spcTargetError{errType: "invalid_ips", msg: fmt.Sprintf("非法主机 IP：%s", ip)}
 		}
 		list = append(list, ip)
 	}
 	if len(list) == 0 {
-		return nil, false, fmt.Errorf("未指定目标主机")
+		return nil, false, &spcTargetError{errType: "invalid_ips", msg: "未指定目标主机"}
 	}
 	return spcDedupeIPs(list), false, nil
 }
@@ -693,7 +714,7 @@ func prepareSpcScenario(b *session.Hub, ctx context.Context, s *sshx.SSHSession,
 	}
 	targets, all, err := spcTargetSet(msg.IPs, hosts)
 	if err != nil {
-		return nil, &spcRejection{ErrType: "spc_hosts_unknown", Message: err.Error()}
+		return nil, &spcRejection{ErrType: spcTargetErrType(err, "spc_hosts_unknown"), Message: err.Error()}
 	}
 
 	state := &spcTaskState{
@@ -1407,7 +1428,7 @@ func handleSpcRestore(b *session.Hub, ctx context.Context, s *sshx.SSHSession, m
 		}
 		targets, _, err := spcTargetSet(msg.IPs, hosts)
 		if err != nil {
-			return nil, "spc_hosts_unknown", err.Error()
+			return nil, spcTargetErrType(err, "spc_hosts_unknown"), err.Error()
 		}
 		plan.Targets = targets
 		plan.LocalIPs = SpcLocalAddresses(s, ctx)

@@ -366,6 +366,11 @@ const HINTS: Record<string, LogCollectErrorHint> = {
     check: ["任务详情 detail.spc_hosts 里确认该节点 error_code 为 LC-SPC-011。", "核对该节点是否有并发的自定义场景采集任务。"],
     fix: ["等待进行中的写入完成后重新下发。", "不要并发下发写同一节点的自定义场景任务。"],
   },
+  "LC-SPC-012": {
+    title: "节点清单为空",
+    check: ["在发起节点用 acli 查询集群节点列表（node list），确认是否返回节点。", "确认该节点 acli 已安装，且能正常连接集群与日志服务器。"],
+    fix: ["改为手动填写目标节点 IP 后重新下发采集。", "若 acli 节点枚举持续为空，请检查 acli 安装与集群注册状态后重试。"],
+  },
   "LC-TRANSFER-001": {
     title: "压缩包不存在",
     check: ["按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"],
