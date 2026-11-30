@@ -9,8 +9,12 @@ LC-SPC-001，客户被引导去核对节点目录，实际只需升级 exe。
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from app.models.log_collect import LogCollectTask
+from app.repositories.log_collect_repo import LogCollectTaskRepository
+from app.schemas.log_collect import LogCollectTaskPatch
 from app.services.log_collect_service import (
     BRIDGE_VERSION_FIXED_CODES,
     BRIDGE_VERSION_OUTDATED_CODE,
@@ -124,3 +128,30 @@ class TestAttributeBridgeVersion:
         task = _task(code="")
         await _service("v2.36.0-28-g2dd1d13d").attribute_bridge_version(task)
         assert task.error_code == ""
+
+
+class TestSaveBoundary:
+    @pytest.mark.asyncio
+    async def test_update_task_failed_rewrites_at_save_boundary(self) -> None:
+        """真实保存路径必须调用版本归因，否则单独测方法没有意义。"""
+        repo = MagicMock(spec=LogCollectTaskRepository)
+        task = MagicMock(spec=LogCollectTask)
+        task.status = "collecting"
+        task.progress = 0
+        task.case_id = "Q2026113000105"
+        task.task_id = "11111111-1111-1111-1111-111111111111"
+        task.error_code = "LC-SPC-001"
+        task.error_message = "场景清单写入未通过：192.168.4.233 — 场景清单目录缺失"
+        task.detail = {}
+        task.trace_id = "trace-1"
+        task.created_by = "client-1"
+        repo.get_by_id = AsyncMock(return_value=task)
+        repo.get_active_bridge_version = AsyncMock(return_value="v2.36.0-28-g2dd1d13d")
+        repo.flush = AsyncMock()
+        repo.refresh = AsyncMock()
+        service = LogCollectService(repo)
+
+        await service.update_task(str(task.task_id), LogCollectTaskPatch(status="failed"))
+
+        assert task.error_code == BRIDGE_VERSION_OUTDATED_CODE
+        repo.get_active_bridge_version.assert_awaited_once_with("Q2026113000105")
