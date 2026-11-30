@@ -1,8 +1,8 @@
 {
-  "version": "v2.38.0-34-gdc063161",
-  "commit": "dc063161e06b",
-  "build_time": "2026-11-29T03:07:26Z",
+  "version": "v2.38.0-43-g969f4f92",
+  "commit": "969f4f924a49",
+  "build_time": "2026-11-30T04:36:32Z",
   "goos": "windows",
   "goarch": "amd64",
-  "sha256": "d0b8df258ffa50b1feb581a4be431aa51464f5479ab1848ad17e4ae2469d85c2"
+  "sha256": "9cc7d85b42319aaa6b0de1644fbb5c223f109e4e7a750ffdbac6030e7a1d5764"
 }
