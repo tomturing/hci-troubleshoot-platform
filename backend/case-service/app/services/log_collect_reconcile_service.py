@@ -34,8 +34,9 @@ from shared.observability.metrics import (
     LOG_COLLECT_RECONCILE_TOTAL,
 )
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from ..config import settings
 from ..models.log_collect import CaseLogCollectClient, LogCollectTask
@@ -911,6 +912,9 @@ class LogCollectReconcileService:
         bound_legacy_ids: list[str] = []
         session_updated_ids: list[str] = []
         backfilled_count = 0
+        # detail 补丁延后到 flush 之后再落库：先让本轮的列变更（状态/进度等）写完，
+        # 再对 detail 做 jsonb 合并，两者互不覆盖。
+        detail_merges: list[tuple[Any, dict[str, Any]]] = []
 
         for task, arch in matched_pairs:
             bind_key = archive_bind_key_of(arch)
@@ -932,9 +936,14 @@ class LogCollectReconcileService:
 
             # failed 任务只有在强绑定（或来源明确 + 体积一致的弱匹配）时才会走到这里：
             # log-server 有归档而平台写 failed，说明失败结论是错的，必须纠正而不是另建一条任务。
-            detail = dict(task.detail or {})
+            #
+            # detail 只写本路径负责的键，且必须由数据库做 jsonb 合并：
+            # 这里读到的是会话内快照，可能早于证据线程刚落库的 artifact_*；
+            # 整块覆盖会把「内容核验 ok」冲掉，已交付工单随即退回「有疑点」
+            # （2026-11-30 Q2026113001619：13:00:16 落 ok，13:00:18 被抹）。
+            detail_patch: dict[str, Any] = {}
             if status_now == "failed":
-                detail["recovered_from_failed"] = {
+                detail_patch["recovered_from_failed"] = {
                     "recovered_at": checked_at.isoformat(),
                     "error_code": str(_get(task, "error_code") or ""),
                     "error_message": str(_get(task, "error_message") or "")[:500],
@@ -951,7 +960,7 @@ class LogCollectReconcileService:
                     trigger,
                     tid,
                 )
-            detail["p1_archive_check"] = {
+            detail_patch["p1_archive_check"] = {
                 "verified": True,
                 "reason": "matched_log_server_archive",
                 "filename": f"{case_id}.zip",
@@ -963,7 +972,7 @@ class LogCollectReconcileService:
                 "checked_at": checked_at.isoformat(),
                 "source": f"reconcile_{trigger}",
             }
-            detail["log_server_reconciled_at"] = checked_at.isoformat()
+            detail_patch["log_server_reconciled_at"] = checked_at.isoformat()
             task.status = "completed"
             task.progress = 100
             task.current_stage = "S6"
@@ -989,7 +998,7 @@ class LogCollectReconcileService:
                 # 只有强绑定才敢把完整性标成 verified；时间窗弱匹配只说明“包在”，不证明“是这份包”。
                 if strong:
                     task.integrity_state = "verified"
-            task.detail = detail
+            detail_merges.append((task, detail_patch))
             promoted_ids.append(str(task.task_id))
             logger.info(
                 "log_collect.reconcile_promoted case_id=%s task_id=%s stored_name=%s bind_key=%s strong=%s from_failed=%s trigger=%s trace_id=%s",
@@ -1016,20 +1025,22 @@ class LogCollectReconcileService:
                 continue
 
             sess_status = str(sess.get("status") or "uploading").lower()
-            detail = dict(task.detail or {})
-            detail["log_server_session"] = {
-                "upload_id": sess.get("upload_id"),
-                "status": sess_status,
-                "progress": sess.get("progress"),
-                "uploaded_size": sess.get("uploaded_size"),
-                "file_size": sess.get("file_size"),
-                "received_chunks": sess.get("received_chunks"),
-                "chunk_total": sess.get("chunk_total"),
-                "idle_seconds": sess.get("idle_seconds"),
-                "stalled": bool(sess.get("stalled")),
-                "error": sess.get("error"),
-                "upload_source": sess.get("upload_source"),
-                "checked_at": checked_at.isoformat(),
+            # 同上：只合并本路径负责的键，避免把并发写入的 artifact_* 抹掉。
+            detail_patch = {
+                "log_server_session": {
+                    "upload_id": sess.get("upload_id"),
+                    "status": sess_status,
+                    "progress": sess.get("progress"),
+                    "uploaded_size": sess.get("uploaded_size"),
+                    "file_size": sess.get("file_size"),
+                    "received_chunks": sess.get("received_chunks"),
+                    "chunk_total": sess.get("chunk_total"),
+                    "idle_seconds": sess.get("idle_seconds"),
+                    "stalled": bool(sess.get("stalled")),
+                    "error": sess.get("error"),
+                    "upload_source": sess.get("upload_source"),
+                    "checked_at": checked_at.isoformat(),
+                }
             }
             if sess_status == "pending":
                 task.current_stage = "S6"
@@ -1044,7 +1055,7 @@ class LogCollectReconcileService:
                 task.current_stage = "S6"
                 task.delivery_status = "failed"
                 task.delivery_error = str(sess.get("error") or "日志服务器合片失败")[:500]
-            task.detail = detail
+            detail_merges.append((task, detail_patch))
             session_updated_ids.append(str(task.task_id))
 
         # 补录未匹配任何平台任务的 log-server 手工上传归档件
@@ -1079,6 +1090,7 @@ class LogCollectReconcileService:
                 "backfilled_count": 0,
                 "needs_node_probe": needs_node_probe,
             }
+        await self._merge_task_details(detail_merges)
         return {
             "promoted_task_ids": promoted_ids,
             "bound_legacy_task_ids": bound_legacy_ids,
@@ -1086,6 +1098,43 @@ class LogCollectReconcileService:
             "backfilled_count": backfilled_count,
             "needs_node_probe": needs_node_probe,
         }
+
+    async def _merge_task_details(self, merges: Sequence[tuple[Any, dict[str, Any]]]) -> None:
+        """把 detail 补丁按 jsonb ``||`` 原子合并进任务行，绝不整块覆盖。
+
+        第一性原理：detail 是多个写入方共享的证据容器（对账、内容核验、运行时
+        状态、审计各自只拥有自己的键）。任何一方"先读整块、再写整块"都会覆盖
+        并发写入的键——读到的快照可能早于对方提交，写回即抹除。合并在数据库侧
+        完成，任何时刻都只是"并上我负责的几个键"，与并发写入天然兼容。
+
+        合并后同步内存视图且不标脏：同一请求内后续读取能立即看到新键，
+        而 flush/commit 也不会把整块 detail 再重写一遍。
+        """
+        for task, patch in merges:
+            if not patch:
+                continue
+            await self.session.execute(
+                text(
+                    """
+                    UPDATE log_collect_task
+                    SET detail = COALESCE(detail, '{}'::jsonb) || CAST(:patch AS jsonb),
+                        -- 用 clock_timestamp 而非 CURRENT_TIMESTAMP：后者是事务开始时间，
+                        -- 批量对账一页可能跨几十秒，会把 updated_at 写回更早的时刻。
+                        updated_at = clock_timestamp()
+                    WHERE task_id = :task_id
+                    """
+                ),
+                {
+                    "task_id": str(_get(task, "task_id")),
+                    "patch": json.dumps(patch, ensure_ascii=False),
+                },
+            )
+            merged = {**dict(_get(task, "detail") or {}), **patch}
+            try:
+                set_committed_value(task, "detail", merged)
+            except (AttributeError, InvalidRequestError):
+                # 单测里的轻量任务对象没有 ORM 仪表化状态，退回普通赋值。
+                task.detail = merged  # type: ignore[attr-defined]
 
     # ── 入口全链路快检（custom-ui 确定工单后第一步调用）────────────────────────────
 
