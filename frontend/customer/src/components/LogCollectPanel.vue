@@ -7,7 +7,7 @@
  *  2. 20 GiB 不走浏览器：分片由 bridge 直传 `/api/direct/...`；
  *  3. 平台不做任何自动清理：结束后只提示路径与命令，由用户自行清理。
  */
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   buildAcliSyncMessage,
@@ -421,6 +421,114 @@ let acliFailureToastPending = false
 const acliRetrying = ref(false)
 /** 插件不完整场景的重新安装进行中：与安装失败卡的重试锁分开，避免互相置灰。 */
 const reinstalling = ref(false)
+/**
+ * 强制重装的常驻状态：安装过程可能持续数分钟，而 ElMessage 几秒就消失。
+ * 没有这块状态时，用户只能去 HCI 后台敲 acli --version 才能知道装没装好——
+ * 正是截图里"页面根本不能显示 acli 是否已被正常重新安装"的缺口。
+ *
+ * 与 acliLive 的分工：acliLive 是"任意一次 acli_sync 的通用进度"，
+ * 这里只记"本次强制重装"的结论与起止时间，且成功时带上重探读到的真实版本。
+ */
+const reinstallStatus = ref<null | {
+  phase: 'running' | 'installed' | 'failed'
+  message: string
+  percent: number
+  startedAt: number
+  finishedAt?: number
+  version?: string
+  buildTime?: string
+  traceId: string
+  /** 只在探测节点与重装节点一致时刷新版本，避免异节点探测覆盖结论 */
+  nodeIp: string
+}>(null)
+/**
+ * 重装状态卡的版本取值为何是 computed：prepare() 在结果态未必真的发出探测，
+ * 快照式写一次会永远停在"待重探"。这里以"当前探测结果"为准，
+ * 任何一次探测（自动复查或用户点「重新探测」）都能把真实版本补上。
+ */
+const reinstallVersionText = computed(() => {
+  const status = reinstallStatus.value
+  if (!status || status.phase !== 'installed') return ''
+  if (status.nodeIp && status.nodeIp !== nodeIp.value) return status.version || ''
+  // 回包版本是安装后重新读到的权威事实，优先于任何探测快照。
+  if (status.version) return status.version
+  // 兜底只能信任"安装完成之后"发生的探测：安装前的探测快照是旧版本，
+  // 拿它当重装后的版本就是把旧版本谎报成新装的结果（现场最怕这种）。
+  if (probedAt.value && status.finishedAt && probedAt.value >= status.finishedAt) {
+    return probeResult.value?.acli_version || ''
+  }
+  return ''
+})
+const reinstallBuildText = computed(() => {
+  const status = reinstallStatus.value
+  if (!status || status.phase !== 'installed') return ''
+  if (status.nodeIp && status.nodeIp !== nodeIp.value) return status.buildTime || ''
+  if (status.buildTime) return status.buildTime
+  if (probedAt.value && status.finishedAt && probedAt.value >= status.finishedAt) {
+    return probeResult.value?.acli_build_time || ''
+  }
+  return ''
+})
+
+/**
+ * 重装结论跨刷新保留：安装耗时数分钟，用户可能在完成后刷新页面；
+ * 若只存在内存里，刷新后又回到"只有红色失败卡、看不出装没装好"的原点。
+ * 只存终态（running 刷新后进程可能已结束，存了反而是假象）。
+ */
+const REINSTALL_STATUS_KEY = 'hci_acli_reinstall_status'
+/**
+ * 结论有效期：只用来"刷新后仍能看到刚才的结论"，不是长期档案。
+ * 过期后静默丢弃——避免几天后回看同一工单仍显示"重装成功"，
+ * 而此时插件可能早又被改坏，卡片就成了新的误导源。
+ */
+const REINSTALL_STATUS_TTL_MS = 24 * 60 * 60 * 1000
+// 重装是集群级操作（安装器向所有节点分发），结论按工单存即可；
+// 按节点存会在详情面板 nodeIp 尚未就绪时读不到（刷新后状态卡消失）。
+function reinstallStorageKey(caseId: string) {
+  return `${REINSTALL_STATUS_KEY}:${caseId}`
+}
+function loadReinstallStatus(): typeof reinstallStatus.value {
+  if (!props.caseId) return null
+  const key = reinstallStorageKey(props.caseId)
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as NonNullable<typeof reinstallStatus.value>
+    if (parsed.phase !== 'installed' && parsed.phase !== 'failed') return null
+    const finishedAt = Number(parsed.finishedAt || 0)
+    if (!finishedAt || Date.now() - finishedAt > REINSTALL_STATUS_TTL_MS) {
+      localStorage.removeItem(key)
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+function saveReinstallStatus(status: NonNullable<typeof reinstallStatus.value>) {
+  if (status.phase === 'running') return
+  try {
+    localStorage.setItem(reinstallStorageKey(props.caseId), JSON.stringify(status))
+  } catch {
+    // 隐私模式等场景下 localStorage 不可用：内存态仍可见，不阻断主流程
+  }
+}
+// nodeIp 是 computed，必须在 setup 完成后才能读：在 onMounted 里恢复，
+// 不能在声明处直接调用（会撞上 TDZ）。
+onMounted(() => {
+  reinstallStatus.value = loadReinstallStatus()
+})
+// 切换工单时组件实例是复用的（App.vue 未按 caseId 加 key）：
+// 不重读就会把上一单的"重装成功"显示到新工单上，属于跨工单串状态。
+watch(
+  () => props.caseId,
+  () => {
+    reinstallStatus.value = loadReinstallStatus()
+  },
+)
+watch(reinstallStatus, (status) => {
+  if (status) saveReinstallStatus(status)
+})
 /**
  * 阶段二（插件差量收敛）回执：与 acliFailure 相互独立。
  *
@@ -1840,6 +1948,10 @@ const hasPinnedAlerts = computed(
     // 唯一客户端痕迹。漏进这个条件，下面的回执卡片会被整个固定提示区一起 v-if 掉。
     Boolean(acliPluginSyncBlocked.value) ||
     acliPluginSync.value !== null ||
+    // 重装状态卡同样挂在固定提示区里：漏掉这条，重装成功后（acliFailure 已清空、
+    // 且没有其它固定提示时）刷新页面会把整块 v-if 掉，用户又只剩一条失败的旧诊断，
+    // 表现为“装完了但页面什么都没有”。这正是现场反馈的问题。
+    Boolean(reinstallStatus.value) ||
     Boolean(nodeSyncHint.value) ||
     Boolean(cleanupTip.value) ||
     Boolean(resultCleanupTip.value),
@@ -2031,6 +2143,21 @@ async function probeOnce(targetNode: string, token: number): Promise<ProbeResult
   if (token !== prepareToken) return null
   probeResult.value = data
   applyCatalog(data)
+  // 重装成功后由任意一次探测（重探/自动复查）补齐真实版本：
+  // 快照式写在 handleReinstallAcli 里会漏掉"重探迟到"的情况，页面永远停在"待重探"。
+  if (
+    reinstallStatus.value?.phase === 'installed' &&
+    reinstallStatus.value.nodeIp === targetNode &&
+    !reinstallStatus.value.version &&
+    data.acli_version
+  ) {
+    reinstallStatus.value = {
+      ...reinstallStatus.value,
+      version: data.acli_version,
+      buildTime: data.acli_build_time || '',
+      message: '已用平台版本强制覆盖安装',
+    }
+  }
   // 同节点确认 acli 恢复后，把旧的失败卡片与红条一起收掉。
   reconcileAcliFailure(data, targetNode)
   return data
@@ -2349,6 +2476,11 @@ function handleMessage(event: MessageEvent) {
     if (facts.integrityState) acliLive.integrity = facts.integrityState
     if (facts.attempts) acliLive.attempts = facts.attempts
     if (facts.installOutput) acliLive.installOutput = facts.installOutput
+    // 强制重装的进度要常驻可见：安装每个阶段都刷这里，页面不再只是转圈。
+    if (reinstallStatus.value?.phase === 'running') {
+      reinstallStatus.value.message = data.message || ''
+      reinstallStatus.value.percent = facts.percent
+    }
     return
   }
   if (data.type === 'acli_sync_result') {
@@ -4048,6 +4180,15 @@ async function handleReinstallAcli() {
     typeof crypto !== 'undefined' && 'randomUUID' in crypto
       ? crypto.randomUUID()
       : `lc-reinstall-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  // 常驻状态从这里开始：安装可能持续数分钟，用户必须能在页面上看到"正在做什么"。
+  reinstallStatus.value = {
+    phase: 'running',
+    message: '正在连接节点并准备强制重装…',
+    percent: 0,
+    startedAt: Date.now(),
+    traceId,
+    nodeIp: nodeIp.value,
+  }
   try {
     const ws = await openSocket()
     const credentials = await acliSyncCredentialOptions(props.caseId)
@@ -4074,37 +4215,88 @@ async function handleReinstallAcli() {
       const reason =
         result.status === 'up_to_date'
           ? '桥未执行强制重装（返回 up_to_date），节点上的 acli 版本未被覆盖'
-          : undefined
+          : result.message || 'acli 强制重装失败'
+      reinstallStatus.value = {
+        ...reinstallStatus.value!,
+        phase: 'failed',
+        message: reason,
+        finishedAt: Date.now(),
+      }
       recordAcliFailure(
-        {
-          ...result,
-          message: reason || result.message || 'acli 强制重装失败',
-          trace_id: result?.trace_id || traceId,
-        },
+        { ...result, message: reason, trace_id: result?.trace_id || traceId },
         'acli 强制重装失败',
       )
-      showAcliFailureToast(result.message || 'acli 强制重装失败')
+      showAcliFailureToast(reason)
       return
     }
     clearAcliFailure()
+    // 版本直接取安装回包的权威事实：桥在 --install --force 后重新执行 acli --version
+    // 读到 newVer/newBuild 才回的 installed（acli.go 的 CurrentVersion/LatestVersion），
+    // 不必等探测时序，也不必让用户去 HCI 后台手敲 --version。
+    const installedVersion = String(result?.current_version || '').trim()
+    const installedBuild = String(result?.latest_version || '').trim()
+    reinstallStatus.value = {
+      ...reinstallStatus.value!,
+      phase: 'installed',
+      message: '已用平台版本强制覆盖安装',
+      percent: 100,
+      finishedAt: Date.now(),
+      version: installedVersion,
+      buildTime: installedBuild,
+    }
     ElMessage.success('acli 已用平台版本强制覆盖安装，插件目录已重新分发；正在重新探测集群状态')
     // 重装改变了插件落盘事实，必须重探才能刷新 S2 状态，否则用户看到的还是旧结论。
-    await prepare({ silent: true, retries: false })
+    // prepare 失败不推翻"安装已成功"这个事实：只记下没能当场读到版本，引导用户重探。
+    try {
+      await prepare({ silent: true, retries: false })
+    } catch (probeError: any) {
+      console.warn('[acli] 重装成功但重探失败:', probeError)
+      reinstallStatus.value = {
+        ...reinstallStatus.value!,
+        phase: 'installed',
+        message: '强制覆盖安装已完成，但自动重探未成功；可点「重新探测」读取新版本',
+        finishedAt: Date.now(),
+      }
+      return
+    }
+    // 版本号只能来自重探的真实结果，不能用安装包文件名猜——同机多份 acli 时
+    // 手敲 --version 看到的可能不是这次覆盖的那份（截图里用户正是去后台敲的）。
+    // 探测只补回包没给版本的情况，不能把权威的 installed 版本覆盖成空值。
+    reinstallStatus.value = {
+      ...reinstallStatus.value!,
+      version: reinstallStatus.value!.version || probeResult.value?.acli_version || '',
+      buildTime: reinstallStatus.value!.buildTime || probeResult.value?.acli_build_time || '',
+    }
   } catch (error: any) {
+    reinstallStatus.value = {
+      ...reinstallStatus.value!,
+      phase: 'failed',
+      message: error?.message || 'acli 强制重装失败',
+      finishedAt: Date.now(),
+    }
     recordAcliFailure(
       {
         status: 'error',
         stage: 'install',
-        message: error?.message || 'acli 重新安装失败',
+        message: error?.message || 'acli 强制重装失败',
         trace_id: traceId,
       },
-      'acli 重新安装失败',
+      'acli 强制重装失败',
     )
-    showAcliFailureToast(error?.message || 'acli 重新安装失败')
+    showAcliFailureToast(error?.message || 'acli 强制重装失败')
   } finally {
     reinstalling.value = false
     if (stage.value === 'installing') stage.value = previousStage === 'installing' ? 'idle' : previousStage
   }
+}
+
+/** 重装状态卡的耗时：安装中显示"已用时"，终态显示总耗时。 */
+function reinstallElapsedText(status: NonNullable<typeof reinstallStatus.value>): string {
+  const end = status.finishedAt || Date.now()
+  const seconds = Math.max(0, Math.round((end - status.startedAt) / 1000))
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  return `${minutes} 分 ${seconds % 60} 秒`
 }
 
 /** 安装包字节数的人类可读形态；未量到时返回空串，避免把“没测到”显示成 0 字节。 */
@@ -6178,6 +6370,79 @@ onBeforeUnmount(() => {
         </div>
       </el-alert>
       <!--
+        强制重装常驻状态：安装期间给阶段与耗时，完成后给真实版本号。
+        没有这块时，用户只能去 HCI 后台敲 acli --version 才能确认结果（现场已发生）。
+        与下方红色诊断卡的关系要说清：诊断卡是平台里那条 failed 任务的历史记录，
+        重装 acli 不会改写它；本卡才是本次重装的事实结论。
+      -->
+      <el-alert
+        v-if="reinstallStatus"
+        class="lc-reinstall-status"
+        :type="
+          reinstallStatus.phase === 'running'
+            ? 'info'
+            : reinstallStatus.phase === 'installed'
+              ? 'success'
+              : 'error'
+        "
+        :closable="false"
+        show-icon
+      >
+        <template #title>
+          <span v-if="reinstallStatus.phase === 'running'">
+            正在强制重装 acli…（已用时 {{ reinstallElapsedText(reinstallStatus) }}）
+          </span>
+          <span v-else-if="reinstallStatus.phase === 'installed'">
+            acli 强制重装成功 · 版本
+            {{
+              reinstallVersionText
+                ? `${reinstallVersionText}${reinstallBuildText ? `（构建 ${reinstallBuildText}）` : ''}`
+                : '待确认'
+            }}
+          </span>
+          <span v-else>acli 强制重装失败</span>
+        </template>
+        <div class="lc-reinstall-progress" v-if="reinstallStatus.phase === 'running'">
+          <el-progress
+            :percentage="reinstallStatus.percent"
+            :stroke-width="12"
+            :show-text="true"
+          />
+          <div class="lc-reinstall-hint">
+            {{ reinstallStatus.message || '正在准备安装包…' }}
+          </div>
+          <div class="lc-reinstall-hint">
+            安装器会清空集群节点的插件目录并逐台重新分发，期间请勿关闭页面。
+          </div>
+        </div>
+        <div v-else-if="reinstallStatus.phase === 'installed'" class="lc-reinstall-done">
+          <div>
+            已用平台版本无条件覆盖安装，耗时 {{ reinstallElapsedText(reinstallStatus) }}，插件目录已重新分发。
+          </div>
+          <div v-if="reinstallVersionText" class="lc-reinstall-hint">
+            下方红色诊断是平台上那条失败任务的历史记录，不会因重装自动改写；现在可点「重新收集」验证。
+          </div>
+          <div v-else class="lc-reinstall-hint">
+            未能从安装回包读到版本号，可点
+            <el-button
+              text
+              size="small"
+              type="primary"
+              :loading="prepareState === 'probing'"
+              :disabled="!nodeIpReady"
+              @click="prepare()"
+            >
+              重新探测
+            </el-button>
+            读取真实版本；调用链 {{ reinstallStatus.traceId }}
+          </div>
+        </div>
+        <div v-else class="lc-reinstall-done">
+          <div>{{ reinstallStatus.message }}</div>
+          <div class="lc-reinstall-hint">调用链 {{ reinstallStatus.traceId }}（截图反馈请一并带上）</div>
+        </div>
+      </el-alert>
+      <!--
         阶段二（插件差量收敛）结论：它与上面的安装失败是两个独立结论，必须分开摆。
         工具装好了不等于插件已是平台期望态；反过来插件没收敛完也不代表 acli 没装上。
         合成一条消息会诱导用户去点一个与真正问题无关的重传按钮。
@@ -7043,6 +7308,22 @@ onBeforeUnmount(() => {
 /* 阶段二回执：与安装失败卡片同层但不同色，避开“插件没成”被误读成“工具没装上”。 */
 .lc-acli-plugin {
   margin-top: 8px;
+}
+/* 强制重装常驻状态：与红色失败卡拉开距离，避免"已成功"被误读成仍失败 */
+.lc-reinstall-status {
+  margin-top: 8px;
+}
+.lc-reinstall-progress {
+  margin-top: 8px;
+}
+.lc-reinstall-done {
+  margin-top: 6px;
+  font-size: 13px;
+}
+.lc-reinstall-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 .lc-conflict {
   display: flex;
