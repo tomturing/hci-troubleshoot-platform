@@ -26,6 +26,7 @@ from shared.observability.metrics import (
     LOG_COLLECT_TRACE_FALLBACK_TOTAL,
 )
 from sqlalchemy import text
+from sqlalchemy.orm.attributes import set_committed_value
 
 from ..domain.log_collect_display import snapshot_artifact_evidence
 from ..models.log_collect import LogCollectTask
@@ -78,6 +79,46 @@ def _is_bridge_version_below(version: str, fixed_in: str) -> bool:
 # probe 快照入库上限：探测失败原因里会夹 acli 原始日志行，不设上限会让 detail 无界增长。
 _PROBE_SNAPSHOT_MAX_BYTES = 8192
 _PROBE_NOTE_MAX_CHARS = 1024
+
+
+def _detail_diff(previous: dict[str, Any], current: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """算出 detail 的增量：新增/变更的键与被删除的键。
+
+    只提交增量、由数据库做 ``||`` 合并，避免把并发写入方刚落库的证据键整块覆盖
+    （Q2026120100226：内容核验的 ``artifact_*`` 被同秒的自报写入抹掉）。
+    值为 None 的键按删除处理，与 PATCH「显式 null 即删除」的既有语义一致。
+    """
+    patch = {
+        key: value
+        for key, value in current.items()
+        if value is not None and previous.get(key) != value
+    }
+    deletes = [key for key in previous if key not in current or current.get(key) is None]
+    return patch, deletes
+
+
+def _apply_detail(base: dict[str, Any], patch: dict[str, Any], deletes: list[str]) -> dict[str, Any]:
+    """在内存里复算合并结果，供返回值和单测替身使用。"""
+    merged = dict(base)
+    merged.update(patch)
+    for key in deletes:
+        merged.pop(key, None)
+    return merged
+
+
+def _set_detail(task: Any, detail: dict[str, Any]) -> None:
+    """把 detail 写到任务对象上，但不让 ORM 认为该列需要写库。
+
+    直接 setattr 会让 flush 用 Python 快照整块覆盖 detail；``set_committed_value``
+    把值标成「已提交」，flush 只写其他列。非 ORM 对象（单测替身）退回普通赋值。
+
+    不能用 ``isinstance(task, LogCollectTask)`` 判断：``MagicMock(spec=...)`` 会把
+    ``__class__`` 伪装成目标类，但拿不到 ``_sa_instance_state``。
+    """
+    if getattr(task, "_sa_instance_state", None) is not None:
+        set_committed_value(task, "detail", detail)
+    else:
+        task.detail = detail
 
 # 公共 PATCH（浏览器可伪造）绝不能写这些字段：交付是否成立只能由服务端取证。
 _PUBLIC_PATCH_RESERVED_FIELDS = (
@@ -462,6 +503,8 @@ class LogCollectService:
         server_authoritative: bool = False,
     ) -> LogCollectTask:
         task = await self.get_task(task_id)
+        # 进入本方法时的 detail 快照：末尾只提交它与最终值的差异键，避免整块覆盖。
+        original_detail = dict(task.detail or {})
         data = patch.model_dump(exclude_none=True)
 
         # ── 事实与结论分离：node_observed 是推荐入口 ────────────────────────
@@ -642,9 +685,42 @@ class LogCollectService:
 
         task.updated_at = datetime.now(UTC)
 
+        # detail 是多写入方共享的证据容器：本方法在 Python 侧算出的只是"我认为的最终值"，
+        # 加载之后可能有内容核验、运行时状态、周期对账落了新键。整块写回会把它们抹掉
+        # （Q2026120100226：``artifact_*`` 被同秒的自报写入覆盖），所以只提交差异键，
+        # 由数据库做 jsonb 原子合并。
+        final_detail = dict(task.detail or {})
+        detail_patch, detail_deletes = _detail_diff(original_detail, final_detail)
+        # 先把 ORM 里的 detail 标成「未修改」，flush 才不会用 Python 快照覆盖整列。
+        _set_detail(task, original_detail)
+
         await self.repository.flush()
         await self.repository.refresh(task)
+
+        # refresh 之后拿到的是库里的最新 detail（可能已含并发写入方的键），
+        # 增量合并以它为基准；merge_detail 的 RETURNING 再兜一次并发窗口。
+        base_detail = dict(task.detail or {})
+        if detail_patch or detail_deletes:
+            stored = await self.repository.merge_detail(task.task_id, detail_patch, detail_deletes)
+            merged_detail = (
+                stored
+                if isinstance(stored, dict) and stored
+                else _apply_detail(base_detail, detail_patch, detail_deletes)
+            )
+        else:
+            merged_detail = base_detail
+        _set_detail(task, merged_detail)
         return task
+
+    async def commit(self) -> None:
+        """提交当前事务，供「先写结论、再取证据」的请求显式放行行锁。
+
+        update_task 只 flush 不提交，事务会一直持有任务行锁；如果同一请求随后用
+        另一个 session 更新同一行（verify-archive 的内容探测），就会等自己的锁，
+        直到 PG ``idle_in_transaction_session_timeout`` 强杀连接（Q2026120100226：
+        30 秒空转，核验结论随事务回滚）。
+        """
+        await self.repository.commit()
 
     @staticmethod
     def _observe_attribution(task, *, source: str, code: str) -> None:
