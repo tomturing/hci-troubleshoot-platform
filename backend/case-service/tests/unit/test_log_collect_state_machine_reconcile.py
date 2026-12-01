@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -17,6 +18,7 @@ from uuid import uuid4
 
 import pytest
 from app.domain.log_collect_display import derive
+from app.models.log_collect import LogCollectTask
 from app.routes import log_collect_cases, log_collect_evidence
 from app.security.auth import get_client_id
 from app.services.log_collect_evidence_service import (
@@ -38,6 +40,7 @@ from app.services.log_collect_reconcile_service import (
 )
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import inspect
 
 
 def _make_task(**overrides):
@@ -1094,3 +1097,110 @@ async def test_backfill_manual_archive_handles_integrity_error_idempotently() ->
     )
     assert inserted is False
     session.rollback.assert_awaited_once()
+
+
+# ── 8. detail 写回必须原子合并：对账不得覆盖并发写入的 artifact_* ──────────────
+
+
+def _artifact_task(**overrides) -> LogCollectTask:
+    """构造带内容核验结论的 ORM 任务：模拟证据线程刚写完 artifact_* 的那一行。"""
+    now = datetime.now(UTC)
+    defaults = {
+        "task_id": uuid4(),
+        "case_id": "Q2026113001619",
+        "origin_node_ip": "192.168.0.180",
+        "modules": ["system"],
+        "date_from": now.date(),
+        "date_to": now.date(),
+        "ips": ["192.168.0.180"],
+        "status": "uploading",
+        "progress": 100,
+        "upload_mode": "acli_direct",
+        "delivery_status": "uploading",
+        "relay_status": "none",
+        "task_source": "platform",
+        "current_stage": "S5",
+        "created_by": "client-a",
+        "created_at": now - timedelta(minutes=5),
+        "detail": {
+            "artifact_quality": "ok",
+            "artifact_reason": "ok",
+            "artifact_manifest": {"quality": "ok", "entry_count": 7},
+        },
+    }
+    defaults.update(overrides)
+    return LogCollectTask(**defaults)
+
+
+def _detail_merge_calls(session: AsyncMock) -> list[dict]:
+    """取出本轮 detail 合并语句的参数（只认 jsonb ``||`` 合并的那条）。"""
+    patches: list[dict] = []
+    for call in session.execute.await_args_list:
+        sql = str(call.args[0]) if call.args else ""
+        if "|| CAST(:patch AS jsonb)" in sql:
+            patches.append(json.loads(call.args[1]["patch"]))
+    return patches
+
+
+@pytest.mark.asyncio
+async def test_reconcile_promote_merges_detail_and_keeps_artifact_keys() -> None:
+    """转正只并上自己的键；并发落库的 artifact_* 不得被整块 detail 覆盖（Q2026113001619）。"""
+    case_id = "Q2026113001619"
+    task = _artifact_task(case_id=case_id)
+    archive = {
+        "stored_name": f"{case_id}.zip",
+        "size": 2286470649,
+        "mtime_iso": datetime.now(UTC).isoformat(),
+        "sha256": "3" * 64,
+        "archive_bind_key": f"sha256:{'3' * 64}",
+        "upload_source": "acli_direct",
+        "task_id": str(task.task_id),
+    }
+    session = AsyncMock()
+    svc = LogCollectReconcileService(session)
+    svc.task_repo.list_by_case = AsyncMock(return_value=([task], 1))
+
+    res = await svc.apply_log_server_snapshot(
+        case_id, {"archives": [archive], "sessions": []}, trigger="periodic"
+    )
+
+    assert res["promoted_task_ids"] == [str(task.task_id)]
+    patches = _detail_merge_calls(session)
+    assert len(patches) == 1
+    assert set(patches[0]) == {"p1_archive_check", "log_server_reconciled_at"}
+    assert patches[0]["p1_archive_check"]["verified"] is True
+    # 内存视图必须保留外部写入的结论；detail 也不能被标脏，否则 flush 会整块重写
+    assert task.detail["artifact_quality"] == "ok"
+    assert task.detail["artifact_manifest"]["entry_count"] == 7
+    assert inspect(task).attrs.detail.history.has_changes() is False
+
+
+@pytest.mark.asyncio
+async def test_reconcile_session_refresh_merges_detail_atomically() -> None:
+    """进行中任务的 S5/S6 会话刷新同样只能合并 log_server_session 一个键。"""
+    case_id = "Q2026113001620"
+    task = _artifact_task(case_id=case_id)
+    session_snapshot = {
+        "task_id": str(task.task_id),
+        "status": "uploading",
+        "progress": 60,
+        "uploaded_size": 600,
+        "file_size": 1000,
+        "upload_source": "acli_direct",
+        "start_time": datetime.now(UTC).isoformat(),
+    }
+    session = AsyncMock()
+    svc = LogCollectReconcileService(session)
+    svc.task_repo.list_by_case = AsyncMock(return_value=([task], 1))
+
+    res = await svc.apply_log_server_snapshot(
+        case_id, {"archives": [], "sessions": [session_snapshot]}, trigger="periodic"
+    )
+
+    assert res["session_updated_task_ids"] == [str(task.task_id)]
+    patches = _detail_merge_calls(session)
+    assert len(patches) == 1
+    assert set(patches[0]) == {"log_server_session"}
+    assert patches[0]["log_server_session"]["progress"] == 60
+    assert task.detail["artifact_quality"] == "ok"
+    assert inspect(task).attrs.detail.history.has_changes() is False
