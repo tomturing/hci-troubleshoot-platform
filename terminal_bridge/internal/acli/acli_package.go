@@ -563,6 +563,33 @@ func missingPluginNodes(states []nodePluginState) []string {
 	return missing
 }
 
+// acliInstallerPluginFailureMarkers 是 acli 安装器「内置插件安装失败」的输出特征。
+//
+// 为什么必须自己识别：安装器把内置插件卸载/安装失败**吞成 exit 0**
+// （Q2026120101311 现场 `remove old plugin dir error: unlinkat ... directory not empty`
+// → `failed to install log_collect: 安装插件脚本失败！`，进程仍返回 0）。
+// 只看退出码会把"插件没装"记成"安装成功"，随后的 node_plugin_verify 只发 WARN，
+// 用户再去 create 撞 LC-INSTALL-010，谁都不知道根因在安装器这一步。
+// 这些串是安装器自身输出，无法改它，只能在桥侧如实识别并降级。
+var acliInstallerPluginFailureMarkers = []string{
+	"failed to install ",                        // failed to install log_collect: 安装插件脚本失败！
+	"some built-in plugin operations failed",    // built_in_plugin.go:121
+	"Failed to initialization built-in plugins", // init.go:36
+	"remove old plugin dir error",               // install.go:689 unlinkat
+}
+
+// installerReportedPluginFailure 判断安装输出里是否已明确报出内置插件失败。
+// 命中即说明"exit 0"不可信，结果必须降级并留痕，而不是当成成功。
+func installerReportedPluginFailure(outcome acliInstallOutcome) (string, bool) {
+	haystack := outcome.Stdout + "\n" + outcome.Stderr
+	for _, marker := range acliInstallerPluginFailureMarkers {
+		if strings.Contains(haystack, marker) {
+			return marker, true
+		}
+	}
+	return "", false
+}
+
 // installDegraded 是「安装降级」的唯一判据（install_degraded）。
 //
 // 两种降级必须都能表达，且都不等于失败：
@@ -573,6 +600,49 @@ func missingPluginNodes(states []nodePluginState) []string {
 // 然后在节点上撞 LC-INSTALL-010，看起来像"平台下发坏了"。
 func installDegraded(diskProbed bool, missingPlugins []string) bool {
 	return !diskProbed || len(missingPlugins) > 0
+}
+
+// ── 内置插件未落盘的自动重装（一次）────────────────────────────────────────────
+
+// acliPluginRepairTimeout 是自动重装（覆盖安装 + 复验）的总预算。
+// 取值与 acliInstallTimeout 同量级：重装就是再跑一次同一份安装器，慢集群上
+// 12~40s 属于正常；给 240s 是为了不把"安装器在慢集群上多做了一次集群分发"
+// 误判成失败。整条 acli_sync 另有 720s 总预算，两段加起来仍在前端 780s 之内。
+const acliPluginRepairTimeout = 240 * time.Second
+
+// pluginRepairDecision 判断「是否值得自动重装一次」。
+//
+// 第一性原理：只有"这次安装前就不缺、装完反而缺"才是安装器自己造成的缺陷，
+// 重装一次（走不复用破坏性清理的覆盖路径）确实能修——Q2026120101311 现场
+// 就是人工点了一次「重新安装」才好。反之：
+//   - 装前就缺（missing_before 非空）：是历史遗留的分发残缺，重装同样可能修，
+//     但它不属于"本次安装把它打坏"，且更可能需要清理目录，交给用户手动入口；
+//   - 节点清单不可得（states 为空）：verifyClusterPluginLanding 直接返回 nil，
+//     此时 missing 也为空，属于"没验过"而不是"验过没问题"，绝不能据此重装。
+//
+// 只在 confirmed 且已重装过一次时才不再重装，避免无限循环。
+func pluginRepairDecision(repairAttempted bool, beforeStates, afterStates []nodePluginState) bool {
+	if repairAttempted {
+		return false
+	}
+	if len(afterStates) == 0 || len(beforeStates) == 0 {
+		// 探测不可用：留给人，不做自动化决策。
+		return false
+	}
+	if len(missingPluginNodes(afterStates)) == 0 {
+		return false
+	}
+	// 装前就有缺失的节点，重装归因不清，不自动执行。
+	beforeMissing := map[string]bool{}
+	for _, ip := range missingPluginNodes(beforeStates) {
+		beforeMissing[ip] = true
+	}
+	for _, ip := range missingPluginNodes(afterStates) {
+		if !beforeMissing[ip] {
+			return true
+		}
+	}
+	return false
 }
 
 // ── 缓存（支撑"只重试上传"）──────────────────────────────────────────────────

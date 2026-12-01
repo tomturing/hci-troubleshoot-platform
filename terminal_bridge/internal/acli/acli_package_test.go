@@ -566,3 +566,97 @@ func TestInstallDegradedFlags(t *testing.T) {
 		})
 	}
 }
+
+// TestInstallerReportedPluginFailure 钉住「安装器 exit 0 但插件其实没装好」的识别。
+//
+// 事实来源：Q2026120101311 现场 acli.log 同时出现
+// `remove old plugin dir error: unlinkat ... directory not empty`
+// 与 `failed to install log_collect: 安装插件脚本失败！`，而安装器退出码为 0。
+// 只看退出码会把这次安装记成成功，随后的 create 才撞 LC-INSTALL-010。
+func TestInstallerReportedPluginFailure(t *testing.T) {
+	cases := []struct {
+		name   string
+		stdout string
+		stderr string
+		want   bool
+	}{
+		{
+			name:   "现场事故输出",
+			stdout: "开始安装...\n正在清理插件目录残留...\nfailed to install log_collect: 安装插件脚本失败！\n集群分发安装成功！",
+			want:   true,
+		},
+		{
+			name:   "unlinkat 清理失败",
+			stdout: "remove old plugin dir error: unlinkat /sf/.../vs_script: directory not empty",
+			want:   true,
+		},
+		{
+			name:   "built_in_plugin 汇总失败",
+			stdout: "some built-in plugin operations failed; skipping LastUpdate to allow retry on next invocation",
+			want:   true,
+		},
+		{
+			name:   "初始化失败",
+			stderr: "Failed to initialization built-in plugins, error: some built-in plugin operations failed",
+			want:   true,
+		},
+		{
+			name:   "正常安装不得误判",
+			stdout: "插件目录清理完成...\n复制文件成功...当前主机安装成功！\n集群分发安装成功！",
+			want:   false,
+		},
+		{
+			name:   "空输出不得误判",
+			stdout: "",
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome := acliInstallOutcome{Stdout: tc.stdout, Stderr: tc.stderr, ExitCode: 0}
+			marker, got := installerReportedPluginFailure(outcome)
+			if got != tc.want {
+				t.Fatalf("installerReportedPluginFailure()=%v want %v (marker=%q)", got, tc.want, marker)
+			}
+			// 命中时必须给出命中的特征串，否则日志里只剩一个布尔值，
+			// 事后仍要重新读完整输出才知道是哪一条。
+			if got && strings.TrimSpace(marker) == "" {
+				t.Fatal("命中失败特征时必须回传具体 marker")
+			}
+		})
+	}
+}
+
+// TestPluginRepairDecision 钉住「是否自动重装一次」的判据。
+//
+// 第一性原理：只对「本次安装把插件打坏了」做自动修复。
+// 装前就缺、探测不可用、已修复过一次，三种情况都不自动执行——
+// 自动化一旦在这些条件下乱跑，就会在真实故障现场做无意义的集群级写操作。
+func TestPluginRepairDecision(t *testing.T) {
+	ok := []nodePluginState{{IP: "10.0.0.1", Present: true}}
+	broken := []nodePluginState{{IP: "10.0.0.1", Present: false, Missing: []string{logCollectPluginBinary}}}
+	otherBroken := []nodePluginState{{IP: "10.0.0.2", Present: false, Missing: []string{logCollectPluginBinary}}}
+
+	cases := []struct {
+		name          string
+		attempted     bool
+		before, after []nodePluginState
+		want          bool
+	}{
+		{"装前正常装后缺失→自动重装", false, ok, broken, true},
+		{"装前正常装后正常→不重装", false, ok, ok, false},
+		{"装前就缺→不自动重装（归因不清）", false, broken, broken, false},
+		{"装后出现新的缺失节点→自动重装", false, ok, otherBroken, true},
+		{"已重装过一次→不再重装", true, ok, broken, false},
+		{"探测不可用(装后为空)→不自动重装", false, ok, nil, false},
+		{"探测不可用(装前为空)→不自动重装", false, nil, broken, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pluginRepairDecision(tc.attempted, tc.before, tc.after); got != tc.want {
+				t.Fatalf("pluginRepairDecision(%v, %+v, %+v)=%v want %v",
+					tc.attempted, tc.before, tc.after, got, tc.want)
+			}
+		})
+	}
+}

@@ -628,12 +628,27 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 	}
 
 	// 安装器会把 acli 分发到集群各节点，输出里含节点与耗时，完整摘要回传远端供核对。
+	// 注意 install_done 只代表**安装命令**跑完（exit 0），不代表内置插件装好了：
+	// 安装器在插件这一步失败时仍返回 0（Q2026120101311），因此这里追加一条
+	// 显式留痕，避免把"命令结束"读成"插件就绪"。
+	installerMarker, installerReportedFailure := installerReportedPluginFailure(outcome)
 	evidence.Emit("INFO", "acli_sync.install_done", "acli 集群分发安装完成", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
 		"dest_path": destPath, "command": outcome.Command, "exit_code": outcome.ExitCode,
 		"duration_ms": outcome.DurationMS, "stdout_bytes": stdoutBytes, "stderr_bytes": stderrBytes,
 		"package_size": reportedSize, "sha256": reportedSHA, "md5": reportedMD5,
 		"integrity_state": integrity, "output_preview": preview,
+		"installer_reported_plugin_failure": installerReportedFailure,
+		"installer_failure_marker":          installerMarker,
 	})
+	if installerReportedFailure {
+		// 安装器自认插件没装好，却给了 exit 0：这正是"谎报成功"的源头。
+		// 不能就此判整体失败（acli 本体确实装上了，重装一次常能补齐），
+		// 但必须让它走降级 + 自动重装，而不是静默进 create 撞 LC-INSTALL-010。
+		evidence.Emit("WARN", "acli_sync.installer_plugin_failed_exit0", "安装器报内置插件安装失败但退出码为 0", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			"exit_code": outcome.ExitCode, "marker": installerMarker,
+			"output_preview": preview, "package_size": reportedSize, "sha256": reportedSHA,
+		})
+	}
 
 	// 11. 验证安装成果
 	verifyCtx, cancelVerify := context.WithTimeout(ctx, acliVerifyTimeout)
@@ -645,12 +660,71 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 		log.Printf("[Bridge] acli 安装成功且已验证: ver=%s build=%s key=%s", newVer, newBuild, key)
 
 		// 12. 逐节点校验插件落盘：安装器退出码 0 只证明发起节点装好，
-		// 集群分发可能静默留下空目录（Q2026111700614）。缺失只如实警示，
-		// 不把本地已成功的安装整体判失败，保留「重试安装」入口。
+		// 集群分发可能静默留下空目录（Q2026111700614）。
+		//
+		// Q2026120101311 定性：首次安装要全量解包（rd restore），安装器清理旧插件
+		// 目录时会撞上 `unlinkat .../script/vs_script: directory not empty`，内置插件
+		// 安装中途失败却仍 exit 0；第二次覆盖安装不再解包（rd data is valid），
+		// 走"复制文件"覆盖路径，一次就过。也就是说「再装一次」本身就是现场唯一
+		// 有效的修复动作——这动作平台完全可以自己完成，不必让用户点「重新安装」再去 create
+		// 撞 LC-INSTALL-010。
 		pluginCtx, cancelPlugin := context.WithTimeout(ctx, 2*time.Minute)
 		pluginStates := verifyClusterPluginLanding(pluginCtx, s)
 		cancelPlugin()
+		repairAttempted := false
+		// 两种情况触发自动重装：
+		//   1) 节点探测到「装前不缺、装后缺」——归因明确是本次安装打坏的；
+		//   2) 安装器自己报了插件安装失败（exit 0 但输出有失败痕迹）。
+		// 第 2 条不依赖探测：节点清单拿不到时 verifyClusterPluginLanding 返回 nil，
+		// 若只认探测结果，就会把"安装器自认失败"的现场漏成"成功"。
+		if installerReportedFailure || pluginRepairDecision(false, beforeStates, pluginStates) {
+			repairAttempted = true
+			repairReason := "after_install_plugin_missing"
+			repairNotice := fmt.Sprintf("检测到节点 %s 的内置插件未落盘，正在自动覆盖安装一次以补齐（无需手动操作）...",
+				strings.Join(missingPluginNodes(pluginStates), ", "))
+			if installerReportedFailure && len(missingPluginNodes(pluginStates)) == 0 {
+				// 安装器自报失败、但逐节点探测没拿到缺失清单（或探测不可用）：
+				// 文案不能写"节点  的内置插件未落盘"这种空列表句子。
+				repairReason = "installer_reported_plugin_failure"
+				repairNotice = "安装器报告内置插件安装失败（退出码仍为 0），正在自动覆盖安装一次以补齐（无需手动操作）..."
+			}
+			models.SendMsg(ws, models.OutMessage{
+				Type: "acli_sync_progress", CaseID: msg.CaseID, Status: "repairing",
+				Architecture: targetArch, TraceID: traceID, Attempts: attempts, RetryStage: "install",
+				Message: repairNotice,
+			})
+			evidence.Emit("WARN", "acli_sync.plugin_repair_start", "内置插件未落盘，自动覆盖安装一次", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+				"missing": missingPluginNodes(pluginStates), "nodes": pluginStates,
+				"missing_before": missingPluginNodes(beforeStates),
+				"dest_path":      destPath, "reason": repairReason,
+				"installer_failure_marker": installerMarker,
+			})
+			// 复用同一份已校验安装包：重装的目的不是换包，而是让它再走一次
+			// 覆盖路径；重新下载只会拉长时间且换来同一个字节流。
+			repairStart := time.Now()
+			repairCtx, cancelRepair := context.WithTimeout(ctx, acliPluginRepairTimeout)
+			repairOutcome := installAcliPackage(repairCtx, s, destPath)
+			repairTimedOut := repairCtx.Err() != nil
+			cancelRepair()
+			repairVerdict := evalAcliInstallOutcome(repairOutcome, repairTimedOut)
+			repairPreview, repairStdoutBytes, repairStderrBytes := acliOutputForLog(repairOutcome)
+			// 复验必须重跑：安装器的退出码在本次事故里已经证明不可信。
+			verifyCtx2, cancelVerify2 := context.WithTimeout(ctx, 2*time.Minute)
+			pluginStates = verifyClusterPluginLanding(verifyCtx2, s)
+			cancelVerify2()
+			evidence.Emit("INFO", "acli_sync.plugin_repair_done", "自动覆盖安装结束并复验插件落盘", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+				"install_ok": repairVerdict.OK, "exit_code": repairOutcome.ExitCode,
+				"timed_out": repairTimedOut, "duration_ms": time.Since(repairStart).Milliseconds(),
+				"stdout_bytes": repairStdoutBytes, "stderr_bytes": repairStderrBytes,
+				"output_preview": repairPreview,
+				"nodes":          pluginStates, "missing": missingPluginNodes(pluginStates),
+			})
+		}
+
 		installedMessage := "acli 工具安装并集群分发成功！"
+		if repairAttempted {
+			installedMessage = "acli 工具安装并集群分发成功！\n首次安装后检测到内置插件未落盘，已自动覆盖安装一次。"
+		}
 		if !diskProbed {
 			// B7 降级留痕：空间没验过就是没验过，成功回执里如实标注。
 			installedMessage += "\n提示：磁盘空间探测失败，本次安装未验证可用空间。"
@@ -664,16 +738,23 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 			missingPlugins = missingPluginNodes(pluginStates)
 			evidence.Emit("INFO", "acli_sync.node_plugin_verify", "安装后逐节点校验内置插件落盘", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
 				"phase": "after", "nodes": pluginStates, "missing": missingPlugins,
-				"missing_before": missingPluginNodes(beforeStates),
+				"missing_before": missingPluginNodes(beforeStates), "repair_attempted": repairAttempted,
 			})
 			if len(missingPlugins) > 0 {
 				evidence.Emit("WARN", "acli_sync.node_plugin_missing", "部分节点内置插件未落盘", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
-					"missing": missingPlugins, "nodes": pluginStates,
+					"missing": missingPlugins, "nodes": pluginStates, "repair_attempted": repairAttempted,
 				})
-				installedMessage += fmt.Sprintf(
-					"\n安装降级：节点 %s 的内置插件未落盘（明细见日志），请重试安装后再采集。",
-					strings.Join(missingPlugins, ", "),
-				)
+				if repairAttempted {
+					installedMessage += fmt.Sprintf(
+						"\n安装降级：自动覆盖安装后，节点 %s 的内置插件仍未落盘（明细见日志），请点「重新安装」再试一次。",
+						strings.Join(missingPlugins, ", "),
+					)
+				} else {
+					installedMessage += fmt.Sprintf(
+						"\n安装降级：节点 %s 的内置插件未落盘（明细见日志），请重试安装后再采集。",
+						strings.Join(missingPlugins, ", "),
+					)
+				}
 			}
 		}
 
