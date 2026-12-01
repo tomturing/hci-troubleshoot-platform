@@ -323,4 +323,5 @@ description: >
 
 | 日期 | 版本 | 变更内容 | 关联事件文档 |
 |------|------|---------|------------|
+| 2026-12-01 | v1.1 | 技能包导入：新增 zip / 目录导入的目录映射（`references/**` → `references_json`，`assets/`、`templates/`、`scripts/` → `assets_json`，脚本仅存档不执行）、跳过规则与体积上限；列表接口只返回资源数量 | [管理台设计](../../admin-ui/管理台设计.md) |
 | 2026-06-05 | v1.0 | 初版，基于 Agent Skills Open Standard 重新设计技能系统 | — |
