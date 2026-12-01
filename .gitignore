@@ -52,9 +52,12 @@ dist/
 # Logs
 *.log
 logs/
-# 例外：dsh_cockpit-rules 规则包把知识原文放在 knowledge/logs/，
+# 例外一：DSH 规则包把知识原文放在 knowledge/logs/，
 # 属于受版本管理的规则内容，不能被通用日志目录规则吞掉。
-!dsh_cockpit-rules/**/knowledge/logs/
+!dsh/dsh_cockpit-rules/**/knowledge/logs/
+# 例外二：DSH 插件 testdata 的日志样本是测试夹具，矩阵测试会断言完整文件集，
+# 缺失任一 .log 都会让插件自身测试失败。
+!dsh/dsh_v2_plugins/**/testdata/**/*.log
 
 # Database
 *.db
