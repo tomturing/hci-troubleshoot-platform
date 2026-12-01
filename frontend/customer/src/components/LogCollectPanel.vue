@@ -423,6 +423,8 @@ let acliSyncTargetNode = ''
 let acliFailureToastPending = false
 /** 重试进行中：按钮置灰，避免用户连点造成两个上传叠在同一个 destPath 上。 */
 const acliRetrying = ref(false)
+/** 插件不完整场景的重新安装进行中：与安装失败卡的重试锁分开，避免互相置灰。 */
+const reinstalling = ref(false)
 /**
  * 阶段二（插件差量收敛）回执：与 acliFailure 相互独立。
  *
@@ -1488,6 +1490,26 @@ const claimBlockedText = computed(() => {
 })
 
 /**
+ * 是否还需要接管。
+ *
+ * requires_takeover 表示明细被隐藏，isActiveClient=false 表示别的客户端在生效。
+ * 两者都清掉后即使归属仍属于别的会话，也不该再出现「接管并继续」——那会诱导
+ * 用户重复点击一个已经生效的动作（旧实现两个条件混在同一个提示里）。
+ *
+ * 但 isActiveClient 的默认值是 true（“还没拿到入口快检结论”），不能把它单独
+ * 当成已生效的正向证据；没有 activeClient 时仍保留接管入口，否则快检失败会让
+ * 用户既不能接管、也可能因认领门禁被拒而无路可走。
+ */
+const needsCaseTakeover = computed(
+  () =>
+    chatStore.logCollectRequiresTakeover === true ||
+    chatStore.logCollectIsActiveClient === false ||
+    // 只有“归属不属于自己”时，缺少 activeClient 才意味着需要接管；
+    // 本人工单只是还没登记客户端，不需要也不应该提示接管。
+    (chatStore.logCollectCaseOwned === false && !chatStore.logCollectActiveClient),
+)
+
+/**
  * 认领壳工单：把归属与名下采集任务转到当前身份，然后原地刷新。
  *
  * 为什么要用户点确认：把工单从"别人的会话"变成"我的"，是可审计的所有权变更；
@@ -2461,6 +2483,9 @@ function sendAndWait(
           minDiskMb: 100,
           nodeIp: nodeIp.value,
           retryStage: (options.retryStage as AcliRetryStage) || 'all',
+          // 调用链：重装入口要用自定义 trace_id 把"点了重装"与桥侧 force_install
+          // 串成一条链；此前这里漏透传，用户唯一的排障线索会断在前端。
+          traceId: (options.traceId as string) || undefined,
           // 阶段二凭据：由调用方先取票再传进来（不在此处发 HTTP，保证本函数仍是
           // 纯组装）。缺任何一个，buildAcliSyncMessage 都不下发，桥侧当本次未启用。
           platformUrl: (options.platformUrl as string) || undefined,
@@ -3984,6 +4009,106 @@ async function retryAcliSync(retryStage: AcliRetryStage) {
   } finally {
     acliRetrying.value = false
     // 失败前如果已经在别的阶段（如采集中），不能被一次重试拉回 installing。
+    if (stage.value === 'installing') stage.value = previousStage === 'installing' ? 'idle' : previousStage
+  }
+}
+
+/**
+ * LC-INSTALL-010 专属「重新安装」= 强制重装。
+ *
+ * 语义（用户口径）：不管节点上已装的是哪个版本，都不比较、不复用节点上已有的包，
+ * 无条件用平台当前探测到的安装包执行 --install --force 覆盖。
+ *
+ * 三条实现约束，缺一条就不是"强制重装"：
+ * 1. force:true 命中 reconcile 的 Force 分支，先于版本比较与 downgrade_blocked；
+ * 2. 不传 retryStage → sendAndWait 填 'all' → buildAcliSyncMessage 不下发 retry_stage
+ *    → 桥侧 normalize 成 all，跳过"复用节点已有包"快路径，完整下载并上传平台包；
+ * 3. 只认 status=installed 为真成功。up_to_date 说明桥根本没执行强制重装，
+ *    必须按失败处理，绝不能显示"已重装成功"误导用户。
+ */
+async function handleReinstallAcli() {
+  if (reinstalling.value) return
+  // 确认弹窗期间就上锁：否则连点会叠出两个弹窗，确认后发两次 force 安装。
+  reinstalling.value = true
+  try {
+    await ElMessageBox.confirm(
+      '将强制重装 acli：无论节点当前安装的是哪个版本，都会用平台当前版本直接覆盖安装。' +
+        '安装器会清空集群节点的插件目录并重新分发，完成后需重新下发场景清单；约 10–15 秒/节点，属于变更操作。是否继续？',
+      '重新安装 acli',
+      { confirmButtonText: '重新安装', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    reinstalling.value = false
+    return // 用户取消：静默收口，不落失败态也不发任何请求
+  }
+  if (!nodeIp.value) {
+    reinstalling.value = false
+    ElMessage.warning(NODE_MISSING_MESSAGE)
+    return
+  }
+  const previousStage = stage.value
+  stage.value = 'installing'
+  // 唯一调用链：桥侧 acli_sync.force_install / spc_reset 都带同一个 trace_id，
+  // 现场只凭截图就能把"点了重装"与"节点上发生的事"对上。
+  const traceId =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `lc-reinstall-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    const ws = await openSocket()
+    const credentials = await acliSyncCredentialOptions(props.caseId)
+    console.info('[acli] 重新安装开始', {
+      traceId,
+      code: 'LC-INSTALL-010',
+      nodeIp: nodeIp.value,
+      caseId: props.caseId,
+    })
+    const result = await sendAndWait(
+      ws,
+      'acli_sync',
+      { force: true, traceId, nodeIp: nodeIp.value, ...credentials },
+      ACLI_SYNC_TIMEOUT_MS,
+    )
+    console.info('[acli] 重新安装回包', {
+      traceId,
+      status: result?.status,
+      errorCode: result?.error_code,
+    })
+    // 强制重装只认 installed：up_to_date 说明桥没执行覆盖（旧桥忽略 force、
+    // 或版本判定走了跳过分支），此时点按钮什么都没发生，绝不能显示成"重装成功"。
+    if (result.status !== 'installed') {
+      const reason =
+        result.status === 'up_to_date'
+          ? '桥未执行强制重装（返回 up_to_date），节点上的 acli 版本未被覆盖'
+          : undefined
+      recordAcliFailure(
+        {
+          ...result,
+          message: reason || result.message || 'acli 强制重装失败',
+          trace_id: result?.trace_id || traceId,
+        },
+        'acli 强制重装失败',
+      )
+      showAcliFailureToast(result.message || 'acli 强制重装失败')
+      return
+    }
+    clearAcliFailure()
+    ElMessage.success('acli 已用平台版本强制覆盖安装，插件目录已重新分发；正在重新探测集群状态')
+    // 重装改变了插件落盘事实，必须重探才能刷新 S2 状态，否则用户看到的还是旧结论。
+    await prepare({ silent: true, retries: false })
+  } catch (error: any) {
+    recordAcliFailure(
+      {
+        status: 'error',
+        stage: 'install',
+        message: error?.message || 'acli 重新安装失败',
+        trace_id: traceId,
+      },
+      'acli 重新安装失败',
+    )
+    showAcliFailureToast(error?.message || 'acli 重新安装失败')
+  } finally {
+    reinstalling.value = false
     if (stage.value === 'installing') stage.value = previousStage === 'installing' ? 'idle' : previousStage
   }
 }
@@ -5920,20 +6045,18 @@ onBeforeUnmount(() => {
     <div v-if="hasPinnedAlerts" class="lc-alerts">
       <!-- 跨浏览器/换设备接管提示：只要登录同一目标 HCI 的 SSH 即允许原子切换唯一生效客户端 -->
       <el-alert
-        v-if="
-          chatStore.logCollectCaseOwned === false ||
-          chatStore.logCollectIsActiveClient === false ||
-          chatStore.logCollectRequiresTakeover === true
-        "
+        v-if="chatStore.logCollectCaseOwned === false || needsCaseTakeover"
         type="warning"
         :closable="false"
         show-icon
         :title="
-          chatStore.logCollectRequiresTakeover
-            ? '需要通过目标 HCI 验真接管后查看任务明细'
-            : chatStore.logCollectIsActiveClient === false && chatStore.logCollectActiveClient
-              ? '当前工单由其他客户端接管中'
-              : '该工单属于其他会话身份'
+          needsCaseTakeover
+            ? chatStore.logCollectRequiresTakeover
+              ? '需要通过目标 HCI 验真接管后查看任务明细'
+              : chatStore.logCollectActiveClient
+                ? '当前工单由其他客户端接管中'
+                : '需要通过目标 HCI 验真接管'
+            : '当前工单归属其他会话身份'
         "
       >
         <div class="lc-claim">
@@ -5942,14 +6065,26 @@ onBeforeUnmount(() => {
               当前为跨浏览器/跨设备访问，系统已隐藏任务与节点拓扑明细以防泄露。请先通过 SSH 登录该工单对应的目标
               HCI 节点，再点击下方「接管并继续」完成验真并同步完整任务列表。
             </template>
+            <template
+              v-else-if="
+                chatStore.logCollectIsActiveClient === false && chatStore.logCollectActiveClient
+              "
+            >
+              当前工单由其他客户端接管中。如需在本浏览器/设备继续操作（补交付、续传或下发新任务），
+              请先通过 SSH 登录同一目标 HCI 节点，再点击下方「接管并继续」切换为唯一生效客户端。
+            </template>
+            <template v-else-if="!chatStore.logCollectActiveClient">
+              尚未确认当前浏览器是否为唯一生效客户端。请先通过 SSH 登录同一目标 HCI 节点，
+              再点击下方「接管并继续」完成验真。
+            </template>
             <template v-else>
-              当前页面可实时查看 HTP 最新任务进展。如需在本浏览器/设备继续操作（补交付、续传或下发新任务），
-              只要已通过 SSH 登录同一目标 HCI 节点，点击下方「接管并继续」即可切换为唯一生效客户端。
+              当前浏览器已是该工单唯一生效客户端，可查看进展并下发采集；但工单归属仍属于其他会话身份，
+              补交付、上传与录像回放需要先把工单归属转到当前身份。
             </template>
           </p>
           <div class="lc-claim-actions">
             <el-button
-              v-if="typeof chatStore.takeoverLogCollectCase === 'function'"
+              v-if="needsCaseTakeover && typeof chatStore.takeoverLogCollectCase === 'function'"
               size="small"
               type="primary"
               :loading="Boolean(chatStore.logCollectTakingOver)"
@@ -5960,7 +6095,7 @@ onBeforeUnmount(() => {
             <el-button
               v-if="chatStore.logCollectCaseClaimable"
               size="small"
-              :type="typeof chatStore.takeoverLogCollectCase === 'function' ? 'default' : 'primary'"
+              :type="needsCaseTakeover ? 'default' : 'primary'"
               :loading="chatStore.logCollectClaiming"
               @click="claimOwnership"
             >
@@ -6240,6 +6375,8 @@ onBeforeUnmount(() => {
           :reason="failureReasonText"
           :display="resultTask.display"
           :conditions="resultTask.display?.conditions ?? []"
+          :reinstalling="reinstalling"
+          @reinstall="handleReinstallAcli"
         />
         <p class="lc-hint">
           本工单共 {{ historyTotal }} 条收集记录<span v-if="(chatStore.logCollectClients?.length ?? 0) > 1">（已对接 {{ chatStore.logCollectClients.length }} 个客户端{{ chatStore.logCollectIsActiveClient ? ' · 当前为唯一生效客户端' : '' }}）</span>；已完成的任务不会被覆盖，重新收集会新建一条任务。
@@ -6346,6 +6483,8 @@ onBeforeUnmount(() => {
           :code="failureCode"
           :reason="failureReasonText"
           :conditions="visibleConditions"
+          :reinstalling="reinstalling"
+          @reinstall="handleReinstallAcli"
         />
 
         <!--

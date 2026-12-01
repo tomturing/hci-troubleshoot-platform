@@ -55,7 +55,7 @@ P1 直传由节点上的 acli 自己调用 `/init_upload`，平台从来没有 `
 | `rollback.sh` | 从最近备份恢复并校验回到基线 |
 | `preflight_restart.py` | 重启硬门禁：会话/分片活跃度、合片进程、ESTABLISHED 连接、healthz |
 | `verify_endpoint.py` | 重启前在隔离目录用 Flask `test_client` 跑契约断言 |
-| `roll_workers.py` | 零提权触发 gunicorn 自然轮换，20/20 命中判定 |
+| `roll_workers.py` | 零提权触发 gunicorn 自然轮换，以 `/healthz` 的 `build` 20/20 判定 |
 | `verify_live.py` | worker 生效后现网只读验收：真实样本、鉴权、调用链、只读性 |
 | `SHA256SUMS` | 全部交付物摘要，远程 apply 前核对 |
 
@@ -120,9 +120,20 @@ ssh 192.168.0.2 '/acli/.venv/bin/python /tmp/verify_endpoint.py'
 
 | 方式 | 是否需 root | 中断 | 判据 |
 |---|---|---|---|
-| `kill -HUP <gunicorn master>` | 是 | 无监听中断，worker 优雅替换 | 4 个 worker 启动时间全部更新；20/20 请求命中新端点 |
-| `systemctl restart acli-5888` | 是 | 秒级 | 服务 active、healthz 200、新端点 200 |
-| `max_requests=1000` 自然轮换 | 否 | 零中断 | 连续轻量 `/healthz` 触发每 worker 轮换，再 20/20 命中新端点 |
+| `kill -HUP <gunicorn master>` | 是 | 无监听中断，worker 优雅替换 | 4 个 worker 启动时间全部更新；`/healthz` 的 `build` 20/20 等于磁盘 app.py mtime |
+| `systemctl restart acli-5888` | 是 | 秒级 | 服务 active、healthz 200、`build` 已更新 |
+| `max_requests=1000` 自然轮换 | 否 | 零中断 | 连续轻量 `/healthz` 触发每 worker 轮换，再 20/20 `build` 命中 |
+
+`/healthz` 回传的 `build` 是 **app.py 自身的 mtime**（进程 import 时固定）。
+这是判断"worker 加载了哪一版代码"的唯一可靠判据：2026-11-30 部署时
+`roll_workers.py` 拿 `/upload_progress`（早已存在）当探针，4 个 worker 全是旧代码
+却 20/20 "命中"，脚本宣布成功，而新端点实际仍 20/20 返回 404。端点探针现在只作
+兜底，不作主判据。
+
+`preflight_restart.py` 的 ESTABLISHED 判据也会被**僵尸连接**挡住：本次一条
+`223.244.84.131:62031` 在 24 小时日志里 0 次请求，却让 `allowed` 恒为 false。
+判断方法是对端 IP 在 `journalctl -u acli-5888` 里是否有请求记录：确无流量才可
+人工放行，否则一律等空窗。
 
 现网 `gunicorn_config.py`：`workers=4 / gevent / max_requests=1000 /
 max_requests_jitter=50 / timeout=1200`，**没有 `preload_app`**，所以 worker

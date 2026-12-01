@@ -53,3 +53,42 @@ def test_quality_still_protected_by_case_branch() -> None:
 
     # 快照写在 CASE 之前 = 无条件；质量写在 CASE 内 = 仍受保护
     assert snapshot_at < case_start < quality_at < case_end
+
+
+def test_lcam_source_check_covers_all_source_literals() -> None:
+    """`ck_lcam_source` 必须覆盖 ``Source`` 里的每一个取值。
+
+    为什么要有这条：2026-11-30 新增 ``log_server`` 来源时漏改约束，staging 上
+    `persist_artifact_manifest()` 每单都撞 CheckViolationError，补偿扫描 242 条
+    全部失败，日志里只剩一句 IntegrityError。单元测试替身不走真实约束，
+    所以必须在 schema 文本上做一致性断言。
+    """
+    from pathlib import Path
+
+    from app.schemas.log_collect_evidence import Quality, Source
+
+    root = Path(__file__).resolve().parents[4]
+    schema = (root / "database" / "desired_schema.sql").read_text(encoding="utf-8")
+    line = next(
+        (text for text in schema.splitlines() if "ck_lcam_source" in text),
+        "",
+    )
+    assert line, "desired_schema.sql 缺少 ck_lcam_source 约束"
+
+    allowed = set(Source.__args__)  # type: ignore[attr-defined]
+    missing = sorted(value for value in allowed if f"'{value}'" not in line)
+    assert not missing, f"ck_lcam_source 未包含来源 {missing}：{line.strip()}"
+
+    quality_line = next(
+        (text for text in schema.splitlines() if "ck_lcam_quality" in text),
+        "",
+    )
+    assert quality_line, "desired_schema.sql 缺少 ck_lcam_quality 约束"
+    # 缺台会派生 ``incomplete``，2026-11-30 漏加时同样整批落库失败。
+    quality_allowed = set(Quality.__args__)  # type: ignore[attr-defined]
+    quality_missing = sorted(
+        value for value in quality_allowed if f"'{value}'" not in quality_line
+    )
+    assert not quality_missing, (
+        f"ck_lcam_quality 未包含质量 {quality_missing}：{quality_line.strip()}"
+    )

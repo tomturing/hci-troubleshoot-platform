@@ -16,6 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field
 Stage = Literal["waiting", "fetching", "uploading", "relaying"]
 ProbeTarget = Literal["log_server", "platform_data"]
 Source = Literal["node_zip", "platform_object", "log_server"]
+# 产物质量的取值全集。改这里必须同步 `database/desired_schema.sql` 的
+# ``ck_lcam_quality``——2026-11-30 就因漏加 ``incomplete``（缺台）导致落库
+# CheckViolation，而单元测试替身不走真实约束、看不出问题。
+Quality = Literal["ok", "suspect", "invalid", "incomplete", "unknown"]
 
 
 class TransferMetricIn(BaseModel):

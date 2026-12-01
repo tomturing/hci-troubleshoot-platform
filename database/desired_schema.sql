@@ -4200,16 +4200,16 @@ CREATE TABLE IF NOT EXISTS log_collect_artifact_manifest (
     created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT log_collect_artifact_manifest_pkey PRIMARY KEY (manifest_id),
     CONSTRAINT fk_lcam_task FOREIGN KEY (task_id) REFERENCES log_collect_task (task_id) ON DELETE CASCADE,
-    CONSTRAINT ck_lcam_source CHECK ((source)::text = ANY ((ARRAY['node_zip'::character varying, 'platform_object'::character varying])::text[])),
-    CONSTRAINT ck_lcam_quality CHECK ((quality)::text = ANY ((ARRAY['ok'::character varying, 'suspect'::character varying, 'invalid'::character varying, 'unknown'::character varying])::text[])),
+    CONSTRAINT ck_lcam_source CHECK ((source)::text = ANY ((ARRAY['node_zip'::character varying, 'platform_object'::character varying, 'log_server'::character varying])::text[])),
+    CONSTRAINT ck_lcam_quality CHECK ((quality)::text = ANY ((ARRAY['ok'::character varying, 'suspect'::character varying, 'invalid'::character varying, 'incomplete'::character varying, 'unknown'::character varying])::text[])),
     CONSTRAINT ck_lcam_entry_count CHECK (entry_count >= 0),
     CONSTRAINT ck_lcam_entry_bytes CHECK (entry_total_bytes >= 0)
 );
 
 COMMENT ON TABLE log_collect_artifact_manifest IS '日志包内容级证据：条目清单/总字节/加密标记，用于识别空壳包';
-COMMENT ON COLUMN log_collect_artifact_manifest.source IS 'node_zip=节点侧原包；platform_object=平台合并后的成品';
+COMMENT ON COLUMN log_collect_artifact_manifest.source IS 'node_zip=节点侧原包；platform_object=平台合并后的成品；log_server=5888 归档件（节点包已被 acli 自删后的权威副本）';
 COMMENT ON COLUMN log_collect_artifact_manifest.entries IS '条目快照（文件名为准，含大小与加密标记；条数超限时截断）';
-COMMENT ON COLUMN log_collect_artifact_manifest.quality IS 'ok=有有效日志；suspect=条目/字节明显偏低；invalid=无包/过小/仅元数据；unknown=未探测';
+COMMENT ON COLUMN log_collect_artifact_manifest.quality IS 'ok=有有效日志；suspect=条目/字节明显偏低；invalid=无包/过小/仅元数据；incomplete=有日志但缺目标台；unknown=未探测';
 COMMENT ON COLUMN log_collect_artifact_manifest.reason IS '判定原因码（missing/too_small/no_entries/metadata_only/truncated_zip/ok）';
 COMMENT ON COLUMN log_collect_artifact_manifest.evidence IS '判定依据快照：阈值、白名单命中、原始命令输出摘要';
 

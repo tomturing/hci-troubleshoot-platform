@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -34,8 +35,13 @@ class FakeSession:
         self._row = row
         self._rowcount = rowcount
         self.committed = False
+        self.calls: list[tuple[str, dict]] = []
 
-    async def execute(self, *_args, **_kwargs):
+    async def execute(self, *args, **kwargs):
+        if args:
+            sql = str(args[0])
+            params = args[1] if len(args) > 1 and isinstance(args[1], dict) else kwargs
+            self.calls.append((sql, params))
         row, rowcount = self._row, self._rowcount
 
         class _Result:
@@ -167,6 +173,37 @@ class TestClaim:
         # 单测无 otel 上下文时 trace 为空串，但字段必须在（生产由调用链填充）
         assert "trace_id" in claim
         assert service.repository.session.committed is True
+
+    async def test_claim_update_sql_uses_unique_binds_and_casts(self, service, monkeypatch):
+        """asyncpg 无法推断复用参数的类型：同一绑定名既进 varchar 列又进 jsonb 会 500。
+
+        现场 Q2026120100077 的认领即因此失败（AmbiguousParameterError: parameter $1）。
+        这里同时锁住两点：绑定名不复用；jsonb 内的值显式 CAST 成 text。
+        """
+        monkeypatch.setattr(
+            case_service_module,
+            "resolve_data_access",
+            AsyncMock(return_value={"exists": True, "owned": False, "shell_case": True,
+                                    "task_granted": False, "data_access": False}),
+        )
+        monkeypatch.setattr(service, "_case_task_activity", AsyncMock(return_value=[]))
+        service.repository.session = FakeSession(access_row("client-other"), rowcount=1)
+
+        await service.claim_shell_case("Q1", "me")
+
+        sql, params = next(
+            (sql, params)
+            for sql, params in service.repository.session.calls
+            if "UPDATE log_collect_task" in sql
+        )
+        names = re.findall(r"(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)", sql)
+        assert len(names) == len(set(names)), sql
+        for name in ("old_client_json", "new_client_json", "claimed_at", "trace_id"):
+            assert f"CAST(:{name} AS text)" in sql
+        assert params["new_client_set"] == "me"
+        assert params["new_client_json"] == "me"
+        assert params["old_client_json"] == "client-other"
+        assert params["old_client_where"] == "client-other"
 
     @pytest.mark.parametrize(
         ("delivery_status", "expected"),
