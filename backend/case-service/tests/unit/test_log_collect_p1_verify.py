@@ -390,6 +390,7 @@ class TestProbeAndJudge:
 class _FakeDB:
     def __init__(self, rows: list[dict]):
         self._rows = rows
+        self.events: list[str] = []
 
     async def get_session(self):
         session = SimpleNamespace()
@@ -397,7 +398,11 @@ class _FakeDB:
         async def _execute(_stmt, _params=None):
             return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: self._rows))
 
+        async def _commit():
+            self.events.append("commit")
+
         session.execute = _execute
+        session.commit = _commit
         yield session
 
 
@@ -418,7 +423,8 @@ class TestBackgroundP1Reconcile:
             "trace_id": "lc-Q2026112501591-test",
             "detail": {"p1_archive_check": {"verified": False, "reason": "archive_missing"}},
         }
-        monkeypatch.setattr(lc_route, "database_manager", _FakeDB([row]))
+        db = _FakeDB([row])
+        monkeypatch.setattr(lc_route, "database_manager", db)
         monkeypatch.setattr(
             lc_route,
             "get_p1_ticket_service",
@@ -445,16 +451,23 @@ class TestBackgroundP1Reconcile:
         updated: list[tuple] = []
 
         async def _fake_update(self, tid, patch, *, server_authoritative=False):
+            db.events.append("update")
             updated.append((tid, patch, server_authoritative))
 
         monkeypatch.setattr(lc_route.LogCollectService, "update_task", _fake_update)
+
         # 本用例只验证交付转正；内容清单由专门的用例覆盖，这里避免真实打 5888。
-        monkeypatch.setattr(
-            lc_route, "record_log_server_manifest", AsyncMock(return_value="ok")
-        )
+        async def _fake_manifest(*_args, **_kwargs):
+            db.events.append("manifest")
+            return "ok"
+
+        monkeypatch.setattr(lc_route, "record_log_server_manifest", _fake_manifest)
 
         count = await reconcile_p1_archives_once()
         assert count == 1
+        # 转正结论必须先真正提交（async for + break 会走 rollback），再探测内容：
+        # 提交也把行锁放行给内容探测，避免同请求双 session 自我锁死（Q2026120100226）。
+        assert db.events == ["update", "commit", "manifest"]
         assert len(updated) == 1
         tid, patch, auth = updated[0]
         assert tid == task_id
@@ -557,3 +570,77 @@ class TestBackgroundP1Reconcile:
         count = await reconcile_p1_archives_once()
         assert count == 0
         update_mock.assert_not_awaited()
+
+
+class TestVerifyArchiveTransactionalBoundary:
+    """verify-archive 的事务边界：交付结论先提交，再取内容证据（Q2026120100226）。
+
+    现场故障：update_task 只 flush 不提交，主事务一直持有任务行锁；同一请求随后
+    用独立 session 更新同一行，等到 PG ``idle_in_transaction_session_timeout``
+    把连接杀掉（30 秒），核验结论随事务回滚，请求收尾再抛 InterfaceError。
+    """
+
+    @pytest.mark.asyncio
+    async def test_commit_happens_before_manifest_probe(self, monkeypatch):
+        task_id = uuid4()
+        task = SimpleNamespace(
+            task_id=task_id,
+            case_id="Q2026120100226",
+            upload_mode="acli_direct",
+            delivery_status="delivered",
+            archive_size=538316300,
+            archive_path=None,
+            relay_status="none",
+            ips=["192.168.4.233"],
+            trace_id="lc-Q2026120100226-test",
+            detail={"p1_archive_check": {"verified": False}},
+        )
+        events: list[str] = []
+
+        class _Service:
+            async def get_task(self, _task_id):
+                return task
+
+            async def update_task(self, *_args, **_kwargs):
+                events.append("update")
+
+            async def commit(self):
+                events.append("commit")
+
+        monkeypatch.setattr(lc_route.settings, "LOG_COLLECT_RELAY_URL", "http://127.0.0.1:5888")
+        monkeypatch.setattr(
+            lc_route,
+            "get_p1_ticket_service",
+            lambda: SimpleNamespace(enabled=True, issue=lambda cid, fn: "t"),
+        )
+        monkeypatch.setattr(
+            lc_route,
+            "_probe_p1_archive",
+            AsyncMock(
+                return_value=(
+                    "upload_progress",
+                    {"found": True, "stored_name": "Q2026120100226.zip", "size": 538316300},
+                    None,
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            lc_route,
+            "_judge_p1_probe",
+            lambda *_args, **_kwargs: (True, "verified", 538316300, None),
+        )
+
+        async def _fake_manifest(*_args, **_kwargs):
+            events.append("manifest")
+            return "ok"
+
+        monkeypatch.setattr(lc_route, "record_log_server_manifest", _fake_manifest)
+
+        await lc_route.verify_p1_archive(
+            task_id,
+            SimpleNamespace(archive_size=None, archive_size_basis=None),
+            service=_Service(),
+            tickets=lc_route.get_p1_ticket_service(),
+        )
+
+        assert events == ["update", "commit", "manifest"]

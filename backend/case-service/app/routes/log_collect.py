@@ -806,6 +806,10 @@ async def reconcile_p1_archives_once(
             async for session in database_manager.get_session():
                 service = LogCollectService(LogCollectTaskRepository(session))
                 await service.update_task(task_id, patch, server_authoritative=True)
+                # 后台任务没有请求收尾的提交点：``async for`` + ``break`` 会让
+                # session 生成器走 rollback，转正结论整体丢失；同时下面的内容探测
+                # 用独立 session 更新同一行，必须先放行行锁（Q2026120100226 同族）。
+                await session.commit()
                 break
             # 交付事实成立的那一刻顺手补齐内容事实：同一份归档件的中央目录。
             # 这样正常 P1 在同一轮 30s 内就从"已交付"走到"已交付且内容 ok"，
@@ -1756,6 +1760,11 @@ async def verify_p1_archive(
     # 交付终态只能由这个内部入口写：这是"经过独立事实核验"的权威调用，
     # 必须绕过公共 PATCH 的客户端写入拦截（single-writer）。
     await service.update_task(task_id, patch, server_authoritative=True)
+    # 必须在这里提交：update_task 只 flush，事务会一直持有任务行锁；下面的内容探测
+    # 用独立 session 更新同一行，会等自己的锁直到 PG idle_in_transaction 超时
+    # （Q2026120100226：30 秒空转被强杀，verified=True 随事务回滚，请求收尾再抛
+    # InterfaceError）。结论先落库，再取内容证据，两步各自成事务。
+    await service.commit()
 
     # 交付核验通过后顺手补内容事实：读 5888 归档件的中央目录。
     # 用户点「重新核验」的语义因此是"把交付和内容一起复核"，而不是只翻交付状态。
