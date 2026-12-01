@@ -1194,6 +1194,36 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /**
+   * 把服务端返回的归属/可认领状态写入本地状态。
+   *
+   * 第一性原理：归属的权威是 case.client_id 与名下任务的 created_by，只有服务端知道；
+   * 接管只切换生效客户端，绝不能从接管结果反推归属变化。
+   */
+  function applyCaseAccess(result: {
+    owned?: boolean
+    claimable?: boolean
+    claim_blocked_reason?: string | null
+  }): void {
+    // 旧后端不返回 owned：按"未知"处理为已归属，不误报
+    logCollectCaseOwned.value = result.owned !== false
+    logCollectCaseClaimable.value = result.owned === false && result.claimable === true
+    logCollectCaseClaimBlockedReason.value =
+      result.owned === false ? (result.claim_blocked_reason ?? null) : null
+  }
+
+  /**
+   * 重新读取服务端归属状态。
+   *
+   * 接管成功只代表"当前浏览器是唯一生效客户端"，工单归属并未转移；
+   * 必须从服务端重读 owned/claimable，否则会把仍可认领的入口错误隐藏。
+   */
+  async function refreshLogCollectCaseAccess(): Promise<void> {
+    const caseId = logCollectCaseId.value
+    if (!caseId) return
+    applyCaseAccess(await logCollectApi.resolveCase(caseId))
+  }
+
+  /**
    * 校验并绑定人工指定的工单号。
    *
    * 语义（方案 A）：工单已存在（含属于其他客户端）→ 直接复用；不存在 → 用该号建档。
@@ -1209,11 +1239,7 @@ export const useChatStore = defineStore('chat', () => {
       const result = await logCollectApi.resolveCase(caseId)
       logCollectManualCaseId.value = result.case_id
       logCollectCaseId.value = result.case_id
-      // 旧后端不返回 owned：按"未知"处理为已归属，不误报
-      logCollectCaseOwned.value = result.owned !== false
-      logCollectCaseClaimable.value = result.owned === false && result.claimable === true
-      logCollectCaseClaimBlockedReason.value =
-        result.owned === false ? (result.claim_blocked_reason ?? null) : null
+      applyCaseAccess(result)
       logCollectClaimedTasks.value = 0
       // 紧接着执行入口全链路快检（HTP ↔ log-server 对账 + 手工归档自动补录 + SSH 验真自动接管唯一生效客户端）
       if (typeof logCollectApi.syncCaseEntry === 'function') {
@@ -1383,8 +1409,13 @@ export const useChatStore = defineStore('chat', () => {
       logCollectIsActiveClient.value = true
       logCollectRequiresTakeover.value = false
       logCollectActiveTicket.value = data.active_task_evidence_ticket ?? null
-      logCollectCaseClaimable.value = false
-      logCollectCaseClaimBlockedReason.value = null
+      // 接管不转移归属：从服务端重读，保留仍可认领的入口。
+      // 刷新失败不能回滚已成功的接管，只保留原有归属状态并在控制台留痕。
+      try {
+        await refreshLogCollectCaseAccess()
+      } catch (e) {
+        console.warn('[log-collect] 接管后刷新归属状态失败', e)
+      }
     } catch (e: any) {
       const status = e?.response?.status
       const detail = e?.response?.data?.detail

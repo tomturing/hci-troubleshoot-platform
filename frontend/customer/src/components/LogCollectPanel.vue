@@ -1484,6 +1484,19 @@ const claimBlockedText = computed(() => {
 })
 
 /**
+ * 是否还需要接管。
+ *
+ * requires_takeover 表示明细被隐藏，isActiveClient=false 表示别的客户端在生效。
+ * 两者都清掉后即使归属仍属于别的会话，也不该再出现「接管并继续」——那会诱导
+ * 用户重复点击一个已经生效的动作（旧实现两个条件混在同一个提示里）。
+ */
+const needsCaseTakeover = computed(
+  () =>
+    chatStore.logCollectRequiresTakeover === true ||
+    chatStore.logCollectIsActiveClient === false,
+)
+
+/**
  * 认领壳工单：把归属与名下采集任务转到当前身份，然后原地刷新。
  *
  * 为什么要用户点确认：把工单从"别人的会话"变成"我的"，是可审计的所有权变更；
@@ -5914,20 +5927,18 @@ onBeforeUnmount(() => {
     <div v-if="hasPinnedAlerts" class="lc-alerts">
       <!-- 跨浏览器/换设备接管提示：只要登录同一目标 HCI 的 SSH 即允许原子切换唯一生效客户端 -->
       <el-alert
-        v-if="
-          chatStore.logCollectCaseOwned === false ||
-          chatStore.logCollectIsActiveClient === false ||
-          chatStore.logCollectRequiresTakeover === true
-        "
+        v-if="chatStore.logCollectCaseOwned === false || needsCaseTakeover"
         type="warning"
         :closable="false"
         show-icon
         :title="
-          chatStore.logCollectRequiresTakeover
-            ? '需要通过目标 HCI 验真接管后查看任务明细'
-            : chatStore.logCollectIsActiveClient === false && chatStore.logCollectActiveClient
-              ? '当前工单由其他客户端接管中'
-              : '该工单属于其他会话身份'
+          needsCaseTakeover
+            ? chatStore.logCollectRequiresTakeover
+              ? '需要通过目标 HCI 验真接管后查看任务明细'
+              : chatStore.logCollectActiveClient
+                ? '当前工单由其他客户端接管中'
+                : '需要通过目标 HCI 验真接管'
+            : '当前工单归属其他会话身份'
         "
       >
         <div class="lc-claim">
@@ -5936,14 +5947,18 @@ onBeforeUnmount(() => {
               当前为跨浏览器/跨设备访问，系统已隐藏任务与节点拓扑明细以防泄露。请先通过 SSH 登录该工单对应的目标
               HCI 节点，再点击下方「接管并继续」完成验真并同步完整任务列表。
             </template>
+            <template v-else-if="chatStore.logCollectIsActiveClient === false">
+              当前工单由其他客户端接管中。如需在本浏览器/设备继续操作（补交付、续传或下发新任务），
+              请先通过 SSH 登录同一目标 HCI 节点，再点击下方「接管并继续」切换为唯一生效客户端。
+            </template>
             <template v-else>
-              当前页面可实时查看 HTP 最新任务进展。如需在本浏览器/设备继续操作（补交付、续传或下发新任务），
-              只要已通过 SSH 登录同一目标 HCI 节点，点击下方「接管并继续」即可切换为唯一生效客户端。
+              当前浏览器已是该工单唯一生效客户端，可查看进展并下发采集；但工单归属仍属于其他会话身份，
+              补交付、上传与录像回放需要先把工单归属转到当前身份。
             </template>
           </p>
           <div class="lc-claim-actions">
             <el-button
-              v-if="typeof chatStore.takeoverLogCollectCase === 'function'"
+              v-if="needsCaseTakeover && typeof chatStore.takeoverLogCollectCase === 'function'"
               size="small"
               type="primary"
               :loading="Boolean(chatStore.logCollectTakingOver)"
@@ -5954,7 +5969,7 @@ onBeforeUnmount(() => {
             <el-button
               v-if="chatStore.logCollectCaseClaimable"
               size="small"
-              :type="typeof chatStore.takeoverLogCollectCase === 'function' ? 'default' : 'primary'"
+              :type="needsCaseTakeover ? 'default' : 'primary'"
               :loading="chatStore.logCollectClaiming"
               @click="claimOwnership"
             >

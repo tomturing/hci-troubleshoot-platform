@@ -90,6 +90,12 @@ const { sentMessages, fakeSocket, mockStore, resolveAcliPluginSyncCredentialsMoc
       logCollectClaiming: false,
       logCollectClaimedTasks: 0,
       claimLogCollectCase: vi.fn(),
+      // 多客户端接管：默认已是生效客户端，只有显式用例才切到"需要接管"
+      logCollectIsActiveClient: true as boolean | null,
+      logCollectRequiresTakeover: false,
+      logCollectActiveClient: null as any,
+      logCollectTakingOver: false,
+      takeoverLogCollectCase: undefined as unknown as (...args: any[]) => Promise<void>,
       // 会话自愈：默认"没有可用凭据/重建失败"，个别用例再接管成功路径。
       reconnectSSHSilent: vi.fn().mockResolvedValue(false),
     },
@@ -403,6 +409,15 @@ describe('LogCollectPanel', () => {
     mockStore.environmentContext = null
     mockStore.sshConnectionState = 'disconnected'
     mockStore.sshCurrentConfig = null
+    // 归属/生效客户端是两条正交状态，逐例复位，避免接管用例污染后续断言
+    mockStore.logCollectCaseOwned = true
+    mockStore.logCollectCaseClaimable = false
+    mockStore.logCollectCaseClaimBlockedReason = null
+    mockStore.logCollectIsActiveClient = true
+    mockStore.logCollectRequiresTakeover = false
+    mockStore.logCollectActiveClient = null
+    mockStore.logCollectTakingOver = false
+    mockStore.takeoverLogCollectCase = undefined as unknown as (...args: any[]) => Promise<void>
     // 抽屉宽度用例会改写，逐例复位，避免用例间互相污染
     mockStore.leftPanelWidth = 520
     // 默认“该工单没有任何历史任务”，需要历史的任务用例自行 mock
@@ -4822,6 +4837,35 @@ describe('LogCollectPanel 归属认领与补交付入口', () => {
     await flushPromises()
 
     expect(claim).toHaveBeenCalledTimes(1)
+  })
+
+  it('已接管成功后不再显示「接管并继续」，但仍保留可认领入口', async () => {
+    mockStore.logCollectCaseOwned = false
+    mockStore.logCollectCaseClaimable = true
+    mockStore.logCollectIsActiveClient = true
+    mockStore.logCollectRequiresTakeover = false
+    mockStore.takeoverLogCollectCase = vi.fn().mockResolvedValue(undefined)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('当前工单归属其他会话身份')
+    expect(wrapper.text()).toContain('补交付、上传与录像回放需要先把工单归属转到当前身份')
+    expect(wrapper.findAll('button').some((item) => item.text().includes('接管并继续'))).toBe(false)
+    expect(wrapper.findAll('button').some((item) => item.text().includes('认领并继续'))).toBe(true)
+  })
+
+  it('尚未接管时仍给出「接管并继续」，不把归属提示误当成已生效', async () => {
+    mockStore.logCollectCaseOwned = false
+    mockStore.logCollectIsActiveClient = false
+    mockStore.logCollectActiveClient = { client_id: 'other-client' }
+    mockStore.takeoverLogCollectCase = vi.fn().mockResolvedValue(undefined)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('当前工单由其他客户端接管中')
+    expect(wrapper.findAll('button').some((item) => item.text().includes('接管并继续'))).toBe(true)
   })
 
   it('对账还没回来时，平台记录的包事实就足以给出「上传到平台」', async () => {
