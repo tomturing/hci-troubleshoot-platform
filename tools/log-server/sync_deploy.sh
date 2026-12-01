@@ -36,7 +36,19 @@ RUNTIME_FILES=(
   "gunicorn_config.py"
   "requirements.txt"
   "templates/upload.html"
+  "static/js/zip_tail.js"
 )
+
+# 运行时文件分布在子目录（templates/、static/js/），暂存、备份、目标三处都要按
+# 实际路径建目录；漏建时 scp 会失败，或在 mv 阶段才发现目标父目录不存在。
+runtime_subdirs() {
+  printf '%s\n' "${RUNTIME_FILES[@]}" \
+    | xargs -n1 dirname \
+    | sort -u \
+    | { grep -v '^\.$' || true; } \
+    | sed "s|^|$1|" \
+    | tr '\n' ' '
+}
 
 echo "[1/5] 本地运行 log-server 单元测试..."
 (cd "${REPO_ROOT}" && uv run pytest backend/log-server/tests/unit/ -n0 -q)
@@ -61,7 +73,7 @@ fi
 BACKUP_TAG="$(date +%Y%m%d%H%M%S)"
 STAGE_DIR="${REMOTE_DIR}/.stage-${BACKUP_TAG}"
 echo "[4/5] 上传到远端临时目录并做语法/摘要校验（备份标签: ${BACKUP_TAG}）..."
-ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR} && mkdir -p ${STAGE_DIR}/templates"
+ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR} && mkdir -p ${STAGE_DIR} $(runtime_subdirs "${STAGE_DIR}/")"
 for rel in "${RUNTIME_FILES[@]}"; do
   scp -q "${SRC_DIR}/${rel}" "${REMOTE_HOST}:${STAGE_DIR}/${rel}"
 done
@@ -86,7 +98,9 @@ done
 
 echo "[5/6] 备份并原子替换运行文件（失败自动回滚）..."
 REQ_BEFORE="$(ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/requirements.txt ]; then sha256sum ${REMOTE_DIR}/requirements.txt | awk '{print \$1}'; fi")"
-ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/.backup/${BACKUP_TAG}/templates"
+ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/.backup/${BACKUP_TAG} $(runtime_subdirs "${REMOTE_DIR}/.backup/${BACKUP_TAG}/")"
+# 目标侧同样按实际路径建目录（新增子目录首次发布时 mv 才有落点）
+ssh "${REMOTE_HOST}" "mkdir -p $(runtime_subdirs "${REMOTE_DIR}/")"
 for rel in "${RUNTIME_FILES[@]}"; do
   ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/${rel} ]; then cp -p ${REMOTE_DIR}/${rel} ${REMOTE_DIR}/.backup/${BACKUP_TAG}/${rel}; fi"
 done
@@ -101,7 +115,7 @@ rollback() {
 }
 
 for rel in "${RUNTIME_FILES[@]}"; do
-  # 同目录 mv 是原子替换；跨目录（templates/）已在远端用同一路径 mv。
+  # 同目录 mv 是原子替换；跨目录（templates/、static/js/）已在远端用同一路径 mv。
   ssh "${REMOTE_HOST}" "mv -f ${STAGE_DIR}/${rel} ${REMOTE_DIR}/${rel}" || rollback
 done
 ssh "${REMOTE_HOST}" "rm -rf ${STAGE_DIR}" || true
