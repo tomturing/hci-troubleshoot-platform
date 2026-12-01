@@ -6,6 +6,7 @@
     <title>acli日志文件上传系统</title>
     <link app-cache="ignore" rel="shortcut icon" href="static/favicon.ico"/>
     <script src="static/js/axios.min.js"></script>
+    <script src="static/js/zip_tail.js"></script>
     <meta name="upload-token" content="{{ upload_token }}">
     <style>
         body {
@@ -436,6 +437,42 @@
                 fileSize = file.size;
                 chunkCount = Math.ceil(fileSize / chunkSize);
 
+                // 归档结构预检（2026-12-01）：本地 zip 没写完就点上传时，声明大小
+                // 与分片数完全自洽，服务端"收齐分片"就会落盘，大小校验天然通过。
+                // 这里在最贵的动作（上行、甚至整包哈希）之前先看尾部结构。
+                // 放在 precheckArchive 之前，避免对废包白算 512MB 以内的 sha256。
+                let zipPrecheck = 'ok';
+                const zipVerdict = await inspectLocalZip(file);
+                if (!zipVerdict.ok) {
+                    const problem = window.ACLIZipTail
+                        ? window.ACLIZipTail.describeFailure(zipVerdict)
+                        : '本地文件结构校验未通过';
+                    const memo = ZIP_FORCE_MEMO;
+                    const sameFile = memo.ref === file && memo.size === file.size
+                        && memo.mtime === (file.lastModified || 0);
+                    // 同一份文件（同名同大小同 mtime）只征询一次，自动重试不再弹窗
+                    const proceed = sameFile || window.confirm(
+                        problem + '\n\n'
+                        + '点「确定」＝ 仍然上传（服务端收尾还会再校验一次，坏包仍会被拒绝）；\n'
+                        + '点「取消」＝ 停止上传，等采集/压缩写完后重新选择文件再传。');
+                    if (!proceed) {
+                        showErrorMessage(problem + '。已停止本次上传。');
+                        updateUploadStatus('已阻止上传');
+                        uploadButton.disabled = false;
+                        pauseButton.disabled = true;
+                        resumeButton.disabled = !file;
+                        return;
+                    }
+                    ZIP_FORCE_MEMO.ref = file;
+                    ZIP_FORCE_MEMO.size = file.size;
+                    ZIP_FORCE_MEMO.mtime = file.lastModified || 0;
+                    zipPrecheck = 'forced';
+                    console.warn('用户选择强制上传结构异常归档', zipVerdict);
+                } else if (zipVerdict.kind === 'not_zip' || zipVerdict.kind === 'unavailable') {
+                    // 非 zip 容器与静态资源缺失都放行，但留痕便于对账
+                    zipPrecheck = zipVerdict.kind;
+                }
+
                 let pre = null;
                 if (!skipPrecheck) {
                     try {
@@ -474,6 +511,9 @@
                 if (force) {
                     formData.append('force', '1');
                 }
+                // 结构预检结论随会话留痕：ok / forced / not_zip / unavailable，
+                // 便于事后区分"按设计放行"与"用户强制上传"
+                formData.append('zip_precheck', zipPrecheck);
 
                 updateUploadStatus('初始化上传...');
                 let resp;
@@ -749,6 +789,42 @@
                 .map(b => b.toString(16).padStart(2, '0')).join('');
         }
 
+        // ==================== 归档结构预检（上传前） ====================
+        // 服务端收尾校验（process_upload.verify_zip_archive）已能拒收坏包，但那时
+        // 上行带宽已经花完；这里用同一套判据先看尾部，把废包挡在传输之前。
+        // 本层**不权威**：放行后仍由服务端收尾校验兜底，判据分歧以服务端为准。
+        // 只读文件头 4 字节 + 尾部约 64 KiB，与包体量无关，不占用整包哈希窗口。
+        const ZIP_FORCE_MEMO = { ref: null, size: -1, mtime: -1 };
+        let zipTailCache = { ref: null, size: -1, mtime: -1, verdict: null };
+
+        async function inspectLocalZip(f) {
+            if (!window.ACLIZipTail) {
+                // 静态资源没加载上（例如旧页面缓存）：不拦，交给服务端兜底
+                return { ok: true, kind: 'unavailable' };
+            }
+            const mtime = f.lastModified || 0;
+            if (zipTailCache.ref === f && zipTailCache.size === f.size && zipTailCache.mtime === mtime) {
+                return zipTailCache.verdict;
+            }
+            let verdict;
+            updateUploadStatus('校验归档结构（读取文件尾部）...');
+            try {
+                verdict = await window.ACLIZipTail.inspectZipTail({
+                    size: f.size,
+                    read: function (start, end) {
+                        return f.slice(start, end).arrayBuffer().then(function (buf) {
+                            return new Uint8Array(buf);
+                        });
+                    }
+                });
+            } catch (e) {
+                console.warn('本地归档结构预检失败，改由服务端收尾校验', e);
+                verdict = { ok: false, kind: 'read_error', detail: String((e && e.message) || e) };
+            }
+            zipTailCache = { ref: f, size: f.size, mtime: mtime, verdict: verdict };
+            return verdict;
+        }
+
         async function precheckArchive(f) {
             const data = new FormData();
             data.append('filename', f.name);
@@ -899,7 +975,20 @@
             const picked = fileInput.files[0];
             if (picked && picked.name.match(/^Q\d{13}\.zip$/)) {
                 file = picked;
+                // 换了文件就作废上一份的预检结论与"强制上传"授权
+                zipTailCache = { ref: null, size: -1, mtime: -1, verdict: null };
+                ZIP_FORCE_MEMO.ref = null;
                 probeResume(picked);
+                // 选完先体检一次：坏包不用等到点「开始上传」才发现
+                inspectLocalZip(picked).then(function (v) {
+                    if (v.ok) { return; }
+                    showErrorMessage((window.ACLIZipTail
+                        ? window.ACLIZipTail.describeFailure(v)
+                        : '本地文件结构校验未通过')
+                        + '。请等采集/压缩写完后「重新选择」这个文件再上传'
+                        + '（浏览器对已选文件的大小快照不会自动更新）');
+                    updateUploadStatus('文件结构异常');
+                }).catch(function () { /* 预检失败不拦，交给服务端兜底 */ });
             }
         });
 
