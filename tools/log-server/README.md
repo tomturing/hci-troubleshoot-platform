@@ -130,10 +130,24 @@ ssh 192.168.0.2 '/acli/.venv/bin/python /tmp/verify_endpoint.py'
 却 20/20 "命中"，脚本宣布成功，而新端点实际仍 20/20 返回 404。端点探针现在只作
 兜底，不作主判据。
 
-`preflight_restart.py` 的 ESTABLISHED 判据也会被**僵尸连接**挡住：本次一条
-`223.244.84.131:62031` 在 24 小时日志里 0 次请求，却让 `allowed` 恒为 false。
-判断方法是对端 IP 在 `journalctl -u acli-5888` 里是否有请求记录：确无流量才可
-人工放行，否则一律等空窗。
+`preflight_restart.py` 的 ESTABLISHED 判据曾被**僵尸连接**挡住：`223.244.84.131:62031`
+在 24 小时日志里 0 次请求，却让 `allowed` 恒为 false，只能人工核对
+`journalctl -u acli-5888` 里该对端有无请求才敢放行。
+
+**2026-12-01 起判据已改为看队列**：在观察窗口内多轮采样 `/proc/net/tcp{,6}`
+的 `tx_queue:rx_queue`，全部连接全程为 0 才判空闲放行；任一连接出现非 0 队列
+（有人正在传）仍然拒绝。现场实测 21 条常驻 keep-alive 连接（Recv/Send 全 0）
+现在能正常放行，而不再需要人工绕过。
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `PREFLIGHT_IDLE_SAMPLE_SEC` | `2` | 采样间隔（秒） |
+| `PREFLIGHT_IDLE_SAMPLES` | `4` | 采样轮数，默认观察窗口 `6` 秒 |
+
+边界必须说清：这个判据只覆盖"此刻正在收发字节"的连接。慢速上传/合片期间
+内核队列可能瞬时为 0，此时由 `session_activity`（分片完成即更新会话）和
+`chunk_activity`（合片进程持有 `.part`）兜底——三者是**并集**，任一不过即拒绝。
+反过来，`count`（ESTABLISHED 总数）只作观测，不再参与 `ok` 判定。
 
 现网 `gunicorn_config.py`：`workers=4 / gevent / max_requests=1000 /
 max_requests_jitter=50 / timeout=1200`，**没有 `preload_app`**，所以 worker

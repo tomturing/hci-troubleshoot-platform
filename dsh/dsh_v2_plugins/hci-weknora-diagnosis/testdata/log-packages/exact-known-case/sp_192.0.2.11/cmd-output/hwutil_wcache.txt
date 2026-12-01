@@ -1,0 +1,3 @@
+2026-11-18T09:41:21+08:00 command=hwutil disk -s wcache=off /dev/sdf
+exit_code=1
+stderr=vendor mode page response is not compatible

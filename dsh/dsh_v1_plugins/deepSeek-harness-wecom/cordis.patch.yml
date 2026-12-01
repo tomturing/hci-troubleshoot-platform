@@ -1,0 +1,14 @@
+- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.env.DSH_SANDBOX_WORKSPACE_ROOT ?? process.env.WECOM_WORKSPACE_ROOT ?? process.cwd()
+- insert:
+    - id: wecom-channel
+      name: deepseek-harness-wecom
+      config:
+        botId: !!js process.env.WECOM_BOT_ID
+        secretRef: WECOM_BOT_SECRET
+        cwd: !!js process.env.WECOM_WORKSPACE_ROOT ?? process.env.DSH_WECOM_CWD ?? process.cwd()
+        agentPreset: !!js process.env.WECOM_AGENT_PRESET
+        groupTaskRouting: true

@@ -1,0 +1,2 @@
+timestamp=2026-11-18T10:12:31+08:00 cpu_user=5.1 cpu_system=7.5 idle=87.4 load1=2.10 runnable=3
+timestamp=2026-11-18T10:13:18+08:00 cpu_user=4.8 cpu_system=6.9 idle=88.3 load1=1.92 runnable=2

@@ -63,6 +63,17 @@ DB_MIGRATE_PATHS = (
     "scripts/migration-runner.sh",
 )
 
+DSH_IMAGE_PATHS = (
+    "dsh/Dockerfile",
+    "dsh/docker-entrypoint.sh",
+    "dsh/docker-compose-entrypoint.sh",
+    "dsh/patch-inflight-fork.mjs",
+    "dsh/plugin-manifest.json",
+    "dsh/dsh_v1_plugins/",
+    "dsh/dsh_v2_plugins/",
+    "scripts/dsh/manage-plugins.mjs",
+)
+
 
 def is_under(path: str, prefix: str) -> bool:
     return path == prefix.rstrip("/") or path.startswith(prefix)
@@ -198,7 +209,7 @@ def select_services(paths: Iterable[str], *, force_all: bool) -> tuple[set[str],
                     add_service(selected, "terminal-bridge")
                 elif is_under(path, "hci_sim/"):
                     add_service(selected, "hci-sim")
-                elif is_under(path, "dsh/"):
+                elif any(is_under(path, watched) for watched in DSH_IMAGE_PATHS):
                     add_service(selected, "dsh")
                 elif is_under(path, "weknora/"):
                     # 只重建 UI；app/docreader/postgres/redis 是上游镜像副本。

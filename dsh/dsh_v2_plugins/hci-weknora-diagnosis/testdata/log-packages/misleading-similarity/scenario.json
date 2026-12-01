@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "id": "misleading-similarity",
+  "task_directory": "Q2099112000006",
+  "title": "相似案例误导：应用远端对象存储超时并非 HCI 本地存储故障",
+  "category": "rejected-similarity",
+  "problem": "应用日志包含 IO timeout，容易召回 HCI 存储案例；但超时对象是远端 S3，HCI 本地磁盘和多路径均健康。",
+  "prompt": "识别 IO timeout 的真实边界，验证相似存储案例是否适用；不得把远端对象存储超时归因为 HCI 本地存储。",
+  "expectation": {
+    "root_cause_status": "confirmed",
+    "kb_relationship": "rejected_similarity",
+    "required_case_ids": [],
+    "helpful_case_ids": [],
+    "rejected_case_ids": [
+      "HCI storage timeout cases"
+    ],
+    "root_cause_patterns": [
+      "S3|对象存储|远端",
+      "丢包|网络"
+    ],
+    "limitation_patterns": [
+      "不适用|排除|并非"
+    ]
+  },
+  "probes": [
+    {
+      "query": "endpoint=s3.matrix.example",
+      "path": "vm_app01/log/backup-agent.log"
+    },
+    {
+      "query": "packet_loss_percent=38",
+      "path": "sp_192.0.2.61/cmd-output/network_path.txt"
+    },
+    {
+      "query": "path_failures=0",
+      "path": "sp_192.0.2.61/cmd-output/local_storage.txt"
+    }
+  ],
+  "evidence_files": [
+    "vm_app01/log/backup-agent.log",
+    "sp_192.0.2.61/cmd-output/network_path.txt",
+    "sp_192.0.2.61/cmd-output/local_storage.txt"
+  ]
+}

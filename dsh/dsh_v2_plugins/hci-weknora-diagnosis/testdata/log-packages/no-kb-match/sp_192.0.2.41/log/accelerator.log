@@ -1,0 +1,2 @@
+2026-11-18T12:00:01+08:00 device=aurora0 firmware=9.9.0-matrix event=AURORA_EPOCH_ROLLBACK observed_epoch=41 expected_epoch=42 action=freeze_contexts
+2026-11-18T12:00:02+08:00 affected_vms=matrix-gpu-01,matrix-gpu-02

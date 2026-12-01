@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -55,3 +57,59 @@ def test_contract_scripts_are_reachable() -> None:
     keys = deploy_keys()
     assert len(keys) >= 10, f"deploy key 过少，可能是矩阵解析失败：{sorted(keys)}"
     assert len(sync_script_keys()) >= 10, "晋级脚本 case 分支过少，可能正则已失效"
+
+
+def test_dsh_sync_updates_ordinary_and_offline_tags_together(tmp_path: Path) -> None:
+    """DSH 使用固定插件目录后，共用镜像的两个实例必须在一次晋级中同步 tag。"""
+    environment = tmp_path / "environments" / "dev"
+    environment.mkdir(parents=True)
+    (environment / "values.yaml").write_text("dbMigrate:\n  image:\n    tag: old\n", encoding="utf-8")
+    for filename in ("dsh-values.yaml", "dsh-offline-values.yaml"):
+        (environment / filename).write_text(
+            "dsh:\n"
+            "  image:\n"
+            "    repository: dsh\n"
+            "    tag: old\n"
+            "  plugins:\n"
+            "    packages:\n"
+            "      - /opt/dsh-plugins/old.tgz\n"
+            "    entries: []\n",
+            encoding="utf-8",
+        )
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "ENV_REPO_PATH": str(tmp_path),
+            "TARGET_ENV": "dev",
+            "IMAGE_TAG": "new-tag",
+            "SERVICES_CSV": "dsh",
+            "SKIP_DB_MIGRATE": "true",
+        }
+    )
+    subprocess.run(["bash", str(SYNC_SCRIPT)], check=True, env=env, capture_output=True, text=True)
+
+    for filename in ("dsh-values.yaml", "dsh-offline-values.yaml"):
+        content = (environment / filename).read_text(encoding="utf-8")
+        assert 'tag: "new-tag"' in content, f"{filename} 未同步 DSH tag"
+        assert ".tgz" not in content, f"{filename} 仍引用版本化插件包"
+    assert "file:/opt/dsh-plugins/v1/deepseek-harness-wecom" in (environment / "dsh-values.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "file:/opt/dsh-plugins/v2/hci-weknora-diagnosis" in (environment / "dsh-offline-values.yaml").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_ci_remote_verification_checks_both_dsh_values_files() -> None:
+    """晋级 job 推送后的远端复核必须读回普通与 Offline 两份 values 并传满三个参数。
+
+    2026-12-01 实测事故：函数签名改成三参数后，远端复核仍按两参数调用，`$3` unbound
+    让 dev 晋级成功、staging 从未执行；只改函数体而漏改调用点不会被任何现有测试发现。
+    """
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    calls = [line.strip() for line in workflow.splitlines() if line.strip().startswith('verify_values_file "')]
+    assert len(calls) >= 2, f"晋级 job 的校验调用数量异常，正则可能已失效：{calls}"
+    for call in calls:
+        assert call.count('"${') == 3, f"verify_values_file 必须传三个文件参数：{call}"
+    assert 'git show "origin/main:${DSH_OFFLINE_VALUES_FILE}"' in workflow, "远端复核没有读回 Offline values"

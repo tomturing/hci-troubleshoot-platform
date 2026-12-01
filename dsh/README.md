@@ -1,0 +1,52 @@
+# DSH 插件开发与发布
+
+DSH 普通实例和 Offline 实例直接安装固定目录中的插件，不再维护版本化 `.tgz` 文件名。
+插件源码、实例组合与运行目录的唯一映射位于 `plugin-manifest.json`。
+
+## 目录与实例
+
+| 实例 | 源码 | 容器内安装目录 |
+|---|---|---|
+| 普通 DSH | `dsh_v1_plugins/deepSeek-harness-wecom` | `/opt/dsh-plugins/v1/deepseek-harness-wecom` |
+| 普通与 Offline 共用 | `dsh_v2_plugins/ip-redactor` | `/opt/dsh-plugins/common/ip-redactor` |
+| Offline DSH | `dsh_v2_plugins/wecom` | `/opt/dsh-plugins/v2/wecom` |
+| Offline DSH | `dsh_v2_plugins/session-bi` | `/opt/dsh-plugins/v2/session-bi` |
+| Offline DSH | `dsh_v2_plugins/hci-weknora-diagnosis` | `/opt/dsh-plugins/v2/hci-weknora-diagnosis` |
+
+环境中的 `dsh.plugins.packages` 使用 `file:/opt/dsh-plugins/...` 固定地址。插件版本继续记录在各自
+`package.json`；发布版本由 DSH 镜像 tag 固定，不需要同步修改安装路径。
+
+## 本地开发
+
+```bash
+# 构建全部插件：安装锁定依赖、运行检查和测试、生成 dist/lib 与内容摘要
+make dsh-plugins-build
+
+# 只构建一个实例的插件
+make dsh-plugins-build-v1
+make dsh-plugins-build-v2
+
+# dev-up 会先执行全部插件构建，再启动 Compose
+make dev-up
+```
+
+Compose 将源码目录只读挂载到与生产镜像相同的 `/opt/dsh-plugins/...` 路径。每次构建会生成
+被 Git 忽略的 `.plugin-digest`；容器入口比较源码与 profile 中已安装插件的摘要，内容变化时
+自动重新安装，未变化时跳过。
+
+## 生产发布
+
+`dsh/Dockerfile` 的插件构建阶段调用 `scripts/dsh/manage-plugins.mjs`：
+
+1. 按各插件锁文件安装依赖；
+2. 执行插件自己的检查、测试和编译命令；
+3. 按 npm 文件清单直接把运行文件复制到固定目录，不生成中间压缩包；
+4. 将固定目录复制进最终 DSH 镜像。
+
+PR 只做源码构建和验证。合并到 `main` 后，CI 构建并推送 DSH 镜像，再在环境仓的
+`dsh-values.yaml` 与 `dsh-offline-values.yaml` 中同时更新 `dsh.image.tag`。插件目录地址保持不变。
+
+## 规则包
+
+Session BI 规则包原始内容位于 `dsh/dsh_cockpit-rules/`，它与 DSH 插件源码独立。规则包按
+规则包 ID 和版本目录维护，不进入 `/opt/dsh-plugins`。

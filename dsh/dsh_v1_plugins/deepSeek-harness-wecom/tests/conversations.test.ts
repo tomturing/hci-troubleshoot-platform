@@ -1,0 +1,545 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { ConversationManager } from '../src/conversations.js'
+import type { GroupTaskBinding } from '../src/group-task.js'
+import { sessionIdFor } from '../src/util.js'
+import { testConfig } from './fixtures.js'
+
+const downloadPort = { downloadFile: vi.fn() as never }
+
+function textMessage(userid: string, msgid: string, content = 'hello'): never {
+  return {
+    msgid,
+    aibotid: 'bot',
+    chattype: 'single',
+    from: { userid },
+    msgtype: 'text',
+    text: { content },
+  } as never
+}
+
+function groupMessage(chatid: string, msgid: string, content = 'hello'): never {
+  return {
+    msgid,
+    aibotid: 'bot',
+    chatid,
+    chattype: 'group',
+    from: { userid: 'group-user' },
+    msgtype: 'text',
+    text: { content },
+  } as never
+}
+
+describe('ConversationManager', () => {
+  it('creates a preset-composed Harness agent with WeCom-scoped instructions', async () => {
+    const config = testConfig()
+    const events: unknown[] = []
+    let promptText: (() => string) | undefined
+    let promptDuringTurn = ''
+    const section = vi.fn((value: { text: string | (() => string) }) => {
+      if (typeof value.text === 'function') promptText = value.text
+      return vi.fn()
+    })
+    const agent = {
+      status: 'idle',
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      session: { events },
+      ctx: { on: vi.fn(() => vi.fn()) },
+      followup: vi.fn(() => {
+        promptDuringTurn = promptText?.() ?? ''
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: 'Harness reply' }] } },
+        })
+        events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+      }),
+      whenIdle: vi.fn(async () => undefined),
+    }
+    const dispose = vi.fn(async () => undefined)
+    const mount = vi.fn(async () => ({ id: 'standard' }))
+    const register = vi.fn(() => vi.fn())
+    const create = vi.fn(async (options: { setup?: (ctx: never) => Promise<void> }) => {
+      await options.setup?.({ systemPrompt: { section }, tools: { register } } as never)
+      return { agent, dispose }
+    })
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => []) },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: { create, get: vi.fn() },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    await manager.initialize()
+
+    const reply = await manager.process(textMessage('u1', 'm1'), downloadPort)
+
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      meta: { cwd: '/tmp/wecom-test', agentPreset: 'standard' },
+      setup: expect.any(Function),
+    }))
+    expect(mount).toHaveBeenCalledWith(expect.anything(), 'standard')
+    expect(section).toHaveBeenCalledWith(expect.objectContaining({ name: 'channel:wecom', order: 190 }))
+    expect(register).toHaveBeenCalledWith(expect.objectContaining({ name: 'wecom_send_file' }))
+    expect(promptDuringTurn).toBe(config.systemPrompt)
+    expect(promptText?.()).toBe('')
+    expect(agent.followup).toHaveBeenCalledOnce()
+    expect(reply).toEqual({ text: 'Harness reply', images: [] })
+    await manager.dispose()
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('restores the recorded agent preset before resuming a conversation', async () => {
+    const config = testConfig()
+    const message = textMessage('u2', 'm2')
+    const id = `${sessionIdFor(config.accountId, message)}-n2`
+    const events: unknown[] = []
+    const agent = {
+      status: 'idle',
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      session: { events },
+      ctx: { on: vi.fn(() => vi.fn()) },
+      followup: vi.fn(() => {
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: 'Resumed reply' }] } },
+        })
+        events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+      }),
+      whenIdle: vi.fn(async () => undefined),
+    }
+    const dispose = vi.fn(async () => undefined)
+    const mount = vi.fn(async () => ({ id: 'standard' }))
+    const section = vi.fn(() => vi.fn())
+    const register = vi.fn(() => vi.fn())
+    const resume = vi.fn(async (options: { setup?: (ctx: never) => Promise<void> }) => {
+      await options.setup?.({ systemPrompt: { section }, tools: { register } } as never)
+      return { agent, dispose }
+    })
+    const inspect = vi.fn(async () => ({
+      meta: { version: 0, id, createdAt: 1, cwd: config.cwd, agentPreset: 'minimal' },
+      events: [{
+        type: 'agent-preset/selected',
+        seq: 0,
+        time: 2,
+        data: { agentPreset: 'standard' },
+      }],
+    }))
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => [{ id }]), inspect },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: { resume, get: vi.fn() },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    await manager.initialize()
+
+    await expect(manager.process(message, downloadPort)).resolves.toEqual({ text: 'Resumed reply', images: [] })
+
+    expect(inspect).toHaveBeenCalledWith(id)
+    expect(resume).toHaveBeenCalledWith(expect.objectContaining({ setup: expect.any(Function) }))
+    expect(mount).toHaveBeenCalledWith(expect.anything(), 'standard')
+    expect(section).toHaveBeenCalledWith(expect.objectContaining({ name: 'channel:wecom', order: 190 }))
+    await manager.dispose()
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('keeps one shared workspace while permanently binding each group session to one log directory', async () => {
+    const config = testConfig({ cwd: '/logs/workspace' })
+    const first = groupMessage('group-a', 'm-task', 'analyze the VM')
+    const baseId = sessionIdFor(config.accountId, first)
+    const taskA: GroupTaskBinding = {
+      relativeDirectory: 'Q2026010100001',
+      absoluteDirectory: '/logs/workspace/Q2026010100001',
+      responsiblePerson: '张三',
+      responsibleGroup: 'HCI 二组',
+      question: 'Nacos 服务器迁移失败',
+    }
+    const taskB: GroupTaskBinding = {
+      relativeDirectory: 'Q2026010100002',
+      absoluteDirectory: '/logs/workspace/Q2026010100002',
+    }
+    const live = new Map<string, object>()
+    const created: Array<{ id: string; meta: Record<string, unknown> }> = []
+    const prompts: string[] = []
+    const create = vi.fn(async (options: {
+      sessionId: string
+      meta: Record<string, unknown>
+      setup?: (ctx: never) => Promise<void>
+    }) => {
+      const id = String(options.sessionId)
+      let promptText: (() => string) | undefined
+      const events: unknown[] = []
+      const agent = {
+        status: 'idle',
+        options: { provider: 'deepseek', model: 'deepseek-chat' },
+        session: { events },
+        ctx: { on: vi.fn(() => vi.fn()) },
+        followup: vi.fn(() => {
+          prompts.push(promptText?.() ?? '')
+          events.push({
+            type: 'assistant/message',
+            data: { message: { content: [{ type: 'text', text: `reply from ${id}` }] } },
+          })
+          events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+        }),
+        whenIdle: vi.fn(async () => undefined),
+      }
+      await options.setup?.({
+        systemPrompt: {
+          section: vi.fn((section: { text: string | (() => string) }) => {
+            if (typeof section.text === 'function') promptText = section.text
+            return vi.fn()
+          }),
+        },
+        tools: { register: vi.fn(() => vi.fn()) },
+      } as never)
+      created.push({ id, meta: options.meta })
+      live.set(id, agent)
+      return {
+        agent,
+        dispose: vi.fn(async () => { live.delete(id) }),
+      }
+    })
+    const attachSession = vi.fn(async () => undefined)
+    const createWorkspace = vi.fn(async () => ({
+      path: config.cwd,
+      sessionIds: [],
+      attachSession,
+    }))
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => []) },
+      workspaceRegistry: { create: createWorkspace },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: { create, get: vi.fn((id: unknown) => live.get(String(id)) as never) },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    const ready = vi.fn(async () => undefined)
+    const started = vi.fn(async () => undefined)
+    await manager.initialize()
+
+    await expect(manager.process(first, downloadPort, undefined, taskA, ready, started)).resolves.toEqual({
+      text: `reply from ${baseId}`,
+      images: [],
+    })
+    await expect(manager.process(groupMessage('group-a', 'm-followup', 'continue'), downloadPort)).resolves.toEqual({
+      text: `reply from ${baseId}`,
+      images: [],
+    })
+    await expect(manager.process(groupMessage('group-a', 'm-switch'), downloadPort, undefined, taskB))
+      .rejects.toThrow('不能切换')
+
+    expect(created).toEqual([{
+      id: baseId,
+      meta: {
+        cwd: '/logs/workspace',
+        agentPreset: 'standard',
+        wecomTaskDirectory: 'Q2026010100001',
+        wecomTaskAbsoluteDirectory: '/logs/workspace/Q2026010100001',
+        wecomResponsiblePerson: '张三',
+        wecomResponsibleGroup: 'HCI 二组',
+        wecomProblemDescription: 'Nacos 服务器迁移失败',
+      },
+    }])
+    expect(prompts).toHaveLength(2)
+    expect(prompts[0]).toContain('/logs/workspace/Q2026010100001')
+    expect(prompts[1]).toContain('Q2026010100001')
+    expect(ready).toHaveBeenCalledExactlyOnceWith(baseId)
+    expect(started).toHaveBeenCalledOnce()
+    expect(createWorkspace).toHaveBeenCalledWith(config.cwd)
+    expect(attachSession).toHaveBeenCalledWith(baseId)
+    await manager.dispose()
+  })
+
+  it('borrows a live Web agent and excludes its earlier output from the WeCom reply', async () => {
+    const config = testConfig()
+    const message = textMessage('u-live', 'm-live', 'WeCom follow-up')
+    const id = sessionIdFor(config.accountId, message)
+    const events: unknown[] = []
+    const disposeInstructions = vi.fn()
+    const disposeTool = vi.fn()
+    const section = vi.fn(() => disposeInstructions)
+    const register = vi.fn(() => disposeTool)
+    let idleCalls = 0
+    const agent = {
+      id,
+      status: 'idle',
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      session: { events },
+      ctx: { on: vi.fn(() => vi.fn()), systemPrompt: { section }, tools: { register } },
+      followup: vi.fn(() => {
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: 'WeCom reply' }] } },
+        })
+        events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+      }),
+      whenIdle: vi.fn(async () => {
+        idleCalls += 1
+        if (idleCalls === 1) {
+          events.push({
+            type: 'assistant/message',
+            data: { message: { content: [{ type: 'text', text: 'Earlier Web reply' }] } },
+          })
+          events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+        }
+      }),
+    }
+    const inspect = vi.fn()
+    const resume = vi.fn()
+    const create = vi.fn()
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => [{ id }]), inspect },
+      agentDefaultModel: { currentSelection: vi.fn() },
+      agentPresets: { defaultId: 'standard', mount: vi.fn() },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: { get: vi.fn(() => agent), resume, create },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    await manager.initialize()
+
+    await expect(manager.process(message, downloadPort)).resolves.toEqual({ text: 'WeCom reply', images: [] })
+
+    expect(section).toHaveBeenCalledWith(expect.objectContaining({ name: 'channel:wecom', order: 190 }))
+    expect(inspect).not.toHaveBeenCalled()
+    expect(resume).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+    expect(agent.whenIdle).toHaveBeenCalledTimes(2)
+    await manager.dispose()
+    expect(disposeTool).toHaveBeenCalledOnce()
+    expect(disposeInstructions).toHaveBeenCalledOnce()
+  })
+
+  it('registers wecom_send_file and uploads only during the active WeCom turn', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'wecom-outbound-test-'))
+    await writeFile(join(workspace, 'README.md'), 'test README')
+    onTestFinished(() => rm(workspace, { recursive: true, force: true }))
+    const config = testConfig({ cwd: workspace })
+    let fileTool: ToolDefinition | undefined
+    let runningUpload: Promise<unknown> | undefined
+    const events: unknown[] = []
+    const sendFile = vi.fn(async () => undefined)
+    const agent = {
+      status: 'idle',
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      session: { events },
+      ctx: { on: vi.fn(() => vi.fn()) },
+      followup: vi.fn(() => {
+        if (fileTool === undefined) throw new Error('wecom_send_file was not registered')
+        runningUpload = fileTool.execute(
+          { path: 'README.md' },
+          { signal: new AbortController().signal } as never,
+        )
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: '文件已发送。' }] } },
+        })
+        events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+      }),
+      whenIdle: vi.fn(async () => runningUpload),
+    }
+    const register = vi.fn((definition: ToolDefinition) => {
+      fileTool = definition
+      return vi.fn()
+    })
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => []) },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: {
+        create: vi.fn(async (options: { setup?: (ctx: never) => Promise<void> }) => {
+          await options.setup?.({
+            systemPrompt: { section: vi.fn(() => vi.fn()) },
+            tools: { register },
+          } as never)
+          return { agent, dispose: vi.fn(async () => undefined) }
+        }),
+        get: vi.fn(),
+      },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, sendFile)
+    await manager.initialize()
+
+    await expect(manager.process(textMessage('u3', 'm3', '把 README.md 发给我'), downloadPort))
+      .resolves.toEqual({ text: '文件已发送。', images: [] })
+
+    expect(register).toHaveBeenCalledWith(expect.objectContaining({ name: 'wecom_send_file' }))
+    expect(sendFile).toHaveBeenCalledWith('u3', expect.objectContaining({
+      name: 'README.md',
+      bytes: expect.any(Number),
+    }))
+    if (fileTool === undefined) throw new Error('wecom_send_file was not registered')
+    await expect(fileTool.execute(
+      { path: 'README.md' },
+      { signal: new AbortController().signal } as never,
+    )).rejects.toThrow('no active WeCom turn')
+    await manager.dispose()
+  })
+
+  it('rotates /new to a durable fresh session and retains the old session', async () => {
+    const config = testConfig()
+    const message = textMessage('u-new', 'm-before')
+    const baseId = sessionIdFor(config.accountId, message)
+    const live = new Map<string, object>()
+    const disposed: string[] = []
+    const create = vi.fn(async (options: {
+      sessionId: string
+      setup?: (ctx: never) => Promise<void>
+    }) => {
+      const id = String(options.sessionId)
+      const events: unknown[] = []
+      const agent = {
+        status: 'idle',
+        options: { provider: 'deepseek', model: 'deepseek-chat' },
+        session: { events },
+        ctx: { on: vi.fn(() => vi.fn()) },
+        followup: vi.fn(() => {
+          events.push({
+            type: 'assistant/message',
+            data: { message: { content: [{ type: 'text', text: `reply from ${id}` }] } },
+          })
+          events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+        }),
+        whenIdle: vi.fn(async () => undefined),
+      }
+      await options.setup?.({
+        systemPrompt: { section: vi.fn(() => vi.fn()) },
+        tools: { register: vi.fn(() => vi.fn()) },
+      } as never)
+      live.set(id, agent)
+      return {
+        agent,
+        dispose: vi.fn(async () => {
+          live.delete(id)
+          disposed.push(id)
+        }),
+      }
+    })
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => []) },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: {
+        create,
+        get: vi.fn((id: unknown) => live.get(String(id)) as never),
+      },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    await manager.initialize()
+
+    await expect(manager.process(message, downloadPort)).resolves.toEqual({
+      text: `reply from ${baseId}`,
+      images: [],
+    })
+    await manager.reset(textMessage('u-new', 'm-new', '/new'))
+    await expect(manager.process(textMessage('u-new', 'm-after'), downloadPort)).resolves.toEqual({
+      text: `reply from ${baseId}-n1`,
+      images: [],
+    })
+
+    expect(create.mock.calls.map(([options]: [{ sessionId: unknown }]) => String(options.sessionId))).toEqual([baseId, `${baseId}-n1`])
+    expect(disposed).toEqual([baseId])
+    await manager.dispose()
+  })
+
+  it('defers a long analysis and delivers its result after the foreground timeout', async () => {
+    const config = testConfig({ responseTimeoutMs: 5 })
+    const events: unknown[] = []
+    const completion = Promise.withResolvers<void>()
+    let sessionEvent: ((session: unknown, event: unknown) => void) | undefined
+    let idleCalls = 0
+    const agent = {
+      status: 'idle',
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      session: { events },
+      ctx: { on: vi.fn(() => vi.fn()) },
+      followup: vi.fn(() => {
+        sessionEvent?.(agent.session, {
+          type: 'assistant/chunk',
+          data: { chunk: { type: 'text-delta', text: 'partial result' } },
+        })
+      }),
+      whenIdle: vi.fn(() => {
+        idleCalls += 1
+        return idleCalls === 1 ? Promise.resolve() : completion.promise
+      }),
+    }
+    let live = false
+    const ctx = {
+      on: vi.fn((event: string, handler: (session: unknown, value: unknown) => void) => {
+        if (event === 'session/event') sessionEvent = handler
+        return vi.fn()
+      }),
+      sessionPersistence: { list: vi.fn(async () => []) },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: {
+        create: vi.fn(async () => {
+          live = true
+          return { agent, dispose: vi.fn(async () => { live = false }) }
+        }),
+        get: vi.fn(() => live ? agent : undefined),
+      },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    const deferred = vi.fn(async () => undefined)
+    const progress = vi.fn()
+    const notifyDeferred = vi.fn(async () => undefined)
+    await manager.initialize()
+
+    await expect(manager.process(
+      textMessage('slow-user', 'slow-message'),
+      downloadPort,
+      undefined,
+      undefined,
+      undefined,
+      vi.fn(async () => undefined),
+      deferred,
+      progress,
+      notifyDeferred,
+    )).resolves.toBeUndefined()
+    expect(progress).toHaveBeenCalledWith('partial result')
+    expect(notifyDeferred).toHaveBeenCalledOnce()
+
+    events.push({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'Long analysis complete' }] } },
+    })
+    events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+    completion.resolve()
+    await vi.waitFor(() => {
+      expect(deferred).toHaveBeenCalledWith({ text: 'Long analysis complete', images: [] })
+    })
+    await manager.dispose()
+  })
+})

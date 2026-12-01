@@ -1,0 +1,5 @@
+image=/boot/initramfs-3.2.0-matrix.img
+vortex_pci.ko: present
+vortex_blk.ko: present
+vortex_scsi.ko: MISSING
+root_fstab=/dev/nebula/root

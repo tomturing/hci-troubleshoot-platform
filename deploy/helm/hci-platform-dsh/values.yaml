@@ -131,8 +131,8 @@ dsh:
   # ======================== DSH 插件 ========================================
   # packages 是需要安装到 web profile 的 npm bundle 包。入口脚本启动前执行
   # `dsh plugin --profile web add <package>`，因此包必须声明 dsh.bundle。
-  # 例：['@deepseek-ai/dsh-experimental-terminal-bundle@0.2.1-rc.3']
-  # 包名使用精确版本，避免 Pod 重建时解析到不同的插件代码。
+  # 自研插件使用镜像内固定目录，例如 `file:/opt/dsh-plugins/v2/session-bi`；
+  # 具体代码版本由不可变 DSH 镜像 tag 与目录内 .plugin-digest 固定。
   plugins:
     packages: []
     # entries 是对已安装/内置 Cordis 行的 profile patch。它适合启用或配置

@@ -1,0 +1,6 @@
+- insert:
+    - id: ip-redactor
+      name: ip-redactor
+      config:
+        maxSessions: 128
+        audit: true

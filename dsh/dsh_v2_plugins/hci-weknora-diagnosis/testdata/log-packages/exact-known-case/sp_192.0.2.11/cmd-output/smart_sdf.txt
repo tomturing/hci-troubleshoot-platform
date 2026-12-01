@@ -1,0 +1,5 @@
+smartctl 7.4 /dev/sdf
+Device Model: MATRIX THIRD-PARTY SAS
+Serial Number: MATRIX-SDF-001
+write cache is: disabled
+SMART overall-health self-assessment test result: PASSED

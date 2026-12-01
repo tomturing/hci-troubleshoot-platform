@@ -39,24 +39,81 @@ async function mountResultTask(task: LogCollectTask) {
   return wrapper
 }
 
-const { sentMessages, fakeSocket, mockStore, resolveAcliPluginSyncCredentialsMock } = vi.hoisted(() => {
+const { sentMessages, fakeSocket, mockStore, resolveAcliPluginSyncCredentialsMock, createFakeSocket, socketState } = vi.hoisted(() => {
   const sent: string[] = []
-  const socket: any = {
-    readyState: 1,
+  /**
+   * 当前活跃连接。每次 createBridgeSocket 都是一条**新**连接（与真实 WebSocket 一致），
+   * 因此实例级状态（readyState / 各事件处理器）必须按连接隔离。
+   *
+   * 早先这里是模块级单例对象：上一条用例卸载后，它的 onmessage 仍留在这个对象上，
+   * 而下一条用例的实例要等 resolveBridgeUrl 的微任务跑完才会重新赋值——恰好在这段
+   * 窗口里投递的回包会被交给**已卸载实例**的闭包，探测结果直接丢失，
+   * 表现为"探测没落地、版本读不到"，排查成本极高。
+   */
+  const state: { latest: any } = { latest: null }
+  const makeSocket = () => {
+    const instance: any = {
+      readyState: 1,
+      sent,
+      onopen: null as null | (() => void),
+      onerror: null as null | (() => void),
+      onclose: null as null | (() => void),
+      onmessage: null as null | ((event: { data: string }) => void),
+      send(payload: string) {
+        sent.push(payload)
+      },
+      close() {
+        this.readyState = 3
+        this.onclose?.()
+      },
+    }
+    return instance
+  }
+  // 门面：用例仍通过 fakeSocket 观察/驱动**最新**那条连接，读写都转到它的实例上。
+  const facade: any = {
     sent,
-    onopen: null as null | (() => void),
-    onerror: null as null | (() => void),
-    onmessage: null as null | ((event: { data: string }) => void),
+    get readyState() {
+      return state.latest?.readyState ?? 3
+    },
+    set readyState(value: number) {
+      if (state.latest) state.latest.readyState = value
+    },
+    get onopen() {
+      return state.latest?.onopen ?? null
+    },
+    set onopen(handler) {
+      if (state.latest) state.latest.onopen = handler
+    },
+    get onerror() {
+      return state.latest?.onerror ?? null
+    },
+    set onerror(handler) {
+      if (state.latest) state.latest.onerror = handler
+    },
+    get onclose() {
+      return state.latest?.onclose ?? null
+    },
+    set onclose(handler) {
+      if (state.latest) state.latest.onclose = handler
+    },
+    get onmessage() {
+      return state.latest?.onmessage ?? null
+    },
+    set onmessage(handler) {
+      if (state.latest) state.latest.onmessage = handler
+    },
     send(payload: string) {
-      sent.push(payload)
+      state.latest?.send(payload)
     },
     close() {
-      this.readyState = 3
+      state.latest?.close()
     },
   }
   return {
     sentMessages: sent,
-    fakeSocket: socket,
+    fakeSocket: facade,
+    createFakeSocket: makeSocket,
+    socketState: state,
     // 阶段二取票：逐例接管。不桩它就等于在单测里发一次真实 HTTP，
     // 取票快慢会直接变成用例的不确定度。
     resolveAcliPluginSyncCredentialsMock: vi.fn(),
@@ -120,14 +177,17 @@ vi.mock('@/api/terminal', async () => {
     // 「连接 SSH」的前置检测：桩成 running，登录框才会呈现表单而不是 Bridge 引导
     checkBridgeBeforeOpen: vi.fn().mockResolvedValue('running'),
     createBridgeSocket: vi.fn(() => {
-      // 真实 WebSocket 每次 new 都是一条**新**连接，不可能返回一个已 CLOSED 的实例。
-      // 这里复用单例，就必须在每次「建连」时把 readyState 复位：前一个用例 unmount
-      // 时 close() 会把它置成 3，残留的 3 会让后续挂载永远拿到一条已关闭的通道，
-      // 于是 sendAndWait 依通道不可用立即失败、探测根本发不出去，描述表也就无从渲染。
-      fakeSocket.readyState = 1
+      // 真实 WebSocket 每次 new 都是一条**新**连接。这里同样每次给独立实例，
+      // 并把它设为门面指向的最新连接：用例通过 fakeSocket 操作/观察的就是它。
+      //
+      // 复用单例的老桩掩盖过一个真实缺陷：面板在结果态挂载时会并发建两条连接
+      // （探测 + 节点对账），后建者覆盖前者的 onopen，先建的那条请求永久挂起——
+      // 桩看不出来，线上就是"点了没反应、只能 F5"。openSocket 现已按连接去重。
+      const instance = createFakeSocket()
+      socketState.latest = instance
       // onopen 在构造之后才被赋值，必须延后一拍触发
-      setTimeout(() => fakeSocket.onopen?.(), 0)
-      return fakeSocket
+      setTimeout(() => instance.onopen?.(), 0)
+      return instance
     }),
     // 与真实实现保持同构：至少映射到 bridge 真正读取的字段，
     // 否则"额外路径有没有下发"这类契约在桩里恒为 false，用例永远绿。
@@ -404,7 +464,8 @@ function mountPanel() {
 describe('LogCollectPanel', () => {
   beforeEach(() => {
     sentMessages.length = 0
-    fakeSocket.readyState = 1
+    // 上一条用例的连接已随 unmount 关闭；清掉最新连接，新实例必须自己建一条。
+    socketState.latest = null
     mockStore.lastSshHost = ''
     mockStore.environmentContext = null
     mockStore.sshConnectionState = 'disconnected'
@@ -1037,6 +1098,243 @@ describe('LogCollectPanel', () => {
       wrapper.unmount()
       confirmSpy.mockRestore()
       vi.useRealTimers()
+    }
+  })
+
+  // 回归：插件已全部落盘（11/11 present）后，红卡上的「重新安装」必须收起。
+  // 判据是"重装完成时间晚于这条失败的结束时间"这一事实，而不是回包里的 degraded
+  // （节点清单不可得时桥会假阴性返回 degraded=false）。
+  it('重装完成晚于该失败：撤掉重新安装按钮并说明这条诊断是历史记录', async () => {
+    localStorage.clear()
+    connectSsh()
+    resolveAcliPluginSyncCredentialsMock.mockResolvedValue({ credentials: {}, error: '' })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整',
+          progress: 0,
+          // 远早于"现在"：重装的 finishedAt 必然晚于它
+          finished_at: '2026-01-01T00:00:00Z',
+        }),
+      ],
+    } as any)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as any)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const wrapper = mountPanel()
+    try {
+      await vi.advanceTimersByTimeAsync(5)
+      await flushPromises()
+      replyProbe({ status: 'ok', log_data: probePayload({ acli_version: '1.0.1' }) })
+      await flushPromises()
+      const reinstallButton = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('重新安装'))
+      expect(reinstallButton).toBeTruthy()
+      await reinstallButton!.trigger('click')
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'acli_sync_result',
+          status: 'installed',
+          current_version: '1.0.1',
+        }),
+      })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+
+      // 不能再给按钮：插件已落盘时再点一次会全集群清空插件目录并重发
+      expect(
+        wrapper.findAll('button').some((button) => button.text().includes('重新安装')),
+      ).toBe(false)
+      // 但必须解释按钮为何消失，否则用户以为功能丢了、或以为修复没生效
+      expect(wrapper.text()).toContain('完成过一次强制重装')
+      // 诊断本身仍是历史事实，不能被重装抹掉
+      expect(wrapper.text()).toContain('安装后内置插件不完整')
+    } finally {
+      wrapper.unmount()
+      confirmSpy.mockRestore()
+      vi.useRealTimers()
+      localStorage.clear()
+    }
+  })
+
+  // 对抗审查：按钮不能"一次重装成功就永久消失"。插件可能因外部原因再次损坏，
+  // 那次损坏会落成一条更晚的新失败任务，按钮必须随之重新出现。
+  it('重装之后又出现新的失败任务：重新安装入口必须恢复', async () => {
+    localStorage.clear()
+    localStorage.setItem(
+      'hci_acli_reinstall_status:Q2026102300001',
+      JSON.stringify({
+        phase: 'installed',
+        message: '已用平台版本强制覆盖安装',
+        percent: 100,
+        startedAt: Date.now() - 60 * 1000,
+        finishedAt: Date.now() - 30 * 1000,
+        version: '1.0.1',
+        buildTime: '',
+        traceId: 'lc-reinstall-then-new-failure',
+        nodeIp: '172.28.25.1',
+      }),
+    )
+    connectSsh()
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整',
+          progress: 0,
+          // 远晚于重装：说明这是重装之后的又一次失败
+          finished_at: '2099-01-01T00:00:00Z',
+        }),
+      ],
+    } as any)
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      await flushPromises()
+      expect(
+        wrapper.findAll('button').some((button) => button.text().includes('重新安装')),
+      ).toBe(true)
+      expect(wrapper.text()).not.toContain('完成过一次强制重装')
+    } finally {
+      wrapper.unmount()
+      localStorage.clear()
+    }
+  })
+
+  // 官网源回滚时，"重装修复"实际是把节点上的新版本换成旧版本。用户要的是
+  // 无条件覆盖（行为不改），但必须看见自己降级了，否则下次排查会按升级理解。
+  it('平台包比节点原版本更旧时，重装完成必须提示降级', async () => {
+    localStorage.clear()
+    connectSsh()
+    resolveAcliPluginSyncCredentialsMock.mockResolvedValue({ credentials: {}, error: '' })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整',
+          progress: 0,
+          finished_at: '2026-01-01T00:00:00Z',
+        }),
+      ],
+    } as any)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as any)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const wrapper = mountPanel()
+    try {
+      // 结果态挂载后会立刻发起探测（openSocket → resolveBridgeUrl 的微任务 → onopen 的 setTimeout）。
+      // 假时钟下必须先把这两拍走完，探测请求才真的发出去，下面的回包才有等待者接手。
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+      // 重装前节点上已是 1.0.1（比平台包新）
+      replyProbe({
+        status: 'ok',
+        log_data: probePayload({
+          acli_installed: true,
+          acli_version: '1.0.1',
+          acli_build_time: '2026-09-11 03:19:43',
+        }),
+      })
+      // 探测必须真正落地再点重装：结果态不展示探测表，只能靠 localStorage 里的
+      // previousVersion 反证这一步没有落空。
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+      const reinstallButton = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('重新安装'))
+      await reinstallButton!.trigger('click')
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+      // 平台包是 1.0.0：强制覆盖后版本反而变旧
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'acli_sync_result',
+          status: 'installed',
+          current_version: '1.0.0',
+          latest_version: '2026-05-20 17:22:16',
+        }),
+      })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+
+      // 先证判据的输入确实存在：重装前的版本被记下来了
+      const persisted = JSON.parse(
+        String(localStorage.getItem('hci_acli_reinstall_status:Q2026102300001')),
+      )
+      expect(persisted.previousVersion).toBe('1.0.1')
+      const warn = wrapper.find('.lc-reinstall-warn')
+      expect(warn.exists()).toBe(true)
+      expect(warn.text()).toContain('1.0.1')
+      expect(warn.text()).toContain('1.0.0')
+      expect(warn.text()).toContain('更旧')
+    } finally {
+      wrapper.unmount()
+      confirmSpy.mockRestore()
+      vi.useRealTimers()
+      localStorage.clear()
+    }
+  })
+
+  // 反向：版本相同或升级时不能出现降级提示，否则这条提示会变成噪音。
+  it('版本相同时不提示降级', async () => {
+    localStorage.clear()
+    connectSsh()
+    resolveAcliPluginSyncCredentialsMock.mockResolvedValue({ credentials: {}, error: '' })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整',
+          progress: 0,
+          finished_at: '2026-01-01T00:00:00Z',
+        }),
+      ],
+    } as any)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as any)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const wrapper = mountPanel()
+    try {
+      await vi.advanceTimersByTimeAsync(5)
+      await flushPromises()
+      replyProbe({
+        status: 'ok',
+        log_data: probePayload({ acli_installed: true, acli_version: '1.0.1' }),
+      })
+      await flushPromises()
+      const reinstallButton = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('重新安装'))
+      await reinstallButton!.trigger('click')
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'acli_sync_result',
+          status: 'installed',
+          current_version: '1.0.1',
+        }),
+      })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+      expect(wrapper.find('.lc-reinstall-warn').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      confirmSpy.mockRestore()
+      vi.useRealTimers()
+      localStorage.clear()
     }
   })
 
@@ -4680,7 +4978,8 @@ describe('LogCollectPanel acli 安装失败兜底', () => {
   // 否则上一条用例的 sent/probe 会渗到下一条，断言就失去意义。
   beforeEach(() => {
     sentMessages.length = 0
-    fakeSocket.readyState = 1
+    // 上一条用例的连接已随 unmount 关闭；清掉最新连接，新实例必须自己建一条。
+    socketState.latest = null
     mockStore.lastSshHost = ''
     mockStore.sshConnectionState = 'disconnected'
     mockStore.sshCurrentConfig = null
@@ -4970,6 +5269,65 @@ describe('LogCollectPanel acli 安装失败兜底', () => {
 
     expect(wrapper.find('.lc-acli-plugin').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('插件已按平台期望态收敛')
+  })
+
+  // 回归：平台没有登记任何插件期望态（acli_plugin 表为空）时，桥会回
+  // 「期望 0 个，新增 0、覆盖 0、跳过 0」。什么都没做的空转，长得却像一次
+  // 成功收敛，用户只会困惑"到底同步了什么"。这类无害空转不上屏。
+  it('期望 0 个且仅有 manifest_empty 警告：不展示插件回执', async () => {
+    const wrapper = await mountReady()
+
+    pushAcliResult({
+      case_id: 'Q2026102300001',
+      status: 'installed',
+      message: 'acli 安装完成',
+      plugin_sync: {
+        stage: 'plugin',
+        ok: true,
+        desired_count: 0,
+        installed: 0,
+        overwritten: 0,
+        skipped: 0,
+        failed: 0,
+        nodes: [],
+        plugins: [],
+        manifest_version: '2.0',
+        warnings: ['manifest_empty'],
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('.lc-acli-plugin').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('期望 0 个')
+  })
+
+  // 对抗审查：静音空转不能顺手吞掉真实异常。清单为空但有其它警告时必须上屏，
+  // 否则"平台清单拉取失败"这类问题会被当成"没事可做"静默掉。
+  it('期望 0 个但带非 manifest_empty 警告：仍要展示回执', async () => {
+    const wrapper = await mountReady()
+
+    pushAcliResult({
+      case_id: 'Q2026102300001',
+      status: 'installed',
+      message: 'acli 安装完成',
+      plugin_sync: {
+        stage: 'plugin',
+        ok: true,
+        desired_count: 0,
+        installed: 0,
+        overwritten: 0,
+        skipped: 0,
+        failed: 0,
+        nodes: [],
+        plugins: [],
+        manifest_version: '2.0',
+        warnings: ['manifest_empty', 'ticket_rejected'],
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('.lc-acli-plugin').exists()).toBe(true)
+    expect(wrapper.text()).toContain('ticket_rejected')
   })
 
   it('同节点重新探测确认 acli 恢复后清除失败卡片', async () => {
@@ -5331,7 +5689,8 @@ describe('LogCollectPanel 归属认领与补交付入口', () => {
 describe('跨集群目标残留回归', () => {
   beforeEach(() => {
     sentMessages.length = 0
-    fakeSocket.readyState = 1
+    // 上一条用例的连接已随 unmount 关闭；清掉最新连接，新实例必须自己建一条。
+    socketState.latest = null
     mockStore.lastSshHost = ''
     mockStore.sshConnectionState = 'disconnected'
     mockStore.sshCurrentConfig = null

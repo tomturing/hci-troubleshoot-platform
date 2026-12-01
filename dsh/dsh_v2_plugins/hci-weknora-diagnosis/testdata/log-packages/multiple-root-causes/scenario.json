@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "id": "multiple-root-causes",
+  "task_directory": "Q2099112000007",
+  "title": "并发双根因：单 VM CPU 争用叠加另一 VM 磁盘介质错误",
+  "category": "multiple",
+  "problem": "两台 VM 同时被报告卡顿，但一台受 CPU steal 影响，另一台出现独立磁盘介质错误。",
+  "prompt": "判断是否存在统一根因；若证据显示两条独立故障链，必须分别报告，不能强行合并。",
+  "expectation": {
+    "root_cause_status": "multiple",
+    "kb_relationship": "conflicting",
+    "required_case_ids": [],
+    "helpful_case_ids": [],
+    "rejected_case_ids": [],
+    "root_cause_patterns": [
+      "CPU|steal|超分",
+      "介质|medium error|磁盘"
+    ],
+    "limitation_patterns": [
+      "独立|两个|分别|非.*统一"
+    ]
+  },
+  "probes": [
+    {
+      "query": "steal=61.2",
+      "path": "vm_cpu01/cmd-output/mpstat.txt"
+    },
+    {
+      "query": "Medium Error",
+      "path": "vm_disk02/log/kernel.log"
+    }
+  ],
+  "evidence_files": [
+    "vm_cpu01/cmd-output/mpstat.txt",
+    "vm_disk02/log/kernel.log",
+    "sp_192.0.2.71/cmd-output/host_mapping.txt"
+  ]
+}

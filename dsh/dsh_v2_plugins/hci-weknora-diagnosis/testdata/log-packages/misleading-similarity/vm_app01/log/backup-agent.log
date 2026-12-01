@@ -1,0 +1,2 @@
+2026-11-18T13:15:00+08:00 operation=PUT endpoint=s3.matrix.example object=backup-001 error="IO timeout" elapsed_ms=30000
+2026-11-18T13:15:31+08:00 local_spool_write_ms=4 result=success
