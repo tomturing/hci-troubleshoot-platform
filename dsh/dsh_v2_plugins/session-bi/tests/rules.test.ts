@@ -4,9 +4,14 @@ import { join } from 'node:path'
 import { strToU8, unzipSync, zipSync } from 'fflate'
 import { describe, expect, it } from 'vitest'
 import { RulePackageStore } from '../src/rules.js'
+import { isRecoverableRulePreparationError } from '../src/index.js'
 import { SessionOpsStore } from '../src/store.js'
 
 describe('RulePackageStore', () => {
+  it('does not swallow a missing Web task directory as a materialization fallback', () => {
+    expect(isRecoverableRulePreparationError(Object.assign(new Error('missing'), { code: 'ENOENT' }))).toBe(false)
+    expect(isRecoverableRulePreparationError(Object.assign(new Error('readonly'), { code: 'EROFS' }))).toBe(true)
+  })
   it('prepares a Web task from the same envelope as WeCom and rejects escaped directories', async () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-web-'))
     try {

@@ -1,11 +1,16 @@
 # HCI 诊断（WeKnora）插件
 
-状态：0.3.1，2026-11-29。该目录是当前用于替代旧 `hci-diagnosis/` 实现及其
+状态：0.3.2，2026-12-01。该目录是当前用于替代旧 `hci-diagnosis/` 实现及其
 `hci-offline-diagnosis-bundle` 的新插件；旧目录不修改、不删除，仅作历史对照。部署时只加载一个 HCI Bundle。
 
 0.3.0 增加工单证据 fail-closed、面向大支持包的 pattern 优先搜索、多关键词覆盖状态、超长行续读、案例精确查找、SQLite 案件/报告/Outbox 持久化，以及已回读案例链接门禁；HCI Preset 不再暴露 Shell 和通用文件工具。
 
 0.3.1 修复多关键词搜索输出中的 `undefined` 非 JSON 字段、Agent 作用域无法取得全局案件核心，以及备份清理故障漏查 vtpperlproxy 区分性错误的问题。
+
+0.3.2 增加可见初始计划门禁：默认先允许一次 WeKnora 快速案例检索和少量支持包/规则盘点，
+随后计划必须同时列出 Harness 推测与 WeKnora 案例候选，正式取证仍由 Harness 基于现场证据完成。
+新增受控规则知识读取、tar/tar.gz/tar.zst 成员盘点/搜索/回读和 SQLite 只读查询；支持包目录盘点按
+案件缓存。案例正文的“来源”字段可作为原始链接，evidence status 在引用字段缺失时提前报错。
 
 当前架构是受控多 Agent：根 Agent 可以通过前台 workflow 委派独立只读任务，子 Agent 只能访问当前工单的证据/知识工具，不得再次委派或收尾。这里的边界是任务作用域和职责分工，不是“只能使用单 Agent”。
 
@@ -15,7 +20,8 @@
 - 知识工具复用官方 `@wxg-prc-cpg/dsh-weknora@0.1.0`。
 - 阶段一默认调用 `HCI 案例排查助手`，需要跨案例补查时调用 `HCI 案例深度研判助手`。可按部署或单条机器人消息关闭这两个阶段一案例检索工具。
 - 阶段二直接检索 `test` 并回读方案候选。同一文档多个 chunk 只占一个 TopN，默认回读 3 个不同案例。
-- 支持包工具改为 Bundle 内原生 Node 工具，不依赖旧插件的 Python MCP。
+- 支持包工具改为 Bundle 内原生 Node 工具，不依赖旧插件的 Python MCP；0.3.2 可流式读取 tar 系列归档和只读查询 SQLite，不把归档完整解压到磁盘。
+- 规则包知识通过独立只读工具访问，不登记为现场 E 证据；HCI Preset 继续禁止通用 Shell/文件工具。
 - 保留 WeCom 工单目录绑定、Session BI 独立的规则/分析目录物化、内部 E 取证标识和 `hci_finalize` 门禁；E 工具不从物化目录取证。子 Agent 仅能使用当前工单的只读证据与知识工具，根 Agent 负责最终判断和报告。
 - WeCom 绑定从持久用户标记恢复，E 工具只读取真实案件目录；HCI preset 禁用无范围的 shell/文件工具。
 - 子 Agent 从活动根会话读取工单绑定和本轮检索开关，其 E/K 回读记录汇入根 Agent 会话内账本。根 Agent 的 `hci_evidence_status` 检查回读覆盖；确认型结论必须展示当前支持包的相对路径及回读原文，不展示 E 哈希标识或来源行号。路径中的 IPv4 仍由 ip-redactor 脱敏。

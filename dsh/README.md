@@ -50,3 +50,10 @@ PR 只做源码构建和验证。合并到 `main` 后，CI 构建并推送 DSH �
 
 Session BI 规则包原始内容位于 `dsh/dsh_cockpit-rules/`，它与 DSH 插件源码独立。规则包按
 规则包 ID 和版本目录维护，不进入 `/opt/dsh-plugins`。
+
+新增可选版本 `hci-diagnosis@1.3.0`：集中三阶段协议，保留定向搜索与覆盖语义，加入竞争解释、
+跨轮证据记录及性能/导入兼容性方法。版本目录保留原始规则，导入后需显式选择；源码新增不改变
+运行环境默认版本或已有会话。版本差异、导入方式与验收清单见 [规则包维护说明](dsh_cockpit-rules/README.md)。
+
+普通 DSH 与 Offline DSH 均对诊断任务强制展示初始计划。普通实例只展示 Harness 推测；Offline
+默认先取得 WeKnora 案例候选，再与 Harness 推测一同展示，随后由 Harness 使用现场证据验证。

@@ -3,7 +3,34 @@ import test from 'node:test'
 import { mkdtemp, mkdir, realpath, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
-import { inventory, read, resolveEvidenceRoots, search } from '../integration/evidence-tools.mjs'
+import { DatabaseSync } from 'node:sqlite'
+import { zstdCompressSync } from 'node:zlib'
+import {
+  archiveInventory, archiveRead, archiveSearch, definitions, inventory, read,
+  resolveEvidenceRoots, resolveRuleRoots, search, sqliteQuery, sqliteSchema,
+} from '../integration/evidence-tools.mjs'
+
+function tar(entries) {
+  const blocks = []
+  for (const [name, text] of entries) {
+    const body = Buffer.from(text)
+    const header = Buffer.alloc(512)
+    header.write(name, 0, 100, 'utf8')
+    header.write('0000644\0', 100, 8, 'ascii')
+    header.write('0000000\0', 108, 8, 'ascii')
+    header.write('0000000\0', 116, 8, 'ascii')
+    header.write(`${body.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii')
+    header.write('00000000000\0', 136, 12, 'ascii')
+    header.fill(0x20, 148, 156)
+    header[156] = '0'.charCodeAt(0)
+    header.write('ustar\0', 257, 6, 'ascii')
+    const checksum = [...header].reduce((sum, value) => sum + value, 0)
+    header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii')
+    blocks.push(header, body, Buffer.alloc((512 - (body.length % 512)) % 512))
+  }
+  blocks.push(Buffer.alloc(1024))
+  return Buffer.concat(blocks)
+}
 
 test('evidence tools bind one session and allow only approved source symlinks', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'hci-weknora-evidence-'))
@@ -60,6 +87,75 @@ test('Web tasks use the validated Session BI directory binding', async () => {
       ctx: { get: name => name === 'sessionOps' ? { sessionTask: () => ({ directory: source }) } : undefined },
     }
     assert.equal((await resolveEvidenceRoots(agent, { workspaceRoot: root })).root, await realpath(source))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('rule tools read only the materialized knowledge tree without producing E evidence', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-weknora-rules-'))
+  try {
+    const source = resolve(root, 'workspace/Q1')
+    const materialized = resolve(root, 'analysis/Q1-v130')
+    await mkdir(source, { recursive: true })
+    await mkdir(resolve(materialized, 'knowledge/logs'), { recursive: true })
+    await writeFile(resolve(materialized, 'knowledge/logs/IMPORT_RESTORE.md'), '# 导入还原\n只读方法\n')
+    const agent = { id: 'web-session', session: { header: {} }, ctx: { get: name => name === 'sessionOps' ? {
+      sessionTask: id => id === 'web-session' ? { directory: source, materializedPath: materialized } : undefined,
+    } : undefined } }
+    const roots = await resolveRuleRoots(agent)
+    assert.equal(roots.root, await realpath(resolve(materialized, 'knowledge')))
+    const registered = definitions().filter(item => item.name.includes('rule_'))
+    const listed = await registered.find(item => item.name.endsWith('rule_inventory')).execute({ pattern: 'logs/*.md' }, { agent })
+    assert.deepEqual(listed.files, ['logs/IMPORT_RESTORE.md'])
+    const result = await registered.find(item => item.name.endsWith('rule_read')).execute({ path: 'logs/IMPORT_RESTORE.md' }, { agent })
+    assert.equal(result.lines[0].text, '# 导入还原')
+    assert.equal('citation_id' in result, false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('archive tools inventory, search, and read zstd members without extraction', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-weknora-archive-'))
+  try {
+    const source = resolve(root, 'Q1')
+    await mkdir(source)
+    const archive = zstdCompressSync(tar([
+      ['20/sfvt_vmware-backup-real.log', 'first\nSSL: Unknown SSL Error\nThe server refused connection [14009]\n'],
+      ['20/other.log', 'healthy\n'],
+    ]))
+    await writeFile(resolve(source, '20.tar.zst'), archive)
+    const roots = { root: await realpath(source), sourceRoot: undefined }
+    const listed = await archiveInventory(roots, { path: '20.tar.zst', member_pattern: '*vmware*' })
+    assert.deepEqual(listed.members.map(item => item.path), ['20/sfvt_vmware-backup-real.log'])
+    const found = await archiveSearch(roots, { path: '20.tar.zst', member_pattern: '*vmware*', queries: ['SSL:', '14009'], match_mode: 'any' })
+    assert.equal(found.search_complete, true)
+    assert.equal(found.matches.length, 2)
+    const result = await archiveRead(roots, { path: '20.tar.zst', member: '20/sfvt_vmware-backup-real.log' })
+    assert.match(result.citation_id, /^E:/)
+    assert.equal(result.lines[1].text, 'SSL: Unknown SSL Error')
+    assert.equal(result.path, '20.tar.zst!20/sfvt_vmware-backup-real.log')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('SQLite tools expose schema and bounded read-only query evidence', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-weknora-sqlite-'))
+  try {
+    const path = resolve(root, 'log_new.db')
+    const db = new DatabaseSync(path)
+    db.exec('CREATE TABLE log (id INTEGER PRIMARY KEY, description TEXT); INSERT INTO log VALUES (1, \'refused\'), (2, \'ok\')')
+    db.close()
+    const roots = { root: await realpath(root), sourceRoot: undefined }
+    const schema = await sqliteSchema(roots, { path: 'log_new.db' })
+    assert.equal(schema.objects[0].name, 'log')
+    const result = await sqliteQuery(roots, { path: 'log_new.db', sql: 'SELECT id, description FROM log ORDER BY id', limit: 1 })
+    assert.equal(result.rows[0].description, 'refused')
+    assert.equal(result.truncated, true)
+    assert.match(result.citation_id, /^E:/)
+    await assert.rejects(sqliteQuery(roots, { path: 'log_new.db', sql: 'DELETE FROM log' }), /read-only/)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

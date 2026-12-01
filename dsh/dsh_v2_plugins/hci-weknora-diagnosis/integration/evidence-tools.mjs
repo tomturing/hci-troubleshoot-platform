@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { opendir, lstat, readFile, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { createGunzip, createZstdDecompress } from 'node:zlib'
 import { caseAgent } from './case-agent.mjs'
 
 export const name = 'hci-weknora-evidence-tools'
@@ -9,6 +12,12 @@ export const inject = ['tools']
 const MAX_SOURCE_BYTES = 64 * 1024 * 1024
 const MAX_SEARCH_BYTES = 64 * 1024 * 1024
 const MAX_FILES = 200000
+const MAX_ARCHIVE_ENTRIES = 100000
+const MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024
+const MAX_ARCHIVE_STREAM_BYTES = 2 * 1024 * 1024 * 1024
+const DEFAULT_ARCHIVE_TIME_MS = 20000
+const MAX_INVENTORY_CACHE_ENTRIES = 4
+const inventoryCache = new Map()
 
 function hash(value) {
   return createHash('sha256').update(value).digest('hex')
@@ -57,13 +66,27 @@ export async function resolveEvidenceRoots(agent, config = {}) {
     if (target === workspace || !inside(workspace, target)) {
       throw new Error('WeCom task directory resolves outside its workspace')
     }
-    return { root: target, sourceRoot: undefined }
+    const sourceRoot = typeof bound?.materializedPath === 'string' && bound.materializedPath.trim()
+      ? await checkedDirectory(bound.materializedPath, 'HCI rule workspace root') : undefined
+    return { root: target, sourceRoot }
   }
   if (config.allowFallbackSupportRoot === true
     && typeof config.fallbackSupportRoot === 'string' && config.fallbackSupportRoot.trim()) {
     return { root: await checkedDirectory(config.fallbackSupportRoot, 'HCI fallback support root'), sourceRoot: undefined }
   }
   throw new Error('This session has no bound support package. Bind a WeCom task directory or configure HCI_SUPPORT_ROOT for standalone testing.')
+}
+
+export async function resolveRuleRoots(agent) {
+  const owner = caseAgent(agent)
+  const bound = owner?.ctx?.get?.('sessionOps')?.sessionTask?.(String(owner.id))
+  if (typeof bound?.materializedPath !== 'string' || !bound.materializedPath.trim()) {
+    throw new Error('This session has no materialized rule package')
+  }
+  const materialized = await checkedDirectory(bound.materializedPath, 'HCI rule workspace root')
+  const knowledge = await checkedDirectory(resolve(materialized, 'knowledge'), 'HCI rule knowledge root')
+  if (!inside(materialized, knowledge)) throw new Error('HCI rule knowledge resolves outside its package')
+  return { root: knowledge, sourceRoot: materialized }
 }
 
 function recoverTaskDirectory(agent) {
@@ -102,7 +125,7 @@ function globRegex(pattern) {
   return new RegExp(out + '$')
 }
 
-async function inventoryPaths(root, sourceRoot, matcher = () => true) {
+async function buildInventory(root, sourceRoot) {
   const files = []
   const skipped = []
   let complete = true
@@ -130,14 +153,14 @@ async function inventoryPaths(root, sourceRoot, matcher = () => true) {
             continue
           }
           if (sourceRoot && inside(sourceRoot, target) && (await stat(target)).isFile()) {
-            if (matcher(relativePath)) files.push(relativePath)
+            files.push(relativePath)
           }
           else skipped.push({ path: relativePath, reason: 'symlink_target_outside_source_root' })
         } else if (info.isDirectory()) {
           await walk(absolute, relativePath)
           if (!complete) return
         } else if (info.isFile()) {
-          if (matcher(relativePath)) files.push(relativePath)
+          files.push(relativePath)
         }
         else skipped.push({ path: relativePath, reason: 'non_regular' })
       }
@@ -151,6 +174,24 @@ async function inventoryPaths(root, sourceRoot, matcher = () => true) {
   return { files, skipped, complete, entriesVisited }
 }
 
+async function inventoryPaths(root, sourceRoot, matcher = () => true) {
+  const key = `${root}\0${sourceRoot ?? ''}`
+  let pending = inventoryCache.get(key)
+  if (pending === undefined) {
+    while (inventoryCache.size >= MAX_INVENTORY_CACHE_ENTRIES) {
+      inventoryCache.delete(inventoryCache.keys().next().value)
+    }
+    pending = buildInventory(root, sourceRoot)
+    inventoryCache.set(key, pending)
+  }
+  let found
+  try { found = await pending } catch (error) {
+    inventoryCache.delete(key)
+    throw error
+  }
+  return { ...found, files: found.files.filter(matcher) }
+}
+
 function relativePath(value) {
   if (typeof value !== 'string' || !value || value.includes('\\') || value.includes('\0') || isAbsolute(value)) {
     throw new Error('Expected a relative path inside this support package')
@@ -160,15 +201,20 @@ function relativePath(value) {
   return parts.join('/')
 }
 
-async function readSource(roots, inputPath, byteLimit = MAX_SOURCE_BYTES) {
+async function resolveSourceFile(roots, inputPath) {
   const path = relativePath(inputPath)
   const lexical = resolve(roots.root, path)
   if (!inside(roots.root, lexical)) throw new Error('Source path escapes the analysis root')
   const target = await realpath(lexical)
   const allowed = inside(roots.root, target) || (roots.sourceRoot && inside(roots.sourceRoot, target))
   if (!allowed) throw new Error('Symlink target is outside the approved source root')
-  const before = await stat(target)
-  if (!before.isFile()) throw new Error('Only regular files can be read')
+  const info = await stat(target)
+  if (!info.isFile()) throw new Error('Only regular files can be read')
+  return { path, target, info }
+}
+
+async function readSource(roots, inputPath, byteLimit = MAX_SOURCE_BYTES) {
+  const { path, target, info: before } = await resolveSourceFile(roots, inputPath)
   if (before.size > byteLimit) throw new Error('Source exceeds per-file or remaining search byte budget')
   const raw = await readFile(target)
   const after = await stat(target)
@@ -183,6 +229,300 @@ async function readSource(roots, inputPath, byteLimit = MAX_SOURCE_BYTES) {
   const lines = text === '' ? [] : text.split(/\r?\n/)
   if (lines.at(-1) === '' && /\r?\n$/.test(text)) lines.pop()
   return { path, raw, lines, info: before }
+}
+
+function tarText(header, offset, length) {
+  return header.subarray(offset, offset + length).toString('utf8').replace(/\0.*$/su, '').trim()
+}
+
+function tarSize(header) {
+  const value = tarText(header, 124, 12).replace(/\s+/gu, '')
+  if (!/^[0-7]*$/u.test(value)) throw new Error('Unsupported tar size field')
+  return value === '' ? 0 : Number.parseInt(value, 8)
+}
+
+function safeTarPath(value) {
+  const path = value.replace(/^\.\//u, '').replace(/\0+$/gu, '')
+  if (!path || path.startsWith('/') || path.includes('\\') || path.split('/').some(part => part === '..')) {
+    throw new Error('Archive member path is unsafe')
+  }
+  return path
+}
+
+function paxPath(value) {
+  let offset = 0
+  while (offset < value.length) {
+    const space = value.indexOf(' ', offset)
+    if (space < 0) break
+    const length = Number.parseInt(value.slice(offset, space), 10)
+    if (!Number.isSafeInteger(length) || length <= 0) break
+    const record = value.slice(space + 1, offset + length).replace(/\n$/u, '')
+    const equal = record.indexOf('=')
+    if (equal > 0 && record.slice(0, equal) === 'path') return record.slice(equal + 1)
+    offset += length
+  }
+  return undefined
+}
+
+class StreamReader {
+  constructor(stream) {
+    this.stream = stream
+    this.iterator = stream[Symbol.asyncIterator]()
+    this.buffer = Buffer.alloc(0)
+    this.bytes = 0
+  }
+
+  async nextChunk() {
+    const value = await this.iterator.next()
+    if (value.done) return false
+    this.buffer = this.buffer.length === 0 ? Buffer.from(value.value) : Buffer.concat([this.buffer, value.value])
+    return true
+  }
+
+  async take(length) {
+    while (this.buffer.length < length && await this.nextChunk()) { /* 读取到足够字节 */ }
+    if (this.buffer.length < length) return undefined
+    const value = this.buffer.subarray(0, length)
+    this.buffer = this.buffer.subarray(length)
+    this.bytes += length
+    return value
+  }
+
+  async consume(length, callback) {
+    let remaining = length
+    while (remaining > 0) {
+      if (this.buffer.length === 0 && !(await this.nextChunk())) throw new Error('Archive ended inside a member')
+      const count = Math.min(remaining, this.buffer.length)
+      const value = this.buffer.subarray(0, count)
+      this.buffer = this.buffer.subarray(count)
+      this.bytes += count
+      remaining -= count
+      if (callback) await callback(value)
+    }
+  }
+}
+
+function archiveStream(target, path) {
+  const source = createReadStream(target)
+  if (path.endsWith('.tar.zst') || path.endsWith('.tar.zstd')) return source.pipe(createZstdDecompress())
+  if (path.endsWith('.tar.gz') || path.endsWith('.tgz')) return source.pipe(createGunzip())
+  if (path.endsWith('.tar')) return source
+  source.destroy()
+  throw new Error('Expected .tar, .tar.gz, .tgz, .tar.zst, or .tar.zstd')
+}
+
+async function walkTar(roots, archivePath, visitor, maxTimeMs = DEFAULT_ARCHIVE_TIME_MS) {
+  const source = await resolveSourceFile(roots, archivePath)
+  const stream = archiveStream(source.target, source.path)
+  const reader = new StreamReader(stream)
+  const started = Date.now()
+  let entries = 0
+  let longName
+  let extendedPath
+  let complete = true
+  let stopReason
+  try {
+    while (entries < MAX_ARCHIVE_ENTRIES && reader.bytes < MAX_ARCHIVE_STREAM_BYTES) {
+      if (Date.now() - started > maxTimeMs) {
+        complete = false
+        stopReason = 'time_budget'
+        break
+      }
+      const header = await reader.take(512)
+      if (header === undefined || header.every(byte => byte === 0)) break
+      const size = tarSize(header)
+      const type = String.fromCharCode(header[156] || 48)
+      const prefix = tarText(header, 345, 155)
+      const rawName = longName ?? extendedPath ?? [prefix, tarText(header, 0, 100)].filter(Boolean).join('/')
+      longName = undefined
+      extendedPath = undefined
+      if (type === 'L' || type === 'x') {
+        if (size > 1024 * 1024) throw new Error('Archive metadata member is too large')
+        const chunks = []
+        await reader.consume(size, chunk => chunks.push(Buffer.from(chunk)))
+        const metadata = Buffer.concat(chunks).toString('utf8').replace(/\0+$/gu, '')
+        if (type === 'L') longName = metadata
+        else extendedPath = paxPath(metadata)
+      } else {
+        const path = safeTarPath(rawName)
+        const regular = type === '0' || type === '\0' || type === '7'
+        const consume = regular ? await visitor({ path, size, type, archive: source }) : undefined
+        await reader.consume(size, consume)
+        entries += 1
+      }
+      const padding = (512 - (size % 512)) % 512
+      if (padding) await reader.consume(padding)
+    }
+    if (entries >= MAX_ARCHIVE_ENTRIES) { complete = false; stopReason = 'entry_budget' }
+    if (reader.bytes >= MAX_ARCHIVE_STREAM_BYTES) { complete = false; stopReason = 'byte_budget' }
+  } finally {
+    stream.destroy()
+  }
+  return { source, entries, bytes: reader.bytes, complete, stopReason, elapsed_ms: Date.now() - started }
+}
+
+export async function archiveInventory(roots, args = {}) {
+  const pattern = typeof args.member_pattern === 'string' ? args.member_pattern : '*'
+  const matcher = globRegex(pattern)
+  const offset = bounded(args.offset, 0, 0, MAX_ARCHIVE_ENTRIES, 'offset')
+  const limit = bounded(args.limit, 100, 1, 200, 'limit')
+  const maxTimeMs = bounded(args.max_time_ms, DEFAULT_ARCHIVE_TIME_MS, 1000, 60000, 'max_time_ms')
+  const matched = []
+  const walked = await walkTar(roots, args.path, entry => {
+    if (matcher.test(entry.path)) matched.push({ path: entry.path, size: entry.size })
+    return undefined
+  }, maxTimeMs)
+  const members = matched.slice(offset, offset + limit)
+  return {
+    ...scope(roots), archive_path: walked.source.path, member_pattern: pattern, members,
+    matched_count: matched.length, archive_complete: walked.complete, stop_reason: walked.stopReason,
+    entries_visited: walked.entries, bytes_streamed: walked.bytes, elapsed_ms: walked.elapsed_ms,
+    next_offset: offset + members.length < matched.length ? offset + members.length : null,
+  }
+}
+
+function lineCollector({ startLine = 1, lineCount = 120, maxChars = 32000, queries, matchMode = 'any', matchLimit = 30 }) {
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let remainder = ''
+  let line = 0
+  let chars = 0
+  let binary = false
+  const lines = []
+  const matches = []
+  const accept = value => {
+    line += 1
+    if (queries) {
+      const matched = queries.filter(query => value.includes(query))
+      if ((matchMode === 'all' && matched.length === queries.length) || (matchMode === 'any' && matched.length > 0)) {
+        if (matches.length < matchLimit) matches.push({ line, text: value.slice(0, 1200), matched_queries: matched, excerpt_truncated: value.length > 1200 })
+      }
+      return
+    }
+    if (line < startLine || lines.length >= lineCount || chars >= maxChars) return
+    const available = maxChars - chars
+    const sliced = value.slice(0, available)
+    lines.push({ line, text: sliced, ...(sliced.length < value.length ? { line_truncated: true, total_chars: value.length, next_column: sliced.length } : {}) })
+    chars += sliced.length + 1
+  }
+  return {
+    consume(chunk) {
+      if (chunk.includes(0)) { binary = true; return }
+      const value = decoder.decode(chunk, { stream: true })
+      const parts = (remainder + value).split(/\r?\n/u)
+      remainder = parts.pop() ?? ''
+      for (const part of parts) accept(part)
+    },
+    finish() {
+      const tail = decoder.decode()
+      if (remainder || tail) accept(remainder + tail)
+      return { lines, matches, total_lines: line, binary }
+    },
+  }
+}
+
+export async function archiveRead(roots, args = {}) {
+  const member = safeTarPath(args.member)
+  const startLine = bounded(args.start_line, 1, 1, 10000000, 'start_line')
+  const lineCount = bounded(args.line_count, 120, 1, 400, 'line_count')
+  const maxChars = bounded(args.max_chars, 32000, 1, 64000, 'max_chars')
+  const maxTimeMs = bounded(args.max_time_ms, DEFAULT_ARCHIVE_TIME_MS, 1000, 60000, 'max_time_ms')
+  let selected
+  const walked = await walkTar(roots, args.path, entry => {
+    if (entry.path !== member) return undefined
+    if (entry.size > MAX_ARCHIVE_MEMBER_BYTES) throw new Error('Archive member exceeds read budget')
+    selected = lineCollector({ startLine, lineCount, maxChars })
+    return chunk => selected.consume(chunk)
+  }, maxTimeMs)
+  if (selected === undefined) throw new Error(walked.complete ? 'Archive member not found' : 'Archive member not reached before budget')
+  const result = selected.finish()
+  if (result.binary) throw new Error('Archive member is binary or contains NUL bytes')
+  const identity = hash(`${walked.source.path}:${walked.source.info.size}:${walked.source.info.mtimeMs}:${member}`)
+  const currentScope = scope(roots)
+  const endLine = result.lines.at(-1)?.line ?? 0
+  return {
+    ...currentScope, archive_path: walked.source.path, member_path: member,
+    path: `${walked.source.path}!${member}`,
+    citation_id: `E:${currentScope.scope_id}:${hash(walked.source.path).slice(0, 12)}:${identity.slice(0, 16)}:L${startLine}-${endLine}`,
+    start_line: startLine, end_line: endLine, total_lines: result.total_lines, lines: result.lines,
+    archive_complete: walked.complete, stop_reason: walked.stopReason, elapsed_ms: walked.elapsed_ms,
+    truncated: result.total_lines >= startLine + result.lines.length,
+    next_line: result.total_lines >= startLine + result.lines.length ? startLine + result.lines.length : null,
+  }
+}
+
+export async function archiveSearch(roots, args = {}) {
+  const query = typeof args.query === 'string' ? args.query : ''
+  const queries = Array.isArray(args.queries)
+    ? [...new Set(args.queries.filter(item => typeof item === 'string').map(item => item.trim()).filter(Boolean))]
+    : query ? [query] : []
+  if (queries.length === 0 || queries.length > 20) throw new Error('Expected 1-20 literal queries')
+  const matcher = globRegex(typeof args.member_pattern === 'string' ? args.member_pattern : '*')
+  const limit = bounded(args.limit, 30, 1, 100, 'limit')
+  const maxTimeMs = bounded(args.max_time_ms, DEFAULT_ARCHIVE_TIME_MS, 1000, 60000, 'max_time_ms')
+  const matchMode = args.match_mode === 'all' ? 'all' : 'any'
+  const matches = []
+  const collectors = []
+  const walked = await walkTar(roots, args.path, entry => {
+    if (!matcher.test(entry.path) || entry.size > MAX_ARCHIVE_MEMBER_BYTES || matches.length >= limit) return undefined
+    const collector = lineCollector({ queries, matchMode, matchLimit: limit - matches.length })
+    collectors.push({ path: entry.path, collector })
+    return chunk => collector.consume(chunk)
+  }, maxTimeMs)
+  for (const item of collectors) {
+    const result = item.collector.finish()
+    if (result.binary) continue
+    for (const match of result.matches) {
+      if (matches.length >= limit) break
+      matches.push({ member_path: item.path, ...match, needs_read: true })
+    }
+  }
+  const complete = walked.complete && matches.length < limit
+  return {
+    ...scope(roots), archive_path: walked.source.path,
+    queries, match_mode: matchMode, member_pattern: args.member_pattern ?? '*', matches,
+    coverage: complete ? 'complete' : matches.length >= limit ? 'partial_result_limit' : `partial_${walked.stopReason ?? 'archive'}`,
+    search_complete: complete, entries_visited: walked.entries, bytes_streamed: walked.bytes, elapsed_ms: walked.elapsed_ms,
+    interpretation: 'Archive hits are navigation; call support_archive_read before citing. No hit is not exclusion unless archive_complete is true.',
+  }
+}
+
+function sqliteValue(value) {
+  if (typeof value === 'bigint') return value.toString()
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return `<blob:${value.byteLength}>`
+  return value
+}
+
+export async function sqliteSchema(roots, args = {}) {
+  const source = await resolveSourceFile(roots, args.path)
+  const db = new DatabaseSync(source.target, { readOnly: true })
+  try {
+    const objects = db.prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','view') ORDER BY name LIMIT 500").all()
+      .map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, sqliteValue(value)])))
+    return { ...scope(roots), path: source.path, objects }
+  } finally { db.close() }
+}
+
+export async function sqliteQuery(roots, args = {}) {
+  const source = await resolveSourceFile(roots, args.path)
+  const sql = typeof args.sql === 'string' ? args.sql.trim().replace(/;\s*$/u, '') : ''
+  if (!/^(?:SELECT|WITH)\b/iu.test(sql) || sql.includes(';')) throw new Error('Only one read-only SELECT/WITH statement is allowed')
+  const limit = bounded(args.limit, 100, 1, 500, 'limit')
+  const params = Array.isArray(args.params) ? args.params : []
+  const db = new DatabaseSync(source.target, { readOnly: true })
+  let rows
+  try {
+    rows = db.prepare(`SELECT * FROM (${sql}) AS bounded_query LIMIT ?`).all(...params, limit + 1)
+  } finally { db.close() }
+  const truncated = rows.length > limit
+  const normalized = rows.slice(0, limit).map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, sqliteValue(value)])))
+  const currentScope = scope(roots)
+  const lines = normalized.map(row => JSON.stringify(row))
+  const identity = hash(`${source.path}:${source.info.size}:${source.info.mtimeMs}:${sql}:${JSON.stringify(params)}`)
+  return {
+    ...currentScope, path: source.path, sql, params, rows: normalized, lines: lines.map((text, index) => ({ line: index + 1, text })),
+    citation_id: `E:${currentScope.scope_id}:${hash(source.path).slice(0, 12)}:${identity.slice(0, 16)}:L1-${lines.length}`,
+    row_count: normalized.length, truncated,
+  }
 }
 
 function scope(roots) {
@@ -352,8 +692,60 @@ function definition(name, description, parameters, operation, config) {
   }
 }
 
+function ruleDefinition(name, description, parameters, operation) {
+  return {
+    name: `mcp__hci_weknora__${name}`,
+    description,
+    parameters,
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args, exec) {
+      const roots = await resolveRuleRoots(exec.agent)
+      return operation(roots, args)
+    },
+  }
+}
+
+async function ruleInventory(roots, args) {
+  const result = await inventory(roots, args)
+  return {
+    rule_root: roots.root,
+    pattern: result.pattern,
+    files: result.files,
+    matched_count: result.matched_count,
+    inventory_complete: result.inventory_complete,
+    next_offset: result.next_offset,
+  }
+}
+
+async function ruleRead(roots, args) {
+  const result = await read(roots, args)
+  return {
+    rule_path: result.path,
+    start_line: result.start_line,
+    end_line: result.end_line,
+    total_lines: result.total_lines,
+    lines: result.lines,
+    truncated: result.truncated,
+    next_line: result.next_line,
+  }
+}
+
 export function definitions(config = {}) {
   return [
+    ruleDefinition('rule_inventory', 'List Markdown guidance in this session\'s materialized rule package. Rule text is methodology, not current-case evidence.', {
+      type: 'object', properties: {
+        pattern: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' },
+      }, additionalProperties: false,
+    }, ruleInventory),
+    ruleDefinition('rule_read', 'Read Markdown guidance from this session\'s materialized rule package. This does not create an E evidence citation.', {
+      type: 'object', properties: {
+        path: { type: 'string' }, start_line: { type: 'integer' }, line_count: { type: 'integer' },
+        column_start: { type: 'integer' }, max_chars: { type: 'integer' },
+      }, required: ['path'], additionalProperties: false,
+    }, ruleRead),
     definition('support_inventory', 'Discover files only in this session\'s bound HCI support package.', {
       type: 'object', properties: {
         pattern: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' },
@@ -372,6 +764,34 @@ export function definitions(config = {}) {
         after_path: { type: 'string' }, limit: { type: 'integer' },
       }, anyOf: [{ required: ['query'] }, { required: ['queries'] }], additionalProperties: false,
     }, search, config),
+    definition('support_archive_inventory', 'List members of one bound .tar/.tar.gz/.tar.zst archive without extracting it.', {
+      type: 'object', properties: {
+        path: { type: 'string' }, member_pattern: { type: 'string' }, offset: { type: 'integer' },
+        limit: { type: 'integer' }, max_time_ms: { type: 'integer' },
+      }, required: ['path'], additionalProperties: false,
+    }, archiveInventory, config),
+    definition('support_archive_search', 'Literal search inside selected text members of one bound tar archive. Hits require support_archive_read before citation.', {
+      type: 'object', properties: {
+        path: { type: 'string' }, member_pattern: { type: 'string' }, query: { type: 'string' },
+        queries: { type: 'array', items: { type: 'string' }, maxItems: 20 },
+        match_mode: { type: 'string', enum: ['any', 'all'] }, limit: { type: 'integer' }, max_time_ms: { type: 'integer' },
+      }, required: ['path'], anyOf: [{ required: ['query'] }, { required: ['queries'] }], additionalProperties: false,
+    }, archiveSearch, config),
+    definition('support_archive_read', 'Read UTF-8 lines from one selected member of a bound tar archive without extracting it, returning E evidence.', {
+      type: 'object', properties: {
+        path: { type: 'string' }, member: { type: 'string' }, start_line: { type: 'integer' },
+        line_count: { type: 'integer' }, max_chars: { type: 'integer' }, max_time_ms: { type: 'integer' },
+      }, required: ['path', 'member'], additionalProperties: false,
+    }, archiveRead, config),
+    definition('support_sqlite_schema', 'List tables/views from one bound SQLite database in read-only mode.', {
+      type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false,
+    }, sqliteSchema, config),
+    definition('support_sqlite_query', 'Run one bounded read-only SELECT/WITH query against a bound SQLite database, returning E evidence.', {
+      type: 'object', properties: {
+        path: { type: 'string' }, sql: { type: 'string' },
+        params: { type: 'array', items: { type: ['string', 'number', 'null'] }, maxItems: 50 }, limit: { type: 'integer' },
+      }, required: ['path', 'sql'], additionalProperties: false,
+    }, sqliteQuery, config),
   ]
 }
 

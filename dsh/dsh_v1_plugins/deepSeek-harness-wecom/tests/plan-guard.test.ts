@@ -1,0 +1,30 @@
+import { describe, expect, it } from 'vitest'
+import { ordinaryPlanGuardReason, ordinaryVisiblePlanReady } from '../src/plan-guard.js'
+
+function agent(assistant = '') {
+  return { session: { header: {}, snapshotEvents: () => [
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '[WeCom log task directory: "Q1"; absolute path: "/data/Q1"]\n迁移失败，查原因' }] } },
+    ...(assistant ? [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: assistant }] } } }] : []),
+  ] } }
+}
+
+describe('ordinary visible diagnosis plan gate', () => {
+  it('blocks evidence tools before a visible Harness plan', () => {
+    expect(ordinaryVisiblePlanReady(agent())).toEqual({ required: true, ready: false })
+    expect(ordinaryPlanGuardReason({ name: 'bash', agent: agent() })).toContain('初始排查计划')
+  })
+
+  it('accepts a visible Harness-only plan in the current turn', () => {
+    const current = agent('## 初始排查计划\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |')
+    expect(ordinaryVisiblePlanReady(current)).toEqual({ required: true, ready: true })
+    expect(ordinaryPlanGuardReason({ name: 'bash', agent: current })).toBeUndefined()
+  })
+
+  it('does not require a plan for a direct information lookup', () => {
+    const current = { session: { header: {}, snapshotEvents: () => [
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '[WeCom log task directory: "Q1"; absolute path: "/data/Q1"]\n查询主机序列号' }] } },
+    ] } }
+    expect(ordinaryVisiblePlanReady(current)).toEqual({ required: false, ready: true })
+  })
+})
+

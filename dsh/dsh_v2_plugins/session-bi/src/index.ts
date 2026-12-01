@@ -62,7 +62,7 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
       prepared = await rules.prepareWebSession(String(agent.id), text)
     } catch (error) {
       // 台账/规则物化落盘失败不应让用户的一整轮对话失败；任务格式等校验错误仍需回显。
-      if (!isFileSystemError(error)) throw error
+      if (!isRecoverableRulePreparationError(error)) throw error
       ctx.logger(name).warn('session rule preparation failed, continuing without rule prompt: %s', String(error))
       return next()
     }
@@ -272,10 +272,10 @@ function boundedInt(value: string | null, fallback: number, min: number, max: nu
   return Math.max(min, Math.min(max, parsed))
 }
 
-/** Node filesystem failures carry an errno `code`; the plugin's own validation errors do not. */
-function isFileSystemError(error: unknown): boolean {
+/** 仅规则副本落盘失败可降级；目录不存在和越界必须在模型调用前失败。 */
+export function isRecoverableRulePreparationError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code
-  return typeof code === 'string' && /^E[A-Z]+$/u.test(code)
+  return code === 'EACCES' || code === 'EROFS' || code === 'EPERM'
 }
 
 export default { name, inject, Config, apply }
