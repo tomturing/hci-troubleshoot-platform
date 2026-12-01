@@ -234,7 +234,14 @@ def process(upload_id):
         # 先把新包挪进同目录的暂存名，再动旧包：任何时刻磁盘上都至少有一份完整
         # 归档。反过来做（先删旧再 move 新）在磁盘写满或 rename 失败时会让工单
         # 目录变空——删掉的还是客户唯一一份日志。
-        staged_path = target_path + '.incoming'
+        #
+        # 暂存名必须带 upload_id（2026-12-01）：固定名 ``Qxxx.zip.incoming`` 是
+        # 全工单共用的，同工单两个包同时收尾时，后一个进程会 ``os.remove`` 掉前
+        # 一个刚放好的完整暂存件，前者随之在 ``os.replace`` 处失败；更糟的时序是
+        # 一方已把规范名改戳、另一方的暂存件已消失，最终目录里没有规范名，且摘
+        # 要缓存会绑定到别人的文件上。带上 upload_id 后，每条收尾只碰自己的暂存
+        # 件，跨进程互不可见。
+        staged_path = f"{target_path}.{upload_id}.incoming"
         if os.path.exists(staged_path):
             os.remove(staged_path)
         shutil.move(merged_path, staged_path)
@@ -245,6 +252,18 @@ def process(upload_id):
         # 摘要，会互相踩踏（删掉对方刚移动的文件、缓存写回覆盖）。flock 锁目录 fd，
         # 阻塞等待，跨进程有效；/sf/log 是本地盘，分布式锁语义不适用也不需要。
         with _archive_dir_lock(target_dir):
+            # 先确认自己的暂存件完整，再动任何既有文件：暂存件丢失或大小不符时
+            # 立刻失败，此时规范名还没被改名，旧包仍完整可交付。顺序反过来就会出现
+            # 「旧包已改戳 → replace 失败 → 规范名缺失」的半成品目录。
+            try:
+                staged_size = os.path.getsize(staged_path)
+            except OSError as exc:
+                raise FileNotFoundError(f"暂存件丢失: {staged_path}") from exc
+            if staged_size != actual_size:
+                raise ValueError(
+                    f"暂存件大小不符: 期望 {actual_size} 字节，实际 {staged_size} 字节"
+                )
+
             cache = archive_index.load_cache(target_dir)
             archive_index.prune_cache(target_dir, cache)
 
@@ -333,6 +352,11 @@ def process(upload_id):
             os.replace(tmp_path, os.path.join(SESSION_STORE, f"{upload_id}.json"))
         except Exception as we:
             log.error(f"写回失败状态出错 {upload_id}: {we} trace={trace_id}")
+        # 暂存件属于本次 upload_id，失败时只能清自己那一份，绝不能按固定名扫目录
+        # （那会误删同工单另一条正常收尾的暂存件）。
+        with suppress(OSError, NameError):
+            if os.path.exists(staged_path):
+                os.remove(staged_path)
         cleanup_chunks(upload_id)
         return False
 

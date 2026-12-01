@@ -5222,6 +5222,8 @@ describe('LogCollectPanel 归属认领与补交付入口', () => {
     mockStore.logCollectCaseClaimable = true
     mockStore.logCollectIsActiveClient = true
     mockStore.logCollectRequiresTakeover = false
+    // 正向证据：接管响应会带回活跃客户端；仅有默认 true 不算已生效
+    mockStore.logCollectActiveClient = { client_id: 'current-client' }
     mockStore.takeoverLogCollectCase = vi.fn().mockResolvedValue(undefined)
 
     const wrapper = mountPanel()
@@ -5244,6 +5246,40 @@ describe('LogCollectPanel 归属认领与补交付入口', () => {
 
     expect(wrapper.text()).toContain('当前工单由其他客户端接管中')
     expect(wrapper.findAll('button').some((item) => item.text().includes('接管并继续'))).toBe(true)
+  })
+
+  it('入口快检未回时仍保留接管入口，不把默认 true 当成已生效', async () => {
+    mockStore.logCollectCaseOwned = false
+    mockStore.logCollectCaseClaimable = false
+    mockStore.logCollectCaseClaimBlockedReason = 'owner_active'
+    // 默认值，只代表“还没拿到快检结论”，不是服务端确认的正向证据
+    mockStore.logCollectIsActiveClient = true
+    mockStore.logCollectRequiresTakeover = false
+    mockStore.logCollectActiveClient = null
+    mockStore.takeoverLogCollectCase = vi.fn().mockResolvedValue(undefined)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('尚未确认当前浏览器是否为唯一生效客户端')
+    expect(wrapper.findAll('button').some((item) => item.text().includes('接管并继续'))).toBe(true)
+    expect(wrapper.findAll('button').some((item) => item.text().includes('认领并继续'))).toBe(false)
+    expect(wrapper.text()).toContain('原浏览器退出后再试')
+  })
+
+  it('本人工单只是还没登记客户端时，不误提示接管', async () => {
+    mockStore.logCollectCaseOwned = true
+    mockStore.logCollectCaseClaimable = false
+    mockStore.logCollectIsActiveClient = true
+    mockStore.logCollectRequiresTakeover = false
+    mockStore.logCollectActiveClient = null
+    mockStore.takeoverLogCollectCase = vi.fn().mockResolvedValue(undefined)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('当前工单归属其他会话身份')
+    expect(wrapper.findAll('button').some((item) => item.text().includes('接管并继续'))).toBe(false)
   })
 
   it('对账还没回来时，平台记录的包事实就足以给出「上传到平台」', async () => {
