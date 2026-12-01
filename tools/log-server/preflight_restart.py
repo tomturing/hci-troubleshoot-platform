@@ -25,6 +25,10 @@ from pathlib import Path
 from urllib.request import urlopen
 
 ACTIVE_WINDOW_SEC = 120
+# ESTABLISHED 判据的采样参数：默认 4 轮、间隔 2 秒（观察窗口 6 秒）。
+# 窗口越长越不容易漏掉瞬时传输；发布是低频操作，门禁多花几秒不影响什么。
+IDLE_SAMPLE_SEC = float(os.environ.get("PREFLIGHT_IDLE_SAMPLE_SEC", "2"))
+IDLE_SAMPLES = max(1, int(os.environ.get("PREFLIGHT_IDLE_SAMPLES", "4")))
 SESSION_STORE = Path(os.environ.get("ACLI_SESSION_STORE", "/tmp/acli_upload_sessions"))
 TEMP_FOLDER = Path(os.environ.get("ACLI_TEMP_FOLDER", "/tmp/acli_upload_chunks"))
 PORT_HEX = f"{5888:04X}"
@@ -104,37 +108,112 @@ def merge_processes() -> dict:
     return {"ok": not hits, "hits": hits}
 
 
-def established_connections() -> dict:
-    """/proc/net/tcp{,6} 里本地端口 5888 且 state=01(ESTABLISHED) 的连接。
+def _queue_bytes(queue_field: str) -> int:
+    """解析 ``/proc/net/tcp`` 的 ``tx_queue:rx_queue``（十六进制，单位字节）。
 
-    内核枚举 ``TCP_ESTABLISHED=1``、``TCP_LISTEN=10``（即 0x0A）。若把
-    0A 误当 ESTABLISHED，5888 自己的监听 socket 会被算成「有客户端在传」，
-    硬门禁将永远拒绝——这是实测校正过的坑，不要把状态码凭印象写。
-    FIN_WAIT1(04) / TIME_WAIT(06) 只作观测，不阻塞重启。
+    解析不了就按 0 处理：这个值只用来区分"有数据在动"和"纯 keep-alive"，
+    读不懂时宁可当成空闲（前面还有会话/分片/合片三道判据兜底），
+    而不是把整个发布流程卡死在一个格式异常上。
     """
-    count = 0
+    tx, _, rx = queue_field.partition(":")
+    try:
+        return int(tx, 16) + int(rx, 16)
+    except ValueError:
+        return 0
+
+
+def _decode_addr(raw: str) -> str:
+    """把 ``/proc/net/tcp`` 的十六进制地址翻成可读形式（IPv4 按小端逐字节反转）。"""
+    host, _, port = raw.partition(":")
+    try:
+        port_num = int(port, 16)
+    except ValueError:
+        return raw
+    if len(host) == 8:
+        octets = [str(int(host[i : i + 2], 16)) for i in range(6, -1, -2)]
+        return f"{'.'.join(octets)}:{port_num}"
+    return f"[{host}]:{port_num}"
+
+
+def _scan_established(paths=None) -> tuple[dict[tuple[str, str], int], dict[str, int]]:
+    """扫一遍 tcp 快照，返回 ({(本地, 对端): 队列字节}, 状态分布)。"""
+    established: dict[tuple[str, str], int] = {}
     states: dict[str, int] = {}
-    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    for name in paths or ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             lines = Path(name).read_text(encoding="utf-8").splitlines()[1:]
         except OSError:
             continue
         for line in lines:
             parts = line.split()
-            if len(parts) < 4:
+            if len(parts) < 5:
                 continue
             if parts[1].split(":")[-1].upper() != PORT_HEX:
                 continue
             state = parts[3].upper()
             states[state] = states.get(state, 0) + 1
             if state == "01":
-                count += 1
+                established[(parts[1], parts[2])] = _queue_bytes(parts[4])
+    return established, states
+
+
+def established_connections(
+    *,
+    sample_sec: float | None = None,
+    samples: int | None = None,
+    sleep=time.sleep,
+    paths=None,
+) -> dict:
+    """/proc/net/tcp{,6} 里本地端口 5888 且 state=01(ESTABLISHED) 的连接。
+
+    内核枚举 ``TCP_ESTABLISHED=1``、``TCP_LISTEN=10``（即 0x0A）。若把
+    0A 误当 ESTABLISHED，5888 自己的监听 socket 会被算成「有客户端在传」，
+    硬门禁将永远拒绝——这是实测校正过的坑，不要把状态码凭印象写。
+    FIN_WAIT1(04) / TIME_WAIT(06) 只作观测，不阻塞重启。
+
+    **是否阻塞只看队列**（2026-12-01）：现场浏览器常驻时会有十几条空闲
+    keep-alive 连接（实测 21 条 ESTABLISHED、tx/rx 全 0），只数连接数会让
+    `allowed` 恒为 false，发布只能靠人工绕过门禁——门禁一旦被绕过就不再是
+    门禁。改为在观察窗口内多轮采样 ``tx_queue:rx_queue``：
+
+    - 窗口内任一连接出现过非 0 队列 → 有数据在动 → 拒绝；
+    - 全部连接在全部采样中队列为 0 → 判为空闲连接 → 放行。
+
+    这个判据只覆盖"此刻正在收发"的连接。慢速上传/合片期间队列可能瞬时为 0，
+    由 ``session_activity``（分片完成即更新会话）与 ``chunk_activity``
+    （合片进程持有 .part）兜底，三者是并集关系，缺一不可。
+    """
+    interval = IDLE_SAMPLE_SEC if sample_sec is None else sample_sec
+    rounds = IDLE_SAMPLES if samples is None else max(1, samples)
+    busy: dict[tuple[str, str], int] = {}
+    seen: set[tuple[str, str]] = set()
+    states: dict[str, int] = {}
+    snapshots = 0
+    for index in range(rounds):
+        # 第一轮仍然采样（window 起点），之后每轮之间等一个间隔；
+        # 间隔为 0 也要走一次 sleep 钩子，测试用它模拟"中途开始传输"。
+        if index:
+            sleep(interval)
+        snapshot, states = _scan_established(paths)
+        snapshots += 1
+        seen.update(snapshot)
+        for key, queued in snapshot.items():
+            if queued > 0:
+                busy[key] = max(busy.get(key, 0), queued)
     return {
-        "ok": count == 0,
-        "count": count,
+        "ok": not busy,
+        "count": len(seen),
+        "busy_count": len(busy),
+        "busy_peers": [
+            f"{_decode_addr(remote)} queued={queued}B"
+            for (_local, remote), queued in list(busy.items())[:10]
+        ],
         "port": 5888,
         "states": states,
         "listen_sockets": states.get("0A", 0),
+        "samples": snapshots,
+        "sample_sec": interval,
+        "observed_sec": round(interval * max(0, snapshots - 1), 1),
     }
 
 
