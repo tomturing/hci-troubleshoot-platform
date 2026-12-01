@@ -104,6 +104,7 @@ let listTimer: ReturnType<typeof setInterval> | undefined
 let progressTimer: ReturnType<typeof setInterval> | undefined
 let destroyed = false
 let progressSeq = 0
+let loadSeq = 0
 
 // 状态/交付/模式/统计桶的文案全部来自 contracts/log_collect_display.json 的生成物，
 // 管理端不再自建映射表：历史漂移（P1 直传 vs P1 直传日志服务器）就是从两份表来的。
@@ -147,16 +148,19 @@ function buildQuery(): AdminTaskFilters {
 }
 
 async function load(opts: { clearOnError?: boolean } = {}) {
+  // 10s 自动刷新会与翻页/查询并发。只有最后一次发出的请求能写回表格：
+  // 否则慢查询后到时会把用户刚翻到的第 N 页盖回旧页，页码与内容对不上。
+  const seq = ++loadSeq
   loading.value = true
   try {
     const result = await listAdminTasks(buildQuery())
-    if (destroyed) return
+    if (destroyed || seq !== loadSeq) return
     rows.value = result.items
     total.value = result.total
     summary.value = result.summary
     errorText.value = ''
   } catch (error: any) {
-    if (destroyed) return
+    if (destroyed || seq !== loadSeq) return
     // 查询失败时旧表格不能冒充新条件的结果：这正是「过滤没反应」错觉的来源。
     const message = `加载失败：${error?.response?.data?.detail ?? error?.message ?? error}`
     errorText.value = message
@@ -168,7 +172,7 @@ async function load(opts: { clearOnError?: boolean } = {}) {
       progressMap.value = {}
     }
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -201,6 +205,26 @@ function search() {
   page.value = 1
   progressSeq += 1
   void load({ clearOnError: true }).then(() => pollProgress(true))
+}
+
+/**
+ * 翻页：v-model 已把新页码写进 page，这里只按新页码取数。
+ * 绝不能复用 search()——search() 会把页码重置为 1，点「2」会被立刻打回第 1 页，
+ * 分页看起来完全失灵（2026-12-01 现场反馈：翻页无效且像是自动刷新引起的）。
+ * 页码被后端总数收敛（当前页超出页数）时 Element Plus 也走这里，正好补取新页。
+ */
+function handlePageChange(nextPage: number) {
+  page.value = nextPage
+  progressSeq += 1
+  void load().then(() => pollProgress(true))
+}
+
+/** 每页条数变化等于换了一组行：页码必须回到第 1 页，且只发一次请求。 */
+function handlePageSizeChange(nextSize: number) {
+  pageSize.value = nextSize
+  page.value = 1
+  progressSeq += 1
+  void load().then(() => pollProgress(true))
 }
 
 function resetFilters() {
@@ -754,7 +778,8 @@ const summaryCells = computed(() => [
         :page-sizes="[20, 50, 100]"
         layout="total, sizes, prev, pager, next"
         class="upload-pagination"
-        @change="search"
+        @current-change="handlePageChange"
+        @size-change="handlePageSizeChange"
       />
     </el-card>
 

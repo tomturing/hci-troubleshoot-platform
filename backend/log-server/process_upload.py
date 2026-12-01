@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import shutil
+import struct
 import sys
 import time
 from contextlib import contextmanager, suppress
@@ -197,6 +198,99 @@ def _stamp_existing_archive(path):
     return candidate
 
 
+# ---- 归档结构校验（2026-12-01）----
+# 只读文件头 4 字节与尾部最多 64 KiB，成本与包体量无关。
+ZIP_LOCAL_SIGS = (b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08')
+ZIP_EOCD_SIG = b'PK\x05\x06'
+ZIP64_EOCD_SIG = b'PK\x06\x06'
+ZIP64_LOCATOR_SIG = b'PK\x06\x07'
+ZIP_EOCD_MIN = 22
+ZIP_EOCD_FULL = 56
+ZIP_MAX_COMMENT = 65535
+ZIP_UINT32_MAX = 0xFFFFFFFF
+ZIP_UINT16_MAX = 0xFFFF
+
+
+def _verify_zip64(handle, size, tail, eocd_index, end_of_cd):
+    """zip64 归档（字段被 0xFFFFFFFF/0xFFFF 占位）的中央目录校验。"""
+    locator_index = tail.rfind(ZIP64_LOCATOR_SIG, 0, eocd_index)
+    if locator_index < 0 or eocd_index - locator_index != 20:
+        raise ValueError("zip64 归档缺少 EOCD 定位记录（PK\\x06\\x07）")
+    (zip64_offset,) = struct.unpack('<Q', tail[locator_index + 8:locator_index + 16])
+    if not 0 < zip64_offset <= size - ZIP_EOCD_FULL:
+        raise ValueError(f"zip64 归档 EOCD 偏移越界: {zip64_offset}，文件仅 {size} 字节")
+    handle.seek(zip64_offset)
+    header = handle.read(ZIP_EOCD_FULL)
+    if len(header) < ZIP_EOCD_FULL or header[:4] != ZIP64_EOCD_SIG:
+        raise ValueError("zip64 归档 EOCD 魔数不符（包被截断或不是 zip64）")
+    entries, cd_size64, cd_offset64 = struct.unpack('<QQQ', header[32:56])
+    if entries == 0:
+        raise ValueError("归档内没有任何条目")
+    if cd_offset64 + cd_size64 != zip64_offset:
+        raise ValueError(
+            f"zip64 中央目录位置不符: 声明 {cd_offset64}+{cd_size64}，"
+            f"实际 EOCD 在 {zip64_offset}"
+        )
+    return entries
+
+
+def verify_zip_archive(path):
+    """确认合片结果是**结构闭合**的 zip，返回条目数；不是 zip 时返回 None。
+
+    为什么"大小一致"不够（2026-12-01，Q2026113000061）：客户端上传时本地 zip
+    还没写完（mtime 停在 24.9 MB），声明大小与分片数自洽，服务端"收齐分片"就
+    落盘成正式归档。平台同步时 unzip 报 "cannot find zipfile directory"，整个
+    工单每次都失败。大小校验只能证明"传的字节数等于声明的字节数"，证明不了
+    "这个 zip 自己闭合"——所以必须在落盘前看结构。
+
+    **只对 zip 生效**：历史上存在"扩展名是 .zip、实际是未压缩 tar"的归档
+    （ticket-sync 的魔数判定就是为此加的），tar/gzip 等容器没有等价且低成本的
+    闭合判据；在这里一刀切拒收会把这些包判死。非 zip 返回 None 由调用方告警，
+    保持原有放行行为。
+
+    zip 的判据（任一不满足即拒收，宁可在入口拒掉也不让坏包进入 /sf/log）：
+    1. 文件头是 zip 本地头/空归档/跨盘标记；
+    2. 尾部能定位到 EOCD；
+    3. 非 zip64 时中央目录正好结束在 EOCD 起点；
+    4. zip64 时能定位并解析 zip64 EOCD，中央目录同样首尾闭合；
+    5. 不是分卷包（本服务只接受单文件归档）。
+    """
+    size = os.path.getsize(path)
+    with open(path, 'rb') as handle:
+        head = handle.read(4)
+        if head not in ZIP_LOCAL_SIGS:
+            return None
+        if size < ZIP_EOCD_MIN:
+            raise ValueError(f"归档过小，不可能是完整 zip: {size} 字节")
+        tail_len = min(size, ZIP_EOCD_MIN + ZIP_MAX_COMMENT)
+        handle.seek(size - tail_len)
+        tail = handle.read()
+        eocd_index = tail.rfind(ZIP_EOCD_SIG)
+        if eocd_index < 0:
+            raise ValueError(f"归档缺少中央目录（zip 未写完或被截断）: {size} 字节")
+        if len(tail) - eocd_index < ZIP_EOCD_MIN:
+            raise ValueError(f"归档尾部 EOCD 不完整（仅剩 {len(tail) - eocd_index} 字节）")
+        disk_no, cd_disk, _, entries, cd_size, cd_offset = struct.unpack(
+            '<HHHHII', tail[eocd_index + 4:eocd_index + 20]
+        )
+        if disk_no != 0 or cd_disk != 0:
+            raise ValueError(f"归档是分卷 zip（disk={disk_no}/{cd_disk}），只接受单文件归档")
+        end_of_cd = size - tail_len + eocd_index
+        if (
+            cd_offset == ZIP_UINT32_MAX
+            or cd_size == ZIP_UINT32_MAX
+            or entries == ZIP_UINT16_MAX
+        ):
+            return _verify_zip64(handle, size, tail, eocd_index, end_of_cd)
+    if entries == 0:
+        raise ValueError("归档内没有任何条目")
+    if cd_offset + cd_size != end_of_cd:
+        raise ValueError(
+            f"归档中央目录位置不符: 声明 {cd_offset}+{cd_size}，实际 EOCD 在 {end_of_cd}"
+        )
+    return entries
+
+
 def process(upload_id):
     t0 = time.time()
     session = load_session(upload_id)
@@ -224,6 +318,23 @@ def process(upload_id):
             raise ValueError(
                 f"合片大小不符: 声明 {expected_size} 字节，实际 {actual_size} 字节"
             )
+        # 1.6 结构校验（2026-12-01）：大小自洽 ≠ 包可用。客户端在本地 zip 尚未
+        # 写完时上传，声明大小与分片数都自洽，服务端会把"半截包"当成正式归档，
+        # 平台同步时 unzip 报缺少中央目录、整单失败。入口拒收后，坏包既不会
+        # 占住 /sf/log，也不会被自动巡检同步到平台。
+        entries = verify_zip_archive(merged_path)
+        if entries is None:
+            # 历史上有"名字是 .zip、实际是 tar"的归档，平台侧已按魔数兼容；
+            # 这里不改变放行结论，但必须留痕，异常格式不该静默通过。
+            log.warning(
+                f"归档不是 zip（按非 zip 容器放行，未做结构校验）upload_id={upload_id} "
+                f"size={actual_size} trace={trace_id}"
+            )
+        else:
+            log.info(
+                f"归档结构校验通过 upload_id={upload_id} size={actual_size} entries={entries} "
+                f"trace={trace_id}"
+            )
         # 2. 摘要已在合片时一并算出（见 merge_chunks），此处不再重复读盘
         # 3. 移动到归档目录（shutil.move 同分区为 rename，跨设备自动拷贝）
         base = filename[:-4] if filename.endswith('.zip') else filename
@@ -234,7 +345,14 @@ def process(upload_id):
         # 先把新包挪进同目录的暂存名，再动旧包：任何时刻磁盘上都至少有一份完整
         # 归档。反过来做（先删旧再 move 新）在磁盘写满或 rename 失败时会让工单
         # 目录变空——删掉的还是客户唯一一份日志。
-        staged_path = target_path + '.incoming'
+        #
+        # 暂存名必须带 upload_id（2026-12-01）：固定名 ``Qxxx.zip.incoming`` 是
+        # 全工单共用的，同工单两个包同时收尾时，后一个进程会 ``os.remove`` 掉前
+        # 一个刚放好的完整暂存件，前者随之在 ``os.replace`` 处失败；更糟的时序是
+        # 一方已把规范名改戳、另一方的暂存件已消失，最终目录里没有规范名，且摘
+        # 要缓存会绑定到别人的文件上。带上 upload_id 后，每条收尾只碰自己的暂存
+        # 件，跨进程互不可见。
+        staged_path = f"{target_path}.{upload_id}.incoming"
         if os.path.exists(staged_path):
             os.remove(staged_path)
         shutil.move(merged_path, staged_path)
@@ -245,6 +363,18 @@ def process(upload_id):
         # 摘要，会互相踩踏（删掉对方刚移动的文件、缓存写回覆盖）。flock 锁目录 fd，
         # 阻塞等待，跨进程有效；/sf/log 是本地盘，分布式锁语义不适用也不需要。
         with _archive_dir_lock(target_dir):
+            # 先确认自己的暂存件完整，再动任何既有文件：暂存件丢失或大小不符时
+            # 立刻失败，此时规范名还没被改名，旧包仍完整可交付。顺序反过来就会出现
+            # 「旧包已改戳 → replace 失败 → 规范名缺失」的半成品目录。
+            try:
+                staged_size = os.path.getsize(staged_path)
+            except OSError as exc:
+                raise FileNotFoundError(f"暂存件丢失: {staged_path}") from exc
+            if staged_size != actual_size:
+                raise ValueError(
+                    f"暂存件大小不符: 期望 {actual_size} 字节，实际 {staged_size} 字节"
+                )
+
             cache = archive_index.load_cache(target_dir)
             archive_index.prune_cache(target_dir, cache)
 
@@ -333,6 +463,11 @@ def process(upload_id):
             os.replace(tmp_path, os.path.join(SESSION_STORE, f"{upload_id}.json"))
         except Exception as we:
             log.error(f"写回失败状态出错 {upload_id}: {we} trace={trace_id}")
+        # 暂存件属于本次 upload_id，失败时只能清自己那一份，绝不能按固定名扫目录
+        # （那会误删同工单另一条正常收尾的暂存件）。
+        with suppress(OSError, NameError):
+            if os.path.exists(staged_path):
+                os.remove(staged_path)
         cleanup_chunks(upload_id)
         return False
 

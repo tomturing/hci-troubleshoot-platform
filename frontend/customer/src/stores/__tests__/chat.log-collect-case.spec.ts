@@ -12,9 +12,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
-const { mockGetById, mockResolveCase } = vi.hoisted(() => ({
+const { mockGetById, mockResolveCase, mockTakeoverCase } = vi.hoisted(() => ({
   mockGetById: vi.fn(),
   mockResolveCase: vi.fn(),
+  mockTakeoverCase: vi.fn(),
 }))
 
 vi.mock('@hci/shared', () => ({
@@ -49,7 +50,7 @@ vi.mock('@hci/shared', () => ({
 
 vi.mock('@/utils/clientId', () => ({ getClientId: () => 'test-client-id' }))
 vi.mock('@/api/logCollect', () => ({
-  logCollectApi: { resolveCase: mockResolveCase },
+  logCollectApi: { resolveCase: mockResolveCase, takeoverCase: mockTakeoverCase },
 }))
 vi.mock('@/api/terminal', () => ({
   checkBridgeRunning: vi.fn().mockResolvedValue(false),
@@ -280,5 +281,92 @@ describe('chat store - 覆盖态左右互斥', () => {
 
     expect(store.showTerminalSidebar).toBe(false)
     expect(store.logCollectVisible).toBe(true)
+  })
+})
+
+/**
+ * 接管与认领是两条正交路径：接管只切换 case_log_collect_client 的生效客户端，
+ * 不动 case.client_id / 任务 created_by。旧实现在接管成功里直接把 claimable
+ * 写成 false，导致服务端仍允许认领时按钮凭空消失、用户失去唯一合法出路。
+ */
+describe('chat store - 接管后的归属状态', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    setActivePinia(createPinia())
+    mockResolveCase.mockReset()
+    mockTakeoverCase.mockReset()
+  })
+
+  async function storeReadyForTakeover() {
+    const { useChatStore } = await import('../chat')
+    const store = useChatStore()
+    store.logCollectCaseId = 'Q2026112600077'
+    store.logCollectCaseOwned = false
+    store.logCollectCaseClaimable = true
+    store.logCollectIsActiveClient = false
+    store.logCollectRequiresTakeover = true
+    store.sshConnectionState = 'connected'
+    store.sshCurrentConfig = {
+      host: '192.168.10.20',
+      port: 22,
+      username: 'root',
+      authType: 'password',
+      caseId: 'Q2026112600077',
+    }
+    mockTakeoverCase.mockResolvedValue({
+      case_id: 'Q2026112600077',
+      client_epoch: 2,
+      active_client: { client_id: 'test-client-id', client_epoch: 2, is_active: true },
+      clients: [],
+      trace_id: 'trace-takeover',
+    })
+    return store
+  }
+
+  it('接管成功后从服务端重读归属：可认领时认领入口必须保留', async () => {
+    const store = await storeReadyForTakeover()
+    mockResolveCase.mockResolvedValue({
+      case_id: 'Q2026112600077',
+      created: false,
+      owned: false,
+      claimable: true,
+      claim_blocked_reason: null,
+    })
+
+    await store.takeoverLogCollectCase()
+
+    expect(store.logCollectIsActiveClient).toBe(true)
+    expect(store.logCollectRequiresTakeover).toBe(false)
+    expect(store.logCollectCaseOwned).toBe(false)
+    expect(store.logCollectCaseClaimable).toBe(true)
+    expect(mockResolveCase).toHaveBeenCalledTimes(1)
+  })
+
+  it('服务端已不可认领时接管后展示真实原因，而不是假装已归属', async () => {
+    const store = await storeReadyForTakeover()
+    mockResolveCase.mockResolvedValue({
+      case_id: 'Q2026112600077',
+      created: false,
+      owned: false,
+      claimable: false,
+      claim_blocked_reason: 'owner_active',
+    })
+
+    await store.takeoverLogCollectCase()
+
+    expect(store.logCollectCaseOwned).toBe(false)
+    expect(store.logCollectCaseClaimable).toBe(false)
+    expect(store.logCollectCaseClaimBlockedReason).toBe('owner_active')
+  })
+
+  it('刷新归属失败不能回滚已成功的接管，也不能误清认领状态', async () => {
+    const store = await storeReadyForTakeover()
+    mockResolveCase.mockRejectedValue(new Error('网络抖动'))
+
+    await store.takeoverLogCollectCase()
+
+    expect(store.logCollectIsActiveClient).toBe(true)
+    expect(store.logCollectCaseClaimable).toBe(true)
+    expect(store.logCollectTakingOver).toBe(false)
   })
 })

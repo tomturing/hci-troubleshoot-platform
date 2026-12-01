@@ -602,6 +602,140 @@ describe('LogUploadPanel', () => {
     expect(wrapper.text()).not.toContain('= 2 = 总数 2')
     wrapper.unmount()
   })
+
+  it('翻页按新页码取数，不会被查询逻辑打回第 1 页', async () => {
+    // 回归：分页曾绑 @change="search"，而 search() 会把页码重置为 1，
+    // 于是点「2」只会重复请求第 1 页，页签永远停在第 1 页。
+    api.listAdminTasks.mockResolvedValue({
+      items: Array.from({ length: 20 }, (_, index) => ({
+        ...doneTask,
+        task_id: `task-page-${index}`,
+        case_id: `Q20261110003${String(index).padStart(2, '0')}`,
+      })),
+      total: 134, page: 1, page_size: 20, summary,
+    })
+    const wrapper = await mountPanel()
+    api.listAdminTasks.mockClear()
+
+    const page2 = wrapper.findAll('.el-pager li').find((item) => item.text() === '2')
+    expect(page2).toBeTruthy()
+    await page2!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    expect(api.listAdminTasks).toHaveBeenCalledTimes(1)
+    expect(api.listAdminTasks.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2 })
+    const active = wrapper.findAll('.el-pager li').find((item) => item.classes().includes('is-active'))
+    expect(active?.text()).toBe('2')
+    wrapper.unmount()
+  })
+
+  it('停在深页改每页条数：回到第 1 页且只请求一次', async () => {
+    // 每页条数变化换了一整组行，停在旧页码毫无意义；也不能像以前那样借 search()
+    // 顺带重置（会连发两次请求，且把用户的翻页意图一并抹掉）。
+    api.listAdminTasks.mockResolvedValue({
+      items: Array.from({ length: 20 }, (_, index) => ({
+        ...doneTask,
+        task_id: `task-size-${index}`,
+        case_id: `Q20261110004${String(index).padStart(2, '0')}`,
+      })),
+      total: 134, page: 1, page_size: 20, summary,
+    })
+    const wrapper = await mountPanel()
+
+    const page5 = wrapper.findAll('.el-pager li').find((item) => item.text() === '5')
+    expect(page5).toBeTruthy()
+    await page5!.trigger('click')
+    await flushPromises()
+    api.listAdminTasks.mockClear()
+
+    const sizeSelect = wrapper
+      .findAllComponents({ name: 'ElSelect' })
+      .find((item) => item.element.closest('.upload-pagination') !== null)
+    expect(sizeSelect).toBeTruthy()
+    sizeSelect!.vm.$emit('change', 100)
+    await flushPromises()
+    await flushPromises()
+
+    expect(api.listAdminTasks).toHaveBeenCalledTimes(1)
+    expect(api.listAdminTasks.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1, page_size: 100 })
+    const active = wrapper.findAll('.el-pager li').find((item) => item.classes().includes('is-active'))
+    expect(active?.text()).toBe('1')
+    wrapper.unmount()
+  })
+
+  it('自动刷新只按当前页码重新取数，不把用户拉回第 1 页', async () => {
+    // 现场反馈「页面自动刷新导致分页不能用」：刷新必须沿用当前页码，
+    // 且刷新前后页码显示与请求页码保持一致。
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      api.listAdminTasks.mockResolvedValue({
+        items: Array.from({ length: 20 }, (_, index) => ({
+          ...doneTask,
+          task_id: `task-refresh-${index}`,
+          case_id: `Q20261110005${String(index).padStart(2, '0')}`,
+        })),
+        total: 134, page: 1, page_size: 20, summary,
+      })
+      const wrapper = await mountPanel()
+
+      const page2 = wrapper.findAll('.el-pager li').find((item) => item.text() === '2')
+      await page2!.trigger('click')
+      await flushPromises()
+      api.listAdminTasks.mockClear()
+
+      vi.advanceTimersByTime(10_000)
+      await flushPromises()
+
+      expect(api.listAdminTasks).toHaveBeenCalledTimes(1)
+      expect(api.listAdminTasks.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2 })
+      const active = wrapper.findAll('.el-pager li').find((item) => item.classes().includes('is-active'))
+      expect(active?.text()).toBe('2')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('自动刷新先发出的旧页结果后到，不得覆盖用户刚翻到的页', async () => {
+    // 10s 列表刷新与翻页请求会并发：慢查询先发出、后返回时如果把 rows 写回去，
+    // 页签在第 2 页而表格是第 1 页的数据——这正是「分页点了没用」的第二种表现。
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const pageOneRows = [{ ...doneTask, task_id: 'task-p1', case_id: 'Q2026111000401' }]
+      api.listAdminTasks.mockResolvedValue({
+        items: pageOneRows, total: 134, page: 1, page_size: 20, summary,
+      })
+      const wrapper = await mountPanel()
+      expect(wrapper.text()).toContain('Q2026111000401')
+
+      let releaseStale: (value: unknown) => void = () => {}
+      api.listAdminTasks.mockImplementationOnce(
+        () => new Promise((resolve) => { releaseStale = resolve }),
+      )
+      vi.advanceTimersByTime(10_000)
+      await flushPromises()
+
+      api.listAdminTasks.mockResolvedValue({
+        items: [{ ...doneTask, task_id: 'task-p2', case_id: 'Q2026111000402' }],
+        total: 134, page: 2, page_size: 20, summary,
+      })
+      const page2 = wrapper.findAll('.el-pager li').find((item) => item.text() === '2')
+      expect(page2).toBeTruthy()
+      await page2!.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Q2026111000402')
+
+      releaseStale({ items: pageOneRows, total: 134, page: 1, page_size: 20, summary })
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('Q2026111000402')
+      expect(wrapper.text()).not.toContain('Q2026111000401')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 it('进程日志页签显示采集轮次与真实来源主机，三轮证据不隐藏', async () => {
