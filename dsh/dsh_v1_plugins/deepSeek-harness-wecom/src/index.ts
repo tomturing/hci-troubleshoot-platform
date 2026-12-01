@@ -4,6 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { formatDiagnosticError, parseTemplateCardCallback, WeComHarnessBridge } from './bridge.js'
 import { Config, type Config as WeComConfig } from './config.js'
 import { installWebTaskRouting } from './web-task.js'
+import { installOrdinaryPlanGuard } from './plan-guard.js'
 
 export const name = 'deepseek-harness-wecom'
 export const inject = [
@@ -17,6 +18,7 @@ export const inject = [
   'llm',
   'sessionPersistence',
   'systemPrompt',
+  'tools',
   'userQuestions',
   'workspaceRegistry',
 ]
@@ -71,6 +73,7 @@ export function mountBridge(ctx: Context, bridge: WeComBridgeLifecycle): void {
 /** Create and mount the WeCom connection without awaiting external authentication. */
 export function apply(ctx: Context, config: WeComConfig): void {
   process.stderr.write('dsh: WeCom: plugin apply invoked\n')
+  installOrdinaryPlanGuard(ctx)
   installWebTaskRouting(ctx, config.cwd)
   const bridge = new WeComHarnessBridge(ctx, config)
   mountBridge(ctx, bridge)

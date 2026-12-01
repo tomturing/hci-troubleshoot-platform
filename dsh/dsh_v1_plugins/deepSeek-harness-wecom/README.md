@@ -1,5 +1,9 @@
 # WeCom channel for ordinary dsh
 
+0.1.38 为绑定日志目录的诊断任务增加可见计划门禁：任何日志、文件或 Workflow 工具调用前，
+Assistant 必须先展示包含 Harness 候选、验证目标和区分判据的初始计划。普通实例没有 WeKnora
+案例能力，不生成案例候选；信息查询任务不经过该门禁。
+
 The ordinary dsh instance uses this plugin for WeCom group tasks and Web first-task messages. Both entries accept the same first-message syntax:
 
 ```text

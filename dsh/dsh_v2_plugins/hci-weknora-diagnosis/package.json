@@ -1,6 +1,6 @@
 {
   "name": "hci-weknora-diagnosis-bundle",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "HCI diagnosis bundle backed by WeKnora for DeepSeek Harness",
   "type": "module",
   "main": "./integration/preset.mjs",

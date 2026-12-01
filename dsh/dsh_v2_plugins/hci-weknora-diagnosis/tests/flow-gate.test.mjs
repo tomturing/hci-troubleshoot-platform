@@ -172,6 +172,20 @@ test('case source id and URL are read from inline metadata and structured metada
   ])
 })
 
+test('imported case 来源 field is accepted as the original URL', async () => {
+  const { middleware, registered } = fixture()
+  const agent = {}
+  await middleware[0]({ name: 'hci_kb_search', agent, arguments: { knowledge_base_ids: ['kb-cases'] } }, async () => ({
+    isError: false, value: { results: [{ knowledge_id: 'source-field', document: 'HCI-43328 | 主机拒绝连接' }] },
+  }))
+  await middleware[0]({ name: 'hci_kb_read_document', agent, arguments: { knowledge_id: 'source-field' } }, async () => ({
+    isError: false, value: { title: 'HCI-43328 | 主机拒绝连接', content: '案例ID：43328\n来源：https://support.example/cases?category_id=43328\n' },
+  }))
+  const status = await registered.get('hci_evidence_status').execute({}, { agent })
+  assert.equal(status.ready, true)
+  assert.equal(status.documents[0].original_url, 'https://support.example/cases?category_id=43328')
+})
+
 test('quick-agent case references require a directly read and verified source link', () => {
   assert.equal(validateSummary({}, '参考案例号 29802。').valid, false)
   assert.equal(validateSummary({}, '参考案例（[原始案例 ID：29802](https://support.example/cases/29802)）').valid, false)
@@ -223,6 +237,20 @@ test('evidence status reports missing KB reads before report drafting', async ()
   const status = await registered.get('hci_evidence_status').execute({}, { agent })
   assert.equal(status.ready, false)
   assert.deepEqual(status.missing, ['case-1', 'case-2'])
+})
+
+test('evidence status remains not ready when a read case lacks public citation fields', async () => {
+  const { middleware, registered } = fixture()
+  const agent = {}
+  await middleware[0]({ name: 'hci_kb_search', arguments: { knowledge_base_ids: ['kb-cases'] }, agent }, async () => ({
+    isError: false, value: { results: [{ knowledge_id: 'case-1', document: 'HCI-1 | 案例一' }] },
+  }))
+  await middleware[0]({ name: 'hci_kb_read_document', arguments: { knowledge_id: 'case-1' }, agent }, async () => ({
+    isError: false, value: { title: 'HCI-1 | 案例一', content: '案例ID：1' },
+  }))
+  const status = await registered.get('hci_evidence_status').execute({}, { agent })
+  assert.equal(status.ready, false)
+  assert.equal(status.citation_missing[0].original_id, '1')
 })
 
 test('direct workflow children share root evidence and current-turn search policy', async () => {

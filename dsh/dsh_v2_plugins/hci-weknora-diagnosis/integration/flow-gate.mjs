@@ -123,7 +123,7 @@ function rememberOriginalCase(state, id, payload) {
   if (sourceId) state.originalIds.set(id, sourceId)
   const sourceUrl = (typeof metadata.url === 'string' ? metadata.url : undefined)
     ?? (typeof payload?.url === 'string' ? payload.url : undefined)
-    ?? content.match(/(?:^|[；;\n])\s*原文链接\s*[:：]\s*(https?:\/\/[^\s；;]+)/im)?.[1]?.replace(/\\+_/g, '_')
+    ?? content.match(/(?:^|[；;\n])\s*(?:原文链接|来源)\s*[:：]\s*(https?:\/\/[^\s；;]+)/im)?.[1]?.replace(/\\+_/g, '_')
   if (sourceUrl) {
     try {
       const url = new URL(sourceUrl)
@@ -304,7 +304,10 @@ export function apply(ctx, config = {}) {
       }
     }
     if ((exec.name === 'mcp__hci_weknora__support_read'
-      || exec.name === 'mcp__hci_weknora__support_search') && !result.isError) {
+      || exec.name === 'mcp__hci_weknora__support_search'
+      || exec.name === 'mcp__hci_weknora__support_archive_read'
+      || exec.name === 'mcp__hci_weknora__support_archive_search'
+      || exec.name === 'mcp__hci_weknora__support_sqlite_query') && !result.isError) {
       const payload = resultJson(result)
       const state = ledger(exec.agent)
       if (typeof payload?.citation_id === 'string') {
@@ -331,12 +334,17 @@ export function apply(ctx, config = {}) {
     },
     async execute(_args, exec) {
       const state = ledger(exec.agent)
+      const required = [...state.required]
+      const documents = documentCitations(state, required)
+      const missing = required.filter(id => !state.read.has(id))
+      const citationMissing = documents.filter(item => !item.title || !item.original_id || !item.original_url)
       return {
-        ready: [...state.required].every(id => state.read.has(id)),
-        required: [...state.required],
+        ready: missing.length === 0 && citationMissing.length === 0,
+        required,
         read: [...state.read],
-        missing: [...state.required].filter(id => !state.read.has(id)),
-        documents: documentCitations(state, [...state.required]),
+        missing,
+        citation_missing: citationMissing,
+        documents,
         evidence: [...state.evidence],
       }
     },
@@ -366,7 +374,7 @@ export function apply(ctx, config = {}) {
       const summary = String(args.summary ?? '')
       const result = validateSummary(exec.agent, summary, String(args.root_cause_status ?? ''))
       if (!result.valid) {
-      return { validated: false, ...result, instruction: '继续回读缺失文档或补充支持包原文与案例链接，再次调用 hci_finalize。' }
+      return { validated: false, ...result, instruction: '先调用 hci_evidence_status，一次性补齐缺失回读、原始案例名称/ID/来源链接或支持包原文，再重写并调用 hci_finalize；不要逐条试错。' }
       }
       const durable = durableContext(exec.agent)
       let published

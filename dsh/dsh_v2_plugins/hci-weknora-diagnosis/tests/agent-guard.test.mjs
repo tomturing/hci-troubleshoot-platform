@@ -20,7 +20,7 @@ test('root can orchestrate while direct children only use HCI read tools', () =>
   apply(ctx)
   listeners.get('agent/created')({ agent: { ctx: { systemPrompt: prompt } } })
   assert.equal(sections[0].name, 'tool:workflow')
-  assert.match(sections[0].text, /independent read-only evidence/)
+  assert.match(sections[0].text, /独立只读取证/)
   assert.deepEqual(denied.sort(), ['bash', 'subagent'])
   assert.equal(guards[0]({ name: 'workflow', agent: { session: { header: {} } } }), undefined)
   assert.match(guards[0]({ name: 'subagent' }), /bounded workflow/)
@@ -31,4 +31,45 @@ test('root can orchestrate while direct children only use HCI read tools', () =>
   assert.match(guards[0]({ name: 'hci_finalize', agent: child }), /read-only/)
   assert.match(guards[0]({ name: 'mcp__hci_weknora__support_read', agent: { session: { header: { origin: 'subagent', delegationDepth: 2, parentSession: 'child' } } } }), /direct workflow children/)
   assert.match(guards[0]({ name: 'bash', agent: { session: { header: {} } } }), /support tools/)
+  assert.equal(guards.length, 2)
+})
+
+test('root must publish a Harness and default WeKnora plan before formal evidence', () => {
+  const guards = []
+  const ctx = { on: () => undefined, tools: {
+    presentAs: () => undefined,
+    schemas: () => [],
+    restrict: () => undefined,
+    guard: value => guards.push(value),
+  } }
+  apply(ctx)
+  const events = assistant => [
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '迁移失败，查原因' }] } },
+    ...(assistant ? [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: assistant }] } } }] : []),
+  ]
+  const agent = assistant => ({ session: { header: {}, snapshotEvents: () => events(assistant) } })
+  const gate = guards[1]
+
+  assert.equal(gate({ name: 'hci_kb_list_knowledge_bases', agent: agent() }), undefined)
+  assert.equal(gate({ name: 'mcp__hci_weknora__support_inventory', agent: agent() }), undefined)
+  assert.equal(gate({ name: 'hci_quick_ask', agent: agent() }), undefined)
+  assert.match(gate({ name: 'mcp__hci_weknora__support_search', agent: agent() }), /WeKnora 案例候选/)
+
+  const visible = '## 初始排查计划\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |\n### WeKnora 案例候选\n| 案例候选 | 验证目标 |\n|---|---|\n| 历史案例 A | 核对适用条件 |'
+  assert.equal(gate({ name: 'mcp__hci_weknora__support_search', agent: agent(visible) }), undefined)
+})
+
+test('explicitly disabled WeKnora search requires only the visible Harness plan', () => {
+  const guards = []
+  const ctx = { on: () => undefined, tools: {
+    presentAs: () => undefined,
+    schemas: () => [], restrict: () => undefined, guard: value => guards.push(value),
+  } }
+  apply(ctx)
+  const visible = '## 初始排查计划\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 配置 | 验证目标：核对配置 |\nWeKnora 排查思路检索：已关闭'
+  const agent = { session: { header: {}, snapshotEvents: () => [
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'weknora排查思路是否检索：否\n迁移失败，查原因' }] } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: visible }] } } },
+  ] } }
+  assert.equal(guards[1]({ name: 'mcp__hci_weknora__support_search', agent }), undefined)
 })
