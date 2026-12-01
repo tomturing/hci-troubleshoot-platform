@@ -14,8 +14,8 @@ describe('ordinary visible diagnosis plan gate', () => {
     expect(ordinaryPlanGuardReason({ name: 'bash', agent: agent() })).toContain('初始排查计划')
   })
 
-  it('accepts a visible Harness-only plan in the current turn', () => {
-    const current = agent('## 初始排查计划\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |')
+  it('accepts a visible diagnosis-start plus Harness plan in the current turn', () => {
+    const current = agent('## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |')
     expect(ordinaryVisiblePlanReady(current)).toEqual({ required: true, ready: true })
     expect(ordinaryPlanGuardReason({ name: 'bash', agent: current })).toBeUndefined()
   })

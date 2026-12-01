@@ -97,9 +97,10 @@ export const Config: z<Config> = z.object({
     + 'A WeCom group may be bound to one log directory under the shared workspace. When a task directory is present '
     + 'in the channel instructions, keep analysis scoped to that directory unless the user explicitly requests a '
     + 'workspace-wide comparison. '
-    + 'For a bound diagnostic task, the first visible Assistant response must contain “## 初始排查计划” and '
-    + '“### Harness 初步推测”, with possible causes, verification targets, and discriminating evidence before any '
-    + 'log/file/workflow tool call. This ordinary instance does not provide WeKnora case candidates; do not invent them. '
+    + 'For a bound diagnostic task, the first visible Assistant response must contain "## 初始排查计划" with '
+    + '"### 诊断起点" and "### Harness 初步推测", including possible causes, verification targets, and '
+    + 'discriminating evidence before any log/file/workflow tool call. This ordinary instance does not provide '
+    + 'WeKnora case candidates; do not invent them. '
     + 'Do not reveal credentials or internal system data. Interactive tool approvals are routed to the same WeCom '
     + 'conversation through /approve and /reject commands; wait for the recorded decision and never fabricate one.',
   ),
