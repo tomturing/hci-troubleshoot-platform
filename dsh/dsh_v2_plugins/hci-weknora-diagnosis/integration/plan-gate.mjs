@@ -75,6 +75,7 @@ export function visiblePlanState(agent, configuredDefault = true) {
   const weknora = weKnoraEnabled(turnEvents, configuredDefault)
   const assistantText = turnEvents.filter(event => event?.type === 'assistant/message').map(messageText).join('\n')
   const common = /##\s*初始排查计划/u.test(assistantText)
+    && /诊断起点/u.test(assistantText)
     && /Harness\s*(?:初步)?推测/iu.test(assistantText)
     && /可能原因/u.test(assistantText)
     && /验证目标/u.test(assistantText)
@@ -105,7 +106,7 @@ export function createPlanGate(configuredDefault = true) {
     const caseRequirement = state.weknora
       ? '还必须先调用一次 hci_quick_ask，并在计划中展示“### WeKnora 案例候选”。'
       : '本轮已关闭 WeKnora 排查思路检索，计划中注明该状态即可。'
-    return `正式取证前必须先向用户展示“## 初始排查计划”，包含“### Harness 初步推测”、可能原因、验证目标与区分判据。${caseRequirement}计划可与下一次工具调用放在同一条 Assistant 消息中。`
+    return `正式取证前必须先向用户展示“## 初始排查计划”，包含“### 诊断起点”与“### Harness 初步推测”、可能原因、验证目标与区分判据。${caseRequirement}计划可与下一次工具调用放在同一条 Assistant 消息中。`
   }
 }
 

@@ -55,5 +55,7 @@ Session BI 规则包原始内容位于 `dsh/dsh_cockpit-rules/`，它与 DSH 插
 跨轮证据记录及性能/导入兼容性方法。版本目录保留原始规则，导入后需显式选择；源码新增不改变
 运行环境默认版本或已有会话。版本差异、导入方式与验收清单见 [规则包维护说明](dsh_cockpit-rules/README.md)。
 
-普通 DSH 与 Offline DSH 均对诊断任务强制展示初始计划。普通实例只展示 Harness 推测；Offline
-默认先取得 WeKnora 案例候选，再与 Harness 推测一同展示，随后由 Harness 使用现场证据验证。
+普通 DSH 与 Offline DSH 均对诊断任务强制展示初始计划：先给出「### 诊断起点」（故障现象、
+诊断对象、主故障事件、时间窗口、关键线索），再给出「### Harness 初步推测」。普通实例只展示
+Harness 推测；Offline 默认先取得 WeKnora 案例候选，再与 Harness 推测一同展示，随后由 Harness
+使用现场证据验证。
