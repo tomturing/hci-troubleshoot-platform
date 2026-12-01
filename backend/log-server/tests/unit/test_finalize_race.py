@@ -14,10 +14,20 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
+import zipfile
 
 CASE = "Q2026120100001"
+
+
+def _zip_payload(tag: bytes) -> bytes:
+    """造一份**结构合法**的 zip：收尾流程现在会校验中央目录，假字节过不去。"""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr("entry.log", tag)
+    return buffer.getvalue()
 
 
 def _prepare(env, uid, payload):
@@ -68,8 +78,8 @@ def _sha(payload):
 def test_interleaved_finalize_keeps_both_packages(log_server_env, monkeypatch):
     """A 放好暂存件、尚未进锁的窗口里插入 B 的完整收尾，两条都必须成功。"""
     env = log_server_env
-    payload_a = b"A-package-" * 512
-    payload_b = b"B-package-" * 1024
+    payload_a = _zip_payload(b"A-package-" * 512)
+    payload_b = _zip_payload(b"B-package-" * 1024)
     items = {
         "uid-a": _prepare(env, "uid-a", payload_a),
         "uid-b": _prepare(env, "uid-b", payload_b),
@@ -119,8 +129,8 @@ def test_interleaved_finalize_keeps_both_packages(log_server_env, monkeypatch):
 def test_missing_staged_file_keeps_canonical(log_server_env, monkeypatch):
     """暂存件丢失时必须整体失败，但规范名与已有归档原样保留。"""
     env = log_server_env
-    old_payload = b"OLD-PACKAGE-" * 256
-    new_payload = b"NEW-PACKAGE-" * 512
+    old_payload = _zip_payload(b"OLD-PACKAGE-" * 256)
+    new_payload = _zip_payload(b"NEW-PACKAGE-" * 512)
 
     items = {"uid-old": _prepare(env, "uid-old", old_payload)}
     _install(env, monkeypatch, items)
