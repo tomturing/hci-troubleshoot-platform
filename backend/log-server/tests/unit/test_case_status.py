@@ -9,8 +9,17 @@ import io
 import json
 import os
 import time
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
+
+
+def _zip_payload(tag: bytes) -> bytes:
+    """落盘前会校验 zip 结构，测试载荷必须是合法归档而不是任意字节。"""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr("entry.log", tag)
+    return buffer.getvalue()
 
 
 def _sign_p1_ticket(secret: str, case_id: str, exp: int | None = None) -> str:
@@ -110,8 +119,8 @@ def test_empty_case_status_and_trace_propagation(log_server_env: dict) -> None:
 def test_multi_archive_metadata_preserved_across_rename(log_server_env: dict) -> None:
     """同一工单多任务归档：旧包改名加时间戳后，sha256/upload_source/task_id/archive_bind_key 均严格保持不变。"""
     case_id = "Q2026112800002"
-    first_bytes = b"first-task-log-archive-payload"
-    second_bytes = b"second-task-log-archive-payload-different"
+    first_bytes = _zip_payload(b"first-task-log-archive-payload")
+    second_bytes = _zip_payload(b"second-task-log-archive-payload-different")
     first_sha = hashlib.sha256(first_bytes).hexdigest()
     second_sha = hashlib.sha256(second_bytes).hexdigest()
 
@@ -183,7 +192,7 @@ def test_multi_archive_metadata_preserved_across_rename(log_server_env: dict) ->
 def test_upload_progress_archive_fallback_returns_cached_sha256(log_server_env: dict) -> None:
     """会话被清理后，/upload_progress 兜底归档应 O(1) 带出 digest.sha256 且不暴露宿主机绝对路径。"""
     case_id = "Q2026112800003"
-    payload = b"archive-fallback-digest-test"
+    payload = _zip_payload(b"archive-fallback-digest-test")
     expected_sha = hashlib.sha256(payload).hexdigest()
     uid, _ = _upload_and_archive(log_server_env, case_id, payload)
 
@@ -332,7 +341,9 @@ def test_batch_case_status_and_limits(log_server_env: dict) -> None:
     """批量查询去重保序、返回各自状态，并拒绝超限与非法工单号。"""
     client = log_server_env["client"]
     c1, c2 = "Q2026112800011", "Q2026112800012"
-    _upload_and_archive(log_server_env, c1, b"batch-case-1-data", extra_form={"upload_source": "p2_relay"})
+    _upload_and_archive(
+        log_server_env, c1, _zip_payload(b"batch-case-1-data"), extra_form={"upload_source": "p2_relay"}
+    )
 
     resp = client.post("/cases/status/batch", json={"case_ids": [c1, c2, c1]})
     assert resp.status_code == 200

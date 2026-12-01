@@ -754,6 +754,13 @@ class JobRegistry:
                 job.received_bytes = 0
                 max_merged = max_merged_archive(ticket_id, meta)
                 processed: list[RemoteArchive] = []
+                # 源端已损坏、解不出任何内容的归档。单个坏包不能拖死整单：
+                # 同一工单目录里常常同时存在"某次采集中断留下的半包"和后来补采的
+                # 完整包（实测 Q2026113000061：24.9 MB 无中央目录的残包 + 303 MB
+                # 完整包）。旧实现只要撞上残包就整单失败，用户反复点同步都只能看到
+                # 同一句"压缩包已损坏"，而完整包永远不会被合并。
+                corrupt_skipped: list[RemoteArchive] = []
+                first_corrupt: TicketError | None = None
                 totals = ExtractStats()
                 extracted_bytes = 0
                 extracted_files = 0
@@ -777,6 +784,19 @@ class JobRegistry:
                     # 远端版本身份必须在解压后取；这里只用于进度累计，失败也
                     # 不臆造值：拿不到就退回列表里的声明体积。
                     _, fetched_size = _file_identity(local_archive)
+                    # 拉取完整性：rsync 退出码为 0 也必须核对落地字节数。
+                    # 缺了这道校验，"本地只拉到半截"会被后面的解压归为
+                    # archive-corrupt，从而把一个**源端完好**的包记成坏包并跳过。
+                    # 残包立刻删掉，下一轮 rsync 从零重拉（--inplace 续传的是同一
+                    # 目标文件，保留残片只会让后续每次都在同一位置再次失败）。
+                    if fetched_size and fetched_size != archive.size:
+                        self._release_archive_path(local_archive)
+                        raise TicketError(
+                            ErrorCode.EXTRACT_FAILED,
+                            "归档拉取不完整，请重试",
+                            f"rsync 后本地 {fetched_size} 字节，远端声明 {archive.size} 字节 "
+                            f"path={archive.path}",
+                        )
 
                     job.phase = Phase.EXTRACTING
                     job.updated_at = _now()
@@ -787,15 +807,41 @@ class JobRegistry:
                     # 每个包解到独立目录，再逐包合并。目录名带序号：同一工单目录里
                     # 的包名理论上唯一，但序号保证即使远端出现同名副本也不会串。
                     archive_extract = extract_root / f"{index:03d}-{Path(archive.name).stem}"
-                    stats = await extract(
-                        ticket_id,
-                        local_archive,
-                        archive_extract,
-                        self.cfg,
-                        job.job_id,
-                        on_progress=self._extract_writer(job, extracted_bytes, extracted_files),
-                        on_archive=self._archive_writer(job),
-                    )
+                    try:
+                        stats = await extract(
+                            ticket_id,
+                            local_archive,
+                            archive_extract,
+                            self.cfg,
+                            job.job_id,
+                            on_progress=self._extract_writer(job, extracted_bytes, extracted_files),
+                            on_archive=self._archive_writer(job),
+                        )
+                    except TicketError as error:
+                        # 只容忍"归档本身损坏且一条都没解出来"这一种。extractor 对
+                        # 截断但仍解出内容的包已经内部降级（不抛），因此走到这里的
+                        # archive-corrupt 一定是零输出；其余错误码（密码错、磁盘不足、
+                        # 超配额）是环境问题，换个包也一样，必须照旧整单失败。
+                        if error.code is not ErrorCode.ARCHIVE_CORRUPT:
+                            raise
+                        cleanup_workspace(archive_extract)
+                        self._release_archive_path(local_archive)
+                        corrupt_skipped.append(archive)
+                        first_corrupt = first_corrupt or error
+                        received_bytes += fetched_size or archive.size
+                        job.received_bytes = received_bytes
+                        job.updated_at = _now()
+                        self._persist(job)
+                        logger.warning(
+                            "ticket=%s job=%s 归档损坏且无法解出任何内容，跳过该包继续合并其余归档 "
+                            "path=%s 声明体积=%d detail=%s",
+                            ticket_id,
+                            job.job_id,
+                            archive.path,
+                            archive.size,
+                            error.detail,
+                        )
+                        continue
                     self._accumulate_extract_stats(totals, stats)
 
                     # 优先级：按 mtime（同 mtime 规范名优先）从旧到新处理，新包覆盖
@@ -837,6 +883,12 @@ class JobRegistry:
                     job.updated_at = _now()
                     self._persist(job)
 
+                # 一个包都没合并成功：保持原来的确定性失败语义，用首个坏包的
+                # 原始错误（含 unzip 的 detail）收尾，不能发布一份空产物。
+                if not processed and corrupt_skipped:
+                    assert first_corrupt is not None
+                    raise first_corrupt
+
                 # 产物统计以**合并后的最终树**为准：各包 stats 相加会把重复文件
                 # 计算多次，bytes/files 会明显偏大。
                 final_stats = tree_stats(build_dir, exclude_names={SYNC_META_NAME})
@@ -856,6 +908,17 @@ class JobRegistry:
                 job.current_archive = None
                 job.phase = Phase.READY
                 self._apply_extract_warnings(job, totals)
+                # 跳过的坏包必须显式告知：用户看到"同步完成"会以为所有采集内容都在
+                # 产物里，而这次的内容确实缺了一块。文案只陈述事实与后果，不给它
+                # 编排"重采"之类的建议——源端是否可修复只有用户知道。
+                if corrupt_skipped:
+                    names = "、".join(item.name for item in corrupt_skipped[:3])
+                    rest = f" 等 {len(corrupt_skipped)} 个" if len(corrupt_skipped) > 3 else ""
+                    suffix = (
+                        f"归档 {names}{rest} 已损坏、无法解压任何内容，已跳过；"
+                        "这些归档里的日志不在本次产物中"
+                    )
+                    job.message = f"{job.message}；{suffix}" if job.message else suffix
 
                 # has_logs 是内容事实，仍写入 meta；但手动同步由用户判断内容价值，
                 # 程序不再追加"可能仅含转储文件"的评价。
@@ -864,9 +927,14 @@ class JobRegistry:
                     job.message = f"{job.message}；{suffix}" if job.message else suffix
 
                 latest = archives[-1]
+                # 坏包与转储包同为"已处理但内容不可用"：都必须记进 mergedArchives，
+                # 否则下一轮巡检会重新拉取、重新撞同一个解压失败，永远循环。包的
+                # 身份是 (mtime, size)，源端修好后会得到新 key，仍会被重新尝试。
+                unusable = [*ignored, *corrupt_skipped]
                 processed_keys = {archive_key(item) for item in processed}
-                processed_keys.update(archive_key(item) for item in ignored)
-                merged_records = build_merged_records(meta, processed, ignored)
+                processed_keys.update(archive_key(item) for item in unusable)
+                merged_records = build_merged_records(meta, processed, unusable)
+
                 baseline_records = build_baseline_records(
                     archives,
                     meta,
@@ -915,10 +983,11 @@ class JobRegistry:
                 self._store.clear_tombstone(ticket_id)
                 self._tombstones.discard(ticket_id)
                 logger.info(
-                    "ticket=%s job=%s 完成 合并包数=%d 层数=%d 文件=%d 字节=%d 旧版本=%s",
+                    "ticket=%s job=%s 完成 合并包数=%d 跳过坏包=%d 层数=%d 文件=%d 字节=%d 旧版本=%s",
                     ticket_id,
                     job.job_id,
                     len(processed),
+                    len(corrupt_skipped),
                     totals.depth,
                     final_stats.files,
                     final_stats.bytes,

@@ -147,13 +147,35 @@ const ERROR_TEXT: Record<string, string> = {
   'non-log-payload': '该工单包不是日志包（仅含转储文件），已跳过',
 }
 
+/** 固定文案的"结论主体"：去掉尾部的括号补充，只留一句话的主干。 */
+function headlineOf(text: string): string {
+  const index = text.search(/[（(]/)
+  return (index > 0 ? text.slice(0, index) : text).trim()
+}
+
 export function errorText(code: string | null, fallback: string | null = null): string {
   const base = code ? ERROR_TEXT[code] : null
   if (base) {
+    if (!fallback || fallback === base) return base
+    // 服务端 message 若以同一句结论开头（实测 archive-corrupt 的固定文案是
+    // "压缩包已损坏（采集端可能生成了空包）"，而 message 是"压缩包已损坏
+    // （已停止自动重试，可手动重试）"），直接拼接会把同一件事说两遍：
+    // "…：压缩包已损坏…"。此时结论只保留固定文案（它更扼要），只接 message
+    // 里补充的那一段。
+    const headline = headlineOf(base)
+    if (headline && fallback.startsWith(headline)) {
+      const rest = fallback.slice(headline.length).trim()
+      if (!rest) return base
+      // 补充内容通常整体包在一对括号里，取括号内文本；括号不成对时原样使用，
+      // 宁可多说一句，也不能把服务端给出的依据吞掉。
+      const wrapped = /^[（(]\s*([\s\S]*?)\s*[）)]$/.exec(rest)
+      const extra = (wrapped ? wrapped[1] : rest).trim()
+      return extra ? `${base}：${extra}` : base
+    }
     // 服务端 message 带具体依据（如"解压后文件数 107185 超过上限 50000"）。
     // 固定文案给结论、message 给依据，拼接而不是互相覆盖，
     // 否则用户永远只能看到一句无法行动的话。
-    return fallback && fallback !== base ? `${base}：${fallback}` : base
+    return `${base}：${fallback}`
   }
   return fallback || '同步失败，请稍后重试'
 }
