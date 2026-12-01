@@ -35,7 +35,10 @@ def make_payload(**overrides) -> LogCollectTaskCreate:
 
 @pytest.fixture
 def mock_repo() -> MagicMock:
-    return MagicMock(spec=LogCollectTaskRepository)
+    repo = MagicMock(spec=LogCollectTaskRepository)
+    # detail 走库内原子合并：替身默认返回空 dict，由服务层用本地增量复算兜底。
+    repo.merge_detail = AsyncMock(return_value={})
+    return repo
 
 
 @pytest.fixture
@@ -396,6 +399,53 @@ class TestUpdateTask:
         )
 
         assert result.detail == {"baseline_report_hash": "7843-1a2b3c4d"}
+
+    async def test_detail_writes_only_changed_keys(self, service, mock_repo):
+        """detail 是多写入方共享容器：落库只提交本次改动的键，不整块覆盖。
+
+        Q2026120100226：同秒内容核验刚落的 ``artifact_*`` 被自报写入的旧快照整块
+        覆盖，任务行因此缺结论、面板显示「有疑点」。这里锁定增量提交。
+        """
+        task = MagicMock(spec=LogCollectTask)
+        task.task_id = "11111111-1111-1111-1111-111111111111"
+        task.status = "collecting"
+        task.progress = 10
+        task.detail = {
+            "baseline_report_hash": "7843-1a2b3c4d",
+            "artifact_quality": "ok",
+        }
+        mock_repo.get_by_id = AsyncMock(return_value=task)
+        mock_repo.flush = AsyncMock()
+        mock_repo.refresh = AsyncMock()
+        mock_repo.merge_detail = AsyncMock(return_value={})
+
+        await service.update_task(
+            "11111111-1111-1111-1111-111111111111",
+            LogCollectTaskPatch(detail={"upload_mode_switched_from": "acli_direct"}),
+        )
+
+        mock_repo.merge_detail.assert_awaited_once()
+        _tid, patch, deletes = mock_repo.merge_detail.await_args.args
+        assert patch == {"upload_mode_switched_from": "acli_direct"}
+        assert deletes == []
+
+    async def test_detail_not_rewritten_when_unchanged(self, service, mock_repo):
+        """没有 detail 变更时不能发整块 UPDATE：那会把并发写入的键冲掉。"""
+        task = MagicMock(spec=LogCollectTask)
+        task.task_id = "11111111-1111-1111-1111-111111111111"
+        task.status = "collecting"
+        task.progress = 10
+        task.detail = {"artifact_quality": "ok"}
+        mock_repo.get_by_id = AsyncMock(return_value=task)
+        mock_repo.flush = AsyncMock()
+        mock_repo.refresh = AsyncMock()
+
+        await service.update_task(
+            "11111111-1111-1111-1111-111111111111",
+            LogCollectTaskPatch(detail={}),
+        )
+
+        mock_repo.merge_detail.assert_not_awaited()
 
 
     async def test_archive_verified_not_downgraded_to_self_reported(self, service, mock_repo):

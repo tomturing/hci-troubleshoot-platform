@@ -112,6 +112,41 @@ class LogCollectTaskRepository:
             {"task_id": str(task_id), "progress": json.dumps(progress, ensure_ascii=False)},
         )
 
+    async def merge_detail(
+        self,
+        task_id,
+        patch: dict[str, Any],
+        deletes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """把一组 detail 键原子合并进任务行，返回合并后的完整 detail。
+
+        为什么必须走库内合并：``detail`` 是被多个写入方共享的证据容器——内容核验
+        （``artifact_*``）、交付证据（``delivery_evidence``/``p1_archive_check``）、
+        运行时状态、周期对账各写各的，且来自不同请求甚至不同副本。读-改-写会在
+        写回时把对方刚落库的键整块抹掉：2026-11-30 的对账路径（#1716）与
+        2026-12-01 的 verify-archive 路径（Q2026120100226）都是这样丢结论的。
+
+        ``||`` 只动本次负责的键，``-`` 只删显式要求删除的键（值显式为 null 的键
+        按删除处理，与 PATCH 的既有语义一致）。
+        """
+        result = await self.session.execute(
+            text(
+                "UPDATE log_collect_task "
+                "SET detail = (coalesce(detail, '{}'::jsonb) || cast(:patch AS jsonb)) "
+                "- cast(:deletes AS text[]), "
+                "    updated_at = CURRENT_TIMESTAMP "
+                "WHERE task_id = :task_id "
+                "RETURNING detail"
+            ),
+            {
+                "task_id": str(task_id),
+                "patch": json.dumps(patch, ensure_ascii=False, default=str),
+                "deletes": list(deletes or []),
+            },
+        )
+        row = result.first()
+        return dict(row[0]) if row and row[0] is not None else {}
+
     async def flush(self) -> None:
         await self.session.flush()
 
