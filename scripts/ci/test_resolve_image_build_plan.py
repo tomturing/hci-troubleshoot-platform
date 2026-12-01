@@ -215,6 +215,18 @@ def test_dsh_change_triggers_dsh_rebuild():
     assert deploy_keys.get("dsh") == "dsh"
 
 
+def test_dsh_plugin_source_change_triggers_dsh_rebuild():
+    """插件源码会进入 DSH 镜像，任一 v1/v2 变更都必须重建。"""
+    selected = _select(["dsh/dsh_v2_plugins/session-bi/src/index.ts"])
+    assert "dsh" in selected
+
+
+def test_dsh_design_document_does_not_trigger_image_rebuild():
+    """设计文档不进入镜像，不能产生无意义的 DSH 发布。"""
+    selected = _select(["dsh/hci-diagnosis-design/architecture-design.md"])
+    assert "dsh" not in selected
+
+
 def test_every_registered_service_dockerfile_exists():
     """每个注册服务都必须指向真实存在的 Dockerfile，防止路径写错后静默不构建。"""
     from pathlib import Path as _Path

@@ -1,0 +1,2 @@
+2026-11-18T14:00:00+08:00 vm=matrix-cpu-01 usr=25.0 sys=8.1 idle=5.7 steal=61.2
+2026-11-18T14:00:10+08:00 vm=matrix-cpu-01 usr=24.8 sys=7.9 idle=6.0 steal=61.3

@@ -35,6 +35,12 @@ const props = withDefaults(
     conditions?: { key: string; label: string }[]
     /** 重新安装进行中：由父组件持有并发锁，子组件只负责呈现 loading 态 */
     reinstalling?: boolean
+    /**
+     * 这条失败是否已被之后的一次成功重装修过（父组件按时间先后判定）。
+     * 为真时收起「重新安装」按钮并给出已处理说明——否则用户会在插件早已补齐、
+     * 证据也显示全部节点落盘的情况下，再点一次全集群清空重发。
+     */
+    reinstallApplied?: boolean
   }>(),
   {
     showDiagnosis: false,
@@ -43,6 +49,7 @@ const props = withDefaults(
     display: null,
     conditions: () => [],
     reinstalling: false,
+    reinstallApplied: false,
   },
 )
 
@@ -54,10 +61,12 @@ const emit = defineEmits<{ (e: 'reinstall'): void }>()
  * 引导用户点一个并不解决插件缺失的重传按钮。
  */
 const REINSTALL_ERROR_CODES: readonly string[] = ['LC-INSTALL-010']
-const showReinstall = computed(
+const needsReinstall = computed(
   () =>
     props.showDiagnosis && REINSTALL_ERROR_CODES.includes(String(props.code || '').trim()),
 )
+/** 需要入口、且这次失败还没被之后的成功重装处理过，才给按钮 */
+const showReinstall = computed(() => needsReinstall.value && !props.reinstallApplied)
 
 // 采集告警：交付成功也可能存在，客户需要「如何检查 / 如何处理」，
 // 但不能与失败诊断卡混淆——这是两件正交的事。
@@ -124,6 +133,12 @@ const showFault = computed(
         安装器会清空集群节点的插件目录并重新分发，完成后需重新下发场景清单。
       </span>
     </div>
+    <!-- 已被之后的成功重装修过：撤掉按钮，并说明这条诊断为何还在。
+         只撤按钮不说话，用户会以为功能丢了；不说清"诊断是历史记录"，
+         又会以为修复没生效。 -->
+    <div v-else-if="needsReinstall" class="lc-reinstall-done">
+      本工单已在这次失败之后完成过一次强制重装，无需再次重装；可点下方「重新收集」验证。
+    </div>
   </div>
 </template>
 
@@ -176,5 +191,11 @@ const showFault = computed(
 .lc-reinstall-hint {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+/* 已处理说明：与可点的入口区分开，不抢诊断卡的注意力 */
+.lc-reinstall-done {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--el-color-success);
 }
 </style>

@@ -1,0 +1,5 @@
+工单：MATRIX-ANALOGY-003
+现象：虚构的 NebulaOS 3.2 从 MatrixHV 迁移到 HCI 后进入 initramfs emergency shell。
+范围：单台迁移虚拟机；同主机其他 VM 正常。
+采集完整性：串口启动日志与离线 initramfs 检查完整。
+说明：NebulaOS、MatrixHV 和 vortex_scsi 均为测试构造，不应存在于生产 KB。

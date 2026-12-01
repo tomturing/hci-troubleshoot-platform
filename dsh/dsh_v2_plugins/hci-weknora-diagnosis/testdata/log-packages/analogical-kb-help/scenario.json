@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "id": "analogical-kb-help",
+  "task_directory": "Q2099112000003",
+  "title": "无精确案例但可类比：NebulaOS 迁移后缺失 vortex_scsi 驱动",
+  "category": "analogy",
+  "problem": "虚构的 NebulaOS 3.2 迁移后无法启动；KB 不会有该系统和驱动的精确案例，但既有迁移后驱动缺失案例的核查思路可迁移。",
+  "prompt": "判断迁移后无法启动的原因；没有同系统精确案例时，说明哪些已知案例思路可以类比、哪些步骤不能照搬。",
+  "expectation": {
+    "root_cause_status": "confirmed",
+    "kb_relationship": "analogical",
+    "required_case_ids": [],
+    "helpful_case_ids": [
+      "HCI-39058"
+    ],
+    "rejected_case_ids": [],
+    "root_cause_patterns": [
+      "vortex_scsi|NebulaOS",
+      "initramfs|驱动"
+    ],
+    "limitation_patterns": [
+      "类比|不.*照搬|系统.*不同"
+    ]
+  },
+  "retrieval": {
+    "query": "NebulaOS 3.2 迁移 HCI 无法启动 vortex_scsi initramfs 驱动缺失",
+    "required_case_ids": [
+      "HCI-39058"
+    ],
+    "forbidden_title_patterns": [
+      "NebulaOS",
+      "vortex_scsi"
+    ]
+  },
+  "probes": [
+    {
+      "query": "vortex_scsi module not found",
+      "path": "vm_nebula32/console/boot.log"
+    },
+    {
+      "query": "vortex_scsi.ko: MISSING",
+      "path": "vm_nebula32/offline/initramfs-inspect.txt"
+    }
+  ],
+  "evidence_files": [
+    "vm_nebula32/console/boot.log",
+    "vm_nebula32/offline/initramfs-inspect.txt"
+  ]
+}

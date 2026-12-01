@@ -9,9 +9,14 @@ import { mount } from '@vue/test-utils'
 import { ElButton, ElTag } from 'element-plus'
 import LogCollectStatusCard from '@/components/LogCollectStatusCard.vue'
 
-function mountCard(code: string | null, showDiagnosis = true, reinstalling = false) {
+function mountCard(
+  code: string | null,
+  showDiagnosis = true,
+  reinstalling = false,
+  reinstallApplied = false,
+) {
   return mount(LogCollectStatusCard, {
-    props: { variant: 'result', code, showDiagnosis, reinstalling },
+    props: { variant: 'result', code, showDiagnosis, reinstalling, reinstallApplied },
     // 该组件单独挂载时没有面板的全局组件注册，显式注册按钮才能断言原生 button。
     global: { components: { ElButton, ElTag } },
   })
@@ -44,5 +49,20 @@ describe('LogCollectStatusCard - 插件不完整重新安装入口', () => {
     const button = reinstallButton(mountCard('LC-INSTALL-010', true, true))
     expect(button).toBeTruthy()
     expect(button!.attributes('disabled')).toBeDefined()
+  })
+
+  it('失败已被之后的成功重装处理过：撤掉按钮并说明为何诊断仍在', () => {
+    const wrapper = mountCard('LC-INSTALL-010', true, false, true)
+    // 关键断言：不能再给按钮。插件已落盘时再点一次会全集群清空重发。
+    expect(reinstallButton(wrapper)).toBeUndefined()
+    // 撤按钮必须给出解释，否则用户以为功能丢了、或以为修复没生效
+    expect(wrapper.text()).toContain('完成过一次强制重装')
+    expect(wrapper.text()).toContain('重新收集')
+  })
+
+  it('reinstallApplied 只影响 LC-INSTALL-010 入口，不影响诊断本身', () => {
+    const wrapper = mountCard('LC-INSTALL-010', true, false, true)
+    // 诊断信息（错误码、原因）照旧展示：这是历史事实，不能因为重装过就抹掉
+    expect(wrapper.text()).toContain('LC-INSTALL-010')
   })
 })

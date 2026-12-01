@@ -1,0 +1,150 @@
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { strToU8, unzipSync, zipSync } from 'fflate'
+import { describe, expect, it } from 'vitest'
+import { RulePackageStore } from '../src/rules.js'
+import { SessionOpsStore } from '../src/store.js'
+
+describe('RulePackageStore', () => {
+  it('prepares a Web task from the same envelope as WeCom and rejects escaped directories', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-web-'))
+    try {
+      const workspace = join(root, 'workspace')
+      const task = join(workspace, 'Q2026112601073')
+      await mkdir(task, { recursive: true })
+      await writeFile(join(task, 'collector.log'), 'evidence\n')
+      const records = new SessionOpsStore(join(root, 'records.json'), 100)
+      await records.initialize()
+      const rules = new RulePackageStore(join(root, 'packages'), workspace, join(root, 'analysis'), records)
+      await rules.initialize()
+      const prepared = await rules.prepareWebSession('web-session', '目录：Q2026112601073；问题：备份失败')
+      expect(prepared?.materializationMode).toBe('copied')
+      expect(rules.sessionTask('web-session')).toMatchObject({ directory: await realpath(task), materializedPath: prepared?.materializedPath })
+      expect(await readFile(join(prepared!.materializedPath!, 'collector.log'), 'utf8')).toBe('evidence\n')
+      await expect(rules.prepareWebSession('outside', '目录：Q2026112601074；问题：备份失败')).rejects.toThrow()
+      expect(records.get('outside')).toBeUndefined()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+  it('seeds the workspace, copies a selected package into an empty task directory, and binds the session', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-rules-'))
+    try {
+      const workspace = join(root, 'workspace')
+      const packageRoot = join(root, 'packages')
+      const analysisRoot = join(root, 'work-ticket-rules')
+      const task = join(workspace, 'Q2026010100001')
+      const dataFile = join(root, 'records.json')
+      await mkdir(join(workspace, 'workflows'), { recursive: true })
+      await mkdir(join(workspace, 'knowledge'), { recursive: true })
+      await mkdir(task, { recursive: true })
+      await writeFile(join(workspace, 'AGENTS.md'), '# Rules\n')
+      await writeFile(join(workspace, 'workflows', '01-identify.md'), '# Identify\n')
+      await writeFile(join(task, 'collector.log'), 'collector data\n')
+      const records = new SessionOpsStore(dataFile, 100)
+      await records.initialize()
+      const rules = new RulePackageStore(packageRoot, workspace, analysisRoot, records)
+      await rules.initialize()
+
+      const prepared = await rules.prepareSession('session-test', undefined, task)
+      expect(prepared.key).toBe('workspace-default@1.0.0')
+      expect(prepared.materializationMode).toBe('copied')
+      expect(await readFile(join(analysisRoot, 'Q2026010100001-v100-workspace-default', 'AGENTS.md'), 'utf8')).toContain('# Rules')
+      expect((await lstat(join(analysisRoot, 'Q2026010100001-v100-workspace-default', 'collector.log'))).isSymbolicLink()).toBe(true)
+      expect(await readFile(join(analysisRoot, 'Q2026010100001-v100-workspace-default', 'collector.log'), 'utf8')).toContain('collector data')
+      expect(records.get('session-test')?.rulePackage).toBe('workspace-default@1.0.0')
+      await records.bindRegistration('session-test', {
+        responsiblePerson: '张三', responsibleGroup: 'HCI 二组', directory: task,
+        problemDescription: 'Nacos 服务器迁移失败',
+      })
+      await records.onEvent('session-test', {
+        type: 'user/message', time: Date.now(),
+        data: {
+          content: [{ type: 'text', text: '[WeCom log task directory: "Q2026010100001"]\nNacos 服务器迁移失败' }],
+          source: { kind: 'user', rpcId: 'wecom' },
+        },
+      } as never)
+      expect(records.get('session-test')?.registrationStatus).toBe('registered')
+      await records.hydrate('session-test', {
+        id: 'session-test', version: 4, createdAt: 1, isSeeded: false,
+      } as never, [{
+        type: 'user/message', time: 2,
+        data: {
+          content: [{ type: 'text', text: '[WeCom log task directory: "Q2026010100001"]\nNacos 服务器迁移失败' }],
+          source: { kind: 'user', rpcId: 'wecom-replay' },
+        },
+      }] as never)
+      expect(records.get('session-test')).toMatchObject({
+        registrationStatus: 'registered', responsiblePerson: '张三',
+        responsibleGroup: 'HCI 二组', directory: task,
+        rulePackage: 'workspace-default@1.0.0',
+      })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('imports a ZIP rule package and makes it available for explicit session selection', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-zip-'))
+    try {
+      const workspace = join(root, 'workspace')
+      await mkdir(workspace, { recursive: true })
+      const records = new SessionOpsStore(join(root, 'records.json'), 100)
+      await records.initialize()
+      const rules = new RulePackageStore(join(root, 'packages'), workspace, join(root, 'work-ticket-rules'), records)
+      await rules.initialize()
+      const zip = zipSync({
+        'bundle/AGENTS.md': strToU8('# Uploaded rules\n'),
+        'bundle/workflows/01-identify.md': strToU8('# Identify\n'),
+        'bundle/knowledge/logs/INDEX.md': strToU8('# Index\n'),
+        'bundle/assets/fixed.py': strToU8('print("fixed")\n'),
+      })
+      const summary = await rules.importZipRulePackage('hci-diagnosis', '2.0.0', zip, 'uploaded')
+      expect(summary.source).toBe('zip-upload')
+      const prepared = await rules.prepareSession('session-zip', 'hci-diagnosis@2.0.0')
+      expect(prepared.prompt).toContain('# Uploaded rules')
+      expect(records.get('session-zip')?.rulePackage).toBe('hci-diagnosis@2.0.0')
+      expect((await rules.updateRulePackageDescription('hci-diagnosis@2.0.0', 'edited')).description).toBe('edited')
+      const archive = await rules.exportRulePackage('hci-diagnosis@2.0.0')
+      expect(Object.keys(unzipSync(archive))).toEqual(expect.arrayContaining(['AGENTS.md', 'workflows/01-identify.md', 'knowledge/logs/INDEX.md', 'assets/fixed.py', 'manifest.json']))
+      await expect(rules.deleteRulePackage('hci-diagnosis@2.0.0')).rejects.toThrow('已被 1 个会话引用')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('uses the current default for omitted versions and isolates two rule versions over one log source', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-isolated-'))
+    try {
+      const workspace = join(root, 'workspace')
+      const task = join(workspace, 'Q2026010100001')
+      const analysisRoot = join(root, 'work-ticket-rules')
+      await mkdir(task, { recursive: true })
+      await writeFile(join(task, 'collector.log'), 'shared collector data\n')
+      const records = new SessionOpsStore(join(root, 'records.json'), 100)
+      await records.initialize()
+      const rules = new RulePackageStore(join(root, 'packages'), workspace, analysisRoot, records)
+      await rules.initialize()
+      for (const version of ['1.6.1-rc.1', '1.7.0-rc.1']) {
+        await rules.importZipRulePackage('hci-diagnosis', version, zipSync({
+          'bundle/AGENTS.md': strToU8(`# ${version}\n`),
+          'bundle/workflows/01-identify.md': strToU8(`# ${version}\n`),
+        }))
+      }
+      await rules.setDefaultRulePackage('hci-diagnosis@1.7.0-rc.1')
+      const first = await rules.prepareSession('session-v161', 'hci-diagnosis@1.6.1-rc.1', task)
+      const second = await rules.prepareSession('session-v170', undefined, task)
+      expect(first.key).toBe('hci-diagnosis@1.6.1-rc.1')
+      expect(second.key).toBe('hci-diagnosis@1.7.0-rc.1')
+      expect(first.materializedPath).not.toBe(second.materializedPath)
+      expect(first.prompt).toContain('# 1.6.1-rc.1')
+      expect(second.prompt).toContain('# 1.7.0-rc.1')
+      expect((await lstat(join(first.materializedPath as string, 'collector.log'))).isSymbolicLink()).toBe(true)
+      expect((await lstat(join(second.materializedPath as string, 'collector.log'))).isSymbolicLink()).toBe(true)
+      expect(await readFile(join(task, 'collector.log'), 'utf8')).toContain('shared collector data')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})

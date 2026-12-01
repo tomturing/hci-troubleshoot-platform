@@ -1,0 +1,5 @@
+node_modules/
+weknora-hci-import-state.json
+weknora-hci-import-state.json.tmp
+.env.import.local
+*.tgz

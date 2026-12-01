@@ -1,0 +1,9 @@
+- insert:
+    - id: session-bi
+      name: session-bi
+      config:
+        dataFile: !!js process.env.DSH_SESSION_BI_DATA_FILE ?? dshHomePath('session-bi/records.json')
+        maxRecords: !!js Number(process.env.DSH_SESSION_BI_MAX_RECORDS ?? 20000)
+        rulePackageRoot: !!js process.env.DSH_SESSION_BI_RULE_PACKAGE_ROOT ?? dshHomePath('session-bi/rule-packages')
+        ruleSourceRoot: !!js process.env.DSH_SESSION_BI_RULE_SOURCE_ROOT ?? process.env.WECOM_WORKSPACE_ROOT ?? process.cwd()
+        analysisRoot: !!js process.env.DSH_SESSION_BI_ANALYSIS_ROOT ?? process.env.WECOM_RULE_WORKSPACE_ROOT ?? dshHomePath('session-bi/work-ticket-rules')

@@ -93,21 +93,41 @@ const bundles = manifest.dsh?.profile?.bundles || [];
 const pending = [];
 
 for (const pkg of packages) {
-  if (!pkg.startsWith("/") || !pkg.endsWith(".tgz")) {
-    pending.push(pkg);
-    continue;
-  }
+  const source = pkg.startsWith("file:") ? pkg.slice("file:".length) : pkg;
   let name = "";
+  let sourceDigest = "";
+  let acceptedSpecs = [];
   try {
-    const text = execFileSync("tar", ["-xOf", pkg, "package/package.json"], { encoding: "utf8" });
-    name = JSON.parse(text).name;
+    if (fs.statSync(source).isDirectory()) {
+      name = JSON.parse(fs.readFileSync(path.join(source, "package.json"), "utf8")).name;
+      sourceDigest = fs.readFileSync(path.join(source, ".plugin-digest"), "utf8").trim();
+      acceptedSpecs = [`file:${source}`, `link:${source}`];
+    } else if (source.endsWith(".tgz")) {
+      const text = execFileSync("tar", ["-xOf", source, "package/package.json"], { encoding: "utf8" });
+      name = JSON.parse(text).name;
+      acceptedSpecs = [`file:${source}`];
+    }
   } catch {
     pending.push(pkg);
     continue;
   }
-  const installed = fs.existsSync(path.join(profileDir, "node_modules", name, "package.json"));
-  if (dependencies[name] === `file:${pkg}` && installed && bundles.includes(name)) continue;
-  pending.push(pkg);
+  const installedRoot = path.join(profileDir, "node_modules", name);
+  const installed = fs.existsSync(path.join(installedRoot, "package.json"));
+  const dependencyMatches = acceptedSpecs.includes(dependencies[name]);
+  if (!installed || !dependencyMatches || !bundles.includes(name)) {
+    pending.push(pkg);
+    continue;
+  }
+  if (sourceDigest) {
+    let installedDigest = "";
+    try {
+      installedDigest = fs.readFileSync(path.join(installedRoot, ".plugin-digest"), "utf8").trim();
+    } catch {}
+    if (installedDigest !== sourceDigest) {
+      pending.push(pkg);
+      continue;
+    }
+  }
 }
 
 process.stdout.write(pending.join(" "));

@@ -1,0 +1,804 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-default-model'
+import type { CommandExecution } from '@deepseek-ai/dsh-commands'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-persistence'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { AskUserQuestionAnswer } from '@deepseek-ai/dsh-user-questions'
+import type {} from '@deepseek-ai/dsh-user-questions/types'
+import type { Workspace } from '@deepseek-ai/dsh-workspace'
+import type { BaseMessage, TemplateCard } from '@wecom/aibot-node-sdk'
+import {
+  type ApprovalCommand,
+  type ResolvedApproval,
+  WeComApprovalRegistry,
+} from './approvals.js'
+import type { Config } from './config.js'
+import {
+  type GroupTaskBinding,
+  GroupTaskRoutingError,
+  groupTaskRequiredMessage,
+  recoverGroupTaskDirectory,
+  resolveGroupTaskDirectory,
+} from './group-task.js'
+import { inboundContent, type WeComDownloadPort } from './inbound.js'
+import { resolveOutboundFile, type OutboundFile } from './outbound-file.js'
+import {
+  type CompatibleQuestionRequest,
+  type QuestionCommand,
+  type QuestionCardSelection,
+  type QuestionCommandResult,
+  WeComQuestionRegistry,
+} from './questions.js'
+import { inspectPersistedSession, readListedSessionHeader, readSessionEvents } from './session-events.js'
+import { chatTarget, sessionIdFor, withTimeout } from './util.js'
+
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionHeader {
+    /** Shared-workspace-relative log directory permanently assigned to one WeCom group. */
+    readonly wecomTaskDirectory?: string
+    /** Canonical absolute task directory captured when the group was bound. */
+    readonly wecomTaskAbsoluteDirectory?: string
+    /** Session BI's rule-materialized analysis workspace for this task. */
+    readonly wecomRuleMaterializedPath?: string
+    /** Exact session rule package selected by the operations plugin. */
+    readonly wecomRulePackage?: string
+    /** Durable operations registration fields used when Session BI rebuilds projections. */
+    readonly wecomResponsiblePerson?: string
+    readonly wecomResponsibleGroup?: string
+    readonly wecomProblemDescription?: string
+  }
+}
+
+interface SessionOpsRuntime {
+  prepareSession(sessionId: string, requested?: string, directory?: string, registration?: {
+    readonly responsiblePerson?: string
+    readonly responsibleGroup?: string
+    readonly directory?: string
+    readonly problemDescription?: string
+  }): Promise<{
+    readonly key: string
+    readonly prompt: string
+    readonly packageId: string
+    readonly version: string
+    readonly materializedPath?: string
+    readonly materializationMode: string
+  }>
+  sessionRule(sessionId: string): Promise<{
+    readonly key: string
+    readonly prompt: string
+    readonly packageId: string
+    readonly version: string
+    readonly materializedPath?: string
+    readonly materializationMode: string
+  } | undefined>
+  recordFeedback(sessionId: string, feedback: {
+    readonly id: string
+    readonly rating: 'accurate' | 'inaccurate' | 'cancelled' | 'unknown'
+    readonly content?: string
+    readonly reasons: readonly string[]
+    readonly userId?: string
+    readonly createdAt: number
+  }): Promise<unknown>
+  updateTicket(sessionId: string, patch: { status?: string; labels?: readonly string[]; nextAction?: string; quality?: string }): Promise<unknown>
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Preset service shared by legacy and current Harness profiles. */
+    agentPresets: {
+      readonly defaultId: string
+      mount(ctx: Context, id?: string): Promise<{ readonly id: string }>
+    }
+    sessionOps?: SessionOpsRuntime
+  }
+}
+
+/** Completed response from one WeCom-triggered Harness turn. */
+export interface ConversationReply {
+  text: string
+  images: Array<{ data: Uint8Array; mediaType: string; name?: string }>
+}
+
+/** Direct command outcome plus any model reply triggered by that command. */
+export interface ConversationCommandReply {
+  execution: CommandExecution | undefined
+  response: ConversationReply | undefined
+}
+
+/** Upload one validated local file to the active WeCom reply target. */
+export type ConversationFileSender = (target: string, file: OutboundFile) => Promise<void>
+
+/** Notify the channel after a new durable group-analysis session is ready. */
+export type ConversationReadySender = (sessionId: string) => Promise<void>
+
+/** Notify the channel immediately before an accepted message enters Agent analysis. */
+export type ConversationStartedSender = () => Promise<void>
+
+/** Deliver a result after the foreground WeCom callback window has elapsed. */
+export type ConversationDeferredSender = (reply: ConversationReply) => Promise<void>
+
+/** Publish one model-visible assistant text delta to the channel stream. */
+export type ConversationProgressSender = (textDelta: string) => void
+
+/** Close the foreground stream before analysis continues in the background. */
+export type ConversationDeferredNotifier = () => Promise<void>
+
+/** Send one native WeCom interaction card to the current conversation. */
+export type ConversationCardSender = (card: TemplateCard) => Promise<void>
+
+/** One live agent plus only the lifecycle capability this manager owns. */
+interface ConversationAgentBinding {
+  agent: Agent
+  release(): Promise<void>
+}
+
+/**
+ * Resolve the preset recorded by both legacy and current Harness sessions.
+ *
+ * Harness 0.1 stored the creation-time preset in the header and appended an
+ * `agent-preset/selected` event when a blank session was switched. Newer
+ * Harness releases project the same event through their preset registry, but
+ * no longer ship the old `@deepseek-ai/dsh-agent-presets` helper package.
+ */
+function resolveRecordedAgentPreset(
+  header: SessionHeader,
+  events: readonly SessionEvent[],
+): string | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index] as { type?: unknown; data?: unknown } | undefined
+    if (event?.type !== 'agent-preset/selected' || typeof event.data !== 'object' || event.data === null) continue
+    const agentPreset = (event.data as { agentPreset?: unknown }).agentPreset
+    if (typeof agentPreset === 'string') return agentPreset
+  }
+  return header.agentPreset
+}
+
+/** Owns deterministic WeCom conversation agents and their persisted resume lifecycle. */
+export class ConversationManager {
+  private readonly bindings = new Map<string, ConversationAgentBinding>()
+  private readonly creations = new Map<string, Promise<ConversationAgentBinding>>()
+  private readonly queues = new Map<string, Promise<unknown>>()
+  private readonly activeTurns = new Map<string, string>()
+  private readonly groupTasks = new Map<string, GroupTaskBinding>()
+  private readonly ruleBindings = new Map<string, { key: string; prompt: string; packageId: string; version: string; materializedPath?: string }>()
+  private readonly generations = new Map<string, number>()
+  private readonly approvals: WeComApprovalRegistry
+  private readonly questions = new WeComQuestionRegistry()
+  private readonly deferred = new Set<Promise<void>>()
+  private persistedIds = new Set<string>()
+  private workspace: Workspace | undefined
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly config: Config,
+    private readonly sendFile: ConversationFileSender,
+  ) {
+    this.approvals = new WeComApprovalRegistry(config.approvalTimeoutMs)
+  }
+
+  /** Snapshot persisted identities once before accepting traffic. */
+  async initialize(): Promise<void> {
+    const listed = await this.ctx.sessionPersistence.list()
+    const headers = listed.map(readListedSessionHeader)
+    this.persistedIds = new Set(headers.map(header => String(header.id)))
+    const registry = this.ctx.workspaceRegistry as typeof this.ctx.workspaceRegistry | undefined
+    if (registry === undefined) return
+    this.workspace = await registry.create(this.config.cwd)
+    for (const header of headers) {
+      if (!String(header.id).startsWith('wecom-v2-') || header.cwd !== this.workspace.path) continue
+      await this.workspace.attachSession(header.id)
+    }
+  }
+
+  /** Process one inbound message after earlier work in the same WeCom conversation. */
+  process(
+    message: BaseMessage,
+    client: WeComDownloadPort,
+    sendApprovalPrompt: (text: string) => Promise<void> = () =>
+      Promise.reject(new Error('WeCom approval prompt sender is unavailable')),
+    requestedTask?: GroupTaskBinding,
+    sendReady?: ConversationReadySender,
+    sendStarted?: ConversationStartedSender,
+    sendDeferred?: ConversationDeferredSender,
+    sendProgress?: ConversationProgressSender,
+    notifyDeferred?: ConversationDeferredNotifier,
+    sendCard?: ConversationCardSender,
+  ): Promise<ConversationReply | undefined> {
+    const baseId = sessionIdFor(this.config.accountId, message)
+    return this.enqueue(baseId, async () => {
+      const route = await this.sessionForMessage(baseId, message, requestedTask)
+      await this.prepareRuleForSession(route.id, requestedTask, route.created)
+      if (route.created || sendStarted !== undefined) {
+        await this.getOrCreate(route.id)
+        await this.attachWorkspace(route.id)
+      }
+      if (route.created) {
+        await sendReady?.(route.id)
+      }
+      await sendStarted?.()
+      return this.processNow(
+        route.id, message, client, sendApprovalPrompt, sendDeferred, sendProgress, notifyDeferred, sendCard,
+      )
+    })
+  }
+
+  /** End the current WeCom conversation session while retaining its history. */
+  async reset(message: BaseMessage): Promise<void> {
+    const baseId = sessionIdFor(this.config.accountId, message)
+    this.cancel(message)
+    await this.enqueue(baseId, async () => {
+      const id = this.currentSessionId(baseId)
+      const task = await this.taskForSession(id)
+      const binding = this.bindings.get(id)
+      if (binding !== undefined) {
+        this.bindings.delete(id)
+        await binding.release()
+      }
+      this.ruleBindings.delete(id)
+      const generation = this.generationFor(baseId)
+      if (!Number.isSafeInteger(generation + 1)) throw new Error('WeCom conversation generation is exhausted')
+      this.generations.set(baseId, generation + 1)
+      const nextId = this.currentSessionId(baseId)
+      if (task !== undefined) this.groupTasks.set(nextId, task)
+      await this.getOrCreate(nextId)
+      await this.attachWorkspace(nextId)
+    })
+  }
+
+  /** Execute a registered Harness command against the current WeCom session. */
+  executeCommand(
+    message: BaseMessage,
+    line: string,
+    sendApprovalPrompt: (text: string) => Promise<void> = () =>
+      Promise.reject(new Error('WeCom approval prompt sender is unavailable')),
+    sendCard?: ConversationCardSender,
+  ): Promise<ConversationCommandReply> {
+    const baseId = sessionIdFor(this.config.accountId, message)
+    return this.enqueue(baseId, async () => {
+      const { id } = await this.sessionForMessage(baseId, message, undefined)
+      const binding = await this.getOrCreate(id)
+      await this.attachWorkspace(id)
+      const agent = binding.agent
+      await withTimeout(
+        agent.whenIdle(),
+        this.config.responseTimeoutMs,
+        'DeepSeek Harness conversation availability',
+      )
+      const start = readSessionEvents(agent.session).length
+      const controller = new AbortController()
+      const timer = setTimeout(() => {
+        controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`))
+      }, this.config.responseTimeoutMs)
+      this.activeTurns.set(id, chatTarget(message))
+      const stopApprovalAnswerer = agent.ctx.on(
+        'approval/request',
+        request => this.approvals.request(id, request, sendApprovalPrompt, sendCard),
+        { prepend: true },
+      )
+      const stopQuestionAnswerer = agent.ctx.on(
+        'user-questions/request',
+        request => this.askQuestion(id, request as CompatibleQuestionRequest, sendApprovalPrompt, sendCard),
+        { prepend: true },
+      )
+      try {
+        const execution = await this.ctx.commands.execute(agent, line, controller.signal)
+        if (execution === undefined) return { execution, response: undefined }
+        await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness command response')
+        const events = readSessionEvents(agent.session).slice(start)
+        const response = events.some(event => event.type === 'assistant/message')
+          ? await this.collectReply(agent, events)
+          : undefined
+        return { execution, response }
+      } finally {
+        stopQuestionAnswerer()
+        stopApprovalAnswerer()
+        clearTimeout(timer)
+        this.activeTurns.delete(id)
+      }
+    })
+  }
+
+  /** Cancel active work for one WeCom conversation. */
+  cancel(message: BaseMessage): boolean {
+    const baseId = sessionIdFor(this.config.accountId, message)
+    const id = this.currentSessionId(baseId)
+    const interactionCancelled = this.approvals.cancelConversation(id) || this.questions.cancelConversation(id)
+    const agent = this.bindings.get(id)?.agent ?? this.ctx.agents.get(SessionId(id))
+    if (agent === undefined || agent.status === 'idle') return interactionCancelled
+    agent.cancel({ kind: 'user' })
+    return true
+  }
+
+  /** Resolve a pending approval from its originating WeCom conversation. */
+  decideApproval(message: BaseMessage, command: ApprovalCommand): ResolvedApproval | undefined {
+    const baseId = sessionIdFor(this.config.accountId, message)
+    return this.approvals.decide(this.currentSessionId(baseId), command)
+  }
+
+  /** Stage or submit a pending Harness user-question answer from its originating conversation. */
+  answerQuestion(message: BaseMessage, command: QuestionCommand): QuestionCommandResult {
+    const baseId = sessionIdFor(this.config.accountId, message)
+    return this.questions.apply(this.currentSessionId(baseId), command)
+  }
+
+  /** Resolve the durable session currently associated with a WeCom message. */
+  sessionIdForMessage(message: BaseMessage): string {
+    return this.currentSessionId(sessionIdFor(this.config.accountId, message))
+  }
+
+  /** Submit one native question-card callback from the originating conversation. */
+  answerQuestionCard(
+    taskId: string,
+    eventKey: string | undefined,
+    selections: readonly QuestionCardSelection[],
+  ): QuestionCommandResult {
+    return this.questions.applyCard(taskId, eventKey, selections)
+  }
+
+  /** Submit one native tool-approval card callback from the originating conversation. */
+  decideApprovalCard(
+    taskId: string,
+    eventKey: string | undefined,
+  ): ResolvedApproval | undefined {
+    return this.approvals.decideCard(taskId, eventKey)
+  }
+
+  /** Dispose every bridge-owned Agent after queued message work settles. */
+  async dispose(): Promise<void> {
+    this.approvals.cancelAll()
+    this.questions.cancelAll()
+    await Promise.allSettled(this.queues.values())
+    await Promise.allSettled([...this.bindings.values()].map(binding => binding.release()))
+    await Promise.allSettled(this.deferred)
+    this.bindings.clear()
+    this.activeTurns.clear()
+    this.groupTasks.clear()
+  }
+
+  private enqueue<T>(baseId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(baseId) ?? Promise.resolve()
+    const current = previous.catch(() => undefined).then(operation)
+    const settled = () => {
+      if (this.queues.get(baseId) === tracked) this.queues.delete(baseId)
+    }
+    const tracked = current.then(settled, settled)
+    this.queues.set(baseId, tracked)
+    return current
+  }
+
+  private currentSessionId(baseId: string): string {
+    const generation = this.generationFor(baseId)
+    return generation === 0 ? baseId : `${baseId}-n${generation}`
+  }
+
+  private generationFor(baseId: string): number {
+    const cached = this.generations.get(baseId)
+    if (cached !== undefined) return cached
+    const prefix = `${baseId}-n`
+    let generation = 0
+    for (const id of this.persistedIds) {
+      if (!id.startsWith(prefix)) continue
+      const suffix = id.slice(prefix.length)
+      if (!/^[1-9][0-9]*$/u.test(suffix)) continue
+      const candidate = Number(suffix)
+      if (Number.isSafeInteger(candidate)) generation = Math.max(generation, candidate)
+    }
+    this.generations.set(baseId, generation)
+    return generation
+  }
+
+  private sessionExists(id: string): boolean {
+    return this.persistedIds.has(id)
+      || this.bindings.has(id)
+      || this.creations.has(id)
+      || this.ctx.agents.get(SessionId(id)) !== undefined
+  }
+
+  private async sessionForMessage(
+    baseId: string,
+    message: BaseMessage,
+    requestedTask: GroupTaskBinding | undefined,
+  ): Promise<{ id: string; created: boolean }> {
+    let id = this.currentSessionId(baseId)
+    if (!this.config.groupTaskRouting || message.chattype !== 'group') return { id, created: false }
+
+    const exists = this.sessionExists(id)
+    const currentTask = exists ? await this.taskForSession(id) : undefined
+    if (currentTask !== undefined) {
+      if (requestedTask !== undefined && requestedTask.absoluteDirectory !== currentTask.absoluteDirectory) {
+        throw new GroupTaskRoutingError(
+          `当前群已绑定目录 ${JSON.stringify(currentTask.relativeDirectory)}，不能切换到 `
+          + `${JSON.stringify(requestedTask.relativeDirectory)}。请在对应的其他群中发起任务。`,
+        )
+      }
+      return { id, created: false }
+    }
+    if (requestedTask === undefined) throw new GroupTaskRoutingError(groupTaskRequiredMessage())
+
+    // A group session created before task routing has no durable binding. Keep
+    // its history and create one successor whose header records the directory.
+    if (exists) {
+      const binding = this.bindings.get(id)
+      if (binding !== undefined) {
+        this.bindings.delete(id)
+        await binding.release()
+      }
+      const generation = this.generationFor(baseId)
+      if (!Number.isSafeInteger(generation + 1)) throw new Error('WeCom conversation generation is exhausted')
+      this.generations.set(baseId, generation + 1)
+      id = this.currentSessionId(baseId)
+    }
+    this.groupTasks.set(id, requestedTask)
+    return { id, created: true }
+  }
+
+  private async taskForSession(id: string): Promise<GroupTaskBinding | undefined> {
+    const cached = this.groupTasks.get(id)
+    if (cached !== undefined) return cached
+    // A bridge-owned live binding created in this process would already carry
+    // a task in the map. Its absence therefore means an ordinary unbound
+    // single-chat or pre-routing group session, without another storage read.
+    if (this.bindings.has(id)) return undefined
+    if (!this.persistedIds.has(id)) return undefined
+    const inspected = await inspectPersistedSession(this.ctx.sessionPersistence, SessionId(id))
+    const relativeDirectory = inspected.meta.wecomTaskDirectory ?? recoverGroupTaskDirectory(inspected.events)
+    if (relativeDirectory === undefined) return undefined
+    const task = await resolveGroupTaskDirectory(this.config.cwd, relativeDirectory)
+    this.groupTasks.set(id, task)
+    return task
+  }
+
+  private async attachWorkspace(id: string): Promise<void> {
+    const workspace = this.workspace
+    if (workspace === undefined) return
+    const sessionId = SessionId(id)
+    if (workspace.sessionIds.includes(sessionId)) return
+    await workspace.attachSession(sessionId)
+  }
+
+  private askQuestion(
+    id: string,
+    request: CompatibleQuestionRequest,
+    sendPrompt: (text: string) => Promise<void>,
+    sendCard?: ConversationCardSender,
+  ): Promise<AskUserQuestionAnswer> {
+    return this.questions.request(id, request, sendPrompt, (answer) => {
+      const service = this.ctx.userQuestions as typeof this.ctx.userQuestions & {
+        answer?: (agent: Agent, callId: string, answer: AskUserQuestionAnswer) => boolean
+      }
+      if (request.agent === undefined || request.wait?.callId === undefined || service.answer === undefined) return false
+      return service.answer(request.agent, request.wait.callId, answer)
+    }, sendCard)
+  }
+
+  private async processNow(
+    id: string,
+    message: BaseMessage,
+    client: WeComDownloadPort,
+    sendApprovalPrompt: (text: string) => Promise<void>,
+    sendDeferred: ConversationDeferredSender | undefined,
+    sendProgress: ConversationProgressSender | undefined,
+    notifyDeferred: ConversationDeferredNotifier | undefined,
+    sendCard: ConversationCardSender | undefined,
+  ): Promise<ConversationReply | undefined> {
+    const binding = await this.getOrCreate(id)
+    await this.attachWorkspace(id)
+    const agent = binding.agent
+    const content = await inboundContent(this.ctx, this.config, client, message, await this.includeImages(agent))
+    await agent.whenIdle()
+    const start = readSessionEvents(agent.session).length
+    this.activeTurns.set(id, chatTarget(message))
+    const stopApprovalAnswerer = agent.ctx.on(
+      'approval/request',
+      request => this.approvals.request(id, request, sendApprovalPrompt, sendCard),
+      { prepend: true },
+    )
+    const stopQuestionAnswerer = agent.ctx.on(
+      'user-questions/request',
+      request => this.askQuestion(id, request as CompatibleQuestionRequest, sendApprovalPrompt, sendCard),
+      { prepend: true },
+    )
+    const stopProgress = sendProgress === undefined
+      ? () => undefined
+      : this.ctx.on('session/event', (session, event) => {
+          if (session !== agent.session || event.type !== 'assistant/chunk') return
+          const chunk = event.data.chunk
+          if (chunk.type === 'text-delta' && chunk.text) sendProgress(chunk.text)
+        }, { global: true })
+    let deferred = false
+    const cleanup = () => {
+      stopProgress()
+      stopQuestionAnswerer()
+      stopApprovalAnswerer()
+      this.activeTurns.delete(id)
+    }
+    try {
+      agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
+      const completion = agent.whenIdle()
+      if (!(await settlesWithin(completion, this.config.responseTimeoutMs))) {
+        deferred = true
+        await notifyDeferred?.()
+        const delivery = this.completeDeferred(agent, start, completion, sendDeferred)
+          .finally(() => {
+            cleanup()
+            this.deferred.delete(delivery)
+          })
+        this.deferred.add(delivery)
+        return undefined
+      }
+      return await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
+    } finally {
+      if (!deferred) cleanup()
+    }
+  }
+
+  private async completeDeferred(
+    agent: Agent,
+    start: number,
+    completion: Promise<void>,
+    sendDeferred: ConversationDeferredSender | undefined,
+  ): Promise<void> {
+    if (sendDeferred === undefined) {
+      await completion
+      return
+    }
+    try {
+      await completion
+      await sendDeferred(await this.collectReply(agent, readSessionEvents(agent.session).slice(start)))
+    } catch {
+      await sendDeferred({ text: '处理消息时发生错误，请稍后重试。', images: [] })
+    }
+  }
+
+  private async includeImages(agent: Agent): Promise<boolean> {
+    if (this.config.imageInputMode === 'always') return true
+    if (this.config.imageInputMode === 'never') return false
+    const { provider, model } = agent.options
+    if (provider === undefined || model === undefined) return false
+    const info = await this.ctx.llm.resolveModelInfo(provider, model)
+    return info.inputModalities?.includes('image') ?? false
+  }
+
+  private async getOrCreate(id: string): Promise<ConversationAgentBinding> {
+    const sessionId = SessionId(id)
+    const existing = this.bindings.get(id)
+    if (existing !== undefined && this.ctx.agents.get(sessionId) === existing.agent) return existing
+    if (existing !== undefined) {
+      this.bindings.delete(id)
+      await existing.release()
+    }
+    const pending = this.creations.get(id)
+    if (pending !== undefined) return pending
+
+    const creation = this.createOrResume(id).finally(() => this.creations.delete(id))
+    this.creations.set(id, creation)
+    const binding = await creation
+    this.bindings.set(id, binding)
+    return binding
+  }
+
+  private async createOrResume(id: string): Promise<ConversationAgentBinding> {
+    const sessionId = SessionId(id)
+    const live = this.ctx.agents.get(sessionId)
+    if (live !== undefined) return this.borrowAgent(live, id)
+
+    const current = this.ctx.agentDefaultModel.currentSelection()
+    const agentOptions = { provider: current.provider, model: current.model }
+    if (this.persistedIds.has(id)) {
+      const inspected = await inspectPersistedSession(this.ctx.sessionPersistence, sessionId)
+      if (inspected.meta.wecomTaskDirectory !== undefined && !this.groupTasks.has(id)) {
+        this.groupTasks.set(
+          id,
+          await resolveGroupTaskDirectory(this.config.cwd, inspected.meta.wecomTaskDirectory),
+        )
+      }
+      const agentPreset = resolveRecordedAgentPreset(inspected.meta, inspected.events)
+        ?? this.resolveAgentPreset()
+      try {
+        return this.ownAgent(await this.ctx.agents.resume({
+          resumeSessionId: sessionId,
+          agentOptions,
+          setup: agentCtx => this.setupAgent(agentCtx, agentPreset, id),
+        }))
+      } catch (error) {
+        const raced = this.ctx.agents.get(sessionId)
+        if (raced !== undefined) return this.borrowAgent(raced, id)
+        throw error
+      }
+    }
+
+    const agentPreset = this.resolveAgentPreset()
+    const task = this.groupTasks.get(id)
+    let handle: AgentHandle
+    try {
+      handle = await this.ctx.agents.create({
+        sessionId,
+        meta: {
+          cwd: this.config.cwd,
+          agentPreset,
+          ...(task === undefined ? {} : {
+            wecomTaskDirectory: task.relativeDirectory,
+            wecomTaskAbsoluteDirectory: task.absoluteDirectory,
+            ...(this.ruleBindings.get(id)?.materializedPath === undefined ? {} : {
+              wecomRuleMaterializedPath: this.ruleBindings.get(id)?.materializedPath,
+            }),
+            ...(task.responsiblePerson === undefined ? {} : { wecomResponsiblePerson: task.responsiblePerson }),
+            ...(task.responsibleGroup === undefined ? {} : { wecomResponsibleGroup: task.responsibleGroup }),
+            ...(task.question === undefined ? {} : { wecomProblemDescription: task.question }),
+          }),
+          ...(this.ruleBindings.get(id)?.key === undefined ? {} : { wecomRulePackage: this.ruleBindings.get(id)?.key }),
+        },
+        agentOptions,
+        setup: agentCtx => this.setupAgent(agentCtx, agentPreset, id),
+      })
+    } catch (error) {
+      const raced = this.ctx.agents.get(sessionId)
+      if (raced !== undefined) return this.borrowAgent(raced, id)
+      throw error
+    }
+    this.persistedIds.add(id)
+    return this.ownAgent(handle)
+  }
+
+  private ownAgent(handle: AgentHandle): ConversationAgentBinding {
+    return { agent: handle.agent, release: () => handle.dispose() }
+  }
+
+  private borrowAgent(agent: Agent, id: string): ConversationAgentBinding {
+    const disposeInstructions = this.registerWeComInstructions(agent.ctx, id)
+    const disposeTool = this.registerFileTool(agent.ctx, id)
+    let released = false
+    return {
+      agent,
+      release: async () => {
+        if (released) return
+        released = true
+        disposeTool()
+        disposeInstructions()
+      },
+    }
+  }
+
+  private resolveAgentPreset(): string {
+    return this.config.agentPreset ?? this.ctx.agentPresets.defaultId
+  }
+
+  private async setupAgent(agentCtx: Context, agentPreset: string, id: string): Promise<void> {
+    await this.ctx.agentPresets.mount(agentCtx, agentPreset)
+    this.registerWeComInstructions(agentCtx, id)
+    this.registerFileTool(agentCtx, id)
+  }
+
+  private async prepareRuleForSession(id: string, task: GroupTaskBinding | undefined, created: boolean): Promise<void> {
+    const runtime = (this.ctx as Context & { get?: (key: string) => SessionOpsRuntime | undefined }).get?.('sessionOps')
+    if (runtime === undefined) return
+    const binding = created
+      ? await runtime.prepareSession(
+          id,
+          task?.rulePackage,
+          task?.absoluteDirectory,
+          task === undefined ? undefined : {
+            ...(task.responsiblePerson === undefined ? {} : { responsiblePerson: task.responsiblePerson }),
+            ...(task.responsibleGroup === undefined ? {} : { responsibleGroup: task.responsibleGroup }),
+            directory: task.absoluteDirectory,
+            ...(task.question === undefined ? {} : { problemDescription: task.question }),
+          },
+        )
+      : await runtime.sessionRule(id)
+    if (binding !== undefined) this.ruleBindings.set(id, binding)
+  }
+
+  private registerWeComInstructions(agentCtx: Context, id: string): () => void {
+    return agentCtx.systemPrompt.section({
+      name: 'channel:wecom',
+      order: 190,
+      text: () => {
+        const rule = this.ruleBindings.get(id)
+        if (!this.activeTurns.has(id)) return rule?.prompt ?? ''
+        const task = this.groupTasks.get(id)
+        const parts = [
+          this.config.systemPrompt,
+          ...(task === undefined ? [] : [`This WeCom group is permanently bound to log directory ${JSON.stringify(task.relativeDirectory)} `
+            + `at ${JSON.stringify(task.absoluteDirectory)} under the shared workspace. Keep this group's analysis, `
+            + 'commands, and generated artifacts scoped to that directory. Do not switch this group to another log '
+            + 'directory. Resolve relative log paths from the shared workspace root.']),
+          ...(rule?.materializedPath === undefined ? [] : [`Use the session-specific analysis directory ${JSON.stringify(rule.materializedPath)} as the working directory for this analysis. It contains the selected rule package and symlinks to the source log directory ${JSON.stringify(task?.absoluteDirectory)}.`]),
+          ...(rule === undefined ? [] : [rule.prompt]),
+        ]
+        return parts.join('\n\n')
+      },
+    })
+  }
+
+  private registerFileTool(agentCtx: Context, id: string): () => void {
+    return agentCtx.tools.register(defineTool({
+      name: 'wecom_send_file',
+      description: 'Send one existing regular file from the configured workspace to the user who initiated the current WeCom turn. '
+        + 'Use this when the WeCom user asks to receive or download a local file. The path may be absolute or relative to the workspace; '
+        + 'paths outside the workspace and files over the configured size limit are rejected. Never use it for credentials or secrets.',
+      parameters: {
+        path: {
+          type: 'string',
+          required: true,
+          description: 'Absolute path within the configured workspace, or a path relative to that workspace.',
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            name: { type: 'string', required: true },
+            bytes: { type: 'number', required: true },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: `Sent ${JSON.stringify(value.name)} (${value.bytes} bytes) to the current WeCom conversation.`,
+        }],
+      },
+      execute: async (args, exec) => {
+        const target = this.activeTurns.get(id)
+        if (target === undefined) {
+          throw new Error('wecom_send_file: no active WeCom turn; this tool cannot send files from another channel')
+        }
+        exec.signal.throwIfAborted()
+        const file = await resolveOutboundFile(this.config.cwd, args.path, this.config.maxOutboundFileBytes)
+        exec.signal.throwIfAborted()
+        await this.sendFile(target, file)
+        return { name: file.name, bytes: file.bytes }
+      },
+      presentCall: args => ({
+        card: 'generic',
+        title: `Send file ${args.path}`,
+        kind: 'execute',
+        rawInput: args.path,
+        locations: [{ path: args.path }],
+      }),
+    }))
+  }
+
+  private async collectReply(agent: Agent, events: readonly SessionEvent[]): Promise<ConversationReply> {
+    const texts: string[] = []
+    const images: ConversationReply['images'] = []
+    for (const event of events) {
+      if (event.type !== 'assistant/message') continue
+      for (const block of event.data.message.content) {
+        if (block.type === 'text' && block.text.trim()) texts.push(block.text.trim())
+        if (block.type === 'image') {
+          const stored = await this.ctx.attachments.readImage(block.attachment)
+          images.push({
+            data: stored.data,
+            mediaType: stored.ref.mediaType,
+            ...(stored.ref.name === undefined ? {} : { name: stored.ref.name }),
+          })
+        }
+      }
+    }
+
+    const finalTurn = [...events].reverse().find(event => event.type === 'turn/end')
+    if (texts.length === 0 && finalTurn?.type === 'turn/end' && finalTurn.data.reason.kind === 'error') {
+      return { text: `处理失败（${finalTurn.data.reason.error.code}），请稍后重试。`, images }
+    }
+    if (texts.length === 0 && images.length === 0) {
+      return { text: '处理完成，但没有生成可发送的内容。', images }
+    }
+    return { text: texts.join('\n\n'), images }
+  }
+}
+
+async function settlesWithin(completion: Promise<void>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      completion.then(() => true),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs) }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
