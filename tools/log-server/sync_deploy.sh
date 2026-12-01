@@ -57,11 +57,32 @@ echo "[2/5] 计算待同步文件 SHA256 清单..."
 (cd "${SRC_DIR}" && sha256sum "${RUNTIME_FILES[@]}")
 
 echo "[3/5] 远端执行重启前硬门禁（preflight_restart.py）..."
-scp -q "${SCRIPT_DIR}/preflight_restart.py" "${REMOTE_HOST}:/tmp/preflight_restart.py"
-PREFLIGHT_OUT="$(ssh "${REMOTE_HOST}" "${REMOTE_DIR}/.venv/bin/python /tmp/preflight_restart.py")"
+# scp 失败同样会静默 exit（set -e），先把它变成一句能读的话。
+if ! scp -q "${SCRIPT_DIR}/preflight_restart.py" "${REMOTE_HOST}:/tmp/preflight_restart.py"; then
+  echo "ERROR: 无法把门禁脚本传到 ${REMOTE_HOST}（SSH/scp 不可用或路径不可写），未改动远端任何文件。" >&2
+  exit 1
+fi
+
+# 门禁拒绝时远端以 exit 1 结束（0=放行，1=拒绝）。这里**不能**写成
+# `PREFLIGHT_OUT="$(ssh ...)"`：在 set -e 下命令替换返回非 0 会立刻终止脚本，
+# 现场只看到「exit 1 且没有任何输出」，分不清是「有在途上传」还是「连不上主机」。
+# 2026-12-01 发布时就踩过：dry-run 无输出退出，要手动重跑门禁才知道是客户正在上传。
+PREFLIGHT_OUT=""
+PREFLIGHT_RC=0
+PREFLIGHT_OUT="$(ssh "${REMOTE_HOST}" "${REMOTE_DIR}/.venv/bin/python /tmp/preflight_restart.py" 2>&1)" || PREFLIGHT_RC=$?
 echo "${PREFLIGHT_OUT}"
+if [[ "${PREFLIGHT_RC}" -ne 0 ]]; then
+  if [[ -z "${PREFLIGHT_OUT}" ]]; then
+    echo "ERROR: 门禁脚本没有任何输出（rc=${PREFLIGHT_RC}），优先查 SSH/远端解释器（连不上或 /acli/.venv 不可用）。" >&2
+  elif [[ "${PREFLIGHT_OUT}" == *'"allowed": false'* ]]; then
+    echo "ERROR: 远端拒绝发布（rc=${PREFLIGHT_RC}）：上面 checks 里 ok=false 的项就是在途上传/合片或连接繁忙，等它结束再重跑。" >&2
+  else
+    echo "ERROR: 门禁执行失败（rc=${PREFLIGHT_RC}），原因见上方输出。" >&2
+  fi
+  exit 1
+fi
 if ! echo "${PREFLIGHT_OUT}" | grep -q '"allowed": true'; then
-  echo "ERROR: 远端存在活跃上传/合片任务，拒绝部署！" >&2
+  echo "ERROR: 门禁没有给出 allowed=true，拒绝部署（输出见上）。" >&2
   exit 1
 fi
 
@@ -97,7 +118,8 @@ for rel in "${RUNTIME_FILES[@]}"; do
 done
 
 echo "[5/6] 备份并原子替换运行文件（失败自动回滚）..."
-REQ_BEFORE="$(ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/requirements.txt ]; then sha256sum ${REMOTE_DIR}/requirements.txt | awk '{print \$1}'; fi")"
+REQ_BEFORE="$(ssh "${REMOTE_HOST}" "if [ -f ${REMOTE_DIR}/requirements.txt ]; then sha256sum ${REMOTE_DIR}/requirements.txt | awk '{print \$1}'; fi")" \
+  || { echo "ERROR: 读取远端 requirements.txt 摘要失败，已停止（远端运行文件尚未改动）。" >&2; exit 1; }
 ssh "${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/.backup/${BACKUP_TAG} $(runtime_subdirs "${REMOTE_DIR}/.backup/${BACKUP_TAG}/")"
 # 目标侧同样按实际路径建目录（新增子目录首次发布时 mv 才有落点）
 ssh "${REMOTE_HOST}" "mkdir -p $(runtime_subdirs "${REMOTE_DIR}/")"
