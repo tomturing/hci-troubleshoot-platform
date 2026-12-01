@@ -336,6 +336,29 @@ zip 只有 24.9 MB（完整包 303 MB 的前缀）时上传，声明值也是 24
 `upload_failed.log` 里有完整堆栈；通过校验的包会记
 `归档结构校验通过 ... entries=N`，便于事后核对条目数。
 
+### 上传前预检：别把带宽花在残包上（2026-12-01）
+
+收尾校验只能在字节全部到达之后拒收。现场到 5888 的上行实测约 170 KB/s，
+2.5 GB 的包要传近四小时，等落盘再拒收等于白烧一轮带宽。
+
+`templates/upload.html` 在 `prepareAndUpload` 最前面（甚至早于 512 MB 以内的
+本地 sha256 预检）调用 `static/js/zip_tail.js` 的 `inspectZipTail()`，判据与
+`verify_zip_archive()` 逐条对齐，只读三处：文件头 4 字节、尾部约 64 KiB、
+zip64 时按偏移再读 56 字节——**成本与包体量无关**（300 MB 实测 2 次读、
+65,689 字节、1 ms）。
+
+| 客户端结论 | 行为 |
+| --- | --- |
+| `zip` / `zip64` 闭合 | 照常上传 |
+| `not_zip`（头不是 zip 签名） | 放行，与服务端"非 zip 容器"口径一致，`zip_precheck=not_zip` 留痕 |
+| 静态资源没加载（`unavailable`） | 放行，交给服务端兜底 |
+| 不闭合（无 EOCD、截断、分卷、空包、中央目录错位） | 弹确认框：取消＝停止上传；确定＝强制上传，`zip_precheck=forced` |
+
+**客户端不是权威**：`app.py` 的 `/init_upload` 只把 `zip_precheck` 记进会话并
+打日志（`[GUARD] zip_precheck=...`，`forced` 走 WARNING），不据此放行或拒收；
+强制上传的坏包仍会在收尾被 `verify_zip_archive()` 拒掉。同一份文件（同名同大小
+同 mtime）只征询一次，自动重试不会反复弹窗。
+
 ---
 
 ## 七、日常运维

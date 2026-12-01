@@ -1104,6 +1104,21 @@ def init_upload():
         # 走原有流程，不拦。
         declared_sha256 = (request.form.get('sha256') or '').strip().lower()
         force = (request.form.get('force') or '').strip().lower() in ('1', 'true', 'yes')
+
+        # 客户端结构预检结论（2026-12-01）：上传页在传输前先看 zip 尾部是否闭合，
+        # 本服务才是权威判据（收尾 verify_zip_archive）。这里只做留痕，不据此放行
+        # 或拒收——判据分歧以服务端为准，客户端那层坏了也必须能传上来。
+        # forced 表示"客户看到提示后仍选择上传"，属于需要能查到的审计事件。
+        zip_precheck = (request.form.get('zip_precheck') or '').strip().lower()
+        if not re.fullmatch(r'[a-z_]{1,32}', zip_precheck or ''):
+            zip_precheck = 'unknown'
+        if zip_precheck == 'forced':
+            app.logger.warning(
+                f"[GUARD] zip_precheck_forced file={filename} size={file_size} "
+                f"from {request.remote_addr} — 客户端已判定归档结构异常，用户选择强制上传")
+        else:
+            app.logger.info(f"[GUARD] zip_precheck={zip_precheck} file={filename}")
+
         if declared_sha256 and not force:
             if not re.fullmatch(r'[0-9a-f]{64}', declared_sha256):
                 return jsonify({'error': 'Invalid sha256'}), 400
@@ -1223,6 +1238,7 @@ def init_upload():
                 # 下面三个字段是续传的定位依据，缺一个就只能退回"按名+体积"猜
                 'chunk_total': _chunk_total_for(file_size),
                 'client_mtime': client_mtime,
+                'zip_precheck': zip_precheck,
                 'start_time': start_time,
                 'last_updated': datetime.now().isoformat()
             }
