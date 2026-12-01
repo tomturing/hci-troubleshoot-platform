@@ -1491,11 +1491,18 @@ const claimBlockedText = computed(() => {
  * requires_takeover 表示明细被隐藏，isActiveClient=false 表示别的客户端在生效。
  * 两者都清掉后即使归属仍属于别的会话，也不该再出现「接管并继续」——那会诱导
  * 用户重复点击一个已经生效的动作（旧实现两个条件混在同一个提示里）。
+ *
+ * 但 isActiveClient 的默认值是 true（“还没拿到入口快检结论”），不能把它单独
+ * 当成已生效的正向证据；没有 activeClient 时仍保留接管入口，否则快检失败会让
+ * 用户既不能接管、也可能因认领门禁被拒而无路可走。
  */
 const needsCaseTakeover = computed(
   () =>
     chatStore.logCollectRequiresTakeover === true ||
-    chatStore.logCollectIsActiveClient === false,
+    chatStore.logCollectIsActiveClient === false ||
+    // 只有“归属不属于自己”时，缺少 activeClient 才意味着需要接管；
+    // 本人工单只是还没登记客户端，不需要也不应该提示接管。
+    (chatStore.logCollectCaseOwned === false && !chatStore.logCollectActiveClient),
 )
 
 /**
@@ -6052,9 +6059,17 @@ onBeforeUnmount(() => {
               当前为跨浏览器/跨设备访问，系统已隐藏任务与节点拓扑明细以防泄露。请先通过 SSH 登录该工单对应的目标
               HCI 节点，再点击下方「接管并继续」完成验真并同步完整任务列表。
             </template>
-            <template v-else-if="chatStore.logCollectIsActiveClient === false">
+            <template
+              v-else-if="
+                chatStore.logCollectIsActiveClient === false && chatStore.logCollectActiveClient
+              "
+            >
               当前工单由其他客户端接管中。如需在本浏览器/设备继续操作（补交付、续传或下发新任务），
               请先通过 SSH 登录同一目标 HCI 节点，再点击下方「接管并继续」切换为唯一生效客户端。
+            </template>
+            <template v-else-if="!chatStore.logCollectActiveClient">
+              尚未确认当前浏览器是否为唯一生效客户端。请先通过 SSH 登录同一目标 HCI 节点，
+              再点击下方「接管并继续」完成验真。
             </template>
             <template v-else>
               当前浏览器已是该工单唯一生效客户端，可查看进展并下发采集；但工单归属仍属于其他会话身份，
