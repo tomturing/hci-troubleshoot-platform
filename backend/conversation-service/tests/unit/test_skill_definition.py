@@ -150,6 +150,11 @@ class TestSkillDefinitionRoutes:
         result = await list_skills(is_active=True, db=mock_session)
         assert len(result) == 1
         assert result[0]["skill_name"] == "test-skill"
+        # 列表接口只返回资源数量，不返回全文，避免技能包导入后列表传输数百 KB
+        assert result[0]["assets_count"] == 0
+        assert result[0]["references_count"] == 0
+        assert "assets_json" not in result[0]
+        assert "references_json" not in result[0]
 
     @pytest.mark.asyncio
     async def test_get_skill_success(self, mock_session):
@@ -179,6 +184,9 @@ class TestSkillDefinitionRoutes:
         result = await get_skill(skill_id=1, db=mock_session)
         assert result["skill_name"] == "test-skill"
         assert result["instructions_md"] == "# Step 1"
+        # 详情接口保留资源全文，供管理台编辑
+        assert result["assets_json"] == []
+        assert result["references_json"] == []
 
     @pytest.mark.asyncio
     async def test_get_skill_not_found(self, mock_session):

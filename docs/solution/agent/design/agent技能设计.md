@@ -57,6 +57,30 @@ skill-name/
 └── assets/           # 可选：静态资源（输出模板、图片、数据表）
 ```
 
+### 2.1.1 技能包导入（管理台）
+
+管理台「导入技能」提供两种粒度，解决只能导入单文件会丢失 references/assets 的问题：
+
+| 方式 | 输入 | 行为 |
+|------|------|------|
+| 单个 SKILL.md | 文件或粘贴文本 | 解析 frontmatter 与正文，预填新建表单，人工核对后保存 |
+| 技能包 | zip 压缩包或本地目录 | 浏览器端解析整包，预览确认后一次性写入；同名技能走覆盖更新 |
+
+映射规则（路径相对 SKILL.md 所在目录）：
+
+| 包内路径 | 落库字段 | 说明 |
+|----------|----------|------|
+| `SKILL.md` | `instructions_md` + 标准字段 | 唯一入口；存在多个同级 SKILL.md 时拒绝导入 |
+| `references/**` | `references_json` | `filename` 保留相对路径，与正文中的引用写法一致 |
+| `assets/**` | `assets_json` | `type` 由路径/扩展名推断：data / schema / other |
+| `templates/**` | `assets_json` | `type=template` |
+| `scripts/**` | `assets_json` | `type=script`，仅文本存档，平台不执行脚本 |
+| `reports/**`、`docs/**`、隐藏文件、二进制 | 跳过 | 预览中逐条列出跳过原因 |
+
+硬上限：单文件 512KB、整包 4MB、500 个文件（内容内联在 `skill_definition` 单行 JSONB 中）；zip 压缩包本身不超过 20MB。
+zip 文件名未设 UTF-8 标志位时（Windows 打包常见），导入端按 `UTF-8 → GBK` 依次严格解码还原中文路径。
+列表接口 `GET /api/v1/skills` 只返回 `assets_count` / `references_count`，资源全文仅由详情接口返回，避免导入大包后列表刷新传输数百 KB。
+
 ### 2.2 SKILL.md Frontmatter 字段规范
 
 | 字段 | 必填 | 约束 | 说明 |
@@ -188,6 +212,8 @@ CREATE INDEX idx_skill_definition_metadata ON skill_definition USING GIN(metadat
 
 **决策：内联存储在 JSONB 字段中，不实现文件上传**
 
+> 补充（2026-12-01）：技能包导入仍遵循该决策。zip / 目录在浏览器端解压解析，只在保存时提交一段 JSON，不引入对象存储与服务端上传链路，因此 `skill_definition` 单行体积必须靠导入上限（单文件 512KB / 整包 4MB）兜住。
+
 **依据**：
 - HCI 平台 Skill 的辅助内容均为文本（Markdown、YAML），体积小，内联合理
 - 避免引入对象存储（MinIO/S3）依赖，降低运维复杂度
@@ -297,4 +323,5 @@ description: >
 
 | 日期 | 版本 | 变更内容 | 关联事件文档 |
 |------|------|---------|------------|
+| 2026-12-01 | v1.1 | 技能包导入：新增 zip / 目录导入的目录映射（`references/**` → `references_json`，`assets/`、`templates/`、`scripts/` → `assets_json`，脚本仅存档不执行）、跳过规则与体积上限；列表接口只返回资源数量 | [管理台设计](../../admin-ui/管理台设计.md) |
 | 2026-06-05 | v1.0 | 初版，基于 Agent Skills Open Standard 重新设计技能系统 | — |
