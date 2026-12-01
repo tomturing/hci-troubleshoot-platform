@@ -42,6 +42,7 @@ const params = new URLSearchParams(window.location.search)
 const isDeliveredScenario = params.get('scenario') === 'delivered'
 const isCollectAlertScenario = params.get('scenario') === 'collect-alert'
 const isProbeInfoScenario = params.get('scenario') === 'probe-info'
+const isReinstallScenario = params.get('scenario') === 'reinstall-applied'
 // 探测卡「版本架构」回归：与产品组件调用同一个拼接函数，
 // 在真实浏览器里确认标签与取值（含环境上下文缺失时的降级）。
 const probeArchitecture = 'x86_64'
@@ -190,6 +191,20 @@ const collectAlertHeadline = buildResultHeadline({
   display: collectAlertDisplay,
 })
 
+// 重装后入口收敛（Q2026120100077 第三轮）：同一条 LC-INSTALL-010 诊断，
+// 左右两卡只差 reinstallApplied 一个布尔量，用来证明"插件已修好就不再给按钮"
+// 是由父组件的判定驱动、而不是靠隐藏整张诊断卡。
+const reinstallDisplay: LogCollectDisplayView = {
+  ...display,
+  conclusion: 'failed',
+  conclusion_label: CONCLUSION_LABELS.failed,
+  conclusion_tone: 'error',
+  conditions: [{ key: 'artifact_uninspected', label: CONDITION_LABELS.artifact_uninspected }],
+  stages: stagesFor('LC-INSTALL-010'),
+  fault_attribution: faultDetail('LC-INSTALL-010', 'lc-Q2026120100077-1796000000000'),
+  trace_id: 'lc-Q2026120100077-1796000000000',
+}
+
 function triggerFault(): void {
   if (!isDeliveredScenario && !isCollectAlertScenario && !isProbeInfoScenario) showCustomerFault('', code)
 }
@@ -297,8 +312,37 @@ onMounted(triggerFault)
       </el-descriptions>
     </section>
 
+    <!--
+      重装后入口收敛（Q2026120100077 第三轮）：两卡渲染同一条 LC-INSTALL-010 诊断，
+      唯一差异是 reinstallApplied。左卡必须仍有可点的「重新安装」，
+      右卡必须撤按钮并给出「完成过一次强制重装」说明，但诊断结论照旧可见。
+    -->
+    <section v-if="isReinstallScenario" class="verify-section" data-testid="reinstall-section">
+      <h2>重装后「重新安装」入口收敛</h2>
+      <p class="verify-note">
+        左侧未重装：保留入口；右侧已被之后的成功重装处理过：撤掉入口但保留诊断。
+      </p>
+      <div class="verify-customer" data-testid="reinstall-pending">
+        <LogCollectStatusCard
+          variant="result"
+          code="LC-INSTALL-010"
+          :display="reinstallDisplay"
+          :show-diagnosis="true"
+        />
+      </div>
+      <div class="verify-customer" data-testid="reinstall-applied">
+        <LogCollectStatusCard
+          variant="result"
+          code="LC-INSTALL-010"
+          :display="reinstallDisplay"
+          :show-diagnosis="true"
+          :reinstall-applied="true"
+        />
+      </div>
+    </section>
+
     <section class="verify-section">
-      <h2>{{ isDeliveredScenario || isCollectAlertScenario || isProbeInfoScenario ? '6' : '3' }}. 错误字典全量（{{ catalogRows.length }} 条，客户与管理端同源）</h2>
+      <h2>{{ isDeliveredScenario || isCollectAlertScenario || isProbeInfoScenario || isReinstallScenario ? '6' : '3' }}. 错误字典全量（{{ catalogRows.length }} 条，客户与管理端同源）</h2>
       <el-table :data="catalogRows" size="small" border>
         <el-table-column prop="code" label="错误码" width="140" />
         <el-table-column prop="scope" label="大段" width="80" />
