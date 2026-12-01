@@ -275,7 +275,7 @@ def _build_task_detail(
             probe["host_ips"] = cleaned_host_ips
         else:
             probe.pop("host_ips", None)
-        for key in ("catalog_note", "note"):
+        for key in ("catalog_note", "note", "hosts_error"):
             value = probe.get(key)
             if isinstance(value, str) and len(value) > _PROBE_NOTE_MAX_CHARS:
                 probe[key] = value[:_PROBE_NOTE_MAX_CHARS] + "…（已截断，完整内容见 bridge 事件）"
@@ -292,6 +292,9 @@ def _build_task_detail(
                 "catalog_source": probe.get("catalog_source"),
                 "log_server_reachable": probe.get("log_server_reachable"),
                 "http_code": probe.get("http_code"),
+                # 节点清单失败原因是"为什么没采到"的唯一线索，超限也必须保留。
+                **({"hosts_error": probe.get("hosts_error")} if probe.get("hosts_error") else {}),
+                **({"hosts_error_type": probe.get("hosts_error_type")} if probe.get("hosts_error_type") else {}),
             }
     return detail
 

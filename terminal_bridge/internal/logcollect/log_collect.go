@@ -174,6 +174,8 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 			"catalog_source":              probe.CatalogSource, "modules_count": len(probe.Modules),
 			"node_modules": probe.NodeModules,
 			"hosts_count":  len(probe.Hosts), "catalog_note": probe.CatalogNote,
+			// 节点清单为什么拿不到：过去只有 hosts_count=0，真因留在节点 acli.log。
+			"hosts_error": probe.HostsError, "hosts_error_type": probe.HostsErrorType,
 			"note": probe.Note, "key": key,
 		})
 

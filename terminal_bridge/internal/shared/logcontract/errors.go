@@ -262,8 +262,10 @@ var logCollectErrorMeta = map[string]errorMeta{
 	ErrSpcFileMissing:    {"SPC", "customer", "manual", "create"},
 	ErrSpcAggregate:      {"SPC", "customer", "manual", "create"},
 	ErrSpcHostBusy:       {"SPC", "platform", "true", "create"},
-	// 空清单是客户既能自证也能自解的问题（手填 IP 立刻可重试），所以归 customer/manual。
-	ErrSpcHostsUnknown: {"SPC", "customer", "manual", "create"},
+	// 清单拿不到通常不是客户能自证的配置问题：acli 会把字段类型不一致的
+	// 整批节点判废（Q2026113001344 的 alert=integer），手填 IP 是绕行而非修复，
+	// 因此归 platform/manual，处置动作由平台与 acli 侧承担。
+	ErrSpcHostsUnknown: {"SPC", "platform", "manual", "create"},
 
 	ErrPlugInvalidTicket: {"PLUGIN", "platform", "false", "create"},
 	ErrPlugInvalidModule: {"PLUGIN", "platform", "false", "create"},

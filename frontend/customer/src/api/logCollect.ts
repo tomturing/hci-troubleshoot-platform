@@ -136,6 +136,10 @@ export interface LogCollectTaskCreate {
     modules_count?: number
     catalog_source?: string
     catalog_note?: string
+    /** 节点枚举失败的可读原因（bridge 已脱敏截断），失败任务定责的唯一线索 */
+    hosts_error?: string
+    /** 机器可判的细分：invalid_output / empty_output / command_failed */
+    hosts_error_type?: string
     /** 节点 help 真实列出的专项枚举（不补全）；能力过滤与事后取证的唯一依据 */
     node_modules?: string[]
     log_server_reachable?: boolean
