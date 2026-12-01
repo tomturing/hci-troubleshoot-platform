@@ -4,7 +4,15 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Search, Edit, Delete, FullScreen, Document, Upload } from '@element-plus/icons-vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
-import { parseSkillMarkdown } from '@/utils/skillImport'
+import { strFromU8, unzipSync } from 'fflate'
+import {
+  looksBinary,
+  parseSkillMarkdown,
+  parseSkillPackage,
+  repairZipFileName,
+  type PackageEntry,
+  type ParsedSkillPackage,
+} from '@/utils/skillImport'
 
 // ===== 类型定义（遵循 Agent Skills Open Standard）=====
 interface SkillDefinition {
@@ -18,8 +26,10 @@ interface SkillDefinition {
   metadata_json?: Record<string, any>  // 扩展元数据（author/category/tags 等）
   display_name?: string      // 中文展示名（平台扩展字段）
   is_active: boolean         // 启用开关（平台扩展字段）
-  assets_json?: any[]        // 资源文件内联（平台扩展字段）
-  references_json?: any[]    // 参考文档内联（平台扩展字段）
+  assets_json?: any[]        // 资源文件内联（平台扩展字段，仅详情接口返回）
+  references_json?: any[]    // 参考文档内联（平台扩展字段，仅详情接口返回）
+  assets_count?: number      // 列表接口返回的资源文件数量
+  references_count?: number  // 列表接口返回的参考文档数量
   created_at?: string
   updated_at?: string
 }
@@ -123,6 +133,7 @@ const formModel = ref({
   meta_author: '',
   meta_category: '',
   meta_tags: '',
+  meta_version: '',
   // 高级：自定义 key-value
   custom_meta_key: '',
   custom_meta_value: '',
@@ -163,6 +174,7 @@ function openCreateDialog(prefill?: Partial<typeof formModel.value>) {
     meta_author: 'hci-team',
     meta_category: 'storage',
     meta_tags: '',
+    meta_version: '',
     custom_meta_key: '',
     custom_meta_value: '',
     assets_json: [],
@@ -172,17 +184,64 @@ function openCreateDialog(prefill?: Partial<typeof formModel.value>) {
   dialogVisible.value = true
 }
 
-// ===== 导入技能（SKILL.md：YAML frontmatter + Markdown 正文）=====
+// ===== 导入技能（单个 SKILL.md / 完整技能包）=====
 const importDialogVisible = ref(false)
+const importMode = ref<'single' | 'package'>('single')
 const importText = ref('')
 const importFileName = ref('')
 const importParsing = ref(false)
 const importFileInput = ref<HTMLInputElement | null>(null)
+const importZipInput = ref<HTMLInputElement | null>(null)
+const importDirInput = ref<HTMLInputElement | null>(null)
+
+// 技能包解析结果（预览态，不经过表单，避免上百个文件逐条渲染）
+const packagePreview = ref<ParsedSkillPackage | null>(null)
+const packageSourceName = ref('')
+const packageImporting = ref(false)
+
+/** 压缩包上限：防止 zip bomb 在浏览器内解压爆内存 */
+const ZIP_MAX_BYTES = 20 * 1024 * 1024
 
 function openImportDialog() {
+  importMode.value = 'single'
   importText.value = ''
   importFileName.value = ''
+  packagePreview.value = null
+  packageSourceName.value = ''
   importDialogVisible.value = true
+}
+
+function triggerImportZipPick() {
+  importZipInput.value?.click()
+}
+
+function triggerImportDirPick() {
+  importDirInput.value?.click()
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+}
+
+/** 单个包条目：二进制与目录条目统一置为 text=null，交给解析器跳过 */
+function bytesToEntry(path: string, bytes: Uint8Array): PackageEntry {
+  if (path.endsWith('/')) return { path, text: null }
+  if (looksBinary(bytes)) return { path, text: null }
+  return { path, text: strFromU8(bytes) }
+}
+
+function applyPackagePreview(entries: PackageEntry[], sourceName: string) {
+  try {
+    const preview = parseSkillPackage(entries)
+    packagePreview.value = preview
+    packageSourceName.value = sourceName
+  } catch (e: any) {
+    packagePreview.value = null
+    packageSourceName.value = ''
+    ElMessage.error(e.message || '技能包解析失败')
+  }
 }
 
 function triggerImportFilePick() {
@@ -203,7 +262,63 @@ async function handleImportFileChange(event: Event) {
   }
 }
 
-// 解析 SKILL.md 并预填新建弹窗，复用既有创建接口保存
+/** zip 技能包：解压后交给统一解析器 */
+async function handleImportZipChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (file.size > ZIP_MAX_BYTES) {
+    ElMessage.error(`压缩包 ${formatSize(file.size)}，超过上限 ${formatSize(ZIP_MAX_BYTES)}`)
+    return
+  }
+  importParsing.value = true
+  try {
+    const unzipped = unzipSync(new Uint8Array(await file.arrayBuffer()))
+    const entries = Object.entries(unzipped).map(([path, bytes]) =>
+      bytesToEntry(repairZipFileName(path), bytes),
+    )
+    applyPackagePreview(entries, file.name)
+  } catch (e: any) {
+    console.error('解压技能包失败:', e)
+    ElMessage.error('解压失败：请确认是有效的 zip 包')
+  } finally {
+    importParsing.value = false
+  }
+}
+
+/** 本地目录：webkitdirectory 选中整棵目录树 */
+async function handleImportDirChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+  if (files.length === 0) return
+  importParsing.value = true
+  try {
+    const entries: PackageEntry[] = []
+    for (const file of files) {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name
+      entries.push(bytesToEntry(rel, new Uint8Array(await file.arrayBuffer())))
+    }
+    applyPackagePreview(entries, `目录 ${entries[0]?.path.split('/')[0] ?? ''}`)
+  } catch (e: any) {
+    console.error('读取技能目录失败:', e)
+    ElMessage.error('读取目录失败，请重试')
+  } finally {
+    importParsing.value = false
+  }
+}
+
+/** 包预览中 skill_name 已存在时，导入走覆盖更新 */
+const packageExistingSkill = computed(() => {
+  const name = packagePreview.value?.skill.skill_name
+  if (!name) return null
+  return skills.value.find(s => s.skill_name === name) ?? null
+})
+
+const packageSkippedPreview = computed(() => packagePreview.value?.skipped.slice(0, 30) ?? [])
+
+/** 解析 SKILL.md 并预填新建弹窗，复用既有创建接口保存 */
 function confirmImport() {
   if (!importText.value.trim()) {
     ElMessage.warning('请上传 SKILL.md 文件或粘贴文件内容')
@@ -227,6 +342,7 @@ function confirmImport() {
       meta_author: parsed.meta_author || 'hci-team',
       meta_category: parsed.meta_category || 'storage',
       meta_tags: parsed.meta_tags,
+      meta_version: parsed.meta_version,
     })
     ElMessage.success('解析成功，请核对表单内容后保存')
   } catch (e: any) {
@@ -234,6 +350,78 @@ function confirmImport() {
     ElMessage.error(e.message || '解析失败，请检查文件格式')
   } finally {
     importParsing.value = false
+  }
+}
+
+/** 技能包导入：预览确认后一次性写入（新建或覆盖更新） */
+async function confirmPackageImport() {
+  const preview = packagePreview.value
+  if (!preview) {
+    ElMessage.warning('请先选择技能包（zip 或目录）')
+    return
+  }
+  const s = preview.skill
+  if (s.description.length > 1024) {
+    ElMessage.error(`description 为 ${s.description.length} 字符，超过上限 1024，请精简后重新打包`)
+    return
+  }
+
+  const existing = packageExistingSkill.value
+  if (existing) {
+    try {
+      await ElMessageBox.confirm(
+        `技能标识 "${s.skill_name}" 已存在，继续将覆盖其正文、参考文档与资源文件。`,
+        '覆盖确认',
+        { confirmButtonText: '覆盖更新', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+  }
+
+  const tagsArr = s.meta_tags.split(/[,，\s]+/).map(t => t.trim()).filter(Boolean)
+  const metadataJson: Record<string, any> = {}
+  if (s.meta_author) metadataJson.author = s.meta_author
+  if (s.meta_category) metadataJson.category = s.meta_category
+  if (tagsArr.length) metadataJson.tags = tagsArr
+  if (s.meta_version) metadataJson.version = s.meta_version
+
+  const payload: Record<string, any> = {
+    description: s.description.trim(),
+    instructions_md: s.instructions_md,
+    compatibility: s.compatibility.trim() || null,
+    license: s.license.trim() || null,
+    allowed_tools: s.allowed_tools.trim() || null,
+    metadata_json: metadataJson,
+    display_name: s.display_name.trim() || null,
+    is_active: existing ? existing.is_active : true,
+    assets_json: preview.assets,
+    references_json: preview.references,
+  }
+  if (!existing) payload.skill_name = s.skill_name.trim()
+
+  packageImporting.value = true
+  try {
+    const res = await fetch(existing ? `/api/v1/skills/${existing.id}` : '/api/v1/skills', {
+      method: existing ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeader },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}))
+      throw new Error(typeof err.detail === 'string' ? err.detail : `HTTP ${res.status}`)
+    }
+    ElMessage.success(
+      `技能包导入成功：${existing ? '已覆盖更新' : '已新建'}，${preview.importedFiles} 个文件 / ${formatSize(preview.totalBytes)}`,
+    )
+    importDialogVisible.value = false
+    packagePreview.value = null
+    fetchSkills()
+  } catch (e: any) {
+    console.error('导入技能包失败:', e)
+    ElMessage.error(e.message || '导入失败')
+  } finally {
+    packageImporting.value = false
   }
 }
 
@@ -271,6 +459,7 @@ async function openEditDialog(row: SkillDefinition) {
     meta_author: meta.author || '',
     meta_category: meta.category || '',
     meta_tags: tags,
+    meta_version: meta.version || '',
     custom_meta_key: '',
     custom_meta_value: '',
     assets_json: detail.assets_json || [],
@@ -307,6 +496,7 @@ async function submitForm() {
   if (formModel.value.meta_author) metadataJson.author = formModel.value.meta_author
   if (formModel.value.meta_category) metadataJson.category = formModel.value.meta_category
   if (tagsArr.length) metadataJson.tags = tagsArr
+  if (formModel.value.meta_version) metadataJson.version = formModel.value.meta_version
 
   const payload: Record<string, any> = {
     description: formModel.value.description.trim(),
@@ -796,6 +986,7 @@ onMounted(() => {
                     <el-option label="template" value="template" />
                     <el-option label="schema" value="schema" />
                     <el-option label="data" value="data" />
+                    <el-option label="script（仅存档，不执行）" value="script" />
                     <el-option label="other" value="other" />
                   </el-select>
                 </el-col>
@@ -820,44 +1011,148 @@ onMounted(() => {
       </template>
     </el-dialog>
 
-    <!-- ===== 导入技能弹窗（SKILL.md 文件上传 / 内容粘贴）===== -->
+    <!-- ===== 导入技能弹窗（单个 SKILL.md / 完整技能包）===== -->
     <el-dialog
       v-model="importDialogVisible"
-      title="导入技能（SKILL.md）"
-      width="720px"
+      title="导入技能"
+      width="780px"
       :close-on-click-modal="false"
       destroy-on-close
     >
-      <el-alert type="info" :closable="false" style="margin-bottom: 12px;">
-        <template #title>
-          支持 Agent Skills Open Standard 格式的 SKILL.md 文件：顶部为 --- 包裹的 YAML frontmatter（name、description 必填，compatibility、license、allowed-tools、metadata 可选），其余部分为技能指令正文。解析后将预填新建表单，核对无误后保存。
-        </template>
-      </el-alert>
+      <el-tabs v-model="importMode">
+        <el-tab-pane label="单个 SKILL.md" name="single">
+          <el-alert type="info" :closable="false" style="margin-bottom: 12px;">
+            <template #title>
+              支持 Agent Skills Open Standard 格式的 SKILL.md 文件：顶部为 --- 包裹的 YAML frontmatter（name、description 必填，compatibility、license、allowed-tools、metadata 可选），其余部分为技能指令正文。解析后将预填新建表单，核对无误后保存。
+            </template>
+          </el-alert>
 
-      <div class="import-toolbar">
-        <el-button :icon="Upload" @click="triggerImportFilePick">选择 SKILL.md 文件</el-button>
-        <span v-if="importFileName" class="import-filename">已加载：{{ importFileName }}</span>
-        <input
-          ref="importFileInput"
-          type="file"
-          accept=".md,.markdown,text/markdown"
-          style="display: none"
-          @change="handleImportFileChange"
-        />
-      </div>
+          <div class="import-toolbar">
+            <el-button :icon="Upload" @click="triggerImportFilePick">选择 SKILL.md 文件</el-button>
+            <span v-if="importFileName" class="import-filename">已加载：{{ importFileName }}</span>
+            <input
+              ref="importFileInput"
+              type="file"
+              accept=".md,.markdown,text/markdown"
+              style="display: none"
+              @change="handleImportFileChange"
+            />
+          </div>
 
-      <el-input
-        v-model="importText"
-        type="textarea"
-        :rows="16"
-        placeholder="也可直接粘贴 SKILL.md 全文，例如：&#10;---&#10;name: hci-disk-vendor-lifetime&#10;description: 识别磁盘厂商并判断寿命是否达到返修阈值。当用户报告磁盘 IO 异常时触发。&#10;metadata:&#10;  author: hci-team&#10;  category: storage&#10;---&#10;&#10;## 技能描述&#10;..."
-        class="import-textarea"
-      />
+          <el-input
+            v-model="importText"
+            type="textarea"
+            :rows="14"
+            placeholder="也可直接粘贴 SKILL.md 全文，例如：&#10;---&#10;name: hci-disk-vendor-lifetime&#10;description: 识别磁盘厂商并判断寿命是否达到返修阈值。当用户报告磁盘 IO 异常时触发。&#10;metadata:&#10;  author: hci-team&#10;  category: storage&#10;---&#10;&#10;## 技能描述&#10;..."
+            class="import-textarea"
+          />
+        </el-tab-pane>
+
+        <el-tab-pane label="技能包（zip / 目录）" name="package">
+          <el-alert type="info" :closable="false" style="margin-bottom: 12px;">
+            <template #title>
+              按标准目录结构导入：SKILL.md 为唯一入口，references/ 映射为参考文档，assets/、templates/、scripts/ 映射为资源文件（脚本仅存档，平台不执行）。reports/、docs/、隐藏文件与二进制文件自动跳过。
+            </template>
+          </el-alert>
+
+          <div class="import-toolbar">
+            <el-button :icon="Upload" :loading="importParsing" @click="triggerImportZipPick">选择 zip 技能包</el-button>
+            <el-button :loading="importParsing" @click="triggerImportDirPick">选择技能目录</el-button>
+            <span v-if="packageSourceName" class="import-filename">已加载：{{ packageSourceName }}</span>
+            <input
+              ref="importZipInput"
+              type="file"
+              accept=".zip,application/zip,application/x-zip-compressed"
+              style="display: none"
+              @change="handleImportZipChange"
+            />
+            <input
+              ref="importDirInput"
+              type="file"
+              webkitdirectory
+              directory
+              multiple
+              style="display: none"
+              @change="handleImportDirChange"
+            />
+          </div>
+
+          <div v-if="!packagePreview" class="pkg-empty">
+            尚未选择技能包。可直接选择 zip，或选择解压后的技能目录。
+          </div>
+
+          <div v-else class="pkg-preview">
+            <el-descriptions :column="2" border size="small" label-width="90px">
+              <el-descriptions-item label="技能标识">{{ packagePreview.skill.skill_name }}</el-descriptions-item>
+              <el-descriptions-item label="版本">{{ packagePreview.skill.meta_version || '未标注' }}</el-descriptions-item>
+              <el-descriptions-item label="展示名称">{{ packagePreview.skill.display_name || '未标注' }}</el-descriptions-item>
+              <el-descriptions-item label="导入文件">
+                {{ packagePreview.importedFiles }} 个 / {{ formatSize(packagePreview.totalBytes) }}
+              </el-descriptions-item>
+              <el-descriptions-item label="描述" :span="2">{{ packagePreview.skill.description }}</el-descriptions-item>
+            </el-descriptions>
+
+            <el-alert
+              v-if="packageExistingSkill"
+              type="warning"
+              :closable="false"
+              style="margin-top: 12px;"
+            >
+              <template #title>
+                技能标识 "{{ packageExistingSkill.skill_name }}" 已存在，导入将覆盖其正文、参考文档与资源文件。
+              </template>
+            </el-alert>
+
+            <el-collapse style="margin-top: 12px;">
+              <el-collapse-item :title="`参考文档 ${packagePreview.references.length} 个`">
+                <div v-for="ref in packagePreview.references" :key="ref.filename" class="pkg-file">
+                  <code>{{ ref.filename }}</code>
+                  <span class="pkg-file-meta">{{ ref.title }}</span>
+                </div>
+                <div v-if="!packagePreview.references.length" class="pkg-file-empty">无</div>
+              </el-collapse-item>
+              <el-collapse-item :title="`资源文件 ${packagePreview.assets.length} 个`">
+                <div v-for="asset in packagePreview.assets" :key="asset.filename" class="pkg-file">
+                  <code>{{ asset.filename }}</code>
+                  <span class="pkg-file-meta">{{ asset.type }}</span>
+                </div>
+                <div v-if="!packagePreview.assets.length" class="pkg-file-empty">无</div>
+              </el-collapse-item>
+              <el-collapse-item :title="`已跳过 ${packagePreview.skipped.length} 项`">
+                <div v-for="item in packageSkippedPreview" :key="item.path" class="pkg-file pkg-file-skipped">
+                  <code>{{ item.path }}</code>
+                  <span class="pkg-file-meta">{{ item.reason }}</span>
+                </div>
+                <div v-if="packagePreview.skipped.length > packageSkippedPreview.length" class="pkg-file-empty">
+                  另有 {{ packagePreview.skipped.length - packageSkippedPreview.length }} 项未显示
+                </div>
+                <div v-if="!packagePreview.skipped.length" class="pkg-file-empty">无</div>
+              </el-collapse-item>
+            </el-collapse>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
 
       <template #footer>
         <div class="dialog-footer">
           <el-button @click="importDialogVisible = false">取消</el-button>
-          <el-button type="primary" :loading="importParsing" @click="confirmImport">解析并填入表单</el-button>
+          <el-button
+            v-if="importMode === 'single'"
+            type="primary"
+            :loading="importParsing"
+            @click="confirmImport"
+          >
+            解析并填入表单
+          </el-button>
+          <el-button
+            v-else
+            type="primary"
+            :loading="packageImporting"
+            :disabled="!packagePreview"
+            @click="confirmPackageImport"
+          >
+            {{ packageExistingSkill ? '覆盖更新技能' : '导入技能' }}
+          </el-button>
         </div>
       </template>
     </el-dialog>
@@ -906,6 +1201,59 @@ onMounted(() => {
   font-family: Consolas, Monaco, 'Andale Mono', monospace;
   font-size: 13px;
   line-height: 1.6;
+}
+
+/* 技能包预览 */
+.pkg-empty {
+  padding: 32px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-lighter);
+  border-radius: 6px;
+}
+
+.pkg-preview {
+  max-height: 46vh;
+  overflow-y: auto;
+}
+
+.pkg-file {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 3px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  border-bottom: 1px dashed var(--el-border-color-lighter);
+}
+
+.pkg-file:last-child {
+  border-bottom: none;
+}
+
+.pkg-file code {
+  flex-shrink: 0;
+  color: var(--el-color-primary);
+  background: transparent;
+  padding: 0;
+}
+
+.pkg-file-meta {
+  color: var(--el-text-color-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pkg-file-skipped code {
+  color: var(--el-text-color-regular);
+}
+
+.pkg-file-empty {
+  padding: 6px 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 
 .page-title {

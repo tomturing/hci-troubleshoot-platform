@@ -46,7 +46,11 @@ async def get_db() -> AsyncSession:
 
 
 def _serialize_skill_list(s: SkillDefinition) -> dict[str, Any]:
-    """列表视图序列化（不含 instructions_md，减少传输量）"""
+    """列表视图序列化（不含正文与资源内容，减少传输量）
+
+    技能包导入后 assets/references 可达数百 KB，列表接口只返回数量，
+    内容由详情接口按需获取，避免每次刷新列表都传输全量技能资源。
+    """
     return {
         "id": s.id,
         "skill_name": s.skill_name,
@@ -57,17 +61,19 @@ def _serialize_skill_list(s: SkillDefinition) -> dict[str, Any]:
         "allowed_tools": s.allowed_tools,
         "metadata_json": s.metadata_json or {},
         "is_active": s.is_active,
-        "assets_json": s.assets_json or [],
-        "references_json": s.references_json or [],
+        "assets_count": len(s.assets_json or []),
+        "references_count": len(s.references_json or []),
         "created_at": s.created_at.isoformat() if s.created_at else None,
         "updated_at": s.updated_at.isoformat() if s.updated_at else None,
     }
 
 
 def _serialize_skill_detail(s: SkillDefinition) -> dict[str, Any]:
-    """详情视图序列化（含 instructions_md 完整正文）"""
+    """详情视图序列化（含 instructions_md 与资源全文，供管理台编辑）"""
     result = _serialize_skill_list(s)
     result["instructions_md"] = s.instructions_md or ""
+    result["assets_json"] = s.assets_json or []
+    result["references_json"] = s.references_json or []
     return result
 
 
