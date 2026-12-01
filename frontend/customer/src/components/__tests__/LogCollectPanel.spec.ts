@@ -907,11 +907,60 @@ describe('LogCollectPanel', () => {
       expect(sync.force).toBe(true)
       expect(sync.node_ip).toBe('172.28.25.1')
       expect(sync.trace_id).toBeTruthy()
+      // 强制重装必须完整下载平台包：retry_stage 不能下发，否则桥会走"复用节点已有包"快路径
+      expect(sync.retry_stage).toBeUndefined()
       expect(sync.platform_url).toBe('https://platform.example')
       expect(sync.plugin_ticket).toBe('tk-7')
     } finally {
       wrapper.unmount()
       confirmSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  // 对抗审查：强制重装只认 installed。up_to_date 表示桥没执行覆盖安装
+  // （旧桥忽略 force、或版本判定走了跳过），此时绝不能谎报"已重装成功"。
+  it('强制重装收到 up_to_date 时落成失败，不谎报成功', async () => {
+    connectSsh()
+    resolveAcliPluginSyncCredentialsMock.mockResolvedValue({ credentials: {}, error: '' })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整',
+          progress: 0,
+          finished_at: '2026-12-01T01:57:00Z',
+        }),
+      ],
+    } as any)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as any)
+    const successSpy = vi.spyOn(ElMessage, 'success')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const wrapper = mountPanel()
+    try {
+      await vi.advanceTimersByTimeAsync(5)
+      await flushPromises()
+      const reinstallButton = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('重新安装'))
+      await reinstallButton!.trigger('click')
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({ type: 'acli_sync_result', status: 'up_to_date' }),
+      })
+      await flushPromises()
+
+      expect(successSpy).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('桥未执行强制重装')
+      expect(wrapper.find('.lc-acli-fail').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+      confirmSpy.mockRestore()
+      successSpy.mockRestore()
       vi.useRealTimers()
     }
   })

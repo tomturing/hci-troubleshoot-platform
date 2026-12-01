@@ -4001,12 +4001,17 @@ async function retryAcliSync(retryStage: AcliRetryStage) {
 }
 
 /**
- * LC-INSTALL-010 专属「重新安装」入口。
+ * LC-INSTALL-010 专属「重新安装」= 强制重装。
  *
- * 为什么不用 retry_stage:'install'：那个落点路径来自远端包名，官网回滚到旧包时
- * 仍可能把本地较新的 acli 降回去（Q2026111700614 就是这么丢的插件和 core 专项）。
- * force:true 是协议里明确的"主动重装"语义，且桥侧会发 acli_sync.force_install 留痕。
- * 代价是安装器会清空插件目录，所以确认文案必须如实说明，并在成功后重新探测。
+ * 语义（用户口径）：不管节点上已装的是哪个版本，都不比较、不复用节点上已有的包，
+ * 无条件用平台当前探测到的安装包执行 --install --force 覆盖。
+ *
+ * 三条实现约束，缺一条就不是"强制重装"：
+ * 1. force:true 命中 reconcile 的 Force 分支，先于版本比较与 downgrade_blocked；
+ * 2. 不传 retryStage → sendAndWait 填 'all' → buildAcliSyncMessage 不下发 retry_stage
+ *    → 桥侧 normalize 成 all，跳过"复用节点已有包"快路径，完整下载并上传平台包；
+ * 3. 只认 status=installed 为真成功。up_to_date 说明桥根本没执行强制重装，
+ *    必须按失败处理，绝不能显示"已重装成功"误导用户。
  */
 async function handleReinstallAcli() {
   if (reinstalling.value) return
@@ -4014,8 +4019,8 @@ async function handleReinstallAcli() {
   reinstalling.value = true
   try {
     await ElMessageBox.confirm(
-      '将重新安装 acli，并向集群所有节点重新分发内置插件目录。' +
-        '安装器会先清空现有插件目录，完成后需重新下发场景清单；约 10–15 秒/节点，属于变更操作。是否继续？',
+      '将强制重装 acli：无论节点当前安装的是哪个版本，都会用平台当前版本直接覆盖安装。' +
+        '安装器会清空集群节点的插件目录并重新分发，完成后需重新下发场景清单；约 10–15 秒/节点，属于变更操作。是否继续？',
       '重新安装 acli',
       { confirmButtonText: '重新安装', cancelButtonText: '取消', type: 'warning' },
     )
@@ -4056,14 +4061,26 @@ async function handleReinstallAcli() {
       status: result?.status,
       errorCode: result?.error_code,
     })
-    if (result.status !== 'installed' && result.status !== 'up_to_date') {
-      // 落成安装失败卡：重装确实失败了，此时展示重试按钮不再构成"谎报工具未装"。
-      recordAcliFailure({ ...result, trace_id: result?.trace_id || traceId }, 'acli 重新安装失败')
-      showAcliFailureToast(result.message || 'acli 重新安装失败')
+    // 强制重装只认 installed：up_to_date 说明桥没执行覆盖（旧桥忽略 force、
+    // 或版本判定走了跳过分支），此时点按钮什么都没发生，绝不能显示成"重装成功"。
+    if (result.status !== 'installed') {
+      const reason =
+        result.status === 'up_to_date'
+          ? '桥未执行强制重装（返回 up_to_date），节点上的 acli 版本未被覆盖'
+          : undefined
+      recordAcliFailure(
+        {
+          ...result,
+          message: reason || result.message || 'acli 强制重装失败',
+          trace_id: result?.trace_id || traceId,
+        },
+        'acli 强制重装失败',
+      )
+      showAcliFailureToast(result.message || 'acli 强制重装失败')
       return
     }
     clearAcliFailure()
-    ElMessage.success('acli 已重新安装，插件目录已重新分发；正在重新探测集群状态')
+    ElMessage.success('acli 已用平台版本强制覆盖安装，插件目录已重新分发；正在重新探测集群状态')
     // 重装改变了插件落盘事实，必须重探才能刷新 S2 状态，否则用户看到的还是旧结论。
     await prepare({ silent: true, retries: false })
   } catch (error: any) {
