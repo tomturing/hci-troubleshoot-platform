@@ -1,0 +1,48 @@
+/**
+ * LogCollectStatusCard 单测：LC-INSTALL-010 专属「重新安装」入口。
+ *
+ * 这个入口不与 acliFailure 安装卡共用状态：工具已装好、只是插件没落盘，
+ * 复用安装卡会谎报"工具未安装"。这里锁死显示条件与事件契约。
+ */
+import { describe, expect, it } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { ElButton, ElTag } from 'element-plus'
+import LogCollectStatusCard from '@/components/LogCollectStatusCard.vue'
+
+function mountCard(code: string | null, showDiagnosis = true, reinstalling = false) {
+  return mount(LogCollectStatusCard, {
+    props: { variant: 'result', code, showDiagnosis, reinstalling },
+    // 该组件单独挂载时没有面板的全局组件注册，显式注册按钮才能断言原生 button。
+    global: { components: { ElButton, ElTag } },
+  })
+}
+
+function reinstallButton(wrapper: ReturnType<typeof mountCard>) {
+  return wrapper.findAll('button').find((button) => button.text().includes('重新安装'))
+}
+
+describe('LogCollectStatusCard - 插件不完整重新安装入口', () => {
+  it('LC-INSTALL-010 显示「重新安装」，点击抛出 reinstall 事件', async () => {
+    const wrapper = mountCard('LC-INSTALL-010')
+    const button = reinstallButton(wrapper)
+    expect(button).toBeTruthy()
+    expect(wrapper.text()).toContain('清空集群节点的插件目录并重新分发')
+    await button!.trigger('click')
+    expect(wrapper.emitted('reinstall')).toHaveLength(1)
+  })
+
+  it('其它错误码不显示该入口', () => {
+    expect(reinstallButton(mountCard('LC-EXEC-003'))).toBeUndefined()
+    expect(reinstallButton(mountCard(null))).toBeUndefined()
+  })
+
+  it('诊断卡隐藏时不显示该入口（避免成功态残留错误码误显示）', () => {
+    expect(reinstallButton(mountCard('LC-INSTALL-010', false))).toBeUndefined()
+  })
+
+  it('重新安装进行中按钮置灰，杜绝并发点击', () => {
+    const button = reinstallButton(mountCard('LC-INSTALL-010', true, true))
+    expect(button).toBeTruthy()
+    expect(button!.attributes('disabled')).toBeDefined()
+  })
+})

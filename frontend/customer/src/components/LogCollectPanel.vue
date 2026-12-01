@@ -419,6 +419,8 @@ let acliSyncTargetNode = ''
 let acliFailureToastPending = false
 /** 重试进行中：按钮置灰，避免用户连点造成两个上传叠在同一个 destPath 上。 */
 const acliRetrying = ref(false)
+/** 插件不完整场景的重新安装进行中：与安装失败卡的重试锁分开，避免互相置灰。 */
+const reinstalling = ref(false)
 /**
  * 阶段二（插件差量收敛）回执：与 acliFailure 相互独立。
  *
@@ -2470,6 +2472,9 @@ function sendAndWait(
           minDiskMb: 100,
           nodeIp: nodeIp.value,
           retryStage: (options.retryStage as AcliRetryStage) || 'all',
+          // 调用链：重装入口要用自定义 trace_id 把"点了重装"与桥侧 force_install
+          // 串成一条链；此前这里漏透传，用户唯一的排障线索会断在前端。
+          traceId: (options.traceId as string) || undefined,
           // 阶段二凭据：由调用方先取票再传进来（不在此处发 HTTP，保证本函数仍是
           // 纯组装）。缺任何一个，buildAcliSyncMessage 都不下发，桥侧当本次未启用。
           platformUrl: (options.platformUrl as string) || undefined,
@@ -3991,6 +3996,106 @@ async function retryAcliSync(retryStage: AcliRetryStage) {
   } finally {
     acliRetrying.value = false
     // 失败前如果已经在别的阶段（如采集中），不能被一次重试拉回 installing。
+    if (stage.value === 'installing') stage.value = previousStage === 'installing' ? 'idle' : previousStage
+  }
+}
+
+/**
+ * LC-INSTALL-010 专属「重新安装」= 强制重装。
+ *
+ * 语义（用户口径）：不管节点上已装的是哪个版本，都不比较、不复用节点上已有的包，
+ * 无条件用平台当前探测到的安装包执行 --install --force 覆盖。
+ *
+ * 三条实现约束，缺一条就不是"强制重装"：
+ * 1. force:true 命中 reconcile 的 Force 分支，先于版本比较与 downgrade_blocked；
+ * 2. 不传 retryStage → sendAndWait 填 'all' → buildAcliSyncMessage 不下发 retry_stage
+ *    → 桥侧 normalize 成 all，跳过"复用节点已有包"快路径，完整下载并上传平台包；
+ * 3. 只认 status=installed 为真成功。up_to_date 说明桥根本没执行强制重装，
+ *    必须按失败处理，绝不能显示"已重装成功"误导用户。
+ */
+async function handleReinstallAcli() {
+  if (reinstalling.value) return
+  // 确认弹窗期间就上锁：否则连点会叠出两个弹窗，确认后发两次 force 安装。
+  reinstalling.value = true
+  try {
+    await ElMessageBox.confirm(
+      '将强制重装 acli：无论节点当前安装的是哪个版本，都会用平台当前版本直接覆盖安装。' +
+        '安装器会清空集群节点的插件目录并重新分发，完成后需重新下发场景清单；约 10–15 秒/节点，属于变更操作。是否继续？',
+      '重新安装 acli',
+      { confirmButtonText: '重新安装', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    reinstalling.value = false
+    return // 用户取消：静默收口，不落失败态也不发任何请求
+  }
+  if (!nodeIp.value) {
+    reinstalling.value = false
+    ElMessage.warning(NODE_MISSING_MESSAGE)
+    return
+  }
+  const previousStage = stage.value
+  stage.value = 'installing'
+  // 唯一调用链：桥侧 acli_sync.force_install / spc_reset 都带同一个 trace_id，
+  // 现场只凭截图就能把"点了重装"与"节点上发生的事"对上。
+  const traceId =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `lc-reinstall-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    const ws = await openSocket()
+    const credentials = await acliSyncCredentialOptions(props.caseId)
+    console.info('[acli] 重新安装开始', {
+      traceId,
+      code: 'LC-INSTALL-010',
+      nodeIp: nodeIp.value,
+      caseId: props.caseId,
+    })
+    const result = await sendAndWait(
+      ws,
+      'acli_sync',
+      { force: true, traceId, nodeIp: nodeIp.value, ...credentials },
+      ACLI_SYNC_TIMEOUT_MS,
+    )
+    console.info('[acli] 重新安装回包', {
+      traceId,
+      status: result?.status,
+      errorCode: result?.error_code,
+    })
+    // 强制重装只认 installed：up_to_date 说明桥没执行覆盖（旧桥忽略 force、
+    // 或版本判定走了跳过分支），此时点按钮什么都没发生，绝不能显示成"重装成功"。
+    if (result.status !== 'installed') {
+      const reason =
+        result.status === 'up_to_date'
+          ? '桥未执行强制重装（返回 up_to_date），节点上的 acli 版本未被覆盖'
+          : undefined
+      recordAcliFailure(
+        {
+          ...result,
+          message: reason || result.message || 'acli 强制重装失败',
+          trace_id: result?.trace_id || traceId,
+        },
+        'acli 强制重装失败',
+      )
+      showAcliFailureToast(result.message || 'acli 强制重装失败')
+      return
+    }
+    clearAcliFailure()
+    ElMessage.success('acli 已用平台版本强制覆盖安装，插件目录已重新分发；正在重新探测集群状态')
+    // 重装改变了插件落盘事实，必须重探才能刷新 S2 状态，否则用户看到的还是旧结论。
+    await prepare({ silent: true, retries: false })
+  } catch (error: any) {
+    recordAcliFailure(
+      {
+        status: 'error',
+        stage: 'install',
+        message: error?.message || 'acli 重新安装失败',
+        trace_id: traceId,
+      },
+      'acli 重新安装失败',
+    )
+    showAcliFailureToast(error?.message || 'acli 重新安装失败')
+  } finally {
+    reinstalling.value = false
     if (stage.value === 'installing') stage.value = previousStage === 'installing' ? 'idle' : previousStage
   }
 }
@@ -6249,6 +6354,8 @@ onBeforeUnmount(() => {
           :reason="failureReasonText"
           :display="resultTask.display"
           :conditions="resultTask.display?.conditions ?? []"
+          :reinstalling="reinstalling"
+          @reinstall="handleReinstallAcli"
         />
         <p class="lc-hint">
           本工单共 {{ historyTotal }} 条收集记录<span v-if="(chatStore.logCollectClients?.length ?? 0) > 1">（已对接 {{ chatStore.logCollectClients.length }} 个客户端{{ chatStore.logCollectIsActiveClient ? ' · 当前为唯一生效客户端' : '' }}）</span>；已完成的任务不会被覆盖，重新收集会新建一条任务。
@@ -6355,6 +6462,8 @@ onBeforeUnmount(() => {
           :code="failureCode"
           :reason="failureReasonText"
           :conditions="visibleConditions"
+          :reinstalling="reinstalling"
+          @reinstall="handleReinstallAcli"
         />
 
         <!--

@@ -33,6 +33,8 @@ const props = withDefaults(
     reason?: string
     display?: (LogCollectDisplayView & { collect_alert?: CollectAlertView | null }) | null
     conditions?: { key: string; label: string }[]
+    /** 重新安装进行中：由父组件持有并发锁，子组件只负责呈现 loading 态 */
+    reinstalling?: boolean
   }>(),
   {
     showDiagnosis: false,
@@ -40,7 +42,21 @@ const props = withDefaults(
     reason: '',
     display: null,
     conditions: () => [],
+    reinstalling: false,
   },
+)
+
+const emit = defineEmits<{ (e: 'reinstall'): void }>()
+
+/**
+ * 需要「重新安装」专属入口的失败码：插件未落盘，但 acli 工具本身已装好。
+ * 这类失败不能复用 acliFailure 安装卡——那会谎报"工具未安装"，
+ * 引导用户点一个并不解决插件缺失的重传按钮。
+ */
+const REINSTALL_ERROR_CODES: readonly string[] = ['LC-INSTALL-010']
+const showReinstall = computed(
+  () =>
+    props.showDiagnosis && REINSTALL_ERROR_CODES.includes(String(props.code || '').trim()),
 )
 
 // 采集告警：交付成功也可能存在，客户需要「如何检查 / 如何处理」，
@@ -92,6 +108,22 @@ const showFault = computed(
       :code="props.code ?? null"
       :reason="props.reason ?? ''"
     />
+    <!-- 插件不完整专属入口：诊断文案建议"重新安装"，但此前没有任何可点的按钮。
+         放在统一状态卡而不是 acliFailure 卡，避免把"工具已装但插件缺失"误报成"工具未装"。 -->
+    <div v-if="showReinstall" class="lc-reinstall">
+      <el-button
+        type="primary"
+        size="small"
+        :loading="props.reinstalling"
+        :disabled="props.reinstalling"
+        @click="emit('reinstall')"
+      >
+        重新安装
+      </el-button>
+      <span class="lc-reinstall-hint">
+        安装器会清空集群节点的插件目录并重新分发，完成后需重新下发场景清单。
+      </span>
+    </div>
   </div>
 </template>
 
@@ -133,5 +165,16 @@ const showFault = computed(
 }
 .lc-collect-alert-block li {
   margin-top: 2px;
+}
+.lc-reinstall {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.lc-reinstall-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 </style>

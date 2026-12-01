@@ -14,7 +14,7 @@ import { resolve } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { h, inject, provide } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import LogCollectPanel from '@/components/LogCollectPanel.vue'
 import { logCollectApi, type LogCollectTask } from '@/api/logCollect'
 import { checkBridgeBeforeOpen } from '@/api/terminal'
@@ -857,6 +857,110 @@ describe('LogCollectPanel', () => {
       expect(wrapper.text()).not.toContain('acli 未安装，无法自动读取节点清单')
     } finally {
       wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  // 回归：LC-INSTALL-010 诊断卡明确建议"重新安装 acli"，但此前整张卡没有任何按钮。
+  // 锁定：结果态出现专属入口，点击发出 force:true 的 acli_sync（带唯一 trace_id 与阶段二凭据），
+  // 且不会误走 acliFailure 安装卡那条 force:false 的重试路径。
+  it('结果态 LC-INSTALL-010：重新安装按钮发送 force:true 的 acli_sync', async () => {
+    connectSsh()
+    resolveAcliPluginSyncCredentialsMock.mockResolvedValue({
+      credentials: { platformUrl: 'https://platform.example', pluginTicket: 'tk-7' },
+      error: '',
+    })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整，继续采集必然失败',
+          progress: 0,
+          finished_at: '2026-12-01T01:57:00Z',
+        }),
+      ],
+    } as any)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as any)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const wrapper = mountPanel()
+    try {
+      await vi.advanceTimersByTimeAsync(5)
+      await flushPromises()
+      // 结果态诊断卡本身没有操作按钮；新入口必须与诊断结论同卡出现
+      const reinstallButton = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('重新安装'))
+      expect(reinstallButton).toBeTruthy()
+      expect(confirmSpy).not.toHaveBeenCalled()
+
+      await reinstallButton!.trigger('click')
+      expect(confirmSpy).toHaveBeenCalledOnce()
+      // openSocket 的 onopen 是 setTimeout(0)，假时钟下必须推进才会真正发出消息
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+      const sync = sentMessages
+        .map((raw) => JSON.parse(raw))
+        .find((message) => message.type === 'acli_sync')
+      expect(sync).toBeTruthy()
+      expect(sync.force).toBe(true)
+      expect(sync.node_ip).toBe('172.28.25.1')
+      expect(sync.trace_id).toBeTruthy()
+      // 强制重装必须完整下载平台包：retry_stage 不能下发，否则桥会走"复用节点已有包"快路径
+      expect(sync.retry_stage).toBeUndefined()
+      expect(sync.platform_url).toBe('https://platform.example')
+      expect(sync.plugin_ticket).toBe('tk-7')
+    } finally {
+      wrapper.unmount()
+      confirmSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  // 对抗审查：强制重装只认 installed。up_to_date 表示桥没执行覆盖安装
+  // （旧桥忽略 force、或版本判定走了跳过），此时绝不能谎报"已重装成功"。
+  it('强制重装收到 up_to_date 时落成失败，不谎报成功', async () => {
+    connectSsh()
+    resolveAcliPluginSyncCredentialsMock.mockResolvedValue({ credentials: {}, error: '' })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整',
+          progress: 0,
+          finished_at: '2026-12-01T01:57:00Z',
+        }),
+      ],
+    } as any)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as any)
+    const successSpy = vi.spyOn(ElMessage, 'success')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const wrapper = mountPanel()
+    try {
+      await vi.advanceTimersByTimeAsync(5)
+      await flushPromises()
+      const reinstallButton = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('重新安装'))
+      await reinstallButton!.trigger('click')
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({ type: 'acli_sync_result', status: 'up_to_date' }),
+      })
+      await flushPromises()
+
+      expect(successSpy).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('桥未执行强制重装')
+      expect(wrapper.find('.lc-acli-fail').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+      confirmSpy.mockRestore()
+      successSpy.mockRestore()
       vi.useRealTimers()
     }
   })
