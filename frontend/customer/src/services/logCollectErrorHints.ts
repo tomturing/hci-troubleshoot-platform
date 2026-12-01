@@ -139,7 +139,7 @@ const HINTS: Record<string, LogCollectErrorHint> = {
   "LC-INSTALL-010": {
     title: "安装后内置插件不完整",
     check: ["确认节点 /sf/data/local/acli/plugins/log_collect/ 下 plugin 与 manifest.json 都存在且非空。", "查看 acli.log 中 built_in_plugin 初始化是否报 rsync/unlinkat 失败。"],
-    fix: ["重新安装 acli（安装完成后单独执行一次 acli --version 让其完成内置插件初始化），再重试。", "多次重装仍缺插件，按 acli 内置插件安装缺陷反馈厂商。"],
+    fix: ["点下方「重新安装」，用平台当前版本覆盖安装并重新分发插件；安装完成后点「重新收集」验证。", "若重装后仍提示本错误，请再点一次「重新安装」；连续两次仍缺插件，再按 acli 内置插件安装缺陷反馈厂商。"],
   },
   "LC-PLATFORM-001": {
     title: "身份校验失败",
