@@ -284,18 +284,27 @@ class CaseService:
         case.metadata_ = metadata
 
         # 产物与录像按任务维度授权，任务归属必须一起转移，否则认领完仍旧看不到旧包
+        # asyncpg 的硬约束：同一个参数名出现在 SET（varchar 列）和
+        # jsonb_build_object（多态 any）两处时无法推断类型，会直接抛
+        # AmbiguousParameterError → 整个认领 500。这里用两个独立绑定名，
+        # 并给 jsonb 内的值显式 CAST 成 text。
         moved = await self.repository.session.execute(
             text(
                 "UPDATE log_collect_task"
-                " SET created_by = :new_client,"
+                " SET created_by = :new_client_set,"
                 "     detail = coalesce(detail, '{}'::jsonb) || jsonb_build_object("
-                "       'claim', jsonb_build_object('from', :old_client, 'to', :new_client,"
-                "                                    'at', :claimed_at, 'trace_id', :trace_id))"
-                " WHERE case_id = :case_id AND created_by = :old_client"
+                "       'claim', jsonb_build_object("
+                "         'from', CAST(:old_client_json AS text),"
+                "         'to', CAST(:new_client_json AS text),"
+                "         'at', CAST(:claimed_at AS text),"
+                "         'trace_id', CAST(:trace_id AS text)))"
+                " WHERE case_id = :case_id AND created_by = :old_client_where"
             ),
             {
-                "new_client": client_id,
-                "old_client": previous_client_id,
+                "new_client_set": client_id,
+                "new_client_json": client_id,
+                "old_client_json": previous_client_id,
+                "old_client_where": previous_client_id,
                 "claimed_at": claimed_at.isoformat(),
                 "trace_id": trace_id,
                 "case_id": case_id,
