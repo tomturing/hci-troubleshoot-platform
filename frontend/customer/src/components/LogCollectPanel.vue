@@ -437,6 +437,12 @@ const reinstallStatus = ref<null | {
   finishedAt?: number
   version?: string
   buildTime?: string
+  /**
+   * 重装前节点上的版本。用来判断本次是不是"用更旧的包覆盖了更新的版本"——
+   * 官网源回滚时会发生，用户必须知道，否则下次排查会以为是升级而不是降级。
+   */
+  previousVersion?: string
+  previousBuildTime?: string
   traceId: string
   /** 只在探测节点与重装节点一致时刷新版本，避免异节点探测覆盖结论 */
   nodeIp: string
@@ -469,6 +475,46 @@ const reinstallBuildText = computed(() => {
   }
   return ''
 })
+
+/**
+ * 本次重装是否把节点上的 acli 换成了更旧的版本。
+ *
+ * 只看「重装前版本」与「安装回包版本」两个我们自己观测到的事实，不猜官网意图：
+ * 现场曾出现官网源提供 1.0.0（05-20）、节点已装 1.0.1（09-11），强制覆盖后
+ * 变成降级。用户要求的是"无条件覆盖"，所以行为不改，但必须让他看得见。
+ *
+ * 任一版本缺失就不判定：宁可不说，也不能把"不知道"显示成降级。
+ */
+const reinstallDowngraded = computed(() => {
+  const status = reinstallStatus.value
+  if (!status || status.phase !== 'installed') return false
+  if (!status.previousVersion || !status.version) return false
+  const compare = compareAcliVersionStrings(status.version, status.previousVersion)
+  return compare < 0
+})
+/** 版本号比较：按数字段逐位比，非数字段退化为字符串比较（与桥侧口径同源）。 */
+function compareAcliVersionStrings(left: string, right: string): number {
+  const split = (value: string) =>
+    String(value || '')
+      .trim()
+      .split(/[.\-+_]/)
+      .filter((part) => part !== '')
+  const a = split(left)
+  const b = split(right)
+  const size = Math.max(a.length, b.length)
+  for (let i = 0; i < size; i += 1) {
+    const av = a[i] || '0'
+    const bv = b[i] || '0'
+    const an = Number(av)
+    const bn = Number(bv)
+    if (Number.isFinite(an) && Number.isFinite(bn)) {
+      if (an !== bn) return an < bn ? -1 : 1
+      continue
+    }
+    if (av !== bv) return av < bv ? -1 : 1
+  }
+  return 0
+}
 
 /**
  * 重装结论跨刷新保留：安装耗时数分钟，用户可能在完成后刷新页面；
@@ -715,6 +761,29 @@ const failureReasonText = computed(() => {
 const showFailureDiagnosis = computed(
   () => stage.value === 'failed' || failureTask.value?.status === 'failed',
 )
+/**
+ * 这条失败是否已被之后的一次成功重装修过。
+ *
+ * 判据只能落在「时间先后」这一不可辩驳的事实上：成功重装的完成时间
+ * 晚于这条任务的失败时间，说明它描述的插件缺失已在那次重装里被处理过。
+ *
+ * 为什么不用回包的 degraded 断言"插件已全部落盘"：桥侧判据是
+ * `!diskProbed || len(missing)>0`，而节点清单不可得时 verifyClusterPluginLanding
+ * 直接返回 nil、missing 也为空，degraded 同样为 false——假阴性，据此收起按钮
+ * 会把"插件仍缺"的现场挡在唯一修复入口之外。
+ *
+ * 为什么不用"重装成功过"这种持久标记：状态卡只保留 24 小时，且插件可能因外部
+ * 原因再次损坏；用时间比对，任何一次新的失败任务都会让按钮自然重新出现。
+ */
+const failureSupersededByReinstall = computed(() => {
+  const status = reinstallStatus.value
+  if (!status || status.phase !== 'installed' || !status.finishedAt) return false
+  // 重装可能发生在别的节点上，结论不能跨节点套用
+  if (status.nodeIp && nodeIp.value && status.nodeIp !== nodeIp.value) return false
+  const failedAt = Date.parse(String(failureTask.value?.finished_at || ''))
+  if (!Number.isFinite(failedAt)) return false
+  return status.finishedAt > failedAt
+})
 // 运行令牌：每次启动 / 取消都自增，后台轮询据此退出，避免取消后仍继续写状态
 let runToken = 0
 
@@ -1947,7 +2016,7 @@ const hasPinnedAlerts = computed(
     // 阶段二结论同样属于“必须让用户看到的结论”：它不阻断采集，但它是插件收敛的
     // 唯一客户端痕迹。漏进这个条件，下面的回执卡片会被整个固定提示区一起 v-if 掉。
     Boolean(acliPluginSyncBlocked.value) ||
-    acliPluginSync.value !== null ||
+    showAcliPluginSyncCard.value ||
     // 重装状态卡同样挂在固定提示区里：漏掉这条，重装成功后（acliFailure 已清空、
     // 且没有其它固定提示时）刷新页面会把整块 v-if 掉，用户又只剩一条失败的旧诊断，
     // 表现为“装完了但页面什么都没有”。这正是现场反馈的问题。
@@ -2353,6 +2422,17 @@ const statusText = computed(() => {
 // ── WebSocket ───────────────────────────────────────────────────────────────
 
 let socket: WebSocket | null = null
+/**
+ * 正在建立中的连接。
+ *
+ * 原实现只缓存"已连上"的 socket：挂载时探测与节点对账几乎同时发起，两次都会
+ * 走到 createBridgeSocket()，于是面板同时持有两条 WS。后果有两个，都在现场可见：
+ * 1. 后建者覆盖 socket 变量，先建的那条连接没人持引用，请求发出去永远等不到回包
+ *    （表现为「点了没反应」，只能 F5）；
+ * 2. 两条连接都订阅了 bridge_log，同一条桥日志被转发两次，云端出现重复行。
+ * 面板只应有一条连接，因此把"建立中"的 Promise 也缓存下来复用。
+ */
+let socketConnecting: Promise<WebSocket> | null = null
 const waiters = new Map<string, (data: any) => void>()
 // 等待器的失败通道：会话断开 / WS 通道关闭时必须能**立刻**结束等待。
 //
@@ -2399,7 +2479,9 @@ function rejectAllWaiters(error: Error) {
 
 function openSocket(): Promise<WebSocket> {
   if (socket && socket.readyState === WebSocket.OPEN) return Promise.resolve(socket)
-  return resolveBridgeUrl().then(
+  // 复用正在建立的那条：并发调用各建一条会在结果态同时挂出两条连接（见 socketConnecting 注释）。
+  if (socketConnecting) return socketConnecting
+  const connecting = resolveBridgeUrl().then(
     () =>
       new Promise<WebSocket>((resolve, reject) => {
         const ws = createBridgeSocket()
@@ -2410,20 +2492,31 @@ function openSocket(): Promise<WebSocket> {
         ws.onopen = () => {
           clearTimeout(timer)
           socket = ws
+          socketConnecting = null
           resolve(ws)
         }
         ws.onerror = () => {
           clearTimeout(timer)
+          socketConnecting = null
           reject(new Error('无法连接 terminal_bridge，请确认本地服务已启动'))
         }
         ws.onclose = () => {
           // 通道已关：此时发出去的请求永远等不到回包（ws.send 静默丢弃），
           // 必须立刻失败，而不是让调用方空等 60s。
+          if (socket === ws) socket = null
+          socketConnecting = null
           rejectAllWaiters(new Error(BRIDGE_CHANNEL_LOST))
         }
         ws.onmessage = handleMessage
       }),
-  )
+  ).catch((error) => {
+    // 建连失败不能把失败的 Promise 留在缓存里：否则后续每次调用都立刻拿到同一个错误，
+    // 桥重启后点「重新探测」也永远失败，只能 F5。
+    socketConnecting = null
+    throw error
+  })
+  socketConnecting = connecting
+  return connecting
 }
 
 function handleMessage(event: MessageEvent) {
@@ -3999,6 +4092,26 @@ function acliPluginSyncDetail(receipt: AcliPluginSyncReceipt): string {
 }
 
 /**
+ * 阶段二回执是否值得上屏。
+ *
+ * 平台没有登记任何插件期望态时（acli_plugin 表为空），桥会回
+ * 「期望 0 个，新增 0、覆盖 0、跳过 0」——什么都没做的空转，却长得像一次成功收敛。
+ * 按"只显示准确的严重结论"的原则，这种情况不占屏：用户看到 0 个只会困惑
+ * "到底同步了什么"。真正的失败仍然照常展示。
+ */
+const showAcliPluginSyncCard = computed(() => {
+  const receipt = acliPluginSync.value
+  if (!receipt) return false
+  // 失败结论一律展示：插件没收敛、票据不对都可能真影响采集
+  if (!receipt.ok) return true
+  if (receipt.desired_count > 0) return true
+  // 清单为空时桥会附带 manifest_empty；它只是"没活可干"的说明，不是结论。
+  // 除此之外的警告仍需上屏，避免把真实异常一起吞掉。
+  const meaningful = (receipt.warnings || []).filter((item) => item !== 'manifest_empty')
+  return meaningful.length > 0
+})
+
+/**
  * 把一次 acli 同步失败转换成可展示、可重试的失败态。
  *
  * 关键约定：**不丢弃 facts**。历史实现只把 message 抛给上层，于是界面只剩
@@ -4188,6 +4301,10 @@ async function handleReinstallAcli() {
     startedAt: Date.now(),
     traceId,
     nodeIp: nodeIp.value,
+    // 重装前的版本：官网源可能比现场版本更旧（回滚）。不记下来就无法在完成后
+    // 判断"这次是升级还是降级"，用户下次排查会按升级理解，与事实相反。
+    previousVersion: probeResult.value?.acli_version || '',
+    previousBuildTime: probeResult.value?.acli_build_time || '',
   }
   try {
     const ws = await openSocket()
@@ -6198,6 +6315,8 @@ onBeforeUnmount(() => {
   waiters.clear()
   socket?.close()
   socket = null
+  // 组件已卸载：建立中的 Promise 不得留给下一个实例（实例间不共享连接）。
+  socketConnecting = null
 })
 </script>
 
@@ -6419,6 +6538,13 @@ onBeforeUnmount(() => {
           <div>
             已用平台版本无条件覆盖安装，耗时 {{ reinstallElapsedText(reinstallStatus) }}，插件目录已重新分发。
           </div>
+          <!-- 降级必须说出来：用户以为自己在"重装修复"，实际版本被换旧了，
+               不告知会让后续排查把 1.0.0 当成升级结果。 -->
+          <div v-if="reinstallDowngraded" class="lc-reinstall-warn">
+            注意：平台当前安装包比节点原版本更旧，本次覆盖后版本由
+            {{ reinstallStatus.previousVersion }} 降到 {{ reinstallStatus.version }}
+            （官网源可能已回滚）。如需保留新版本，请先与厂商确认安装包版本。
+          </div>
           <div v-if="reinstallVersionText" class="lc-reinstall-hint">
             下方红色诊断是平台上那条失败任务的历史记录，不会因重装自动改写；现在可点「重新收集」验证。
           </div>
@@ -6459,7 +6585,7 @@ onBeforeUnmount(() => {
         </template>
       </el-alert>
       <el-alert
-        v-else-if="acliPluginSync"
+        v-else-if="acliPluginSync && showAcliPluginSyncCard"
         class="lc-acli-plugin"
         :type="acliPluginSync.ok ? 'info' : 'error'"
         :closable="false"
@@ -6476,7 +6602,10 @@ onBeforeUnmount(() => {
             class="lc-acli-chip"
           >{{ node }}</span>
         </div>
-        <pre v-if="!acliPluginSync.ok && acliPluginSyncDetail(acliPluginSync)" class="lc-acli-output">{{
+        <!-- 明细不只在失败时给：清单为空但带真实警告（如 ticket_rejected）时，
+             这张卡正是靠那些警告才被判定该上屏的；这里还按 !ok 渲染，
+             就是把"为什么让你看到这张卡"藏起来。 -->
+        <pre v-if="acliPluginSyncDetail(acliPluginSync)" class="lc-acli-output">{{
           acliPluginSyncDetail(acliPluginSync)
         }}</pre>
       </el-alert>
@@ -6635,6 +6764,7 @@ onBeforeUnmount(() => {
           :display="resultTask.display"
           :conditions="resultTask.display?.conditions ?? []"
           :reinstalling="reinstalling"
+          :reinstall-applied="failureSupersededByReinstall"
           @reinstall="handleReinstallAcli"
         />
         <p class="lc-hint">
@@ -6743,6 +6873,7 @@ onBeforeUnmount(() => {
           :reason="failureReasonText"
           :conditions="visibleConditions"
           :reinstalling="reinstalling"
+          :reinstall-applied="failureSupersededByReinstall"
           @reinstall="handleReinstallAcli"
         />
 
@@ -7324,6 +7455,12 @@ onBeforeUnmount(() => {
   margin-top: 4px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+/* 降级提示：属于"必须看见"的结论，用警示色，但不做成整块错误卡 */
+.lc-reinstall-warn {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--el-color-warning-dark-2);
 }
 .lc-conflict {
   display: flex;
