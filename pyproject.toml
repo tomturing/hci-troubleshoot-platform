@@ -88,6 +88,7 @@ testpaths = [
     "backend/diagnosis-service/tests",
     "backend/kb-service/tests",
     "backend/log-server/tests/unit",
+    "tools/log-server/tests",
     "backend/scheduler-service/tests",
     "backend/shared/tests",
     "backend/auth-service/app/tests",
