@@ -2549,13 +2549,17 @@ jobs:
               fi
 
               # 推送成功后从远端 main 重新读取 values，确认环境仓库确实保存了本次 tag。
+              # DSH 的两个实例共用镜像，远端复核也必须读回 Offline values，否则这里会
+              # 只核对普通实例，把 Offline 停在旧 tag 的晋级误判为成功。
               git fetch origin main
               REMOTE_VALUES="$(mktemp)"
               REMOTE_DSH_VALUES="$(mktemp)"
-              trap 'rm -f "${REMOTE_VALUES}" "${REMOTE_DSH_VALUES}"' EXIT
+              REMOTE_DSH_OFFLINE_VALUES="$(mktemp)"
+              trap 'rm -f "${REMOTE_VALUES}" "${REMOTE_DSH_VALUES}" "${REMOTE_DSH_OFFLINE_VALUES}"' EXIT
               git show "origin/main:${VALUES_FILE}" > "${REMOTE_VALUES}"
               git show "origin/main:${DSH_VALUES_FILE}" > "${REMOTE_DSH_VALUES}"
-              verify_values_file "${REMOTE_VALUES}" "${REMOTE_DSH_VALUES}"
+              git show "origin/main:${DSH_OFFLINE_VALUES_FILE}" > "${REMOTE_DSH_OFFLINE_VALUES}"
+              verify_values_file "${REMOTE_VALUES}" "${REMOTE_DSH_VALUES}" "${REMOTE_DSH_OFFLINE_VALUES}"
               echo "${env} 环境仓库已确认：$(git rev-parse origin/main)"
             fi
           done
