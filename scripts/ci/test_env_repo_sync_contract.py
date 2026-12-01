@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -55,3 +57,45 @@ def test_contract_scripts_are_reachable() -> None:
     keys = deploy_keys()
     assert len(keys) >= 10, f"deploy key 过少，可能是矩阵解析失败：{sorted(keys)}"
     assert len(sync_script_keys()) >= 10, "晋级脚本 case 分支过少，可能正则已失效"
+
+
+def test_dsh_sync_updates_ordinary_and_offline_tags_together(tmp_path: Path) -> None:
+    """DSH 使用固定插件目录后，共用镜像的两个实例必须在一次晋级中同步 tag。"""
+    environment = tmp_path / "environments" / "dev"
+    environment.mkdir(parents=True)
+    (environment / "values.yaml").write_text("dbMigrate:\n  image:\n    tag: old\n", encoding="utf-8")
+    for filename in ("dsh-values.yaml", "dsh-offline-values.yaml"):
+        (environment / filename).write_text(
+            "dsh:\n"
+            "  image:\n"
+            "    repository: dsh\n"
+            "    tag: old\n"
+            "  plugins:\n"
+            "    packages:\n"
+            "      - /opt/dsh-plugins/old.tgz\n"
+            "    entries: []\n",
+            encoding="utf-8",
+        )
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "ENV_REPO_PATH": str(tmp_path),
+            "TARGET_ENV": "dev",
+            "IMAGE_TAG": "new-tag",
+            "SERVICES_CSV": "dsh",
+            "SKIP_DB_MIGRATE": "true",
+        }
+    )
+    subprocess.run(["bash", str(SYNC_SCRIPT)], check=True, env=env, capture_output=True, text=True)
+
+    for filename in ("dsh-values.yaml", "dsh-offline-values.yaml"):
+        content = (environment / filename).read_text(encoding="utf-8")
+        assert 'tag: "new-tag"' in content, f"{filename} 未同步 DSH tag"
+        assert ".tgz" not in content, f"{filename} 仍引用版本化插件包"
+    assert "file:/opt/dsh-plugins/v1/deepseek-harness-wecom" in (environment / "dsh-values.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "file:/opt/dsh-plugins/v2/hci-weknora-diagnosis" in (environment / "dsh-offline-values.yaml").read_text(
+        encoding="utf-8"
+    )

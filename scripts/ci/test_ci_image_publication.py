@@ -28,6 +28,15 @@ def test_business_images_scan_before_push() -> None:
     assert "if: always() && steps.build.outcome == 'success'" in block
 
 
+def test_dsh_does_not_overwrite_latest_before_env_migration() -> None:
+    """DSH 固定目录迁移期间只能推不可变 tag，避免 prod 的旧 tgz 配置拉到新 latest。"""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    block = _block(text, "  build-and-push:\n", "  # hci-sim 暂未迁入")
+    assert 'if [[ "${{ matrix.service }}" != "dsh" ]]; then' in block
+    assert 'docker push "${target_image}:latest"' in block
+    assert "DSH 跳过 latest；由环境仓按实例晋级不可变 tag" in block
+
+
 def test_db_migrate_scans_before_push() -> None:
     """数据库迁移镜像也不能绕过同一安全顺序。"""
     text = WORKFLOW.read_text(encoding="utf-8")

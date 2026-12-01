@@ -1,7 +1,7 @@
 # HCI智能排障平台 - Makefile
 # 依赖管理: uv (https://docs.astral.sh/uv/)
 
-.PHONY: help install compose-check compose-network compose-build-services config-contract-check dev-up dev-down weknora-up weknora-down weknora-status db-sync diagnosis-dev-keys diagnosis-sample-preflight diagnosis-sample-postgres-preflight diagnosis-lab-list diagnosis-lab-check diagnosis-lab-sync diagnosis-lab-up diagnosis-lab-status diagnosis-lab-connection diagnosis-lab-renew diagnosis-lab-online-smoke diagnosis-lab-offline-run diagnosis-lab-reset diagnosis-lab-down diagnosis-sample-e2e live-e2e-disk-badtrack semantic-e2e-prepare semantic-online-up semantic-online-status semantic-online-verify semantic-online-matrix semantic-online-down semantic-offline-prepare semantic-offline-collect semantic-offline-upload semantic-offline-result semantic-offline-verify signal-v2-e2e-prepare signal-v2-online-matrix signal-v2-offline-stack signal-v2-offline-matrix signal-v2-offline-prepare signal-v2-offline-collect signal-v2-offline-upload signal-v2-offline-result signal-v2-offline-verify signal-v2-e2e-down test lint clean quality-gate conflict-check post-merge k3s-release k3s-deploy-prod release-observe rollback-drill local-deploy local-deploy-import gen-schemas schema-check build-offline-collector test-offline-collector
+.PHONY: help install compose-check compose-network compose-build-services config-contract-check dsh-plugins-build dsh-plugins-build-v1 dsh-plugins-build-v2 dev-up dev-down weknora-up weknora-down weknora-status db-sync diagnosis-dev-keys diagnosis-sample-preflight diagnosis-sample-postgres-preflight diagnosis-lab-list diagnosis-lab-check diagnosis-lab-sync diagnosis-lab-up diagnosis-lab-status diagnosis-lab-connection diagnosis-lab-renew diagnosis-lab-online-smoke diagnosis-lab-offline-run diagnosis-lab-reset diagnosis-lab-down diagnosis-sample-e2e live-e2e-disk-badtrack semantic-e2e-prepare semantic-online-up semantic-online-status semantic-online-verify semantic-online-matrix semantic-online-down semantic-offline-prepare semantic-offline-collect semantic-offline-upload semantic-offline-result semantic-offline-verify signal-v2-e2e-prepare signal-v2-online-matrix signal-v2-offline-stack signal-v2-offline-matrix signal-v2-offline-prepare signal-v2-offline-collect signal-v2-offline-upload signal-v2-offline-result signal-v2-offline-verify signal-v2-e2e-down test lint clean quality-gate conflict-check post-merge k3s-release k3s-deploy-prod release-observe rollback-drill local-deploy local-deploy-import gen-schemas schema-check build-offline-collector test-offline-collector
 
 # Docker Compose v2 是 Docker 官方当前发行形态，也是 GitHub Runner 提供的命令。
 # 仍可通过 `make COMPOSE=docker-compose ...` 兼容仅安装 v1 的旧环境。
@@ -16,6 +16,9 @@ help:
 	@echo "  基础命令:"
 	@echo "  make install        - 安装所有依赖 (uv sync + pnpm install)"
 	@echo "  make dev-up         - 启动开发环境(Docker Compose)"
+	@echo "  make dsh-plugins-build    - 安装、测试并构建全部 DSH 插件源码"
+	@echo "  make dsh-plugins-build-v1 - 仅构建普通 DSH 实例插件"
+	@echo "  make dsh-plugins-build-v2 - 仅构建 Offline DSH 实例插件"
 	@echo "  make config-contract-check - 校验 Compose、.env.example 与 Helm 配置契约"
 	@echo "  make dev-down       - 停止开发环境"
 	@echo "  make weknora-up     - 启动 WeKnora full（核心 + Neo4j + MinIO）"
@@ -84,7 +87,16 @@ compose-network:
 	@docker network inspect hci-troubleshoot-platform_default >/dev/null 2>&1 \
 		|| docker network create hci-troubleshoot-platform_default
 
-compose-build-services:
+dsh-plugins-build:
+	node scripts/dsh/manage-plugins.mjs build all
+
+dsh-plugins-build-v1:
+	node scripts/dsh/manage-plugins.mjs build v1
+
+dsh-plugins-build-v2:
+	node scripts/dsh/manage-plugins.mjs build v2
+
+compose-build-services: dsh-plugins-build
 	@for service in api-gateway auth-service case-service diagnosis-service diagnosis-worker conversation-service scheduler-service kb-service agent-service dsh customer-ui admin-ui; do \
 		echo "Building $$service..."; \
 		$(COMPOSE) --env-file .env -f deploy/docker/docker-compose.yml build $$service || exit $$?; \

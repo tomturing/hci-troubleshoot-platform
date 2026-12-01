@@ -1,0 +1,3 @@
+vm=matrix-cpu-01 host=192.0.2.71 cpu_overcommit=8.0 storage_volume=volume-a
+vm=matrix-disk-02 host=192.0.2.72 cpu_overcommit=1.2 storage_volume=volume-b
+shared_failure_domain=false

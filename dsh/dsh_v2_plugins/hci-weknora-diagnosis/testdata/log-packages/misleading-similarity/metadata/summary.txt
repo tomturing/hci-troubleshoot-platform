@@ -1,0 +1,4 @@
+工单：MATRIX-MISLEAD-006
+现象：备份任务报 IO timeout，VM 业务盘读写正常。
+范围：访问 s3.matrix.example 的备份任务。
+采集完整性：应用目标、网络路径、本地存储对照完整。

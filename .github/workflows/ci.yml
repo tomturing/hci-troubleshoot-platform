@@ -52,6 +52,7 @@ jobs:
       platform_helm: ${{ steps.filter.outputs.platform_helm }}
       # 部署配置契约与 Go 运行时验证各自的输入判定，见下方 filters 定义。
       deploy_config: ${{ steps.filter.outputs.deploy_config }}
+      dsh_plugins: ${{ steps.filter.outputs.dsh_plugins }}
       go_code: ${{ steps.filter.outputs.go_code }}
       docs: ${{ steps.filter.outputs.docs }}
       module_docs: ${{ steps.filter.outputs.module_docs }}
@@ -124,6 +125,11 @@ jobs:
               - 'deploy/helm/hci-platform-dsh/**'
               - 'scripts/verify/verify_config_contract.py'
               - 'scripts/verify/verify_dsh_config_contract.py'
+            dsh_plugins:
+              - 'dsh/plugin-manifest.json'
+              - 'dsh/dsh_v1_plugins/**'
+              - 'dsh/dsh_v2_plugins/**'
+              - 'scripts/dsh/manage-plugins.mjs'
             # Go 运行时验证的输入：hci_sim/** 与 offline-collector/** 同样不在
             # backend filter 内，此前这类 PR 没有任何 job 验证 Go 代码。
             go_code:
@@ -686,6 +692,28 @@ jobs:
             customer) pnpm --filter @hci/customer build ;;
             *) pnpm --dir frontend -r build ;;
           esac
+
+  dsh-plugin-check:
+    name: DSH 插件源码检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [changes]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.dsh_plugins == 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.9.0
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10.33.4
+
+      - name: 安装、测试并构建插件
+        run: node scripts/dsh/manage-plugins.mjs build all
 
   agent-reliability-regression:
     name: agent-reliability-regression
@@ -1777,7 +1805,7 @@ jobs:
     name: 准备构建元数据
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, unit-tests, integration-tests, security-tests, go-checks]
+    needs: [changes, unit-tests, integration-tests, security-tests, go-checks, dsh-plugin-check]
     # 与 release-metadata 保持同一判定：本轮变更不进入后端门禁输入时，三个测试
     # job 按设计 skipped，发布前置条件由 changes 的影响范围证据承担。go-checks
     # 同理：只有 Go 输入变更时才会执行，执行了就必须成功。
@@ -1785,6 +1813,7 @@ jobs:
       always() &&
       (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
       (needs.go-checks.result == 'success' || needs.go-checks.result == 'skipped') &&
+      (needs.dsh-plugin-check.result == 'success' || needs.dsh-plugin-check.result == 'skipped') &&
       (
         needs.changes.outputs.backend_gate_required != 'true' ||
         (needs.unit-tests.result == 'success' && needs.integration-tests.result == 'success' && needs.security-tests.result == 'success')
@@ -1879,9 +1908,15 @@ jobs:
           source_image="local/${{ matrix.service }}:${{ needs.prepare.outputs.image_tag }}"
           target_image="ghcr.io/${GITHUB_REPOSITORY}/${{ matrix.service }}"
           docker tag "${source_image}" "${target_image}:${{ needs.prepare.outputs.image_tag }}"
-          docker tag "local/${{ matrix.service }}:latest" "${target_image}:latest"
           docker push "${target_image}:${{ needs.prepare.outputs.image_tag }}"
-          docker push "${target_image}:latest"
+          # prod 普通 DSH 暂时仍引用旧 latest + tgz。覆盖 latest 会让 Pod 在环境仓
+          # 原子迁移前拉到只含固定目录的新镜像，因此 DSH 只发布不可变 tag。
+          if [[ "${{ matrix.service }}" != "dsh" ]]; then
+            docker tag "local/${{ matrix.service }}:latest" "${target_image}:latest"
+            docker push "${target_image}:latest"
+          else
+            echo "DSH 跳过 latest；由环境仓按实例晋级不可变 tag"
+          fi
           echo "已推送镜像：${target_image}:${{ needs.prepare.outputs.image_tag }}"
 
       - name: 镜像发布审计摘要
@@ -2410,9 +2445,11 @@ jobs:
 
             VALUES_FILE="environments/${env}/values.yaml"
             DSH_VALUES_FILE="environments/${env}/dsh-values.yaml"
+            DSH_OFFLINE_VALUES_FILE="environments/${env}/dsh-offline-values.yaml"
             verify_values_file() {
               local file="$1"
               local dsh_file="$2"
+              local dsh_offline_file="$3"
               local service actual service_file
               local services=()
               if [[ -n "${SERVICES_CSV}" ]]; then
@@ -2420,7 +2457,7 @@ jobs:
               fi
 
               for service in "${services[@]}"; do
-                # DSH 的公共镜像 tag 位于独立 dsh-values.yaml，不能按平台主 values 校验。
+                # DSH 两个实例共用镜像；普通与 Offline values 必须同时得到新 tag。
                 service_file="${file}"
                 if [[ "${service}" == "dsh" ]]; then
                   service_file="${dsh_file}"
@@ -2444,6 +2481,27 @@ jobs:
                   echo "::error::${service_file} 的 ${service}.image.tag=${actual:-<missing>}，期望 ${IMAGE_TAG}"
                   return 1
                 fi
+                if [[ "${service}" == "dsh" ]]; then
+                  if [[ ! -f "${dsh_offline_file}" ]]; then
+                    echo "::error::未找到 dsh 的 Offline values 文件：${dsh_offline_file}"
+                    return 1
+                  fi
+                  actual="$(awk -v key="${service}" '
+                    $0 ~ "^" key ":$" { in_block=1; next }
+                    in_block && $0 ~ /^[^[:space:]]/ { exit }
+                    in_block && $0 ~ /^[[:space:]]+tag:[[:space:]]*/ {
+                      value=$0
+                      sub(/^.*tag:[[:space:]]*/, "", value)
+                      gsub(/["[:space:]]/, "", value)
+                      print value
+                      exit
+                    }
+                  ' "${dsh_offline_file}")"
+                  if [[ "${actual}" != "${IMAGE_TAG}" ]]; then
+                    echo "::error::${dsh_offline_file} 的 dsh.image.tag=${actual:-<missing>}，期望 ${IMAGE_TAG}"
+                    return 1
+                  fi
+                fi
               done
 
               if [[ "${SKIP_DB_MIGRATE}" != "true" ]]; then
@@ -2466,12 +2524,12 @@ jobs:
             }
 
             # 先核验工作区，再提交，避免同步脚本漏更新时仍产生“成功”提交。
-            verify_values_file "${VALUES_FILE}" "${DSH_VALUES_FILE}"
-            if git diff --quiet -- "${VALUES_FILE}" "${DSH_VALUES_FILE}"; then
+            verify_values_file "${VALUES_FILE}" "${DSH_VALUES_FILE}" "${DSH_OFFLINE_VALUES_FILE}"
+            if git diff --quiet -- "${VALUES_FILE}" "${DSH_VALUES_FILE}" "${DSH_OFFLINE_VALUES_FILE}"; then
               echo "::error::${env} values.yaml 未发生镜像标签变更，拒绝宣称晋级成功（image_tag=${IMAGE_TAG}）"
               exit 1
             else
-              git add "${VALUES_FILE}" "${DSH_VALUES_FILE}"
+              git add "${VALUES_FILE}" "${DSH_VALUES_FILE}" "${DSH_OFFLINE_VALUES_FILE}"
               git commit -m "chore(${env}): 自动更新镜像标签为 ${IMAGE_TAG} [skip ci]"
               # 推送前 rebase，避免并发提交导致 non-fast-forward 失败
               pushed=0

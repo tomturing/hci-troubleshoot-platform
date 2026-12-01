@@ -66,11 +66,12 @@ if [[ ! -f "$VALUES_FILE" ]]; then
   exit 1
 fi
 
-# DSH 独立于平台业务 values 维护，镜像 tag 写入 dsh-values.yaml；其余服务仍写入
-# 环境主 values.yaml。离线 DSH 是独立 Application，只读 dsh-offline-values.yaml，
-# 不继承这里的 tag：它的 packages 与 image.tag 必须在同一次提交里一起切换，因此
-# 刻意不在本脚本自动回写——只回写 tag 会让 Pod 落到已删除旧 tgz 的新镜像上。
+# DSH 两个实例共用同一镜像，分别由 dsh-values.yaml 与 dsh-offline-values.yaml
+# 管理。插件改为镜像内固定目录后，packages 不再随版本变化，因此同一次晋级必须
+# 把两个实例的 image.tag 一起推进，避免任一实例停留在旧插件源码。
 DSH_VALUES_FILE="${ENV_REPO_PATH}/environments/${TARGET_ENV}/dsh-values.yaml"
+DSH_OFFLINE_VALUES_FILE="${ENV_REPO_PATH}/environments/${TARGET_ENV}/dsh-offline-values.yaml"
+APP_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # WeKnora 同样独立于平台业务 values：chart 是 vendored 的第三方 chart，
 # 镜像 tag 写入 weknora-values.yaml，避免与主 values 的 image 块互相覆盖。
@@ -129,6 +130,56 @@ update_service_tag() {
   mv "$tmp" "$file"
 }
 
+update_dsh_packages() {
+  local file="$1"
+  local packages="$2"
+  local tmp
+
+  tmp="$(mktemp)"
+  if ! awk -v packages="$packages" '
+    BEGIN {
+      in_dsh=0
+      in_plugins=0
+      in_packages=0
+      updated=0
+      count=split(packages, items, /[[:space:]]+/)
+    }
+    {
+      if ($0 ~ /^dsh:[[:space:]]*$/) {
+        in_dsh=1
+      } else if (in_dsh && $0 ~ /^[^[:space:]#]/) {
+        in_dsh=0
+        in_plugins=0
+        in_packages=0
+      }
+      if (in_dsh && $0 ~ /^  plugins:[[:space:]]*$/) {
+        in_plugins=1
+      } else if (in_plugins && $0 ~ /^  [^[:space:]]/ && $0 !~ /^  plugins:/) {
+        in_plugins=0
+        in_packages=0
+      }
+      if (in_plugins && $0 ~ /^    packages:[[:space:]]*$/) {
+        print
+        for (i=1; i<=count; i++) {
+          if (items[i] != "") print "      - " items[i]
+        }
+        in_packages=1
+        updated=1
+        next
+      }
+      if (in_packages && $0 ~ /^      -[[:space:]]+/) next
+      if (in_packages) in_packages=0
+      print
+    }
+    END { if (!updated) exit 42 }
+  ' "$file" > "$tmp"; then
+    rm -f "$tmp"
+    echo "错误：${file} 缺少可更新的 dsh.plugins.packages" >&2
+    return 1
+  fi
+  mv "$tmp" "$file"
+}
+
 service_repository() {
   case "$1" in
     apiGateway) echo "api-gateway" ;;
@@ -176,7 +227,16 @@ if [[ -n "$SERVICES_CSV" ]]; then
         echo "未找到 DSH 专属 values 文件: $DSH_VALUES_FILE" >&2
         exit 1
       fi
+      if [[ ! -f "$DSH_OFFLINE_VALUES_FILE" ]]; then
+        echo "未找到 DSH Offline 专属 values 文件: $DSH_OFFLINE_VALUES_FILE" >&2
+        exit 1
+      fi
       update_service_tag "$DSH_VALUES_FILE" "$svc" "$repository" "$IMAGE_TAG"
+      update_service_tag "$DSH_OFFLINE_VALUES_FILE" "$svc" "$repository" "$IMAGE_TAG"
+      V1_PLUGIN_PACKAGES="$(node "$APP_REPO_ROOT/scripts/dsh/manage-plugins.mjs" packages v1)"
+      V2_PLUGIN_PACKAGES="$(node "$APP_REPO_ROOT/scripts/dsh/manage-plugins.mjs" packages v2)"
+      update_dsh_packages "$DSH_VALUES_FILE" "$V1_PLUGIN_PACKAGES"
+      update_dsh_packages "$DSH_OFFLINE_VALUES_FILE" "$V2_PLUGIN_PACKAGES"
     else
       update_service_tag "$VALUES_FILE" "$svc" "$repository" "$IMAGE_TAG"
     fi

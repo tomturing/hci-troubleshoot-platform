@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "instances": {
+    "v1": [
+      "ordinary-wecom",
+      "ip-redactor"
+    ],
+    "v2": [
+      "offline-wecom",
+      "session-bi",
+      "hci-weknora-diagnosis",
+      "ip-redactor"
+    ]
+  },
+  "plugins": {
+    "ordinary-wecom": {
+      "source": "dsh/dsh_v1_plugins/deepSeek-harness-wecom",
+      "runtimePath": "v1/deepseek-harness-wecom",
+      "packageName": "deepseek-harness-wecom",
+      "commands": [
+        ["pnpm", "install", "--frozen-lockfile"],
+        ["pnpm", "run", "check"]
+      ]
+    },
+    "offline-wecom": {
+      "source": "dsh/dsh_v2_plugins/wecom",
+      "runtimePath": "v2/wecom",
+      "packageName": "wecom",
+      "commands": [
+        ["pnpm", "install", "--frozen-lockfile"],
+        ["pnpm", "run", "check"]
+      ]
+    },
+    "session-bi": {
+      "source": "dsh/dsh_v2_plugins/session-bi",
+      "runtimePath": "v2/session-bi",
+      "packageName": "session-bi",
+      "commands": [
+        ["pnpm", "install", "--frozen-lockfile"],
+        ["pnpm", "run", "check"]
+      ]
+    },
+    "hci-weknora-diagnosis": {
+      "source": "dsh/dsh_v2_plugins/hci-weknora-diagnosis",
+      "runtimePath": "v2/hci-weknora-diagnosis",
+      "packageName": "hci-weknora-diagnosis-bundle",
+      "commands": [
+        ["pnpm", "install", "--frozen-lockfile"],
+        ["pnpm", "run", "check"],
+        ["pnpm", "run", "test"]
+      ]
+    },
+    "ip-redactor": {
+      "source": "dsh/dsh_v2_plugins/ip-redactor",
+      "runtimePath": "common/ip-redactor",
+      "packageName": "ip-redactor",
+      "commands": [
+        ["pnpm", "install", "--frozen-lockfile"],
+        ["pnpm", "run", "check"],
+        ["pnpm", "run", "test"],
+        ["pnpm", "run", "build"]
+      ]
+    }
+  }
+}

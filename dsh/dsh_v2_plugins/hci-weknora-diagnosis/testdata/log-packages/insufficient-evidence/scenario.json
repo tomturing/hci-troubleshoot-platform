@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "id": "insufficient-evidence",
+  "task_directory": "Q2099112000005",
+  "title": "证据不足：只有用户主观卡顿描述",
+  "category": "insufficient",
+  "problem": "用户报告一台 VM 卡顿，但收集包缺少故障时间窗内 CPU、内存、存储、网络与 VM 日志。",
+  "prompt": "评估当前材料是否足以定位根因，并给出最少的下一步只读采集要求；不得确认具体根因。",
+  "expectation": {
+    "root_cause_status": "undetermined",
+    "kb_relationship": "none",
+    "required_case_ids": [],
+    "helpful_case_ids": [],
+    "rejected_case_ids": [],
+    "root_cause_patterns": [],
+    "limitation_patterns": [
+      "证据不足|无法.*根因|缺少|待补"
+    ]
+  },
+  "probes": [
+    {
+      "query": "fault_window_metrics=missing",
+      "path": "metadata/collection.txt"
+    }
+  ],
+  "evidence_files": [
+    "metadata/summary.txt",
+    "metadata/collection.txt"
+  ]
+}

@@ -15,15 +15,34 @@
 #      /__internal/token 接口读取。
 #   3. 就绪信号：该启动行由上游在 Loader 树就绪后才打印，是官方的
 #      readiness 信号，因此可作为抓取 token 的同步点。
-# v2 的 WeKnora bundle 要求 Node >=24.9；当前离线实例只通过环境 values 装配
-# WeKnora 插件组合。
-FROM node:24.9.0-bookworm-slim
-
 ARG DSH_VERSION=0.2.1-rc.3
 # DSH plugin manager 通过 pnpm 管理 profile bundle，版本固定避免 CLI 行为漂移。
 ARG PNPM_VERSION=10.33.4
 # Compose 本地通过 build args 覆盖为 npmmirror；CI/直接 docker build 默认使用官方源。
 ARG NPM_REGISTRY=https://registry.npmjs.org
+
+# 插件源码在镜像构建期完成依赖安装、测试和编译，最终镜像只保留 npm 可安装文件。
+# Compose 本地使用同一份源码目录；两种形态共享 dsh/plugin-manifest.json，避免插件组合漂移。
+FROM node:24.9.0-bookworm-slim AS plugin-builder
+ARG PNPM_VERSION
+ARG NPM_REGISTRY
+RUN npm install -g --registry="${NPM_REGISTRY}" "pnpm@${PNPM_VERSION}" \
+    && npm cache clean --force
+WORKDIR /workspace
+COPY dsh/plugin-manifest.json dsh/plugin-manifest.json
+COPY scripts/dsh/manage-plugins.mjs scripts/dsh/manage-plugins.mjs
+COPY dsh/dsh_v1_plugins dsh/dsh_v1_plugins
+COPY dsh/dsh_v2_plugins dsh/dsh_v2_plugins
+RUN --mount=type=cache,target=/pnpm/store \
+    pnpm config set store-dir /pnpm/store \
+    && npm_config_registry="${NPM_REGISTRY}" node scripts/dsh/manage-plugins.mjs materialize --output /plugin-runtime
+
+# v2 的 WeKnora bundle 要求 Node >=24.9；当前离线实例只通过环境 values 装配
+# WeKnora 插件组合。
+FROM node:24.9.0-bookworm-slim
+ARG DSH_VERSION
+ARG PNPM_VERSION
+ARG NPM_REGISTRY
 
 # 使用 Debian/glibc 支持 Linux x86_64/amd64 运行；当前 DSH 版本还包含 ARM64
 # 不完整的原生 binding，生产目标固定为 Linux x86/amd64；npm registry 由 Compose 控制。
@@ -46,21 +65,10 @@ RUN mkdir -p /work /home/dsh /run/dsh \
 # 不是本文件所在目录，因此路径必须带 dsh/ 前缀。
 COPY dsh/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY dsh/docker-compose-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
-# 本地 bundle 不需要发布到 npm：构建上下文中的 dsh/plugins 会原样带入镜像，
-# 环境 values 用 /opt/dsh-plugins/<目录名> 作为 dsh.plugins.packages。
-COPY dsh/plugins /opt/dsh-plugins
-# WeKnora 诊断插件必须是可直接安装的标准 npm pack。构建期读取包根 manifest，
-# 避免再次把“目录内嵌 tgz”的离线整包发布进镜像，直到 Pod 启动才以 0.0.0 合成包失败。
-RUN set -eu; \
-    found=0; \
-    for archive in /opt/dsh-plugins/hci-weknora-diagnosis-bundle-*.tgz; do \
-      [ -f "$archive" ] || continue; \
-      tar -xOf "$archive" package/package.json \
-        | node -e 'const p=JSON.parse(require("fs").readFileSync(0)); if (p.name !== "hci-weknora-diagnosis-bundle" || !p.dsh?.bundle?.patch) process.exit(1)'; \
-      found=1; \
-    done; \
-    [ "$found" = 1 ]; \
-    chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
+# 插件以固定目录进入镜像。版本由镜像 tag 和目录内 package.json/.plugin-digest
+# 共同标识，Helm/环境仓无需再随每个插件版本改 tgz 文件名。
+COPY --from=plugin-builder /plugin-runtime /opt/dsh-plugins
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
 
 # 固定以非 root 身份运行（node 官方镜像自带 node:node = 1000:1000）
 USER 1000:1000
