@@ -1,0 +1,475 @@
+import { describe, expect, it, vi } from 'vitest'
+import type {
+  BaseMessage,
+  ReplyMsgItem,
+  SendMsgBody,
+  TemplateCard,
+  UploadMediaOptions,
+  WSClientOptions,
+  WeComMediaType,
+  WsFrameHeaders,
+} from '@wecom/aibot-node-sdk'
+import { formatDiagnosticError, parseFeedbackEvent, parseTemplateCardCallback, WeComHarnessBridge } from '../src/bridge.js'
+import { testConfig } from './fixtures.js'
+
+interface SentReply {
+  content: string
+  finish: boolean | undefined
+  items: ReplyMsgItem[] | undefined
+  feedback?: { id: string }
+}
+
+class FakeClient {
+  isConnected = false
+  readonly replies: SentReply[] = []
+  readonly uploads: Array<{ data: Buffer; type: string; filename: string }> = []
+  readonly activeMedia: Array<{ chatid: string; type: WeComMediaType; mediaId: string }> = []
+  readonly activeMarkdown: Array<{ chatid: string; content: string }> = []
+  readonly activeCards: Array<{ chatid: string; card: TemplateCard }> = []
+  readonly updatedCards: TemplateCard[] = []
+  readonly welcomes: string[] = []
+  private readonly handlers = new Map<string, Array<(...args: never[]) => unknown>>()
+
+  on(event: string, handler: (...args: never[]) => unknown): this {
+    const entries = this.handlers.get(event) ?? []
+    entries.push(handler)
+    this.handlers.set(event, entries)
+    return this
+  }
+
+  connect(): this {
+    this.isConnected = true
+    queueMicrotask(() => {
+      void this.emit('connected')
+      void this.emit('authenticated')
+    })
+    return this
+  }
+
+  disconnect(): void { this.isConnected = false }
+
+  async replyStream(
+    _frame: WsFrameHeaders,
+    _streamId: string,
+    content: string,
+    finish?: boolean,
+    items?: ReplyMsgItem[],
+    feedback?: { id: string },
+  ): Promise<void> {
+    this.replies.push({ content, finish, items, ...(feedback === undefined ? {} : { feedback }) })
+  }
+
+  async replyStreamNonBlocking(
+    frame: WsFrameHeaders,
+    streamId: string,
+    content: string,
+    finish?: boolean,
+    items?: ReplyMsgItem[],
+  ): Promise<void> {
+    await this.replyStream(frame, streamId, content, finish, items)
+  }
+
+  async replyWelcome(_frame: WsFrameHeaders, body: { text: { content: string } }): Promise<void> {
+    this.welcomes.push(body.text.content)
+  }
+
+  async uploadMedia(data: Buffer, options: UploadMediaOptions): Promise<{ media_id: string }> {
+    this.uploads.push({ data, ...options })
+    return { media_id: `media-${this.uploads.length}` }
+  }
+
+  async sendMediaMessage(chatid: string, type: WeComMediaType, mediaId: string): Promise<void> {
+    this.activeMedia.push({ chatid, type, mediaId })
+  }
+
+  async sendMessage(chatid: string, body: SendMsgBody): Promise<never> {
+    if (body.msgtype === 'markdown') this.activeMarkdown.push({ chatid, content: body.markdown.content })
+    if (body.msgtype === 'template_card') this.activeCards.push({ chatid, card: body.template_card })
+    return {} as never
+  }
+
+  async updateTemplateCard(_frame: WsFrameHeaders, card: TemplateCard): Promise<void> {
+    this.updatedCards.push(card)
+  }
+
+  async downloadFile(): Promise<{ buffer: Buffer }> {
+    return { buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) }
+  }
+
+  async message(body: BaseMessage): Promise<void> {
+    await this.emit('message', { headers: { req_id: `req-${body.msgid}` }, body })
+  }
+
+  async cardEvent(body: object): Promise<void> {
+    await this.emit('event.template_card_event', { headers: { req_id: 'req-card' }, body })
+  }
+
+  private async emit(event: string, ...args: unknown[]): Promise<void> {
+    for (const handler of this.handlers.get(event) ?? []) await handler(...args as never[])
+  }
+}
+
+function commandContext(secret: string | undefined): never {
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
+  return {
+    on: vi.fn(() => vi.fn()),
+    logger: vi.fn(() => logger),
+    credentials: { resolve: vi.fn(async () => secret === undefined ? undefined : { value: secret, source: 'test' }) },
+    sessionPersistence: { list: vi.fn(async () => []) },
+  } as never
+}
+
+function agentContext(
+  executeCommand = vi.fn(async () => ({
+    commandId: 'test-command',
+    result: { kind: 'success' as const, text: 'Harness command completed' },
+  })),
+): never {
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
+  const events: unknown[] = []
+  const ref = { attachmentId: 'sha256:reply', mediaType: 'image/png', bytes: 3, width: 1, height: 1 }
+  const agent = {
+    status: 'idle',
+    options: { provider: 'deepseek', model: 'deepseek-chat' },
+    session: { events },
+    ctx: { on: vi.fn(() => vi.fn()) },
+    followup: vi.fn(() => {
+      events.push({
+        type: 'assistant/message',
+        data: {
+          message: {
+            content: [
+              { type: 'text', text: '# Model reply\n\n- first\n- second' },
+              { type: 'image', attachment: ref },
+            ],
+          },
+        },
+      })
+      events.push({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    }),
+    whenIdle: vi.fn(async () => undefined),
+  }
+  let live = false
+  return {
+    on: vi.fn(() => vi.fn()),
+    logger: vi.fn(() => logger),
+    credentials: { resolve: vi.fn(async () => ({ value: 'resolved-secret', source: 'test' })) },
+    commands: { execute: executeCommand },
+    sessionPersistence: { list: vi.fn(async () => []) },
+    agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+    agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+    llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+    agents: {
+      create: vi.fn(async (options: { setup?: (ctx: never) => Promise<void> }) => {
+        await options.setup?.({
+          systemPrompt: { section: vi.fn(() => vi.fn()) },
+          tools: { register: vi.fn(() => vi.fn()) },
+        } as never)
+        live = true
+        return { agent, dispose: vi.fn(async () => { live = false }) }
+      }),
+      get: vi.fn(() => live ? agent : undefined),
+    },
+    attachments: {
+      imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      readImage: vi.fn(async () => ({ ref, data: new Uint8Array([1, 2, 3]) })),
+    },
+  } as never
+}
+
+function textMessage(content: string, msgid = 'm1'): BaseMessage {
+  return {
+    msgid,
+    aibotid: 'test-bot',
+    chattype: 'single',
+    from: { userid: 'u1' },
+    msgtype: 'text',
+    text: { content },
+  } as never
+}
+
+function groupTextMessage(content: string, msgid = 'g1'): BaseMessage {
+  return {
+    msgid,
+    aibotid: 'test-bot',
+    chatid: 'group-a',
+    chattype: 'group',
+    from: { userid: 'u1' },
+    msgtype: 'text',
+    text: { content },
+  } as never
+}
+
+describe('WeComHarnessBridge', () => {
+  it('resolves the secret, authenticates, and replies to a live command', async () => {
+    const client = new FakeClient()
+    const factory = vi.fn((options: WSClientOptions) => {
+      expect(options.secret).toBe('resolved-secret')
+      expect(options.botId).toBe('test-bot')
+      expect(options.scene).toBe(1)
+      return client as never
+    })
+    const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig(), factory)
+
+    await bridge.start()
+    await client.message(textMessage('/bot-ping'))
+
+    expect(factory).toHaveBeenCalledOnce()
+    expect(client.replies).toHaveLength(1)
+    expect(client.replies[0]?.content).toContain('pong')
+    expect(client.replies[0]?.finish).toBe(true)
+    await bridge.stop()
+  })
+
+  it('stays inactive before constructing the SDK client when the credential is absent', async () => {
+    const factory = vi.fn()
+    const bridge = new WeComHarnessBridge(commandContext(undefined), testConfig(), factory as never)
+    await expect(bridge.start()).resolves.toBeUndefined()
+    expect(factory).not.toHaveBeenCalled()
+    await bridge.stop()
+  })
+
+  it('stays inactive without constructing the SDK client when the Bot ID is absent', async () => {
+    const factory = vi.fn()
+    const bridge = new WeComHarnessBridge(
+      commandContext('resolved-secret'),
+      testConfig({ botId: '' }),
+      factory as never,
+    )
+    await expect(bridge.start()).resolves.toBeUndefined()
+    expect(factory).not.toHaveBeenCalled()
+    await bridge.stop()
+  })
+
+  it('sends an inline PNG and MD5 through the official image reply fields', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('/bot-image-test', 'm-image'))
+
+    const item = client.replies[0]?.items?.[0]
+    expect(item?.msgtype).toBe('image')
+    expect(Buffer.from(item?.image.base64 ?? '', 'base64').subarray(0, 8))
+      .toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    expect(item?.image.md5).toMatch(/^[0-9a-f]{32}$/)
+    await bridge.stop()
+  })
+
+  it('uploads and actively sends a generic file through the official media API', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('/bot-file-test', 'm-file'))
+
+    expect(client.uploads).toEqual([expect.objectContaining({
+      data: Buffer.from('DeepSeek Harness WeCom file upload test\n', 'utf8'),
+      type: 'file',
+      filename: 'wecom-file-test.txt',
+    })])
+    expect(client.activeMedia).toEqual([{ chatid: 'u1', type: 'file', mediaId: 'media-1' }])
+    expect(client.replies[0]?.content).toContain('文本附件发送成功')
+    await bridge.stop()
+  })
+
+  it('runs an ordinary message through Harness and preserves Markdown plus images', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(agentContext(), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('hello model', 'm-model'))
+
+    expect(client.replies).toHaveLength(2)
+    expect(client.replies[0]).toMatchObject({
+      content: '当前正在思考分析中，分析完成以后会回复您结果，请稍候...',
+      finish: false,
+      feedback: { id: expect.stringMatching(/^dshfb/u) },
+    })
+    expect(client.replies[1]?.content).toBe('# Model reply\n\n- first\n- second')
+    expect(client.replies[1]?.items).toHaveLength(1)
+    expect(client.activeMarkdown).toEqual([])
+    await bridge.stop()
+  })
+
+  it('binds one group to one shared-workspace log directory and rejects a switch', async () => {
+    const client = new FakeClient()
+    const context = agentContext() as unknown as { agents: { get: () => { followup: ReturnType<typeof vi.fn> } } }
+    const bridge = new WeComHarnessBridge(
+      context as never,
+      testConfig({ cwd: process.cwd() }),
+      () => client as never,
+    )
+    await bridge.start()
+    await client.message(groupTextMessage('@云服务虾兵蟹将 目录：tests；weknora排查思路是否检索：否；问题：分析测试日志', 'm-group-task'))
+    await client.message(groupTextMessage('@云服务虾兵蟹将 继续分析', 'm-group-followup'))
+    await client.message(groupTextMessage('目录：src；问题：换一个目录', 'm-group-switch'))
+
+    const finished = client.replies.filter(reply => reply.finish === true)
+    expect(finished[0]?.content).toContain('# Model reply')
+    expect(finished[1]?.content).toContain('# Model reply')
+    expect(finished[2]?.content).toContain('不能切换')
+    expect(JSON.stringify(context.agents.get().followup.mock.calls[0]?.[0])).toContain('weknora排查思路是否检索：否')
+    expect(client.activeMarkdown).toHaveLength(3)
+    expect(client.activeMarkdown[0]).toEqual({
+      chatid: 'group-a',
+      content: expect.stringMatching(/^分析会话已经建立，会话ID：wecom-v2-group-/u),
+    })
+    expect(client.activeMarkdown.slice(1).map(item => item.content)).toEqual([
+      '原提问人，分析结果已回复，请查看上方消息。',
+      '原提问人，分析结果已回复，请查看上方消息。',
+    ])
+    await bridge.stop()
+  })
+
+  it('requires a structured first task in a new group', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(
+      agentContext(),
+      testConfig({ cwd: process.cwd() }),
+      () => client as never,
+    )
+    await bridge.start()
+    await client.message(groupTextMessage('请分析日志', 'm-group-unbound'))
+
+    expect(client.replies[0]?.content).toContain('当前群尚未绑定日志目录')
+    expect(client.replies[0]?.content).toContain('责任人：{责任人}；责任小组：{小组名}')
+    expect(client.replies[0]?.content).toContain('weknora排查思路是否检索：是；问题：')
+    await bridge.stop()
+  })
+
+  it('starts a fresh Harness conversation for /new without sending it to the model', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(agentContext(), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('/new', 'm-new'))
+
+    expect(client.replies[0]?.content).toContain('已开启新对话')
+    expect(client.replies[0]?.content).not.toContain('无法直接控制')
+    await bridge.stop()
+  })
+
+  it('executes an allowed Harness slash command and preserves its input', async () => {
+    const execute = vi.fn(async () => ({
+      commandId: 'test-command',
+      result: { kind: 'success' as const, text: '目标已更新。' },
+    }))
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(agentContext(execute), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('/GOAL Keep API Names', 'm-goal'))
+
+    expect(execute).toHaveBeenCalledWith(expect.anything(), '/goal Keep API Names', expect.any(AbortSignal))
+    expect(client.replies[0]?.content).toBe('目标已更新。')
+    await bridge.stop()
+  })
+
+  it('rejects a slash command that is not enabled instead of sending it to the model', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('/permission danger-full-access', 'm-permission'))
+
+    expect(client.replies[0]?.content).toContain('未知或未开放的命令 /permission')
+    expect(client.replies[0]?.content).toContain('没有发送给模型')
+    await bridge.stop()
+  })
+
+  it('silently drops a sender excluded by the configured policy', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig({
+      singlePolicy: 'allowlist',
+      singleAllowFrom: ['someone-else'],
+    }), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('/bot-ping', 'm-denied'))
+    expect(client.replies).toEqual([])
+    await bridge.stop()
+  })
+
+  it('updates an expired native interaction card within the event callback', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig(), () => client as never)
+    await bridge.start()
+    await client.cardEvent({
+      msgid: 'event-card',
+      aibotid: 'test-bot',
+      chattype: 'group',
+      from: { userid: 'u1', chat_id: 'group-a' },
+      msgtype: 'event',
+      event: { eventtype: 'template_card_event', task_id: 'dshq_missing', event_key: 'submit' },
+    })
+    expect(client.updatedCards[0]).toMatchObject({
+      card_type: 'text_notice',
+      main_title: { title: '提交失败' },
+      card_action: { type: 0 },
+      task_id: 'dshq_missing',
+    })
+    expect(client.activeMarkdown.at(-1)).toEqual({
+      chatid: 'group-a',
+      content: '该交互卡片已失效或已经提交。',
+    })
+    await bridge.stop()
+  })
+
+  it('normalizes singleton and camel-case template-card selections', () => {
+    expect(parseTemplateCardCallback({
+      event: {
+        eventtype: 'template_card_event',
+        template_card_event: {
+          task_id: 'dshq_nested',
+          event_key: 'submit',
+          selected_items: {
+            selected_item: [{ question_key: 'q1', option_ids: { option_id: ['o1'] } }],
+          },
+        },
+      },
+    })).toEqual({
+      taskId: 'dshq_nested', eventKey: 'submit',
+      selections: [{ questionKey: 'q1', optionIds: ['o1'] }],
+    })
+    expect(parseTemplateCardCallback({
+      event: {
+        task_id: 'dshq_one',
+        event_key: 'submit',
+        selected_items: {
+          selected_item: { question_key: 'q1', option_ids: { option_id: 'o2' } },
+        },
+      },
+    })).toEqual({
+      taskId: 'dshq_one', eventKey: 'submit',
+      selections: [{ questionKey: 'q1', optionIds: ['o2'] }],
+    })
+    expect(parseTemplateCardCallback({
+      event: {
+        taskId: 'dshq_two',
+        eventKey: 'submit',
+        selectedItems: [{ questionKey: 'q1', optionIds: ['o1', 'o3'] }],
+      },
+    })).toEqual({
+      taskId: 'dshq_two', eventKey: 'submit',
+      selections: [{ questionKey: 'q1', optionIds: ['o1', 'o3'] }],
+    })
+  })
+
+  it('normalizes accurate and inaccurate WeCom feedback events', () => {
+    expect(parseFeedbackEvent({
+      from: { userid: 'u1' },
+      event: { feedback_event: { id: 'dshfb_1', type: 2, content: '结论不完整', inaccurate_reason_list: [2, 3] } },
+    })).toEqual({
+      id: 'dshfb_1', rating: 'inaccurate', content: '结论不完整', reasons: ['2', '3'], userId: 'u1', createdAt: expect.any(Number),
+    })
+  })
+
+  it('serializes object diagnostics with redaction and circular protection', () => {
+    const error: Record<string, unknown> = {
+      errcode: 40058,
+      errmsg: 'invalid card payload',
+      secret: 'do-not-print',
+    }
+    error.self = error
+    const rendered = formatDiagnosticError(error)
+    expect(rendered).toContain('40058')
+    expect(rendered).toContain('invalid card payload')
+    expect(rendered).toContain('<redacted>')
+    expect(rendered).toContain('<circular>')
+    expect(rendered).not.toContain('do-not-print')
+  })
+})

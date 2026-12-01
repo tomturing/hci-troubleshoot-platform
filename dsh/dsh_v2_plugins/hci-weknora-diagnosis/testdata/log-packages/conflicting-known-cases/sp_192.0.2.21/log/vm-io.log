@@ -1,0 +1,4 @@
+2026-11-18T10:12:31+08:00 vm=erp-db-01 io_timeout disk=vdb
+2026-11-18T10:12:31+08:00 vm=erp-app-02 io_timeout disk=vda
+2026-11-18T10:12:32+08:00 vm=his-db-03 io_timeout disk=vdc
+2026-11-18T10:13:18+08:00 all_vms_io_resumed=true

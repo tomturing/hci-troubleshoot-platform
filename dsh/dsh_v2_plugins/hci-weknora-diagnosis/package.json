@@ -1,0 +1,45 @@
+{
+  "name": "hci-weknora-diagnosis-bundle",
+  "version": "0.3.1",
+  "description": "HCI diagnosis bundle backed by WeKnora for DeepSeek Harness",
+  "type": "module",
+  "main": "./integration/preset.mjs",
+  "exports": {
+    ".": "./integration/preset.mjs"
+  },
+  "files": [
+    ".plugin-digest",
+    "cordis.patch.yml",
+    "integration/*.mjs",
+    "scripts/*.mjs",
+    "README.md",
+    "VALIDATION.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "log-packages:generate": "node scripts/generate-log-packages.mjs",
+    "log-packages:materialize": "node scripts/materialize-log-packages.mjs",
+    "log-packages:validate": "node scripts/validate-log-packages.mjs",
+    "log-packages:validate-kb": "node scripts/validate-log-package-kb.mjs",
+    "log-packages:validate-results": "node scripts/validate-log-package-results.mjs",
+    "check": "node --check integration/*.mjs && node --check scripts/*.mjs",
+    "pack:check": "npm pack --dry-run --cache ${TMPDIR:-/tmp}/hci-weknora-npm-cache"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@wxg-prc-cpg/dsh-weknora": "0.1.0"
+  },
+  "bundleDependencies": [
+    "@wxg-prc-cpg/dsh-weknora"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "license": "MIT"
+}

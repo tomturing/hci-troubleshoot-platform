@@ -1,0 +1,281 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-persistence'
+import type {} from '@deepseek-ai/dsh-client-connection'
+import type {} from '@deepseek-ai/dsh-agent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'plugin:session-bi': { kind: 'plugin:session-bi' }
+  }
+}
+import { API_PATH, Config, LEGACY_DATA_FILE, type Config as SessionBiConfig } from './config.js'
+import { RulePackageStore, type PreparedRulePackage, type SessionOpsRuntime } from './rules.js'
+import { SessionOpsStore, type QueryOptions } from './store.js'
+import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
+import { shouldPrepareWebTask } from './parser.js'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sessionOps: SessionOpsRuntime
+  }
+}
+
+export const name = 'session-bi'
+export const inject = ['connection', 'sessionPersistence']
+export { Config }
+export type { SessionBiConfig as ConfigType }
+export * from './parser.js'
+export { SessionOpsStore } from './store.js'
+export { RulePackageStore } from './rules.js'
+export type { PreparedRulePackage, RulePackageManifest, RulePackageSummary, SessionOpsRuntime } from './rules.js'
+
+interface ListedSession {
+  readonly header?: SessionHeader
+  readonly id?: SessionId
+}
+
+interface SessionPersistenceCompat {
+  list(): Promise<readonly (SessionHeader | ListedSession)[]>
+  inspect?(id: SessionId): Promise<{ meta: SessionHeader; events: readonly SessionEvent[] }>
+  open?(id: SessionId, access: 'read'): Promise<{
+    readonly header: SessionHeader
+    read(): Promise<{ readonly events: readonly SessionEvent[] }>
+    close(): Promise<void>
+  }>
+}
+
+export async function apply(ctx: Context, config: SessionBiConfig): Promise<void> {
+  process.stderr.write('dsh: Session BI: plugin apply invoked\n')
+  const store = new SessionOpsStore(config.dataFile, config.maxRecords, LEGACY_DATA_FILE)
+  await store.initialize()
+  const rules = new RulePackageStore(config.rulePackageRoot, config.ruleSourceRoot, config.analysisRoot, store)
+  await rules.initialize()
+  ctx.provide('sessionOps', rules)
+  const webRuleSections = new WeakMap<object, { text: string }>()
+  ctx.root.on('agent/pre-step', async ({ agent, messages, step }, next) => {
+    if (!shouldPrepareWebTask(String(agent.id), step)) return next()
+    const text = messages.flatMap(message => message.content)
+      .filter(part => part.type === 'text').map(part => part.text).join('\n')
+    let prepared: PreparedRulePackage | undefined
+    try {
+      prepared = await rules.prepareWebSession(String(agent.id), text)
+    } catch (error) {
+      // 台账/规则物化落盘失败不应让用户的一整轮对话失败；任务格式等校验错误仍需回显。
+      if (!isFileSystemError(error)) throw error
+      ctx.logger(name).warn('session rule preparation failed, continuing without rule prompt: %s', String(error))
+      return next()
+    }
+    let firstUse = false
+    if (prepared !== undefined) {
+      const current = webRuleSections.get(agent)
+      if (current !== undefined) current.text = prepared.prompt
+      else {
+        const section = { text: prepared.prompt }
+        agent.ctx.systemPrompt.section({ name: 'session-bi:web-rule', order: 190, text: () => section.text })
+        webRuleSections.set(agent, section)
+        firstUse = true
+      }
+    }
+    const decision = await next()
+    if (!firstUse || prepared === undefined || decision.kind !== 'enter') return decision
+    return { ...decision, messages: [...decision.messages, createUserMessage({
+      content: [{ type: 'text', text: prepared.prompt }], source: { kind: 'plugin:session-bi' },
+    })] }
+  }, { global: true })
+  const persistence = ctx.sessionPersistence as unknown as SessionPersistenceCompat
+  await hydratePersistedSessions(store, persistence)
+
+  ctx.on('session/created', session => {
+    void store.onCreated(String(session.id), session.header).catch(error => ctx.logger(name).warn('session create record failed: %s', String(error)))
+  }, { global: true })
+  ctx.on('session/event', (session, event) => {
+    void store.onEvent(String(session.id), event).catch(error => ctx.logger(name).warn('session event record failed: %s', String(error)))
+  }, { global: true })
+  ctx.on('session/disposed', session => {
+    void store.onDisposed(String(session.id)).catch(error => ctx.logger(name).warn('session dispose record failed: %s', String(error)))
+  }, { global: true })
+
+  const route = createRecordsRoute(store, API_PATH)
+  const disposer = ctx.connection.fetch.register(route)
+  ctx.effect(() => disposer, `${name}: records API`)
+  const rulesDisposer = ctx.connection.fetch.register({
+    path: '/api/session-bi/rules',
+    methods: ['GET', 'POST'],
+    requestBody: 'buffered',
+    fetch: async request => {
+      if (request.method === 'GET') return new Response(JSON.stringify(await rules.listRulePackages()), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
+      const url = new URL(request.url)
+      try {
+        const body = request.method === 'POST' ? await request.json() as { action?: unknown; key?: unknown; description?: unknown } : undefined
+        if (body?.action === 'delete') {
+          const key = (typeof body?.key === 'string' ? body.key : url.searchParams.get('key'))?.trim()
+          if (!key) return new Response('key is required', { status: 400 })
+          await rules.deleteRulePackage(key)
+          return new Response(JSON.stringify({ ok: true }), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
+        }
+        if (body === undefined || typeof body.key !== 'string') return new Response('key is required', { status: 400 })
+        return new Response(JSON.stringify(await rules.updateRulePackageDescription(body.key, typeof body.description === 'string' ? body.description : '')), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
+      } catch (error) { return new Response(String(error), { status: 400 }) }
+    },
+  })
+  ctx.effect(() => rulesDisposer, `${name}: rules API`)
+  const downloadRulesDisposer = ctx.connection.fetch.register({
+    path: '/api/session-bi/rules/download',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async request => {
+      const key = new URL(request.url).searchParams.get('key')?.trim()
+      if (!key) return new Response('key is required', { status: 400 })
+      try {
+        const archive = await rules.exportRulePackage(key)
+        const filename = `${key.replaceAll('@', '-')}.zip`
+        return new Response(archive as unknown as BodyInit, { headers: { 'content-type': 'application/zip', 'content-disposition': `attachment; filename="${filename}"`, 'cache-control': 'no-store' } })
+      } catch (error) { return new Response(String(error), { status: 404 }) }
+    },
+  })
+  ctx.effect(() => downloadRulesDisposer, `${name}: rule download API`)
+  const defaultDisposer = ctx.connection.fetch.register({
+    path: '/api/session-bi/rules/default',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async request => {
+      const body = await request.json() as { key?: unknown }
+      if (typeof body.key !== 'string') return new Response('key is required', { status: 400 })
+      try {
+        return new Response(JSON.stringify(await rules.setDefaultRulePackage(body.key)), {
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+      } catch (error) {
+        return new Response(String(error), { status: 400 })
+      }
+    },
+  })
+  ctx.effect(() => defaultDisposer, `${name}: default rules API`)
+  const labelsDisposer = ctx.connection.fetch.register({
+    path: '/api/session-bi/labels',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async () => new Response(JSON.stringify(ISSUE_LABELS), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } }),
+  })
+  ctx.effect(() => labelsDisposer, `${name}: labels API`)
+  const ticketDisposer = ctx.connection.fetch.register({
+    path: '/api/session-bi/ticket',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async request => {
+      const body = await request.json() as { sessionId?: unknown; status?: unknown; labels?: unknown; nextAction?: unknown; quality?: unknown; responsiblePerson?: unknown; responsibleGroup?: unknown }
+      if (typeof body.sessionId !== 'string') return new Response('sessionId is required', { status: 400 })
+      const status = body.status === undefined ? undefined : String(body.status) as TicketStatus
+      const labels = body.labels === undefined ? undefined : Array.isArray(body.labels) ? validIssueLabels(body.labels.filter((item): item is string => typeof item === 'string')) : []
+      if (status !== undefined && !['new', 'analyzing', 'waiting-material', 'waiting-validation', 'resolved', 'closed-unresolved'].includes(status)) return new Response('invalid status', { status: 400 })
+      const quality = body.quality === undefined ? undefined : String(body.quality) as 'usable' | 'partial' | 'unusable'
+      if (quality !== undefined && !['usable', 'partial', 'unusable'].includes(quality)) return new Response('invalid quality', { status: 400 })
+      try {
+        return new Response(JSON.stringify(await store.updateTicket(body.sessionId, { status, labels, nextAction: typeof body.nextAction === 'string' ? body.nextAction : undefined, quality, responsiblePerson: typeof body.responsiblePerson === 'string' ? body.responsiblePerson : undefined, responsibleGroup: typeof body.responsibleGroup === 'string' ? body.responsibleGroup : undefined })), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
+      } catch (error) { return new Response(String(error), { status: 404 }) }
+    },
+  })
+  ctx.effect(() => ticketDisposer, `${name}: ticket API`)
+  const importDisposer = ctx.connection.fetch.register({
+    path: '/api/session-bi/rules/upload',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async request => {
+      const form = await request.formData()
+      const file = form.get('file')
+      const packageId = form.get('packageId')
+      const version = form.get('version')
+      const description = form.get('description')
+      if (!(file instanceof File) || typeof packageId !== 'string' || typeof version !== 'string') return new Response('file, packageId and version are required', { status: 400 })
+      try {
+        return new Response(JSON.stringify(await rules.importZipRulePackage(packageId, version, new Uint8Array(await file.arrayBuffer()), typeof description === 'string' ? description : undefined)), {
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+      } catch (error) {
+        return new Response(String(error), { status: 400 })
+      }
+    },
+  })
+  ctx.effect(() => importDisposer, `${name}: rules import API`)
+}
+
+function createRecordsRoute(store: SessionOpsStore, path: string) {
+  return {
+    path,
+    methods: ['GET', 'HEAD'] as const,
+    requestBody: 'buffered' as const,
+    fetch: async (request: Request): Promise<Response> => {
+      const url = new URL(request.url)
+      const result = store.query({
+        query: optionalParam(url, 'q'),
+        owner: optionalParam(url, 'owner'),
+        group: optionalParam(url, 'group'),
+        directory: optionalParam(url, 'directory'),
+        status: optionalParam(url, 'status'),
+        tag: optionalParam(url, 'tag'),
+        from: numberParam(url, 'from'),
+        to: numberParam(url, 'to'),
+        limit: boundedInt(url.searchParams.get('limit'), 100, 1, 500),
+        offset: boundedInt(url.searchParams.get('offset'), 0, 0, 100_000),
+      } satisfies QueryOptions)
+      return new Response(JSON.stringify(result), {
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      })
+    },
+  }
+}
+
+async function hydratePersistedSessions(store: SessionOpsStore, persistence: SessionPersistenceCompat): Promise<void> {
+  for (const listed of await persistence.list()) {
+    const header = 'header' in listed ? listed.header : listed
+    const id = header?.id ?? ('id' in listed ? listed.id : undefined)
+    if (header === undefined || id === undefined) continue
+    try {
+      const inspection = await inspectSession(persistence, id)
+      await store.hydrate(String(id), inspection.meta, inspection.events)
+    } catch {
+      // A listed session may disappear while the Host is starting. Live events will recreate it.
+    }
+  }
+}
+
+async function inspectSession(
+  persistence: SessionPersistenceCompat,
+  id: SessionId,
+): Promise<{ meta: SessionHeader; events: readonly SessionEvent[] }> {
+  if (persistence.inspect !== undefined) return persistence.inspect(id)
+  if (persistence.open === undefined) throw new Error('session persistence does not support inspection')
+  const handle = await persistence.open(id, 'read')
+  try {
+    return { meta: handle.header, events: (await handle.read()).events }
+  } finally {
+    await handle.close()
+  }
+}
+
+function optionalParam(url: URL, key: string): string | undefined {
+  const value = url.searchParams.get(key)?.trim()
+  return value || undefined
+}
+
+function numberParam(url: URL, key: string): number | undefined {
+  const raw = url.searchParams.get(key)
+  if (raw === null || raw.trim() === '') return undefined
+  const value = Number(raw)
+  return Number.isFinite(value) ? value : undefined
+}
+
+function boundedInt(value: string | null, fallback: number, min: number, max: number): number {
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed)) return fallback
+  return Math.max(min, Math.min(max, parsed))
+}
+
+/** Node filesystem failures carry an errno `code`; the plugin's own validation errors do not. */
+function isFileSystemError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return typeof code === 'string' && /^E[A-Z]+$/u.test(code)
+}
+
+export default { name, inject, Config, apply }

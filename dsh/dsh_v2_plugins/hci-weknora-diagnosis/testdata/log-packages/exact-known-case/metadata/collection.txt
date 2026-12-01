@@ -1,0 +1,5 @@
+collector=hci-matrix-fixture/1
+collection_mode=read-only
+timezone=Asia/Shanghai
+complete=true
+nodes=192.0.2.11

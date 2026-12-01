@@ -1,0 +1,146 @@
+import { realpath, stat } from 'node:fs/promises'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+
+/** One validated group log-analysis task rooted below the shared workspace. */
+export interface GroupTaskBinding {
+  /** Canonical path relative to the shared workspace. */
+  relativeDirectory: string
+  /** Canonical absolute directory used in model instructions. */
+  absoluteDirectory: string
+  /** Optional exact rule package key selected for this new task. */
+  rulePackage?: string
+  responsiblePerson?: string
+  responsibleGroup?: string
+  question?: string
+}
+
+/** A structured first message that binds a WeCom group to one log directory. */
+export interface GroupTaskRequest {
+  directory: string
+  question: string
+  rulePackage?: string
+  responsiblePerson?: string
+  responsibleGroup?: string
+}
+
+/** Result of recognizing the optional structured group-task envelope. */
+export type GroupTaskParseResult =
+  | { kind: 'none' }
+  | { kind: 'invalid'; message: string }
+  | { kind: 'task'; task: GroupTaskRequest }
+
+/** User-facing routing failure that the bridge returns without invoking the model. */
+export class GroupTaskRoutingError extends Error {}
+
+const TASK_PREFIX = /^\s*(?:责任人\s*[:：]|目录\s*[:：])/u
+const TASK_ENVELOPE = /^\s*(?:责任人\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?(?:责任人小组\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?目录\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*(?:规则包\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?问题(?:描述)?\s*[:：]\s*([\s\S]*\S)\s*$/u
+const TASK_USAGE = '请使用格式：目录：Q2026010100001；问题：请描述需要分析的问题。如需指定版本，可追加规则包：hci-diagnosis@1.0.0；。'
+
+/** Remove the display-name mention that WeCom group clients may retain in text content. */
+export function stripLeadingBotMention(text: string): string {
+  return text.replace(/^\s*@[^\s\u00a0]+[\s\u00a0]+/u, '').trimStart()
+}
+
+/** Model-visible durable marker for one group's canonical log directory. */
+export function groupTaskMessagePrefix(task: GroupTaskBinding): string {
+  return `[WeCom log task directory: ${JSON.stringify(task.relativeDirectory)}; `
+    + `absolute path: ${JSON.stringify(task.absoluteDirectory)}]`
+}
+
+function eventText(event: SessionEvent): string[] {
+  const data = event.data as {
+    content?: Array<{ type?: string; text?: string }>
+    message?: { content?: Array<{ type?: string; text?: string }> }
+  }
+  const content = data.content ?? data.message?.content ?? []
+  return content.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text as string)
+}
+
+/** Recover a group directory from durable user markers or older channel system prompts. */
+export function recoverGroupTaskDirectory(events: readonly SessionEvent[]): string | undefined {
+  const patterns = [
+    /\[WeCom log task directory: ("(?:\\.|[^"\\])*");/u,
+    /This WeCom group is permanently bound to log directory ("(?:\\.|[^"\\])*") at/u,
+  ]
+  for (const event of [...events].reverse()) {
+    for (const text of eventText(event)) {
+      for (const pattern of patterns) {
+        const encoded = pattern.exec(text)?.[1]
+        if (encoded === undefined) continue
+        const value = JSON.parse(encoded) as string
+        if (value.trim()) return value
+      }
+    }
+  }
+  return undefined
+}
+
+/** Parse `目录：...；问题：...` while leaving ordinary follow-up text untouched. */
+export function parseGroupTaskEnvelope(text: string | undefined): GroupTaskParseResult {
+  if (text === undefined) return { kind: 'none' }
+  const normalized = stripLeadingBotMention(text)
+  if (!TASK_PREFIX.test(normalized)) return { kind: 'none' }
+  const match = TASK_ENVELOPE.exec(normalized)
+  if (match === null) return { kind: 'invalid', message: `任务格式不正确。${TASK_USAGE}` }
+  const responsiblePerson = match[1]?.trim() || undefined
+  const responsibleGroup = match[2]?.trim() || undefined
+  const directory = match[3]?.trim() ?? ''
+  const rulePackage = match[4]?.trim() || undefined
+  const question = match[5]?.trim() ?? ''
+  if (!directory || !question) return { kind: 'invalid', message: `目录和问题都不能为空。${TASK_USAGE}` }
+  return { kind: 'task', task: {
+    directory,
+    question,
+    ...(rulePackage === undefined ? {} : { rulePackage }),
+    ...(responsiblePerson === undefined ? {} : { responsiblePerson }),
+    ...(responsibleGroup === undefined ? {} : { responsibleGroup }),
+  } }
+}
+
+function inside(root: string, candidate: string): boolean {
+  return candidate.startsWith(root.endsWith(sep) ? root : root + sep)
+}
+
+function unavailable(message: string): GroupTaskRoutingError {
+  return new GroupTaskRoutingError(`目录不可用：${message}。${TASK_USAGE}`)
+}
+
+/** Resolve a user-supplied relative log directory without permitting workspace escape. */
+export async function resolveGroupTaskDirectory(
+  workspaceRoot: string,
+  requestedDirectory: string,
+): Promise<GroupTaskBinding> {
+  if (isAbsolute(requestedDirectory)) throw unavailable('只能填写公共 workspace 下的相对目录')
+  let root: string
+  try {
+    root = await realpath(workspaceRoot)
+  } catch {
+    throw unavailable(`公共 workspace 不存在：${JSON.stringify(workspaceRoot)}`)
+  }
+  let target: string
+  try {
+    target = await realpath(resolve(root, requestedDirectory))
+  } catch {
+    throw unavailable(`找不到 ${JSON.stringify(requestedDirectory)}`)
+  }
+  if (target === root || !inside(root, target)) {
+    throw unavailable(`${JSON.stringify(requestedDirectory)} 必须是公共 workspace 内的子目录`)
+  }
+  let info
+  try {
+    info = await stat(target)
+  } catch {
+    throw unavailable(`无法读取 ${JSON.stringify(requestedDirectory)}`)
+  }
+  if (!info.isDirectory()) throw unavailable(`${JSON.stringify(requestedDirectory)} 不是目录`)
+  return {
+    relativeDirectory: relative(root, target),
+    absoluteDirectory: target,
+  }
+}
+
+/** Standard prompt shown before a group has selected its permanent log directory. */
+export function groupTaskRequiredMessage(): string {
+  return `当前群尚未绑定日志目录。${TASK_USAGE}`
+}

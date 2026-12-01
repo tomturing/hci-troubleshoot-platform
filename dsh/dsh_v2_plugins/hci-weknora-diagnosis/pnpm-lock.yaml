@@ -1,0 +1,23 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@wxg-prc-cpg/dsh-weknora':
+        specifier: 0.1.0
+        version: 0.1.0
+
+packages:
+
+  '@wxg-prc-cpg/dsh-weknora@0.1.0':
+    resolution: {integrity: sha512-L6q32rNrDBU3Q8xE0SGYMlieC8sKswrp5GOslGka4UnH+f4boxLXLLMgkceE+Ub/c+C2tQ2rsaHXky9bO3pXlw==}
+    engines: {node: '>=20.11'}
+
+snapshots:
+
+  '@wxg-prc-cpg/dsh-weknora@0.1.0': {}

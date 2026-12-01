@@ -1,0 +1,1 @@
+timestamp=2026-11-18T11:20:00+08:00 cluster_storage=healthy path_failures=0 latency_ms_p99=2.8

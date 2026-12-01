@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "id": "exact-known-case",
+  "task_directory": "Q2099112000001",
+  "title": "已知案例精确命中：第三方盘关闭写缓存误报",
+  "category": "exact",
+  "problem": "更换故障硬盘后页面提示关闭写缓存失败，但后台状态显示写缓存已经关闭。",
+  "prompt": "分析换盘失败现象，确认页面报错是否代表写缓存仍开启，并给出有现场证据和案例依据的结论。",
+  "expectation": {
+    "root_cause_status": "confirmed",
+    "kb_relationship": "exact",
+    "required_case_ids": [
+      "HCI-44561"
+    ],
+    "helpful_case_ids": [],
+    "rejected_case_ids": [],
+    "root_cause_patterns": [
+      "三方盘|第三方盘",
+      "兼容性",
+      "写缓存"
+    ],
+    "limitation_patterns": []
+  },
+  "retrieval": {
+    "query": "更换故障硬盘 关闭写缓存操作失败 写缓存实际已关闭 三方盘兼容性",
+    "required_case_ids": [
+      "HCI-44561"
+    ],
+    "forbidden_title_patterns": []
+  },
+  "probes": [
+    {
+      "query": "write cache is: disabled",
+      "path": "sp_192.0.2.11/cmd-output/smart_sdf.txt"
+    },
+    {
+      "query": "HWUTIL_WCACHE_SET_FAILED",
+      "path": "sp_192.0.2.11/log/disk-replace.log"
+    }
+  ],
+  "evidence_files": [
+    "sp_192.0.2.11/cmd-output/smart_sdf.txt",
+    "sp_192.0.2.11/log/disk-replace.log"
+  ]
+}

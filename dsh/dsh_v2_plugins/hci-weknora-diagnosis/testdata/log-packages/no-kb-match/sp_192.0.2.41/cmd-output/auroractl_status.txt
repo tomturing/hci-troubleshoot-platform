@@ -1,0 +1,2 @@
+device=aurora0 health=degraded contexts=frozen reset_required=true reason=AURORA_EPOCH_ROLLBACK
+device=aurora1 health=ok contexts=running reset_required=false

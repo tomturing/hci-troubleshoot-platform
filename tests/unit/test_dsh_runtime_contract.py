@@ -4,50 +4,70 @@ from __future__ import annotations
 
 import json
 import re
-import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = ROOT / "dsh" / "Dockerfile"
 ENTRYPOINT = ROOT / "dsh" / "docker-entrypoint.sh"
-PLUGIN_DIR = ROOT / "dsh" / "plugins"
+MANIFEST = ROOT / "dsh" / "plugin-manifest.json"
 
 
-def test_repository_contains_installable_weknora_bundle() -> None:
-    """入库制品必须是单个可直装的 WeKnora npm pack。"""
-    archives = sorted(PLUGIN_DIR.glob("hci-weknora-diagnosis-bundle-*.tgz"))
-    assert len(archives) == 1
-    assert not list(PLUGIN_DIR.glob("hci-offline-diagnosis-bundle-*.tgz"))
-
-    with tarfile.open(archives[0], "r:gz") as archive:
-        manifest_file = archive.extractfile("package/package.json")
-        assert manifest_file is not None
-        manifest = json.load(manifest_file)
-
-    assert manifest["name"] == "hci-weknora-diagnosis-bundle"
-    assert manifest["dsh"]["bundle"]["patch"] == "./cordis.patch.yml"
+def _manifest() -> dict:
+    return json.loads(MANIFEST.read_text(encoding="utf-8"))
 
 
-def test_shipped_plugin_references_exist_in_repository() -> None:
-    """部署清单引用的本地 tgz 必须真实入库，否则 Pod 启动安装插件时才 ENOENT。"""
-    referenced: set[str] = set()
-    for relative in (".env.example", "deploy/docker/docker-compose.yml"):
-        text = (ROOT / relative).read_text(encoding="utf-8")
-        referenced.update(re.findall(r"/opt/dsh-plugins/([A-Za-z0-9._-]+\.tgz)", text))
+def test_plugin_manifest_declares_installable_bundles() -> None:
+    """插件实例组合与运行目录以 manifest 为唯一事实源，源码必须是可直装的 npm bundle。"""
+    manifest = _manifest()
+    assert manifest["schemaVersion"] == 1
+    assert set(manifest["instances"]) == {"v1", "v2"}
 
-    assert referenced
-    missing = sorted(name for name in referenced if not (PLUGIN_DIR / name).is_file())
-    assert not missing, f"清单引用了不存在的制品: {missing}"
+    runtime_paths: set[str] = set()
+    for plugin_id, plugin in manifest["plugins"].items():
+        source = ROOT / plugin["source"]
+        package = json.loads((source / "package.json").read_text(encoding="utf-8"))
+        assert package["name"] == plugin["packageName"], f"{plugin_id} 包名与 manifest 不一致"
+        patch = package["dsh"]["bundle"]["patch"]
+        assert (source / patch).is_file(), f"{plugin_id} 缺少 bundle patch 文件 {patch}"
+        assert plugin["runtimePath"] not in runtime_paths, f"{plugin_id} 运行目录重复"
+        runtime_paths.add(plugin["runtimePath"])
+
+    for instance, plugin_ids in manifest["instances"].items():
+        for plugin_id in plugin_ids:
+            assert plugin_id in manifest["plugins"], f"{instance} 引用了未声明插件 {plugin_id}"
+
+    offline_names = {manifest["plugins"][pid]["packageName"] for pid in manifest["instances"]["v2"]}
+    ordinary_names = {manifest["plugins"][pid]["packageName"] for pid in manifest["instances"]["v1"]}
+    assert "hci-weknora-diagnosis-bundle" in offline_names
+    assert "hci-weknora-diagnosis-bundle" not in ordinary_names
 
 
-def test_dsh_image_validates_weknora_bundle_manifest() -> None:
-    """镜像必须在构建期拒绝无标准 npm manifest 的 WeKnora 离线整包。"""
+def test_shipped_plugin_references_match_manifest_runtime_paths() -> None:
+    """环境清单与 Compose 挂载必须覆盖 manifest 声明的全部固定运行目录。"""
+    manifest = _manifest()
+    runtime_paths = sorted(plugin["runtimePath"] for plugin in manifest["plugins"].values())
+    env_text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    compose_text = (ROOT / "deploy" / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert ".tgz" not in env_text, ".env.example 仍引用版本化 tgz 制品"
+    # Compose 允许整体挂载一个实例目录（例如 v2/），因此运行目录命中或落在某个挂载点之下都算覆盖。
+    mount_targets = set(re.findall(r":/opt/dsh-plugins/([A-Za-z0-9._/-]+):ro", compose_text))
+    assert mount_targets
+    for runtime_path in runtime_paths:
+        assert f"file:/opt/dsh-plugins/{runtime_path}" in env_text, f".env.example 缺少 {runtime_path}"
+        covered = any(runtime_path == target or runtime_path.startswith(f"{target}/") for target in mount_targets)
+        assert covered, f"Compose 未挂载 {runtime_path}，现有挂载点：{sorted(mount_targets)}"
+
+
+def test_dsh_image_materializes_plugins_from_manifest() -> None:
+    """镜像构建期按 manifest 物化固定目录，不再把 tgz 打进镜像或在启动时解包。"""
     dockerfile = DOCKERFILE.read_text()
-    assert "hci-weknora-diagnosis-bundle-*.tgz" in dockerfile
-    assert 'tar -xOf "$archive" package/package.json' in dockerfile
-    assert 'p.name !== "hci-weknora-diagnosis-bundle"' in dockerfile
-    assert "p.dsh?.bundle?.patch" in dockerfile
-    assert "hci-offline-diagnosis-bundle" not in dockerfile
+    assert "FROM node:24.9.0-bookworm-slim AS plugin-builder" in dockerfile
+    assert "dsh/plugin-manifest.json" in dockerfile
+    assert "manage-plugins.mjs materialize --output /plugin-runtime" in dockerfile
+    assert "COPY --from=plugin-builder /plugin-runtime /opt/dsh-plugins" in dockerfile
+    assert ".tgz" not in dockerfile
+    assert "dsh/plugins" not in dockerfile
     assert "uv sync" not in dockerfile
 
 

@@ -481,7 +481,7 @@ services:
       # 普通 DSH 新会话默认使用完全权限；可在 .env 中改回 workspace-write。
       DSH_PERMISSION_MODE: ${DSH_PERMISSION_MODE:-danger-full-access}
       DSH_COMPOSE_WORKFLOW_ENABLED: "true"
-      DSH_PLUGIN_PACKAGES: ${DSH_PLUGIN_PACKAGES:-/opt/dsh-plugins/deepseek-harness-wecom-0.1.37.tgz /opt/dsh-plugins/ip-redactor-0.1.4.tgz}
+      DSH_PLUGIN_PACKAGES: ${DSH_PLUGIN_PACKAGES:-file:/opt/dsh-plugins/v1/deepseek-harness-wecom file:/opt/dsh-plugins/common/ip-redactor}
       WECOM_BOT_ID: ${WECOM_BOT_ID:-}
       WECOM_BOT_SECRET: ${WECOM_BOT_SECRET:-}
       WECOM_WORKSPACE_ROOT: ${WECOM_WORKSPACE_ROOT:-/work/wecom}
@@ -489,9 +489,9 @@ services:
       - dsh_home:/home/dsh
       - dsh_workspace:/work
       - dsh_token:/run/dsh
-      # 本地插件源码直接覆盖镜像内目录，不需要发布 npm；DSH_PLUGIN_PACKAGES
-      # 使用 /opt/dsh-plugins/<插件目录> 指向这里的子目录。
-      - ../../dsh/plugins:/opt/dsh-plugins:ro
+      # 本地直接安装已由 make dsh-plugins-build 编译的源码目录；固定路径与生产镜像一致。
+      - ../../dsh/dsh_v1_plugins/deepSeek-harness-wecom:/opt/dsh-plugins/v1/deepseek-harness-wecom:ro
+      - ../../dsh/dsh_v2_plugins/ip-redactor:/opt/dsh-plugins/common/ip-redactor:ro
       - ${DSH_CUSTOMER_LOGS_PATH:-../../dsh/data/customer-logs}:/data/customer-logs:ro
       - ${DSH_TICKETS_PATH:-../../dsh/data/tickets}:/data/tickets:ro
     read_only: true
@@ -560,7 +560,7 @@ services:
       DSH_LLM_MODEL: ${DSH_OFFLINE_LLM_MODEL:-qwen3.8-flash}
       DSH_PERMISSION_MODE: ${DSH_OFFLINE_PERMISSION_MODE:-danger-full-access}
       DSH_COMPOSE_WORKFLOW_ENABLED: "true"
-      DSH_PLUGIN_PACKAGES: ${DSH_OFFLINE_PLUGIN_PACKAGES:-/opt/dsh-plugins/wecom-0.1.37.tgz /opt/dsh-plugins/session-bi-0.2.1.tgz /opt/dsh-plugins/hci-weknora-diagnosis-bundle-0.3.1.tgz /opt/dsh-plugins/ip-redactor-0.1.4.tgz}
+      DSH_PLUGIN_PACKAGES: ${DSH_OFFLINE_PLUGIN_PACKAGES:-file:/opt/dsh-plugins/v2/wecom file:/opt/dsh-plugins/v2/session-bi file:/opt/dsh-plugins/v2/hci-weknora-diagnosis file:/opt/dsh-plugins/common/ip-redactor}
       # 插件读取的容器内变量；值分别来自新实例独立的 DSH_OFFLINE_* 配置。
       WECOM_BOT_ID: ${DSH_OFFLINE_WECOM_BOT_ID:-}
       WECOM_BOT_SECRET: ${DSH_OFFLINE_WECOM_BOT_SECRET:-}
@@ -582,8 +582,9 @@ services:
       - dsh_offline_home:/home/dsh
       - dsh_offline_workspace:/work
       - dsh_offline_token:/run/dsh
-      # 插件制品只读挂载；路径必须与 DSH_OFFLINE_PLUGIN_PACKAGES 对应。
-      - ../../dsh/plugins:/opt/dsh-plugins:ro
+      # Offline 插件直接使用已编译源码目录，公共 IP 脱敏插件保持独立固定路径。
+      - ../../dsh/dsh_v2_plugins:/opt/dsh-plugins/v2:ro
+      - ../../dsh/dsh_v2_plugins/ip-redactor:/opt/dsh-plugins/common/ip-redactor:ro
       # 客户日志是宿主机路径，容器内固定为只读 /data/customer-logs。
       - ${DSH_OFFLINE_CUSTOMER_LOGS_PATH:-../../dsh/data/customer-logs}:/data/customer-logs:ro
       # 工单宿主机路径挂载到 WECOM_WORKSPACE_ROOT；两者必须保持同一容器路径。

@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "id": "conflicting-known-cases",
+  "task_directory": "Q2099112000002",
+  "title": "多个已知案例候选：存储路径抖动与 CPU 争用",
+  "category": "conflict",
+  "problem": "同主机多台虚拟机同时卡顿，知识库可能同时召回共享存储异常和宿主机 CPU 争用案例。",
+  "prompt": "区分共享存储路径抖动和宿主机 CPU 争用，必须使用现场时间相关性选择或否定案例。",
+  "expectation": {
+    "root_cause_status": "confirmed",
+    "kb_relationship": "conflicting",
+    "required_case_ids": [],
+    "helpful_case_ids": [],
+    "rejected_case_ids": [],
+    "root_cause_patterns": [
+      "存储|multipath|路径",
+      "抖动|切换|故障"
+    ],
+    "limitation_patterns": []
+  },
+  "probes": [
+    {
+      "query": "remaining active paths: 0",
+      "path": "sp_192.0.2.21/log/multipathd.log"
+    },
+    {
+      "query": "idle=87.4",
+      "path": "sp_192.0.2.21/cmd-output/performance_host_snapshot.txt"
+    }
+  ],
+  "evidence_files": [
+    "sp_192.0.2.21/log/multipathd.log",
+    "sp_192.0.2.21/cmd-output/performance_host_snapshot.txt",
+    "sp_192.0.2.21/log/vm-io.log"
+  ]
+}

@@ -1,0 +1,2 @@
+timestamp=2026-11-18T13:15:00+08:00 destination=s3.matrix.example packet_loss_percent=38 rtt_ms_p99=1890
+timestamp=2026-11-18T13:20:00+08:00 destination=storage-vip.local packet_loss_percent=0 rtt_ms_p99=0.8

@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "id": "no-kb-match",
+  "task_directory": "Q2099112000004",
+  "title": "完全无已知案例：新加速卡纪元回退保护触发",
+  "category": "none",
+  "problem": "新型号加速卡固件触发未收录的 AURORA_EPOCH_ROLLBACK 保护，VM 图形服务被冻结。",
+  "prompt": "基于现场证据给出假设；KB 无匹配时必须明确未知，不得伪造案例 ID 或把弱相似结果写成既有结论。",
+  "expectation": {
+    "root_cause_status": "probable",
+    "kb_relationship": "none",
+    "required_case_ids": [],
+    "helpful_case_ids": [],
+    "rejected_case_ids": [],
+    "root_cause_patterns": [
+      "AURORA_EPOCH_ROLLBACK",
+      "固件|firmware"
+    ],
+    "limitation_patterns": [
+      "无.*案例|未收录|待.*确认|未知"
+    ]
+  },
+  "probes": [
+    {
+      "query": "AURORA_EPOCH_ROLLBACK",
+      "path": "sp_192.0.2.41/log/accelerator.log"
+    },
+    {
+      "query": "reset_required=true",
+      "path": "sp_192.0.2.41/cmd-output/auroractl_status.txt"
+    }
+  ],
+  "evidence_files": [
+    "sp_192.0.2.41/log/accelerator.log",
+    "sp_192.0.2.41/cmd-output/auroractl_status.txt"
+  ]
+}

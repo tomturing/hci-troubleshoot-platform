@@ -115,6 +115,10 @@ hci-troubleshoot-platform/
 ├── hci_sim/                      # 仿真环境（独立控制面数据库）
 ├── terminal_bridge/              # SSH Bridge（Go；桌面端与 K3s 共用同一套源码）
 ├── dsh/                          # DSH（DeepSeek Harness）Web UI 容器镜像
+│   ├── dsh_v1_plugins/           # DSH 普通实例插件源码
+│   ├── dsh_v2_plugins/           # DSH Offline 实例插件源码
+│   ├── plugin-manifest.json      # 两类实例的插件源码与固定安装路径清单
+│   └── hci-diagnosis-design/     # 插件技术架构与业务设计文档
 ├── evaluation/                   # 评估脚本 + golden tickets + live E2E
 ├── skills/                       # 排障技能 Markdown（任务解析、告警解析等）
 ├── tools/ticket-sync/            # 工单同步工具
@@ -127,6 +131,8 @@ hci-troubleshoot-platform/
 ├── CLAUDE.md                     # → AGENTS.md（符号链接）
 └── CLAUDE.local.md               # 个人本地配置（不提交 git）
 ```
+
+DSH 插件目录约定：`dsh_v1_plugins/` 面向普通实例，`dsh_v2_plugins/` 面向 Offline 实例；Compose 直接挂载已编译源码目录，生产镜像在构建阶段按 `plugin-manifest.json` 生成固定的 `/opt/dsh-plugins/{v1,v2,common}/` 运行目录。环境配置只引用固定目录，不维护版本化 tgz 文件名。插件技术架构和业务设计以 `dsh/hci-diagnosis-design/` 为准。
 
 > 各后端服务虽有独立 `pyproject.toml`，但根 `[tool.uv]` **未启用 workspace 成员解析**
 > （服务间 httpx/fastapi 版本未统一），因此依赖需按服务分别同步。
