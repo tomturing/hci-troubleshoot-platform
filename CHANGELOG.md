@@ -1,5 +1,74 @@
 # Changelog
 
+## [2.39.0](https://github.com/tomturing/hci-troubleshoot-platform/compare/v2.38.0...v2.39.0) (2026-12-01)
+
+
+### ✨ 新功能
+
+* **admin:** 优化日志收集任务进展面板展示 ([#1702](https://github.com/tomturing/hci-troubleshoot-platform/issues/1702)) ([147caf9](https://github.com/tomturing/hci-troubleshoot-platform/commit/147caf91eaadaebe5376cae603261a9c3a9862e4))
+* **dsh:** 新会话默认完全权限并启用同轮次继承 workflow ([#1680](https://github.com/tomturing/hci-troubleshoot-platform/issues/1680)) ([4fac01a](https://github.com/tomturing/hci-troubleshoot-platform/commit/4fac01a4f82b7c54a4820cc3190c8bdfa8e9552d))
+* **log-collect:** LC-INSTALL-010 失败态增加强制重装入口 ([1f04ee3](https://github.com/tomturing/hci-troubleshoot-platform/commit/1f04ee32d0a990ed66af4d0e19d78f6b2bce6a4d))
+* **log-collect:** 内容核验改由 5888 归档件，消除已交付误判有疑点 ([#1708](https://github.com/tomturing/hci-troubleshoot-platform/issues/1708)) ([3b2c4de](https://github.com/tomturing/hci-troubleshoot-platform/commit/3b2c4deba05442ac757ba3ff14ec8abeb2439456))
+* **log-collect:** 完成 terminal_bridge 持续上报与 custom-ui 三域状态机收口（PR 3+4） ([#1694](https://github.com/tomturing/hci-troubleshoot-platform/issues/1694)) ([d630675](https://github.com/tomturing/hci-troubleshoot-platform/commit/d630675805a395c1dd95be35e89b0088136e0b7c))
+* **log-collect:** 完成后台对账韧性/可观测性与桥接端观测协程持久化收口 ([#1704](https://github.com/tomturing/hci-troubleshoot-platform/issues/1704)) ([4079998](https://github.com/tomturing/hci-troubleshoot-platform/commit/40799984819c36fe73b393374f9d542255cda8d9))
+* **log-collect:** 旧版桥误判精确改判为升级提示 ([#1706](https://github.com/tomturing/hci-troubleshoot-platform/issues/1706)) ([4359478](https://github.com/tomturing/hci-troubleshoot-platform/commit/43594786f564cfb79f187de70bed2eae6654b370))
+* **log-collect:** 重构日志收集三域状态机后端对账引擎与多客户端接管 ([#1693](https://github.com/tomturing/hci-troubleshoot-platform/issues/1693)) ([9646bd9](https://github.com/tomturing/hci-troubleshoot-platform/commit/9646bd967eaa2aee405f196036025483c1e20167))
+* **log-server:** 上传页在传输前拦截未写完的 zip ([#1731](https://github.com/tomturing/hci-troubleshoot-platform/issues/1731)) ([bc8e48b](https://github.com/tomturing/hci-troubleshoot-platform/commit/bc8e48b96b1281301a23590859e4ba65e1746d42))
+* **log-server:** 纳管 5888 日志服务器源码并新增完整工单状态查询接口 ([#1692](https://github.com/tomturing/hci-troubleshoot-platform/issues/1692)) ([c0e761f](https://github.com/tomturing/hci-troubleshoot-platform/commit/c0e761f91ffe093e11f3fadabaf130265e294d4f))
+* **terminal:** 新增实时交互终端模式二并支持 PTY 窗口自适应与完整回放录制 ([#1682](https://github.com/tomturing/hci-troubleshoot-platform/issues/1682)) ([82d1389](https://github.com/tomturing/hci-troubleshoot-platform/commit/82d1389c63f109de440a0f32b7a519c663a4ef9f))
+* **ticket-sync:** 手动同步放开内容判定，自动巡检保持不变 ([#1671](https://github.com/tomturing/hci-troubleshoot-platform/issues/1671)) ([09f1e7d](https://github.com/tomturing/hci-troubleshoot-platform/commit/09f1e7d20f4c43c7144c38e569dc3b6b467bf057))
+* **ticket-sync:** 支持解压节点每日 tar.zst 归档 ([#1678](https://github.com/tomturing/hci-troubleshoot-platform/issues/1678)) ([44eda50](https://github.com/tomturing/hci-troubleshoot-platform/commit/44eda50e2aa717ae7a9df3d2378318588050343d))
+
+
+### 🐛 Bug 修复
+
+* **acli:** 插件单文件上限由 1MiB 上调至 5MiB ([#1663](https://github.com/tomturing/hci-troubleshoot-platform/issues/1663)) ([d7e15fa](https://github.com/tomturing/hci-troubleshoot-platform/commit/d7e15fa96725bede1cc68026d7d7f6ccb330121a))
+* **bridge:** 修复 obslog worker 泄漏导致的 CI 临时目录清理失败 ([#1697](https://github.com/tomturing/hci-troubleshoot-platform/issues/1697)) ([dc06316](https://github.com/tomturing/hci-troubleshoot-platform/commit/dc063161e06b5be560bda48dc155402a36cc3d80))
+* **case-service:** 修复认领 SQL 参数歧义导致 500 ([#1721](https://github.com/tomturing/hci-troubleshoot-platform/issues/1721)) ([b624bbc](https://github.com/tomturing/hci-troubleshoot-platform/commit/b624bbc53df25b6da0fdf8dbf635e935733a1746))
+* **ci:** DSH 晋级远端复核补回 Offline values 与第三个实参 ([#1729](https://github.com/tomturing/hci-troubleshoot-platform/issues/1729)) ([fc288fb](https://github.com/tomturing/hci-troubleshoot-platform/commit/fc288fb57216ac0602684e11bf053b7c103c3816))
+* **delivery:** 补齐等待阶段契约并修复交付会话跨节点误投 ([#1667](https://github.com/tomturing/hci-troubleshoot-platform/issues/1667)) ([0a1f20b](https://github.com/tomturing/hci-troubleshoot-platform/commit/0a1f20b4a63de3ed89dfd3b8ed0fcdecbd2fb34c))
+* **dsh:** 0.2.3 制品换成可直装的标准 bundle ([#1668](https://github.com/tomturing/hci-troubleshoot-platform/issues/1668)) ([0e37f55](https://github.com/tomturing/hci-troubleshoot-platform/commit/0e37f555b1aaceff462d7b0283cb6d99ccd036be))
+* **dsh:** 启动前清理失效 profile 依赖，修复镜像升级 CrashLoop ([#1674](https://github.com/tomturing/hci-troubleshoot-platform/issues/1674)) ([c8d95df](https://github.com/tomturing/hci-troubleshoot-platform/commit/c8d95df540b33e21e0629b730671c4decf8da0cd))
+* **dsh:** 已满足 profile 时跳过插件安装，避免启动探针超时 ([#1675](https://github.com/tomturing/hci-troubleshoot-platform/issues/1675)) ([c8fee79](https://github.com/tomturing/hci-troubleshoot-platform/commit/c8fee794b1bc6712746216dbb304b9c22f7adc6b))
+* **log-collect:** 不支持场景不展示并在建任务前阻断 ([#1676](https://github.com/tomturing/hci-troubleshoot-platform/issues/1676)) ([ff2a225](https://github.com/tomturing/hci-troubleshoot-platform/commit/ff2a22510f24a470e03f1db48dfbf4eda14b9dfe))
+* **log-collect:** 任务进展翻页被查询逻辑重置回第 1 页 ([#1717](https://github.com/tomturing/hci-troubleshoot-platform/issues/1717)) ([d30bc7a](https://github.com/tomturing/hci-troubleshoot-platform/commit/d30bc7a232ec92f4a9cd8aeeeadbdf98d8d98497))
+* **log-collect:** 体积已精确匹配时 mtime 不再拦人，只留痕 ([#1713](https://github.com/tomturing/hci-troubleshoot-platform/issues/1713)) ([11420b0](https://github.com/tomturing/hci-troubleshoot-platform/commit/11420b00a164822a0559ea71a1a51224cca00284))
+* **log-collect:** 修复日志收集交付空转、预检越界、network-probe 500 与 P1 归档假失败 ([#1681](https://github.com/tomturing/hci-troubleshoot-platform/issues/1681)) ([b34210b](https://github.com/tomturing/hci-troubleshoot-platform/commit/b34210b03aaf8ee06c245aeef519f37eb3b8e705))
+* **log-collect:** 加固三域状态机的写入鉴权、失败转正与并发收敛 ([#1696](https://github.com/tomturing/hci-troubleshoot-platform/issues/1696)) ([f016eba](https://github.com/tomturing/hci-troubleshoot-platform/commit/f016ebae50585bf4c4432bc5087f0ac7f96d9371))
+* **log-collect:** 同节点探测恢复后自动清除 acli 失败态 [env:staging:aihci][agent:codebuddy] ([d49e9d2](https://github.com/tomturing/hci-troubleshoot-platform/commit/d49e9d2f0d2e9ee96958efbcc105638de017df4a))
+* **log-collect:** 对账 detail 改原子合并，不再抹掉内容核验结论 ([#1716](https://github.com/tomturing/hci-troubleshoot-platform/issues/1716)) ([a15110c](https://github.com/tomturing/hci-troubleshoot-platform/commit/a15110c06689c23373088785350e780c61f4c364))
+* **log-collect:** 快检未回时仍保留接管入口 ([#1720](https://github.com/tomturing/hci-troubleshoot-platform/issues/1720)) ([aece799](https://github.com/tomturing/hci-troubleshoot-platform/commit/aece799c086b47cd74f354506802cd92e17a136a))
+* **log-collect:** 接管后不再误留接管提示且保留认领入口 ([#1718](https://github.com/tomturing/hci-troubleshoot-platform/issues/1718)) ([0b342d7](https://github.com/tomturing/hci-troubleshoot-platform/commit/0b342d7ec8193f03a2d03f1b997ba65fa54cb658))
+* **log-collect:** 插件未落盘自动重装一次并修正 LC-INSTALL-010 处理文案 ([#1734](https://github.com/tomturing/hci-troubleshoot-platform/issues/1734)) ([eae32a1](https://github.com/tomturing/hci-troubleshoot-platform/commit/eae32a15ca26c4ad02e86fc031c590349308c327))
+* **log-collect:** 放开 ck_lcam_source 约束，允许 log_server 来源 ([#1712](https://github.com/tomturing/hci-troubleshoot-platform/issues/1712)) ([7794e2c](https://github.com/tomturing/hci-troubleshoot-platform/commit/7794e2cacd3750d6da076b5f55e6d61d3d8e827c))
+* **log-collect:** 核验证据链加固——上传回执、发送字节数、残留包基线 ([#1688](https://github.com/tomturing/hci-troubleshoot-platform/issues/1688)) ([f2f3663](https://github.com/tomturing/hci-troubleshoot-platform/commit/f2f36630a1ce5f0624b703cb4e266080e698778d))
+* **log-collect:** 节点清单为空精确归因，纠正 5888 提示误导 ([#1707](https://github.com/tomturing/hci-troubleshoot-platform/issues/1707)) ([969f4f9](https://github.com/tomturing/hci-troubleshoot-platform/commit/969f4f924a49db6efc1cf69707d16920592c8a6c))
+* **log-collect:** 节点清单获取失败落诊断并修正 LC-SPC-012 归因 ([#1709](https://github.com/tomturing/hci-troubleshoot-platform/issues/1709)) ([aee661c](https://github.com/tomturing/hci-troubleshoot-platform/commit/aee661cbb2a3505346c57620fcaf5ffc37a00d03))
+* **log-collect:** 补偿扫描不得排除 unsupported，否则 5888 升级后无人接上 ([#1711](https://github.com/tomturing/hci-troubleshoot-platform/issues/1711)) ([0ca4738](https://github.com/tomturing/hci-troubleshoot-platform/commit/0ca473844d35b488d75d90b889ab5525d7f657dd))
+* **log-collect:** 质量约束补齐 incomplete，收敛为单一字面量 ([#1715](https://github.com/tomturing/hci-troubleshoot-platform/issues/1715)) ([91cc35e](https://github.com/tomturing/hci-troubleshoot-platform/commit/91cc35e2ed55ad6893a36251d004fd23b6f2bb3e))
+* **log-collect:** 重装后收起入口、静音空转回执、显式提示降级 ([#1727](https://github.com/tomturing/hci-troubleshoot-platform/issues/1727)) ([954a753](https://github.com/tomturing/hci-troubleshoot-platform/commit/954a7538cc467789b655ce51155546189a93e49f))
+* **log-collect:** 重装过程与结果常驻可见，并说明历史诊断不可改写 ([b22d1c2](https://github.com/tomturing/hci-troubleshoot-platform/commit/b22d1c2ab93fb7fffa5367017649d0f0e599635d))
+* **log-collect:** 闭合接管节点校验、跨端门禁、epoch 签发与同阶段状态单调 ([#1703](https://github.com/tomturing/hci-troubleshoot-platform/issues/1703)) ([b6eb974](https://github.com/tomturing/hci-troubleshoot-platform/commit/b6eb9744748954a41f35c27542c0b5dd3a94836f))
+* **log-server:** /healthz 回报 build 标记，轮换脚本不再误报成功 ([#1714](https://github.com/tomturing/hci-troubleshoot-platform/issues/1714)) ([8a604c1](https://github.com/tomturing/hci-troubleshoot-platform/commit/8a604c16f521afbbe447f55905faa502c77f42ec))
+* **log-server:** 5888 同工单并发收尾暂存件互删导致规范名丢失 ([#1722](https://github.com/tomturing/hci-troubleshoot-platform/issues/1722)) ([add1808](https://github.com/tomturing/hci-troubleshoot-platform/commit/add1808f333e81305256805874f853c1b20092cf))
+* **log-server:** 发布脚本支持子目录运行时文件 ([#1732](https://github.com/tomturing/hci-troubleshoot-platform/issues/1732)) ([315ed9d](https://github.com/tomturing/hci-troubleshoot-platform/commit/315ed9dcf66f5e09d8a503e0254325a86b6d90ff))
+* **log-server:** 发布门禁改按连接队列判空闲，不再被 keep-alive 挡住 ([#1728](https://github.com/tomturing/hci-troubleshoot-platform/issues/1728)) ([ae4116d](https://github.com/tomturing/hci-troubleshoot-platform/commit/ae4116df45492b77d369d558244640580889eaae))
+* **log-sync:** 单包损坏不再拖死整单同步，5888 落盘前校验 zip 结构 ([#1725](https://github.com/tomturing/hci-troubleshoot-platform/issues/1725)) ([7be06e4](https://github.com/tomturing/hci-troubleshoot-platform/commit/7be06e486db9c064f61fd5e3c3a357675edb0237))
+* **terminal:** 拦截侧栏折叠或展开初期极窄容器误触发 2 列 fit 与 resize ([#1683](https://github.com/tomturing/hci-troubleshoot-platform/issues/1683)) ([5257164](https://github.com/tomturing/hci-troubleshoot-platform/commit/52571648543d5573a9efed380cd9248a17282604))
+* **ui:** 修正 retrying 阶段被渲染成上传中 ([#1670](https://github.com/tomturing/hci-troubleshoot-platform/issues/1670)) ([d157415](https://github.com/tomturing/hci-troubleshoot-platform/commit/d15741590738cb25d84ceb21823f6869d8584706))
+* 日志收集修复残留收口 ([#1679](https://github.com/tomturing/hci-troubleshoot-platform/issues/1679)) ([55266b5](https://github.com/tomturing/hci-troubleshoot-platform/commit/55266b5a5e97beb6e0ed8449c4b46e278069291f))
+* 日志收集归档体积误报——期望值绑定观测来源 ([#1686](https://github.com/tomturing/hci-troubleshoot-platform/issues/1686)) ([64b4ec3](https://github.com/tomturing/hci-troubleshoot-platform/commit/64b4ec3c8ddd8e9e5173991e78b7583805ad5adb))
+
+
+### ♻️ 代码重构
+
+* **dsh:** 插件改为固定源码目录装配，环境晋级同步两实例 tag ([#1724](https://github.com/tomturing/hci-troubleshoot-platform/issues/1724)) ([01f876e](https://github.com/tomturing/hci-troubleshoot-platform/commit/01f876e930003e828d13a3f9982b549482f8b744))
+
+
+### 📝 文档
+
+* **log-sync:** 补记残包工单的上线方式与现场状态 ([#1726](https://github.com/tomturing/hci-troubleshoot-platform/issues/1726)) ([11a9eb2](https://github.com/tomturing/hci-troubleshoot-platform/commit/11a9eb27777228e33c4c6eda3b126094e5032c27))
+
 ## [2.38.0](https://github.com/tomturing/hci-troubleshoot-platform/compare/v2.37.0...v2.38.0) (2026-11-25)
 
 
