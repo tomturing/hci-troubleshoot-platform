@@ -1435,6 +1435,22 @@ async def lifespan(app: FastAPI):
     logger.info("服务退出 已终止任务数=%d", len(pending))
 
 
+def _deep_scan_due(registry: JobRegistry, now_monotonic: float) -> bool:
+    """宽窗口补扫是否到点。
+
+    `last_deep_scan_at` 的哨兵是 `0.0`（从未补扫），**不能**直接参与减法：
+    `time.monotonic()` 的起点是开机时刻，刚启动的机器上它只有几十秒，
+    `now - 0 < 300` 会把"从未扫过"误判成"刚扫过"，导致重启后前 5 分钟内
+    失败任务的补扫全部被跳过（2026-12-02 接入 CI 时，全新 runner 上
+    monotonic 只有几秒，这条判断当场被测试抓住——生产上重启后同样会
+    漏掉第一轮补扫）。
+    """
+    last = registry.last_deep_scan_at
+    if last <= 0.0:
+        return True
+    return now_monotonic - last >= DEEP_SCAN_MIN_INTERVAL_SECONDS
+
+
 async def _auto_discover(cfg: Config, registry: JobRegistry, now: datetime) -> int:
     """自动发现候选：当天新归档 + 有失败记录的旧归档，并做单轮限流。
 
@@ -1456,7 +1472,7 @@ async def _auto_discover(cfg: Config, registry: JobRegistry, now: datetime) -> i
         # 而限流只挡住入队、挡不住这趟遍历。补扫的语义是"给失败任务第二次机会"，
         # 5 分钟粒度完全够用。
         since_last = time.monotonic() - registry.last_deep_scan_at
-        if since_last < DEEP_SCAN_MIN_INTERVAL_SECONDS:
+        if not _deep_scan_due(registry, time.monotonic()):
             logger.info(
                 "宽窗口补扫未到间隔，本轮跳过 待重试=%d 距上次=%.0fs",
                 len(retry_ids),
