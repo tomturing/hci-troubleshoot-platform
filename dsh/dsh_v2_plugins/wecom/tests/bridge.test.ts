@@ -330,8 +330,7 @@ describe('WeComHarnessBridge', () => {
     await client.message(groupTextMessage('请分析日志', 'm-group-unbound'))
 
     expect(client.replies[0]?.content).toContain('当前群尚未绑定日志目录')
-    expect(client.replies[0]?.content).toContain('责任人：{责任人}；责任小组：{小组名}')
-    expect(client.replies[0]?.content).toContain('weknora排查思路是否检索：是；问题：')
+    expect(client.replies[0]?.content).toContain('目录：{工单号}；问题：')
     await bridge.stop()
   })
 

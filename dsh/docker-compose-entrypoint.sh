@@ -37,7 +37,7 @@ cat > "$PATCH_FILE" <<EOF
     model: "${MODEL}"
 EOF
 
-# Compose 的普通与离线实例都通过此开关追加 workflow；未设置时保持原有单 Agent 配置。
+# Compose 的普通实例与 DSH-V2 实例都通过此开关追加 workflow；未设置时保持原有单 Agent 配置。
 if [ "${DSH_COMPOSE_WORKFLOW_ENABLED:-false}" = "true" ]; then
     cat >> "$PATCH_FILE" <<'EOF'
 - id: workflow-ptc

@@ -19,8 +19,8 @@ test('root can orchestrate while direct children only use HCI read tools', () =>
   } }
   apply(ctx)
   listeners.get('agent/created')({ agent: { ctx: { systemPrompt: prompt } } })
-  assert.equal(sections[0].name, 'tool:workflow')
-  assert.match(sections[0].text, /独立只读取证/)
+  assert.match(sections.find(section => section.name === 'tool:workflow').text, /独立只读取证/)
+  assert.match(sections.find(section => section.name === 'hci:investigation-efficiency').text, /citation_templates/)
   assert.deepEqual(denied.sort(), ['bash', 'subagent'])
   assert.equal(guards[0]({ name: 'workflow', agent: { session: { header: {} } } }), undefined)
   assert.match(guards[0]({ name: 'subagent' }), /bounded workflow/)
@@ -53,9 +53,9 @@ test('root must publish a Harness and default WeKnora plan before formal evidenc
   assert.equal(gate({ name: 'hci_kb_list_knowledge_bases', agent: agent() }), undefined)
   assert.equal(gate({ name: 'mcp__hci_weknora__support_inventory', agent: agent() }), undefined)
   assert.equal(gate({ name: 'hci_quick_ask', agent: agent() }), undefined)
-  assert.match(gate({ name: 'mcp__hci_weknora__support_search', agent: agent() }), /WeKnora 案例候选/)
+  assert.match(gate({ name: 'mcp__hci_weknora__support_search', agent: agent() }), /案例候选/)
 
-  const visible = '## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |\n### WeKnora 案例候选\n| 案例候选 | 验证目标 |\n|---|---|\n| 历史案例 A | 核对适用条件 |'
+  const visible = '## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |\n### 案例候选\n| 案例候选 | 验证目标 |\n|---|---|\n| 历史案例 A | 核对适用条件 |'
   assert.equal(gate({ name: 'mcp__hci_weknora__support_search', agent: agent(visible) }), undefined)
 })
 

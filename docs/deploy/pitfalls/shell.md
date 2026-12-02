@@ -2,7 +2,7 @@
 status: active
 category: deploy
 audience: operator
-last_updated: 2026-11-23
+last_updated: 2026-12-02
 owner: team
 ---
 
@@ -213,3 +213,15 @@ AUTH failed: WRONGPASS invalid username-password pair or user is disabled.
 3. `AUTH failed` 不必然是密码错：把 `-a` 参数换成变量引用形式比对，能立刻区分「值传错」与「根本没展开」。
 
 **参考案例**：2026-11-23 `make weknora-up` 连续两轮分别卡在 redis、neo4j 的 `unhealthy`。
+
+## D-031：本地 `file:` 依赖摘要变化后，仅 `pnpm add` 不会刷新 profile 中的 node_modules
+
+**触发场景**：DSH 入口用 `.plugin-digest` 判断固定源码目录与持久化 profile 是否一致；源码内容变化但依赖 specifier 仍是同一个 `file:/opt/dsh-plugins/...` 时，入口仍调用 `dsh plugin add <同一路径>`。
+
+**症状**：容器 stdout 显示 `installing profile plugin` 且 pnpm 解析到新版本，但 profile 内 `node_modules/<name>/package.json` 与 `.plugin-digest` 仍是旧内容；重启不生效，新插件逻辑始终不出现。plugin-manager 的 `pnpm.log` 为空，进一步误导为“没有安装动作”。
+
+**根因**：`dsh plugin` 只是把参数转发给 pnpm。pnpm 看到 specifier 与 lockfile 已存在，认定依赖已满足，不会重新物化同 specifier 的本地目录；摘要检查虽然正确触发了 pending，但普通 `add` 不足以替换已有目录。
+
+**正确做法**：摘要不一致时先 `dsh plugin remove <包名>` 再 `dsh plugin add <同一路径>`，并在 add 后重新读取 installed `.plugin-digest` 与源码摘要比对；不一致直接 fail loud。禁止只看 stdout 的 pnpm 解析行就认定安装成功。
+
+**参考案例**：2026-12-02 `session-bi` 0.2.1→0.2.2 与 `hci-weknora-diagnosis-bundle` 0.3.1→0.3.2 升级后，profile 内仍是旧版本，源码摘要与 installed 摘要不一致。

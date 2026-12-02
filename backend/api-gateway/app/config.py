@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     DSH_SERVICE_URL: str = "http://dsh.hci-dsh.svc.cluster.local:8080"
     # 对外暴露的子路径，需与 DSH chart 的 ingress.path 及 --public-url 保持一致
     DSH_PUBLIC_PATH: str = "/dsh/"
-    # HCI 单 Agent 离线诊断 DSH：与旧诊断实例使用不同的 Service、路径和会话空间。
+    # DSH-V2：与旧诊断实例使用不同的 Service、路径和会话空间。
     DSH_OFFLINE_SERVICE_URL: str = "http://dsh-offline.hci-dsh.svc.cluster.local:8080"
     DSH_OFFLINE_PUBLIC_PATH: str = "/dsh-offline/"
     # === WeKnora 知识库（独立 namespace hci-weknora） ===

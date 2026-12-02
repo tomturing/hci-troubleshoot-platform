@@ -87,7 +87,7 @@ def test_admin_gets_relative_launch_url():
 
 
 def test_admin_gets_independent_offline_launch_url():
-    """新版 HCI 单 Agent DSH 返回独立路径，不能误复用旧实例入口。"""
+    """新版 DSH-V2 返回独立路径，不能误复用旧实例入口。"""
     with _patch_upstream(200, "tok-offline"):
         response = _admin_client().get(DSH_OFFLINE_LAUNCH_URL)
     assert response.status_code == 200

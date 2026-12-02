@@ -30,9 +30,14 @@ const CHILD_TOOLS = new Set([...TOOL_NAMES.filter(name => name !== 'hci_evidence
 export function apply(ctx) {
   ctx.on('agent/created', ({ agent }) => {
     agent.ctx.systemPrompt.section({
+      name: 'hci:investigation-efficiency',
+      order: agent.ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
+      text: '取证效率：同一材料批次复用 inventory 文件清单，材料更新才 refresh。先按组件/节点/文件 pattern 缩小范围；同一批文件的多个字面关键词合并到 support_search.queries，并明确 any/all。已有命中只回读必要上下文，不为精确总数重复全扫。独立检查只有净收益明确才按现有 workflow 限额并行；有依赖的先完成前置检查。覆盖不足保持 partial，不因预算到时推定排除。关键机制、必要前提及影响处置的竞争解释已核对后收口，不扩大旁路调查。报告前调用 hci_evidence_status，一次补齐缺失项，使用 citation_templates 的原名和链接，避免重复生成全文修正引用。',
+    })
+    agent.ctx.systemPrompt.section({
       name: 'tool:workflow',
       order: agent.ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
-      text: '诊断任务正式取证前必须先给用户展示“## 初始排查计划”，包含“### 诊断起点”与“### Harness 初步推测”。默认开启 WeKnora 排查思路检索：计划前最多做一次 hci_quick_ask 和少量 support_inventory/rule_read；计划必须分别列出“### Harness 初步推测”和“### WeKnora 案例候选”，并给出验证目标与区分判据。明确关闭 WeKnora 时只列 Harness 推测并注明关闭。计划可与下一次工具调用放在同一条 Assistant 消息中。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。',
+      text: '诊断任务正式取证前必须先给用户展示“## 初始排查计划”，包含“### 诊断起点”与“### Harness 初步推测”。默认开启 WeKnora 排查思路检索：计划前最多做一次 hci_quick_ask 和少量 support_inventory/rule_read；计划必须分别列出“### Harness 初步推测”和“### 案例候选”，并给出验证目标与区分判据。明确关闭 WeKnora 时只列 Harness 推测并注明关闭。计划可与下一次工具调用放在同一条 Assistant 消息中。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。',
     })
   })
   if (typeof ctx.tools.presentAs === 'function') ctx.tools.presentAs('native')

@@ -102,7 +102,7 @@ def test_dsh_sync_updates_ordinary_and_offline_tags_together(tmp_path: Path) -> 
 
 
 def test_ci_remote_verification_checks_both_dsh_values_files() -> None:
-    """晋级 job 推送后的远端复核必须读回普通与 Offline 两份 values 并传满三个参数。
+    """晋级 job 推送后的远端复核必须读回普通与 DSH-V2 两份 values 并传满三个参数。
 
     2026-12-01 实测事故：函数签名改成三参数后，远端复核仍按两参数调用，`$3` unbound
     让 dev 晋级成功、staging 从未执行；只改函数体而漏改调用点不会被任何现有测试发现。
@@ -112,4 +112,4 @@ def test_ci_remote_verification_checks_both_dsh_values_files() -> None:
     assert len(calls) >= 2, f"晋级 job 的校验调用数量异常，正则可能已失效：{calls}"
     for call in calls:
         assert call.count('"${') == 3, f"verify_values_file 必须传三个文件参数：{call}"
-    assert 'git show "origin/main:${DSH_OFFLINE_VALUES_FILE}"' in workflow, "远端复核没有读回 Offline values"
+    assert 'git show "origin/main:${DSH_OFFLINE_VALUES_FILE}"' in workflow, "远端复核没有读回 DSH-V2 values"

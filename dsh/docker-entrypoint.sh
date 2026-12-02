@@ -108,14 +108,14 @@ for (const pkg of packages) {
       acceptedSpecs = [`file:${source}`];
     }
   } catch {
-    pending.push(pkg);
+    pending.push(["", pkg, ""]);
     continue;
   }
   const installedRoot = path.join(profileDir, "node_modules", name);
   const installed = fs.existsSync(path.join(installedRoot, "package.json"));
   const dependencyMatches = acceptedSpecs.includes(dependencies[name]);
   if (!installed || !dependencyMatches || !bundles.includes(name)) {
-    pending.push(pkg);
+    pending.push([name, pkg, ""]);
     continue;
   }
   if (sourceDigest) {
@@ -124,13 +124,12 @@ for (const pkg of packages) {
       installedDigest = fs.readFileSync(path.join(installedRoot, ".plugin-digest"), "utf8").trim();
     } catch {}
     if (installedDigest !== sourceDigest) {
-      pending.push(pkg);
-      continue;
+      pending.push([name, pkg, "force"]);
     }
   }
 }
 
-process.stdout.write(pending.join(" "));
+process.stdout.write(pending.map((item) => item.join("\t")).join("\n"));
 NODE
 )"
     if [ -z "$PENDING_PACKAGES" ]; then
@@ -138,9 +137,27 @@ NODE
     else
         # 真正需要安装时优先使用持久化 home 的 pnpm 缓存，减少对 registry 的依赖。
         export npm_config_prefer_offline=true
-        for PACKAGE in $PENDING_PACKAGES; do
+        printf '%s\n' "$PENDING_PACKAGES" | while IFS="$(printf '\t')" read -r PLUGIN_NAME PACKAGE FORCE; do
+            [ -n "$PACKAGE" ] || continue
+            if [ "$FORCE" = "force" ] && [ -n "$PLUGIN_NAME" ]; then
+                # file: 依赖的 specifier 未变时，pnpm add 可能认定已安装而不刷新
+                # node_modules；先 remove 再 add，确保摘要变化真正落到 profile。
+                echo "[dsh-entrypoint] digest 已变化，移除旧插件: ${PLUGIN_NAME}"
+                dsh plugin --profile "$DSH_PROFILE" remove "$PLUGIN_NAME"
+            fi
             echo "[dsh-entrypoint] installing profile plugin: ${PACKAGE}"
             dsh plugin --profile "$DSH_PROFILE" add "$PACKAGE"
+
+            # add 完成后再核对一次摘要，避免「日志显示安装成功但插件仍是旧内容」。
+            SOURCE_DIR="${PACKAGE#file:}"
+            if [ -n "$PLUGIN_NAME" ] && [ -f "$SOURCE_DIR/.plugin-digest" ]; then
+                SOURCE_DIGEST="$(cat "$SOURCE_DIR/.plugin-digest")"
+                INSTALLED_DIGEST="$(cat "$PROFILE_DIR/node_modules/$PLUGIN_NAME/.plugin-digest" 2>/dev/null || true)"
+                if [ "$SOURCE_DIGEST" != "$INSTALLED_DIGEST" ]; then
+                    echo "[dsh-entrypoint] ERROR: 插件 ${PLUGIN_NAME} 安装后摘要仍不匹配（source=${SOURCE_DIGEST} installed=${INSTALLED_DIGEST}）" >&2
+                    exit 1
+                fi
+            fi
         done
     fi
 fi

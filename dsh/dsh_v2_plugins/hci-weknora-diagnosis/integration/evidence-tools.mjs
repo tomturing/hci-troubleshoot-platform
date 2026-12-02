@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { opendir, lstat, readFile, realpath, stat } from 'node:fs/promises'
+import { opendir, readFile, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createGunzip, createZstdDecompress } from 'node:zlib'
@@ -136,7 +136,7 @@ async function buildInventory(root, sourceRoot) {
       handle = await opendir(directory)
       const entries = []
       for await (const entry of handle) entries.push(entry)
-      entries.sort((left, right) => left.name.localeCompare(right.name))
+      entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
       for (const entry of entries) {
         entriesVisited += 1
         if (entriesVisited > MAX_FILES) {
@@ -145,8 +145,9 @@ async function buildInventory(root, sourceRoot) {
         }
         const absolute = resolve(directory, entry.name)
         const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
-        const info = await lstat(absolute)
-        if (info.isSymbolicLink()) {
+        // 直接使用 readdir 的类型信息，避免大支持包逐文件串行 lstat。
+        // 实际读取仍通过 resolveSourceFile 重新核对真实路径与文件类型。
+        if (entry.isSymbolicLink()) {
           let target
           try { target = await realpath(absolute) } catch {
             skipped.push({ path: relativePath, reason: 'symlink_target_unavailable' })
@@ -156,10 +157,10 @@ async function buildInventory(root, sourceRoot) {
             files.push(relativePath)
           }
           else skipped.push({ path: relativePath, reason: 'symlink_target_outside_source_root' })
-        } else if (info.isDirectory()) {
+        } else if (entry.isDirectory()) {
           await walk(absolute, relativePath)
           if (!complete) return
-        } else if (info.isFile()) {
+        } else if (entry.isFile()) {
           files.push(relativePath)
         }
         else skipped.push({ path: relativePath, reason: 'non_regular' })
@@ -171,22 +172,33 @@ async function buildInventory(root, sourceRoot) {
     }
   }
   await walk(root)
-  return { files, skipped, complete, entriesVisited }
+  // 游标使用字符串比较，排序必须采用同一口径（不能使用 localeCompare）。
+  return { files: files.sort(), skipped, complete, entriesVisited }
 }
 
-async function inventoryPaths(root, sourceRoot, matcher = () => true) {
+async function inventoryPaths(root, sourceRoot, matcher = () => true, refresh = false) {
   const key = `${root}\0${sourceRoot ?? ''}`
-  let pending = inventoryCache.get(key)
-  if (pending === undefined) {
+  if (refresh) inventoryCache.delete(key)
+  // 同步完成标记变化或目录被原子替换时丢弃旧清单；未标记的嵌套修改由 refresh 显式刷新。
+  const fingerprint = info => info ? `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}` : ''
+  const rootInfo = await stat(root)
+  let markerInfo
+  try { markerInfo = await stat(resolve(root, '.sync-meta.json')) } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  const generation = `${fingerprint(rootInfo)}\0${fingerprint(markerInfo)}`
+  let cached = inventoryCache.get(key)
+  if (cached?.generation !== generation) {
+    inventoryCache.delete(key)
     while (inventoryCache.size >= MAX_INVENTORY_CACHE_ENTRIES) {
       inventoryCache.delete(inventoryCache.keys().next().value)
     }
-    pending = buildInventory(root, sourceRoot)
-    inventoryCache.set(key, pending)
+    cached = { generation, pending: buildInventory(root, sourceRoot) }
+    inventoryCache.set(key, cached)
   }
   let found
-  try { found = await pending } catch (error) {
-    inventoryCache.delete(key)
+  try { found = await cached.pending } catch (error) {
+    if (inventoryCache.get(key) === cached) inventoryCache.delete(key)
     throw error
   }
   return { ...found, files: found.files.filter(matcher) }
@@ -537,11 +549,12 @@ function scope(roots) {
 }
 
 export async function inventory(roots, args = {}) {
+  const started = performance.now()
   const pattern = typeof args.pattern === 'string' ? args.pattern : '*'
   const matcher = globRegex(pattern)
   const offset = bounded(args.offset, 0, 0, MAX_FILES, 'offset')
   const limit = bounded(args.limit, 100, 1, 200, 'limit')
-  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path))
+  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true)
   const matches = found.files
   const files = matches.slice(offset, offset + limit)
   return {
@@ -552,6 +565,7 @@ export async function inventory(roots, args = {}) {
     skipped_count: found.skipped.length,
     skipped: found.skipped.slice(0, 100),
     skipped_truncated: found.skipped.length > 100,
+    elapsed_ms: Math.round(performance.now() - started),
   }
 }
 
@@ -601,6 +615,7 @@ export async function read(roots, args = {}) {
 }
 
 export async function search(roots, args = {}) {
+  const started = performance.now()
   const query = typeof args.query === 'string' ? args.query : ''
   const queries = Array.isArray(args.queries)
     ? [...new Set(args.queries.filter(item => typeof item === 'string').map(item => item.trim()).filter(Boolean))]
@@ -613,7 +628,7 @@ export async function search(roots, args = {}) {
     throw new Error('Expected 1-20 literal queries (1-1000 characters each)')
   }
   const matcher = globRegex(pattern)
-  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path))
+  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true)
   const candidates = found.files.filter(path => afterPath === undefined || path > afterPath)
   const matches = []
   const skipped = [...found.skipped]
@@ -669,6 +684,7 @@ export async function search(roots, args = {}) {
     candidate_files: candidates.length,
     entries_visited: found.entriesVisited,
     bytes_scanned: bytesScanned,
+    elapsed_ms: Math.round(performance.now() - started),
     skipped_count: skipped.length,
     skipped: skipped.slice(0, 100),
     skipped_truncated: skipped.length > 100,
@@ -746,9 +762,9 @@ export function definitions(config = {}) {
         column_start: { type: 'integer' }, max_chars: { type: 'integer' },
       }, required: ['path'], additionalProperties: false,
     }, ruleRead),
-    definition('support_inventory', 'Discover files only in this session\'s bound HCI support package.', {
+    definition('support_inventory', 'Discover files only in this session\'s bound HCI support package. Reuse the cached file list; set refresh=true after material changes.', {
       type: 'object', properties: {
-        pattern: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' },
+        pattern: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' }, refresh: { type: 'boolean' },
       }, additionalProperties: false,
     }, inventory, config),
     definition('support_read', 'Read UTF-8 source lines from this session\'s bound HCI support package and return an E citation.', {
@@ -762,6 +778,7 @@ export function definitions(config = {}) {
         query: { type: 'string' }, queries: { type: 'array', items: { type: 'string' }, maxItems: 20 },
         match_mode: { type: 'string', enum: ['any', 'all'] }, pattern: { type: 'string' },
         after_path: { type: 'string' }, limit: { type: 'integer' },
+        refresh: { type: 'boolean' },
       }, anyOf: [{ required: ['query'] }, { required: ['queries'] }], additionalProperties: false,
     }, search, config),
     definition('support_archive_inventory', 'List members of one bound .tar/.tar.gz/.tar.zst archive without extracting it.', {

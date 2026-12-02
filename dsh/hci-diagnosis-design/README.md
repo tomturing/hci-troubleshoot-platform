@@ -1,4 +1,4 @@
-# HCI 离线诊断设计
+# DSH-V2 设计
 
 当前架构并不要求单 Agent，而是采用根 Agent 加受控只读子 Agent 的多 Agent 协作模式。
 

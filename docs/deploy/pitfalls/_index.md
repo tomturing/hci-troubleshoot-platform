@@ -2,7 +2,7 @@
 status: active
 category: deploy
 audience: agent
-last_updated: 2026-11-23
+last_updated: 2026-12-02
 owner: team
 update_trigger: 新增部署坑 / 发现部署问题 / PIT 编号变更
 ---
@@ -15,7 +15,7 @@ update_trigger: 新增部署坑 / 发现部署问题 / PIT 编号变更
 > 2. 再写入对应分类 file
 > 3. 同一 commit/PR 提交，不允许分开提交
 >
-> **下一个可用编号：D-031**（旧格式延续：PIT-050）
+> **下一个可用编号：D-032**（旧格式延续：PIT-050）
 
 ---
 
@@ -95,6 +95,7 @@ update_trigger: 新增部署坑 / 发现部署问题 / PIT 编号变更
 | **D-028** | shell.md | CI 的 compose 隐式构建不继承 build-push-action 的 `MIRROR_MODE=off`，海外 Runner 走阿里云源时 `apk upgrade` 撞包 404；compose 必须显式声明 build args |
 | **D-029** | shell.md | arm64 宿主机 + 单架构镜像时 Compose 在 manifest 解析阶段直接失败（no matching manifest for linux/arm64/v8）；只对缺 arm64 变体的服务显式钉 `platform`，不要整栈钉 amd64 |
 | **D-030** | shell.md | Compose healthcheck 的 `-p '$${VAR}'` 单引号在 `CMD-SHELL` 下阻断展开，redis/neo4j 恒定 WRONGPASS/permission denied，容器 unhealthy 却不影响手工登录 |
+| **D-031** | shell.md | 本地 `file:` 依赖摘要变化后仅 `pnpm add` 不刷新 node_modules，必须先 remove 再 add 并复核摘要 |
 
 ---
 
