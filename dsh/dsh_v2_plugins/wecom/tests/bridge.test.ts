@@ -286,6 +286,19 @@ describe('WeComHarnessBridge', () => {
     expect(client.replies[1]?.content).toBe('# Model reply\n\n- first\n- second')
     expect(client.replies[1]?.items).toHaveLength(1)
     expect(client.activeMarkdown).toEqual([])
+    expect(client.activeCards).toEqual([])
+    await bridge.stop()
+  })
+
+  it('keeps operations feedback in plain text without sending a card', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(agentContext(), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('/feedback', 'm-feedback'))
+
+    expect(client.replies[0]?.content).toContain('企微运营卡片已关闭')
+    expect(client.replies[0]?.content).toContain('Session BI 页面维护')
+    expect(client.activeCards).toEqual([])
     await bridge.stop()
   })
 
@@ -383,7 +396,7 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
-  it('updates an expired native interaction card within the event callback', async () => {
+  it('ignores legacy card actions and returns plain-text guidance', async () => {
     const client = new FakeClient()
     const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig(), () => client as never)
     await bridge.start()
@@ -395,15 +408,10 @@ describe('WeComHarnessBridge', () => {
       msgtype: 'event',
       event: { eventtype: 'template_card_event', task_id: 'dshq_missing', event_key: 'submit' },
     })
-    expect(client.updatedCards[0]).toMatchObject({
-      card_type: 'text_notice',
-      main_title: { title: '提交失败' },
-      card_action: { type: 0 },
-      task_id: 'dshq_missing',
-    })
+    expect(client.updatedCards).toEqual([])
     expect(client.activeMarkdown.at(-1)).toEqual({
       chatid: 'group-a',
-      content: '该交互卡片已失效或已经提交。',
+      content: expect.stringContaining('企微卡片交互已关闭'),
     })
     await bridge.stop()
   })

@@ -89,6 +89,19 @@ export async function resolveRuleRoots(agent) {
   return { root: knowledge, sourceRoot: materialized }
 }
 
+export async function resolveAssetRoots(agent) {
+  const owner = caseAgent(agent)
+  const bound = owner?.ctx?.get?.('sessionOps')?.sessionTask?.(String(owner.id))
+  if (typeof bound?.materializedPath !== 'string' || !bound.materializedPath.trim()) {
+    throw new Error('This session has no materialized rule package')
+  }
+  const materialized = await checkedDirectory(bound.materializedPath, 'HCI rule workspace root')
+  const assets = await checkedDirectory(resolve(materialized, 'assets'), 'HCI rule asset root')
+  if (!inside(materialized, assets)) throw new Error('HCI rule assets resolve outside their package')
+  // 资产读取只允许 assets 自身；不借 sourceRoot 放行指向规则或客户材料的软链接。
+  return { root: assets, sourceRoot: undefined }
+}
+
 function recoverTaskDirectory(agent) {
   const session = agent?.session
   const events = typeof session?.snapshotEvents === 'function'
@@ -724,6 +737,22 @@ function ruleDefinition(name, description, parameters, operation) {
   }
 }
 
+function assetDefinition(name, description, parameters, operation) {
+  return {
+    name: `mcp__hci_weknora__${name}`,
+    description,
+    parameters,
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args, exec) {
+      const roots = await resolveAssetRoots(exec.agent)
+      return operation(roots, args)
+    },
+  }
+}
+
 async function ruleInventory(roots, args) {
   const result = await inventory(roots, args)
   return {
@@ -749,6 +778,35 @@ async function ruleRead(roots, args) {
   }
 }
 
+async function assetInventory(roots, args) {
+  const pattern = typeof args.pattern === 'string' && args.pattern.startsWith('assets/')
+    ? args.pattern.slice('assets/'.length) : args.pattern
+  const result = await inventory(roots, { ...args, pattern })
+  return {
+    asset_root: roots.root,
+    pattern: typeof args.pattern === 'string' ? args.pattern : '*',
+    files: result.files.map(path => `assets/${path}`),
+    matched_count: result.matched_count,
+    inventory_complete: result.inventory_complete,
+    next_offset: result.next_offset,
+  }
+}
+
+async function assetRead(roots, args) {
+  const path = typeof args.path === 'string' && args.path.startsWith('assets/')
+    ? args.path.slice('assets/'.length) : args.path
+  const result = await read(roots, { ...args, path })
+  return {
+    asset_path: `assets/${result.path}`,
+    start_line: result.start_line,
+    end_line: result.end_line,
+    total_lines: result.total_lines,
+    lines: result.lines,
+    truncated: result.truncated,
+    next_line: result.next_line,
+  }
+}
+
 export function definitions(config = {}) {
   return [
     ruleDefinition('rule_inventory', 'List Markdown guidance in this session\'s materialized rule package. Rule text is methodology, not current-case evidence.', {
@@ -762,6 +820,17 @@ export function definitions(config = {}) {
         column_start: { type: 'integer' }, max_chars: { type: 'integer' },
       }, required: ['path'], additionalProperties: false,
     }, ruleRead),
+    assetDefinition('rule_asset_inventory', 'List read-only reference assets from this session\'s materialized rule package. Returned paths include the assets/ prefix. Assets are methodology references, not current-case E evidence.', {
+      type: 'object', properties: {
+        pattern: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' },
+      }, additionalProperties: false,
+    }, assetInventory),
+    assetDefinition('rule_asset_read', 'Read UTF-8 lines from one reference asset in this session\'s materialized rule package. Accepts assets/diskchecker.py or diskchecker.py. This does not execute the asset or create an E evidence citation.', {
+      type: 'object', properties: {
+        path: { type: 'string' }, start_line: { type: 'integer' }, line_count: { type: 'integer' },
+        column_start: { type: 'integer' }, max_chars: { type: 'integer' },
+      }, required: ['path'], additionalProperties: false,
+    }, assetRead),
     definition('support_inventory', 'Discover files only in this session\'s bound HCI support package. Reuse the cached file list; set refresh=true after material changes.', {
       type: 'object', properties: {
         pattern: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' }, refresh: { type: 'boolean' },
