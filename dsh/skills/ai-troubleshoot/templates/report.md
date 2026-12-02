@@ -107,7 +107,7 @@
 {{#if related_cases}}
 参考以下相似案例：
 {{#each related_cases}}
-- [{{id}}](cases/{{id}}.md): {{title}}
+- {{id}}: {{title}}（案例全文按 id 在技能案例库中查找）
 {{/each}}
 {{/if}}
 

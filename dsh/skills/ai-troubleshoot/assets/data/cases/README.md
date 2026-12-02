@@ -55,7 +55,7 @@
 ## 快速查找
 
 - [按错误码查找](./by-error-code.md)
-- [按标签查找](./by-tags.md)
+- 按标签查找：各案例 frontmatter 的 `tags` 字段（本包没有生成 by-tags 索引，用 `grep -l 'tags:' cases/*.md` 检索）
 
 ## 添加新案例
 

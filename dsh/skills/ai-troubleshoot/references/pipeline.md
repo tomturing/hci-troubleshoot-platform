@@ -256,7 +256,7 @@ cd <skill-dir>/scripts/bin
 
 ### 阶段 2.6：自进化套件（A/B/C/D 四层，报告生成后触发）
 
-> 四层自进化的完整说明（脚本、产物、评分机制、调用方式）已迁移至 [`evolution.md`](./evolution.md)，此处仅在流水线中占位。报告生成后调用 `scripts/bin/run_evolution.sh` 触发。
+> 四层自进化的完整说明（脚本、产物、评分机制、调用方式）已迁移至 [`evolution.md`](./evolution.md)，此处仅在流水线中占位。报告生成后调用 `<skill-dir>/scripts/bin/run_evolution.sh` 触发。
 
 ### 阶段 3：代码分析（本部署关闭）
 
