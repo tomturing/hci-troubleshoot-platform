@@ -532,7 +532,7 @@ services:
     networks:
       - hci-troubleshoot-platform_default
 
-  # ============ HCI 单 Agent 离线诊断 DSH ================================
+  # ============ DSH-V2 ====================================================
   # 与旧 dsh 使用独立家目录、工作区、token 卷和网络别名；两套 profile 可同时运行。
   dsh-offline:
     platform: linux/amd64

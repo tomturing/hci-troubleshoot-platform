@@ -85,12 +85,10 @@ describe('group task routing', () => {
     })
   })
 
-  it('shows every supported first-task field in the default template', () => {
+  it('shows the minimal first-task template', () => {
     const message = groupTaskRequiredMessage()
-    expect(message).toContain('责任人：{责任人}；责任小组：{小组名}')
-    expect(message).toContain('规则包：{规则包名}@{版本}')
-    expect(message).toContain('weknora排查思路是否检索：是')
-    expect(message).toContain('检索开关默认为“是”')
+    expect(message).toContain('目录：{工单号}；问题：{需要分析的问题}')
+    expect(message).toContain('目录是日志目录下已同步的工单日志目录名')
   })
 
   it('accepts only real directories contained by the shared workspace', async () => {

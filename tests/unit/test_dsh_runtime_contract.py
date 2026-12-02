@@ -89,6 +89,15 @@ def test_dsh_entrypoint_skips_already_installed_bundles() -> None:
     assert "npm_config_prefer_offline=true" in entrypoint
 
 
+def test_dsh_entrypoint_forces_refresh_when_digest_changes() -> None:
+    """file: 依赖摘要变化时先卸载旧包再安装，并在安装后复核摘要。"""
+    entrypoint = ENTRYPOINT.read_text()
+    assert 'pending.push([name, pkg, "force"])' in entrypoint
+    assert 'dsh plugin --profile "$DSH_PROFILE" remove "$PLUGIN_NAME"' in entrypoint
+    assert "digest 已变化，移除旧插件" in entrypoint
+    assert "安装后摘要仍不匹配" in entrypoint
+
+
 def test_dsh_chart_allows_slow_plugin_installation() -> None:
     """启动探针必须给受限网络下的插件安装留足时间。"""
     deployment = (ROOT / "deploy" / "helm" / "hci-platform-dsh" / "templates" / "deployment.yaml").read_text()

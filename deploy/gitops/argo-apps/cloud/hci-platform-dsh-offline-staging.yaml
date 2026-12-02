@@ -1,6 +1,6 @@
 # =============================================================================
 # ArgoCD Application: hci-platform-dsh-offline-staging
-# HCI 单 Agent 离线诊断实例，独立于既有 hci-platform-dsh-staging release。
+# DSH-V2 实例，独立于既有 hci-platform-dsh-staging release。
 # =============================================================================
 apiVersion: argoproj.io/v1alpha1
 kind: Application
@@ -8,7 +8,7 @@ metadata:
   name: hci-platform-dsh-offline-staging
   namespace: argocd
   annotations:
-    argocd.argoproj.io/description: "staging HCI 单 Agent 离线诊断 DSH（/dsh-offline，最新三插件组合）"
+    argocd.argoproj.io/description: "staging DSH-V2（/dsh-offline，最新三插件组合）"
     argocd.argoproj.io/sync-wave: "1"
 spec:
   project: default

@@ -185,10 +185,11 @@ export class RulePackageStore implements SessionOpsRuntime {
     let copiedRules = false
     for (const [relativePath, content] of entries) {
       if (!isAllowedRulePath(relativePath)) continue
-      const targetPath = join(target, relativePath)
+      const storedPath = isReferenceFile(relativePath) ? `assets/${relativePath}` : relativePath
+      const targetPath = join(target, storedPath)
       await mkdir(resolve(targetPath, '..'), { recursive: true })
       await writeFile(targetPath, content)
-      if (relativePath === 'AGENTS.md' || relativePath.startsWith('workflows/') || relativePath.startsWith('knowledge/')) copiedRules = true
+      if (storedPath === 'AGENTS.md' || storedPath.startsWith('workflows/') || storedPath.startsWith('knowledge/')) copiedRules = true
     }
     if (!copiedRules) throw new Error('ZIP 中没有找到 AGENTS.md、workflows/ 或 knowledge/ 规则内容')
     const manifest: RulePackageManifest = { packageId: packageId.trim(), version: version.trim(), description, createdAt: Date.now(), source: 'zip-upload' }
@@ -244,7 +245,11 @@ export class RulePackageStore implements SessionOpsRuntime {
       `本次会话使用规则包 ${manifest.packageId}@${manifest.version}。规则部署方式：${mode}。以下规则内容优先于工作区中的同名旧规则。`,
     ]
     if (directory !== undefined) sections.push(`本次案件目录：${directory}`)
-    if (materializedPath !== undefined) sections.push(`本次会话专属分析目录：${materializedPath}。该目录中的日志条目通过软链接指向案件目录，规则文件只属于当前规则版本。请优先在该分析目录下读取规则和日志。`)
+    if (materializedPath !== undefined) {
+      sections.push(`本次会话专属分析目录：${materializedPath}。该目录中的日志条目通过软链接指向案件目录，规则文件只属于当前规则版本。请优先在该分析目录下读取规则和日志。`)
+      const references = await listAssetReferenceFiles(root)
+      if (references.length > 0) sections.push(`规则包参考资料（脚本/数据表，位于分析目录 assets/ 下）：${references.join('、')}。可用只读文件工具按需读取。`)
+    }
     for (const file of INCLUDED_FILES) await appendFileIfPresent(sections, root, file)
     await appendDirectoryFiles(sections, join(root, 'workflows'), 'workflows')
     await appendDirectoryFiles(sections, join(root, 'knowledge'), 'knowledge')
@@ -351,9 +356,24 @@ function unzipRuleArchive(zipBytes: Uint8Array): Map<string, Uint8Array> {
   return normalized
 }
 
+/** 规则包内的参考资料文件（诊断脚本与硬件错误码/固件数据表），导入时统一收敛到 assets/ 供 Agent 只读参考。 */
+function isReferenceFile(path: string): boolean {
+  if (path === 'manifest.json' || path === '.harness-rule-package.json') return false
+  return /^[^/]+\.(?:py|json)$/u.test(path)
+}
+
+async function listAssetReferenceFiles(root: string): Promise<string[]> {
+  try {
+    return (await readdir(join(root, 'assets'))).filter(isReferenceFile).sort()
+  } catch {
+    return []
+  }
+}
+
 function isAllowedRulePath(path: string): boolean {
   return path === 'AGENTS.md' || path === 'README.md'
     || path.startsWith('workflows/') || path.startsWith('knowledge/') || path.startsWith('assets/')
+    || isReferenceFile(path)
 }
 
 async function collectArchiveFiles(root: string, current: string, files: Record<string, Uint8Array>): Promise<void> {

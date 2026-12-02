@@ -20,7 +20,7 @@ import {
   type SyncJob,
 } from '@/api/ticketSync'
 
-// 工单同步服务只有一套；旧 DSH 与离线 DSH 页面共用本组件和同一组 API。
+// 工单同步服务只有一套；旧 DSH 与 DSH-V2 页面共用本组件和同一组 API。
 const POLL_INTERVAL_MS = 2000
 const ticketInput = ref('')
 const activeTicket = ref('')

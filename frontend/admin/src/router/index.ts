@@ -30,11 +30,11 @@ const router = createRouter({
       meta: { title: 'DSH诊断', icon: 'MagicStick', order: 4.5 },
     },
     {
-      // 新版 HCI 单 Agent DSH 与旧诊断实例使用独立的 iframe 入口和会话空间。
+      // 新版 DSH-V2 与旧诊断实例使用独立的 iframe 入口和会话空间。
       path: '/dsh-offline-diagnosis',
       name: 'DshOfflineDiagnosis',
       component: () => import('@/views/DshOfflineDiagnosisView.vue'),
-      meta: { title: 'DSH离线诊断', icon: 'FirstAidKit', order: 4.6 },
+      meta: { title: 'DSH-V2', icon: 'FirstAidKit', order: 4.6 },
     },
     {
       path: '/simulation',
@@ -101,7 +101,7 @@ const router = createRouter({
     },
     {
       // WeK 知识库（WeKnora）：问答与管理台两个页签，均为同源 iframe。
-      // order 取 4.7，落在「DSH离线诊断」(4.6) 与「分类基线」(5) 之间：
+      // order 取 4.7，落在「DSH-V2」(4.6) 与「分类基线」(5) 之间：
       // 知识库属于诊断辅助入口，与 DSH 相邻比挂在 KBD 管理之后更符合使用路径。
       path: '/knowledge/weknora',
       name: 'KnowledgeBase',

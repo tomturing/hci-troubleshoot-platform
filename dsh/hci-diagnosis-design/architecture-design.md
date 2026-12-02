@@ -1,4 +1,4 @@
-# HCI 离线诊断平台——架构设计
+# DSH-V2 平台——架构设计
 
 版本：1.6｜日期：2026-11-26｜业务依据：[业务设计](business-design.md) BR-01～BR-17｜源码基线：`hci-weknora-diagnosis` 0.2.5。
 

@@ -104,6 +104,8 @@ describe('RulePackageStore', () => {
         'bundle/workflows/01-identify.md': strToU8('# Identify\n'),
         'bundle/knowledge/logs/INDEX.md': strToU8('# Index\n'),
         'bundle/assets/fixed.py': strToU8('print("fixed")\n'),
+        'bundle/diskchecker.py': strToU8('#!/usr/bin/env python\n'),
+        'bundle/raidfw.json': strToU8('[{"型号":"SAS3008"}]\n'),
       })
       const summary = await rules.importZipRulePackage('hci-diagnosis', '2.0.0', zip, 'uploaded')
       expect(summary.source).toBe('zip-upload')
@@ -112,7 +114,7 @@ describe('RulePackageStore', () => {
       expect(records.get('session-zip')?.rulePackage).toBe('hci-diagnosis@2.0.0')
       expect((await rules.updateRulePackageDescription('hci-diagnosis@2.0.0', 'edited')).description).toBe('edited')
       const archive = await rules.exportRulePackage('hci-diagnosis@2.0.0')
-      expect(Object.keys(unzipSync(archive))).toEqual(expect.arrayContaining(['AGENTS.md', 'workflows/01-identify.md', 'knowledge/logs/INDEX.md', 'assets/fixed.py', 'manifest.json']))
+      expect(Object.keys(unzipSync(archive))).toEqual(expect.arrayContaining(['AGENTS.md', 'workflows/01-identify.md', 'knowledge/logs/INDEX.md', 'assets/fixed.py', 'assets/diskchecker.py', 'assets/raidfw.json', 'manifest.json']))
       await expect(rules.deleteRulePackage('hci-diagnosis@2.0.0')).rejects.toThrow('已被 1 个会话引用')
     } finally {
       await rm(root, { recursive: true, force: true })

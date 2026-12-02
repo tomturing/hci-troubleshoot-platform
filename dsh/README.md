@@ -1,6 +1,6 @@
 # DSH 插件开发与发布
 
-DSH 普通实例和 Offline 实例直接安装固定目录中的插件，不再维护版本化 `.tgz` 文件名。
+DSH 普通实例和 DSH-V2 实例直接安装固定目录中的插件，不再维护版本化 `.tgz` 文件名。
 插件源码、实例组合与运行目录的唯一映射位于 `plugin-manifest.json`。
 
 ## 目录与实例
@@ -8,10 +8,10 @@ DSH 普通实例和 Offline 实例直接安装固定目录中的插件，不再�
 | 实例 | 源码 | 容器内安装目录 |
 |---|---|---|
 | 普通 DSH | `dsh_v1_plugins/deepSeek-harness-wecom` | `/opt/dsh-plugins/v1/deepseek-harness-wecom` |
-| 普通与 Offline 共用 | `dsh_v2_plugins/ip-redactor` | `/opt/dsh-plugins/common/ip-redactor` |
-| Offline DSH | `dsh_v2_plugins/wecom` | `/opt/dsh-plugins/v2/wecom` |
-| Offline DSH | `dsh_v2_plugins/session-bi` | `/opt/dsh-plugins/v2/session-bi` |
-| Offline DSH | `dsh_v2_plugins/hci-weknora-diagnosis` | `/opt/dsh-plugins/v2/hci-weknora-diagnosis` |
+| 普通与 DSH-V2 共用 | `dsh_v2_plugins/ip-redactor` | `/opt/dsh-plugins/common/ip-redactor` |
+| DSH-V2 | `dsh_v2_plugins/wecom` | `/opt/dsh-plugins/v2/wecom` |
+| DSH-V2 | `dsh_v2_plugins/session-bi` | `/opt/dsh-plugins/v2/session-bi` |
+| DSH-V2 | `dsh_v2_plugins/hci-weknora-diagnosis` | `/opt/dsh-plugins/v2/hci-weknora-diagnosis` |
 
 环境中的 `dsh.plugins.packages` 使用 `file:/opt/dsh-plugins/...` 固定地址。插件版本继续记录在各自
 `package.json`；发布版本由 DSH 镜像 tag 固定，不需要同步修改安装路径。
@@ -32,7 +32,8 @@ make dev-up
 
 Compose 将源码目录只读挂载到与生产镜像相同的 `/opt/dsh-plugins/...` 路径。每次构建会生成
 被 Git 忽略的 `.plugin-digest`；容器入口比较源码与 profile 中已安装插件的摘要，内容变化时
-自动重新安装，未变化时跳过。
+先移除旧包再重新安装，并在安装后复核摘要，未变化时跳过。仅执行 `pnpm add` 不会刷新同一
+`file:` 路径下已存在的 `node_modules`，因此不要据此判断升级已生效。
 
 ## 生产发布
 
@@ -57,5 +58,5 @@ Session BI 规则包原始内容位于 `dsh/dsh_cockpit-rules/`，它与 DSH 插
 
 普通 DSH 与 Offline DSH 均对诊断任务强制展示初始计划：先给出「### 诊断起点」（故障现象、
 诊断对象、主故障事件、时间窗口、关键线索），再给出「### Harness 初步推测」。普通实例只展示
-Harness 推测；Offline 默认先取得 WeKnora 案例候选，再与 Harness 推测一同展示，随后由 Harness
+Harness 推测；Offline 默认先取得案例候选，再与 Harness 推测一同展示，随后由 Harness
 使用现场证据验证。

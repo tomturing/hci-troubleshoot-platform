@@ -229,7 +229,7 @@ apiGateway:
   # DSH 独立 Chart 的内部 token 读取地址与对外路径；Compose 会覆盖为 dsh 服务名。
   dshServiceUrl: "http://dsh.hci-dsh.svc.cluster.local:8080"
   dshPublicPath: "/dsh/"
-  # HCI 单 Agent 离线诊断实例，与旧 DSH 使用独立 Service、Ingress path 和会话目录。
+  # DSH-V2 实例，与旧 DSH 使用独立 Service、Ingress path 和会话目录。
   dshOfflineServiceUrl: "http://dsh-offline.hci-dsh.svc.cluster.local:8080"
   dshOfflinePublicPath: "/dsh-offline/"
   # === WeKnora 知识库 ===
@@ -643,7 +643,7 @@ adminUI:
   # DSH 独立 Chart 的 Service 地址。路径路由下 DSH Ingress 会优先接管，
   # 该地址同时保证管理入口直接访问 /dsh 时仍可用。
   dshUpstream: "http://dsh.hci-dsh.svc.cluster.local:8080"
-  # HCI 单 Agent 离线诊断 DSH 的同源反代地址。
+  # DSH-V2 的同源反代地址。
   dshOfflineUpstream: "http://dsh-offline.hci-dsh.svc.cluster.local:8080"
   # WeKnora 前端 Service（跨命名空间必须 FQDN）。admin-ui nginx 在 /weknora/
   # 上剥离前缀后转发，浏览器地址栏始终是平台域名。

@@ -1,8 +1,8 @@
-# HCI 离线诊断技术架构与业务设计
+# DSH-V2 技术架构与业务设计
 
 版本 1.6｜2026-11-26｜当前主线设计
 
-DeepSeek Harness 是 HCI 离线诊断的运行载体。当前 Web 部署使用 `hci-weknora` 预设的旧版 Bundle；0.2.5 源码允许根 Agent 经有界 workflow 调用只读取证子 Agent，并由根 Agent 负责最终结论。跨渠道按案件保持唯一活动决策者是目标能力，尚待案件核心实现。WeKnora 的两个 HCI 智能体提供历史案例线索，方案阶段由 Harness 直接检索并回读原文。业务需求 BR-01～BR-17 与验收 AT-01～AT-39 继续使用。本文统一当前口径，原文保留详细业务规则和工程设计。 [业务需求与验收](business-design.md#11-业务验收与需求追踪) · [架构设计](architecture-design.md)
+DeepSeek Harness 是 DSH-V2 的运行载体。当前 Web 部署使用 `hci-weknora` 预设的旧版 Bundle；0.2.5 源码允许根 Agent 经有界 workflow 调用只读取证子 Agent，并由根 Agent 负责最终结论。跨渠道按案件保持唯一活动决策者是目标能力，尚待案件核心实现。WeKnora 的两个 HCI 智能体提供历史案例线索，方案阶段由 Harness 直接检索并回读原文。业务需求 BR-01～BR-17 与验收 AT-01～AT-39 继续使用。本文统一当前口径，原文保留详细业务规则和工程设计。 [业务需求与验收](business-design.md#11-业务验收与需求追踪) · [架构设计](architecture-design.md)
 
 ## 1. 当前实施基线
 

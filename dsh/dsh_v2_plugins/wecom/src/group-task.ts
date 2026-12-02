@@ -38,7 +38,7 @@ const TASK_PREFIX = /^\s*(?:责任人\s*[:：]|责任人小组\s*[:：]|责任�
 const TASK_FIELD = /^\s*(责任人|责任人小组|责任小组|目录|规则包|weknora排查思路是否检索)\s*[:：]\s*([^；;\r\n]+)\s*$/iu
 const TASK_PROBLEM = /(?:^|[；;])\s*问题(?:描述)?\s*[:：]\s*/iu
 const SEARCH_SETTING = /^(?:开启|关闭|true|false|yes|no|on|off|是|否|开|关|1|0)$/iu
-const TASK_USAGE = '请使用完整格式：责任人：{责任人}；责任小组：{小组名}；目录：{工单号}；规则包：{规则包名}@{版本}；weknora排查思路是否检索：是；问题：{需要分析的问题}。责任人、责任小组、规则包和 WeKnora 排查思路检索开关可省略；检索开关默认为“是”。也兼容字段名“责任人小组”。目录是公共 workspace 下已同步的工单日志目录名。'
+const TASK_USAGE = '请使用完整格式：目录：{工单号}；问题：{需要分析的问题}。目录是日志目录下已同步的工单日志目录名。'
 /** 工单日志目录命名规则；仅用于在报错时筛出可复制的真实目录名。 */
 const TASK_DIRECTORY_NAME = /^Q\d{8,}$/u
 const AVAILABLE_DIRECTORY_LIMIT = 10

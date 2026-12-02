@@ -1,7 +1,7 @@
 # =============================================================================
 # ArgoCD Application: hci-platform-dsh-offline-dev
 #
-# HCI 单 Agent 离线诊断 DSH。与旧 hci-platform-dsh-dev 共用 hci-dsh namespace
+# DSH-V2。与旧 hci-platform-dsh-dev 共用 hci-dsh namespace
 # 和预置凭据，但使用独立 release、Deployment、Service、Ingress path 与 emptyDir
 # 家目录，因此两个 Harness 进程和会话空间互不覆盖。
 # =============================================================================
@@ -11,7 +11,7 @@ metadata:
   name: hci-platform-dsh-offline-dev
   namespace: argocd
   annotations:
-    argocd.argoproj.io/description: "dev HCI 单 Agent 离线诊断 DSH（/dsh-offline，最新三插件组合）"
+    argocd.argoproj.io/description: "dev DSH-V2（/dsh-offline，最新三插件组合）"
     argocd.argoproj.io/sync-wave: "1"
 spec:
   project: default

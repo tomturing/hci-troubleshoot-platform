@@ -152,6 +152,14 @@ function documentCitations(state, ids) {
   }))
 }
 
+function citationTemplates(documents) {
+  // 仅提供已回读、元数据完整的原文引用，避免模型反复猜链接格式。
+  return documents.filter(item => item.title && item.original_id && item.original_url).map(item => ({
+    original_id: item.original_id,
+    markdown: `${item.title}（[原始案例 ID：${item.original_id}](${item.original_url})）`,
+  }))
+}
+
 const IPV4 = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g
 const ALIAS = /\*\.\*\.\*\.\d{1,3}#IP\d{4,}/g
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -208,17 +216,18 @@ export function validateSummary(agent, summary, rootCauseStatus = 'undetermined'
   const cited = citations.filter(item => (item.title && summary.includes(item.title))
     || (item.original_id && new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegex(item.original_id)}(?![A-Za-z0-9_-])`, 'u').test(summary)))
   const missingOriginalIds = cited.filter(item => item.original_id === '')
-  const missingCitations = cited.filter(item => item.original_id && !summary.includes(`原始案例 ID：${item.original_id}`) && !summary.includes(`原始案例 ID: ${item.original_id}`))
+  const missingCitations = cited.filter(item => item.original_id
+    && !linkedCaseReferences.some(match => match[1] === item.original_id))
   const missingUrls = cited.filter(item => item.original_id && !item.original_url)
   const missingLinks = cited.filter(item => {
     if (!item.original_id || !item.original_url) return false
-    const link = `[原始案例 ID：${item.original_id}](${item.original_url})`
-    const withoutValidLinks = summary.split(link).join('')
-    return !summary.includes(link)
-      || new RegExp(`原始案例 ID\\s*[:：]\\s*${escapeRegex(item.original_id)}(?![A-Za-z0-9_-])`, 'u').test(withoutValidLinks)
+    // 接受同一契约允许的中英文冒号与空白，不因排版差异要求重写整份报告。
+    return !linkedCaseReferences.some(match => match[1] === item.original_id && match[2] === item.original_url)
+      || unlinkedCaseReferences.some(match => match[1] === item.original_id)
   })
   const missingTitles = citations.filter(item => item.original_id
-    && (summary.includes(`原始案例 ID：${item.original_id}`) || summary.includes(`原始案例 ID: ${item.original_id}`))
+    && (linkedCaseReferences.some(match => match[1] === item.original_id)
+      || unlinkedCaseReferences.some(match => match[1] === item.original_id))
     && item.title && !summary.includes(item.title))
   const exposedKnowledgeIds = citations.filter(item => summary.includes(item.knowledge_id))
   const errors = []
@@ -345,6 +354,8 @@ export function apply(ctx, config = {}) {
         missing,
         citation_missing: citationMissing,
         documents,
+        citation_templates: citationTemplates(documents),
+        instruction: '先补齐 missing/citation_missing，再使用 citation_templates 原样引用；只列入与判断有关的案例，重复提及案例 ID 时也使用同一链接。报告先完成一次检查，再提交 hci_finalize。',
         evidence: [...state.evidence],
       }
     },
@@ -374,7 +385,7 @@ export function apply(ctx, config = {}) {
       const summary = String(args.summary ?? '')
       const result = validateSummary(exec.agent, summary, String(args.root_cause_status ?? ''))
       if (!result.valid) {
-      return { validated: false, ...result, instruction: '先调用 hci_evidence_status，一次性补齐缺失回读、原始案例名称/ID/来源链接或支持包原文，再重写并调用 hci_finalize；不要逐条试错。' }
+        return { validated: false, ...result, citation_templates: citationTemplates(result.documents), instruction: '一次性修复 errors；案例引用使用 citation_templates 原样替换，包括重复提及处。保留已经核验的正文，只改错误段落；缺少回读时先调用 hci_evidence_status 补齐，再提交 hci_finalize。' }
       }
       const durable = durableContext(exec.agent)
       let published

@@ -8,7 +8,7 @@
 0.3.1 修复多关键词搜索输出中的 `undefined` 非 JSON 字段、Agent 作用域无法取得全局案件核心，以及备份清理故障漏查 vtpperlproxy 区分性错误的问题。
 
 0.3.2 增加可见初始计划门禁：默认先允许一次 WeKnora 快速案例检索和少量支持包/规则盘点，
-随后计划必须先列「### 诊断起点」，再同时列出「### Harness 初步推测」与「### WeKnora 案例候选」，
+随后计划必须先列「### 诊断起点」，再同时列出「### Harness 初步推测」与「### 案例候选」，
 正式取证仍由 Harness 基于现场证据完成。
 新增受控规则知识读取、tar/tar.gz/tar.zst 成员盘点/搜索/回读和 SQLite 只读查询；支持包目录盘点按
 案件缓存。案例正文的“来源”字段可作为原始链接，evidence status 在引用字段缺失时提前报错。
@@ -228,3 +228,11 @@ node scripts/validate-log-packages.mjs /path/to/wecom-workspace --materialized
 验证记录见 [VALIDATION.md](VALIDATION.md)。整体边界见
 [WeKnora 替代架构](../../hci-diagnosis-design/architecture-design.md)和
 [技术设计](../../hci-diagnosis-design/current-architecture-and-business-design.md)。
+
+## 取证与报告耗时优化
+
+文件盘点使用目录项类型，避免为每个普通文件串行调用 `lstat`；读取时仍重新验证真实路径、文件类型和来源变化。清单按字符串序排序，与 `after_path` 游标一致。四项有界缓存合并并发盘点；支持包根目录或 `.sync-meta.json` 元数据变化自动失效。未更新同步标记的嵌套材料修改后，调用 `support_inventory` 或 `support_search` 时传 `refresh: true`；随后分页沿用新清单。盘点和搜索返回 `elapsed_ms`，便于区分工具执行与模型调用间隔。
+
+同批文件的多个字面关键词优先合并为 `queries`，保持 `match_mode`、字节预算、部分覆盖和命中回读契约。报告前的 `hci_evidence_status` 提供已核验来源的 `citation_templates`；失败的 `hci_finalize` 同样返回引用模板并要求一次修复全部错误。合法引用接受中英文冒号与空白差异，错误来源、未回读文档和缺少现场证据仍拒绝通过。
+
+这些改动属于源码与执行指导优化，真实工单耗时需在固定模型、材料和插件版本下重复回放验证。

@@ -28,11 +28,11 @@ async function loadDshUrl() {
   } catch (error: any) {
     const status = error?.response?.status
     if (status === 503) {
-      dshError.value = 'HCI 单 Agent DSH 正在启动，尚未生成会话凭据，请稍后点击「重新连接」。'
+      dshError.value = 'DSH-V2 正在启动，尚未生成会话凭据，请稍后点击「重新连接」。'
     } else if (status === 403) {
-      dshError.value = '当前账号不具备管理员权限，无法取得 HCI 单 Agent DSH 会话凭据。'
+      dshError.value = '当前账号不具备管理员权限，无法取得 DSH-V2 会话凭据。'
     } else {
-      dshError.value = '未能取得 HCI 单 Agent DSH 会话入口，请稍后重试。'
+      dshError.value = '未能取得 DSH-V2 会话入口，请稍后重试。'
     }
     dshReady.value = Boolean(dshUrl.value)
   } finally {
@@ -50,8 +50,8 @@ onMounted(loadDshUrl)
       <div v-loading="dshLoading" class="dsh-offline-content">
         <div class="dsh-actions-bar">
           <div>
-            <div class="dsh-title">HCI 单 Agent 离线诊断</div>
-            <div class="dsh-subtitle">deepseek-harness-wecom + session-bi + HCI 离线诊断</div>
+            <div class="dsh-title">DSH-V2</div>
+            <div class="dsh-subtitle">deepseek-harness-wecom + session-bi + DSH-V2</div>
           </div>
           <div class="dsh-offline-actions">
             <el-button v-if="fullscreenSupported" size="small" @click="toggleFullscreen">
@@ -74,7 +74,7 @@ onMounted(loadDshUrl)
             height="100%"
             frameborder="0"
             allow="clipboard-read; clipboard-write"
-            title="HCI 单 Agent 离线诊断 DSH"
+            title="DSH-V2"
           />
         </div>
 
@@ -90,7 +90,7 @@ onMounted(loadDshUrl)
           type="info"
           :closable="false"
           class="dsh-alert"
-          description="该页面连接独立的 HCI 单 Agent DSH 实例，使用版本化知识、Session BI 和只读工单支持包进行离线诊断。"
+          description="该页面连接独立的 DSH-V2 实例，使用版本化知识、Session BI 和只读工单支持包进行离线诊断。"
         />
       </div>
     </el-card>

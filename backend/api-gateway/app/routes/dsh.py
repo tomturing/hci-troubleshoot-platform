@@ -94,9 +94,9 @@ async def dsh_launch():
     tags=["dsh"],
 )
 async def dsh_offline_launch():
-    """取得 HCI 单 Agent 离线诊断 DSH 的会话入口。"""
+    """取得 DSH-V2 的会话入口。"""
     return await _fetch_launch_url(
         service_url=settings.DSH_OFFLINE_SERVICE_URL,
         public_path=settings.DSH_OFFLINE_PUBLIC_PATH,
-        service_label="DSH 离线诊断",
+        service_label="DSH-V2",
     )

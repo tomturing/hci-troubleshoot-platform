@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ordinaryPlanGuardReason, ordinaryVisiblePlanReady } from '../src/plan-guard.js'
+import { installOrdinaryPlanGuard, ordinaryPlanGuardReason, ordinaryVisiblePlanReady } from '../src/plan-guard.js'
 
 function agent(assistant = '') {
   return { session: { header: {}, snapshotEvents: () => [
@@ -9,6 +9,18 @@ function agent(assistant = '') {
 }
 
 describe('ordinary visible diagnosis plan gate', () => {
+  it('mounts efficiency guidance with the legacy system prompt API', () => {
+    let created: ((value: unknown) => void) | undefined
+    const sections: Array<{ name: string; text: string }> = []
+    installOrdinaryPlanGuard({
+      on: (_name: string, handler: typeof created) => { created = handler },
+      tools: { guard: () => undefined },
+    } as never)
+    created?.({ agent: { ctx: { systemPrompt: { section: (section: { name: string; text: string }) => sections.push(section) } } } })
+    expect(sections[0]?.name).toBe('ordinary:investigation-efficiency')
+    expect(sections[0]?.text).toContain('核实终态')
+  })
+
   it('blocks evidence tools before a visible Harness plan', () => {
     expect(ordinaryVisiblePlanReady(agent())).toEqual({ required: true, ready: false })
     expect(ordinaryPlanGuardReason({ name: 'bash', agent: agent() })).toContain('初始排查计划')

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, mkdir, realpath, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, realpath, symlink, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -32,6 +32,35 @@ function tar(entries) {
   return Buffer.concat(blocks)
 }
 
+test('cached inventory refreshes explicitly and cursor order does not drop sibling paths', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-inventory-refresh-'))
+  try {
+    // 大小写、点号目录和同名前缀文件用于暴露 locale 排序与字符串游标的不一致。
+    for (const path of ['a/z.log', 'B.log', 'a.log', '.hidden/z.log']) {
+      await mkdir(resolve(root, path, '..'), { recursive: true })
+      await writeFile(resolve(root, path), 'needle\n')
+    }
+    const roots = { root: await realpath(root) }
+    const first = await inventory(roots)
+    assert.deepEqual(first.files, ['.hidden/z.log', 'B.log', 'a.log', 'a/z.log'])
+    const continuation = await search(roots, { query: 'needle', after_path: 'a.log' })
+    assert.deepEqual(continuation.matches.map(item => item.path), ['a/z.log'])
+    await writeFile(resolve(root, 'a/new.log'), 'needle\n')
+    assert.equal((await inventory(roots)).files.includes('a/new.log'), false)
+    const refreshed = await search(roots, { query: 'needle', refresh: true })
+    assert.equal(refreshed.matches.some(item => item.path === 'a/new.log'), true)
+    assert.equal((await inventory(roots)).files.includes('a/new.log'), true)
+    await writeFile(resolve(root, 'a/next.log'), 'needle\n')
+    await writeFile(resolve(root, '.sync-meta.json'), '{"revision":2}\n')
+    assert.equal((await inventory(roots)).files.includes('a/next.log'), true)
+    assert.equal(refreshed.coverage, 'complete')
+    assert.equal(Number.isFinite(first.elapsed_ms), true)
+    assert.equal(Number.isFinite(refreshed.elapsed_ms), true)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('evidence tools bind one session and allow only approved source symlinks', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'hci-weknora-evidence-'))
   try {
@@ -51,6 +80,31 @@ test('evidence tools bind one session and allow only approved source symlinks', 
     const found = await search(roots, { query: 'synthetic' })
     assert.equal(found.matches.length, 1)
     await assert.rejects(read(roots, { path: '../outside' }), /relative path/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('fast inventory still rejects unauthorized symlinks and read rechecks targets', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-inventory-links-'))
+  try {
+    const support = resolve(root, 'support')
+    const rules = resolve(root, 'rules')
+    await mkdir(support)
+    await mkdir(rules)
+    await writeFile(resolve(rules, 'rule.txt'), 'approved rule\n')
+    await writeFile(resolve(root, 'outside.txt'), 'outside\n')
+    await symlink(resolve(rules, 'rule.txt'), resolve(support, 'allowed.txt'))
+    await symlink(resolve(root, 'outside.txt'), resolve(support, 'denied.txt'))
+    const roots = { root: await realpath(support), sourceRoot: await realpath(rules) }
+    const listed = await inventory(roots)
+    assert.deepEqual(listed.files, ['allowed.txt'])
+    assert.equal(listed.skipped_count, 1)
+    assert.equal((await read(roots, { path: 'allowed.txt' })).lines[0].text, 'approved rule')
+    await assert.rejects(read(roots, { path: 'denied.txt' }), /outside/)
+    await rm(resolve(support, 'allowed.txt'))
+    await symlink(resolve(root, 'outside.txt'), resolve(support, 'allowed.txt'))
+    await assert.rejects(read(roots, { path: 'allowed.txt' }), /outside/)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

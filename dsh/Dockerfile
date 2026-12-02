@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/pnpm/store \
     pnpm config set store-dir /pnpm/store \
     && npm_config_registry="${NPM_REGISTRY}" node scripts/dsh/manage-plugins.mjs materialize --output /plugin-runtime
 
-# v2 的 WeKnora bundle 要求 Node >=24.9；当前离线实例只通过环境 values 装配
+# v2 的 WeKnora bundle 要求 Node >=24.9；当前 DSH-V2 实例只通过环境 values 装配
 # WeKnora 插件组合。
 FROM node:24.9.0-bookworm-slim
 ARG DSH_VERSION
@@ -49,7 +49,7 @@ ARG NPM_REGISTRY
 RUN npm install -g --registry="${NPM_REGISTRY}" "@deepseek-ai/dsh@${DSH_VERSION}" \
     && npm cache clean --force
 
-# 为 workflow 提供同轮次继承 provider；原有 fork 语义保留，普通与离线实例都可选用。
+# 为 workflow 提供同轮次继承 provider；原有 fork 语义保留，普通实例与 DSH-V2 实例都可选用。
 COPY dsh/patch-inflight-fork.mjs /tmp/patch-inflight-fork.mjs
 RUN node /tmp/patch-inflight-fork.mjs && rm /tmp/patch-inflight-fork.mjs
 

@@ -137,6 +137,26 @@ test('read case body supplies original ID and title when search title lacks them
   assert.equal(validateSummary(agent, '原始案例名称（[原始案例 ID：44561](https://example.test/cases?category_id=44561)）').valid, true)
 })
 
+test('preflight supplies verified citation templates and accepts equivalent punctuation', async () => {
+  const { middleware, registered } = fixture()
+  const agent = {}
+  await middleware[0]({ name: 'hci_kb_search', arguments: { knowledge_base_ids: ['kb-cases'] }, agent }, async () => ({
+    isError: false, value: { results: [{ knowledge_id: 'case-1' }] },
+  }))
+  assert.deepEqual((await registered.get('hci_evidence_status').execute({}, { agent })).citation_templates, [])
+  await middleware[0]({ name: 'hci_kb_read_document', arguments: { knowledge_id: 'case-1' }, agent }, async () => ({
+    isError: false, value: { title: 'HCI-44561 | 案例名称', content: '原文链接：https://example.test/44561' },
+  }))
+  const status = await registered.get('hci_evidence_status').execute({}, { agent })
+  const report = status.citation_templates[0].markdown
+  assert.equal(validateSummary(agent, report).valid, true)
+  assert.equal(validateSummary(agent, report.replace('ID：', 'ID :  ')).valid, true)
+  assert.equal(validateSummary(agent, report.replace('example.test', 'wrong.test')).valid, false)
+  const failed = await registered.get('hci_finalize').execute({ summary: '案例名称（原始案例 ID：44561）', root_cause_status: 'undetermined' }, { agent })
+  assert.equal(failed.validated, false)
+  assert.deepEqual(failed.citation_templates, status.citation_templates)
+})
+
 test('case source links normalize repeated Markdown underscore escapes', async () => {
   const { middleware, registered } = fixture()
   const agent = {}

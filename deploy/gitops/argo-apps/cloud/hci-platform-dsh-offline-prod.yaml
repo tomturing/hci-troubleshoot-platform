@@ -1,6 +1,6 @@
 # =============================================================================
 # ArgoCD Application: hci-platform-dsh-offline-prod
-# HCI 单 Agent 离线诊断实例，生产环境保持手动同步。
+# DSH-V2 实例，生产环境保持手动同步。
 # =============================================================================
 apiVersion: argoproj.io/v1alpha1
 kind: Application
@@ -8,7 +8,7 @@ metadata:
   name: hci-platform-dsh-offline-prod
   namespace: argocd
   annotations:
-    argocd.argoproj.io/description: "prod HCI 单 Agent 离线诊断 DSH（/dsh-offline，最新三插件组合）"
+    argocd.argoproj.io/description: "prod DSH-V2（/dsh-offline，最新三插件组合）"
     argocd.argoproj.io/sync-wave: "1"
 spec:
   project: default
