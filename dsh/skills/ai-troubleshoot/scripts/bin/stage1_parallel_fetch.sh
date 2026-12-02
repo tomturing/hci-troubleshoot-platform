@@ -6,8 +6,8 @@
 #
 # 输出 JSON 到 stdout，包含日志路径和版本号：
 # {
-#   "icare_id": "Q2026031700155",
-#   "log_dir": "/sf/log/Q2026031700155/",
+#   "icare_id": "<ticket-id>",
+#   "log_dir": "/sf/log/<ticket-id>/",
 #   "log_ready": true,
 #   "version": "6.11.1_R1",
 #   "env_ready": true

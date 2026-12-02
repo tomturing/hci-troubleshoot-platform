@@ -48,7 +48,7 @@ bash <skill-dir>/scripts/bin/parallel_orchestrator.sh -i <icare_id> -d "<问题�
         └── cfs/<组件>/
 ```
 
-- 实测样本：`Q7288931785343` 是 `sp_10.168.2.141/cmd-output/log_vs_10.168.2.141_20261201-20261202/sf/log/1/sfvt_qemu_<vmid>.log`；`Q2026112601073` 是 `sp_10.129.200.103/sf/log/26/sfvt_vtpdaemon.log`。**嵌套层数不固定**，脚本一律用 `find <工单目录> -name '<文件名>'` 递归定位，不要按固定深度拼路径。
+- 实测两种形态：新包 `sp_<ip>/cmd-output/log_vs_<ip>_20261201-20261202/sf/log/1/sfvt_qemu_<vmid>.log`，旧包 `sp_<ip>/sf/log/26/sfvt_vtpdaemon.log`。**嵌套层数不固定**，脚本一律用 `find <工单目录> -name '<文件名>'` 递归定位，不要按固定深度拼路径。
 - 一个工单通常有多台主机（多个 `sp_<ip>`），同一文件名会出现多次；按 `sp_<ip>` 区分来源主机，报告里要写明是哪台节点的日志。
 - 工单只包含采集场景覆盖到的日志（例如网络类工单没有 `vtpdaemon`）。某类日志找不到属正常，如实写“未采集”，不要推断内容。
 

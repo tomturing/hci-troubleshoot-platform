@@ -1,7 +1,7 @@
 ---
-id: KB-DRAFT-Q2026092001030
+id: KB-DRAFT-<ticket-id>
 status: draft
-icare_id: Q2026092001030
+icare_id: <ticket-id>
 created_at: 2026-09-21 04:46:48
 description: 两主机NFS集群，节点A管理网业务网复用网口1，down掉网口1后节点B自身虚拟机也被错误触发HA并失败，根因ha服务abort.go本机管理网口状态判定抖动+正常分支未排除本机运行中VM
 keywords: 两主机NFS集群, 节点A管理网业务网复用网口1, down掉网口1后节点B自身虚拟机也被错误触发HA并失败, 根因ha服务abort, go本机管理网口状态判定抖动
@@ -9,7 +9,7 @@ scenarios: default
 error_codes: 0x0000080413FF0002, 0x01001AD8, 0xBFFFFFFF
 ---
 
-# KB-DRAFT-Q2026092001030 - 两主机NFS集群，节点A管理网业务网复用网口1，down掉网口1后节点B自身虚拟机也被错误触发HA并失败，根因ha服务abort.go本机管理网口状态判定抖动+正常分支未排除本机运行中VM
+# KB-DRAFT-<ticket-id> - 两主机NFS集群，节点A管理网业务网复用网口1，down掉网口1后节点B自身虚拟机也被错误触发HA并失败，根因ha服务abort.go本机管理网口状态判定抖动+正常分支未排除本机运行中VM
 
 ## 状态
 
@@ -53,5 +53,5 @@ error_codes: 0x0000080413FF0002, 0x01001AD8, 0xBFFFFFFF
 ---
 
 **生成时间**：2026-09-21 04:46:48
-**原始报告**：reports/Q2026092001030/README.md
+**原始报告**：reports/<ticket-id>/README.md
 **生成脚本**：scripts/bin/kb_evolution.sh

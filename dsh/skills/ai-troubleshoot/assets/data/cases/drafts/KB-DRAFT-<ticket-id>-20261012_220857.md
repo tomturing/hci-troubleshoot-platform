@@ -1,7 +1,7 @@
 ---
-id: KB-DRAFT-Q2026101300272
+id: KB-DRAFT-<ticket-id>
 status: draft
-icare_id: Q2026101300272
+icare_id: <ticket-id>
 created_at: 2026-10-12 22:08:57
 description: 6.12.0 精简分配63T改动态分配成功 16T上限热编辑跳过校验
 keywords: 精简分配63T改动态分配成功, T上限热编辑跳过校验
@@ -9,7 +9,7 @@ scenarios: default
 error_codes: 0x01000DCB, 0x0100384D, 0x0100384E, 0x0100384F, 0x010039D5, 0x010039DC
 ---
 
-# KB-DRAFT-Q2026101300272 - 6.12.0 精简分配63T改动态分配成功 16T上限热编辑跳过校验
+# KB-DRAFT-<ticket-id> - 6.12.0 精简分配63T改动态分配成功 16T上限热编辑跳过校验
 
 ## 状态
 
@@ -112,5 +112,5 @@ if ($vmstatus->{status} eq 'running') {
 ---
 
 **生成时间**：2026-10-12 22:08:57
-**原始报告**：reports/Q2026101300272/README.md
+**原始报告**：reports/<ticket-id>/README.md
 **生成脚本**：scripts/bin/kb_evolution.sh

@@ -158,21 +158,21 @@ cd <skill-dir>/scripts/bin
 // 环境健康度 Agent（黑盒四指标，详见阶段 2.8）
 {
   "agent_id": "env_health",
-  "icare_id": "Q2026110601082",
+  "icare_id": "<ticket-id>",
   "fault_time": "2026-11-06 10:23:33",
   "fault_time_source": "arg|stage2_errors|log_mtime|unknown",
-  "fault_host": "10.57.218.55",
+  "fault_host": "<ip>",
   "window": {"label": "故障±30min", "start": "...", "end": "...", "fallback_to_day": false},
   "hosts": [
     {
-      "ip": "10.57.218.55", "is_fault_host": true, "available": true,
+      "ip": "<ip>", "is_fault_host": true, "available": true,
       "cpu":  {"avg": 2.25, "max": 3.69, "max_ts": "...", "count": 60, "window": "故障±30min", "primary_source": "LOG_iostat.txt", "cores": 128},
       "mem":  {"used_pct_avg": 6.64, "used_pct_max": 6.70, "count": 60, "window": "故障±30min", "source": "LOG_free.txt"},
       "load": {"l1_avg": 2.76, "l1_max": 2.79, "l5_max": 2.60, "l15_max": 2.72, "window": "故障±30min", "source": "LOG_time.txt"},
       "ping": {"min_loss_pct": 0.0, "worst_loss_pct": 0.0, "rtt_avg_ms": 0.028, "samples": 15444, "targets": 12, "window": "全量当日"}
     }
   ],
-  "summary": {"fault_host": "10.57.218.55", "hosts_total": 12, "hosts_with_data": 12},
+  "summary": {"fault_host": "<ip>", "hosts_total": 12, "hosts_with_data": 12},
   "warnings": []
 }
 ```

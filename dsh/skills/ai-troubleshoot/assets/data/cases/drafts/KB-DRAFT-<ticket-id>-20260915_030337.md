@@ -1,7 +1,7 @@
 ---
-id: KB-DRAFT-Q2026090201853
+id: KB-DRAFT-<ticket-id>
 status: draft
-icare_id: Q2026090201853
+icare_id: <ticket-id>
 created_at: 2026-09-15 03:03:37
 description: 启动虚拟机失败，报错没有主机能够启动这台虚拟机
 keywords: 启动虚拟机失败, 报错没有主机能够启动这台虚拟机
@@ -9,7 +9,7 @@ scenarios: default
 error_codes: 0x0000080404010165, 0x01000FE2
 ---
 
-# KB-DRAFT-Q2026090201853 - 启动虚拟机失败，报错没有主机能够启动这台虚拟机
+# KB-DRAFT-<ticket-id> - 启动虚拟机失败，报错没有主机能够启动这台虚拟机
 
 ## 状态
 
@@ -53,5 +53,5 @@ error_codes: 0x0000080404010165, 0x01000FE2
 ---
 
 **生成时间**：2026-09-15 03:03:37
-**原始报告**：reports/Q2026090201853/README.md
+**原始报告**：reports/<ticket-id>/README.md
 **生成脚本**：scripts/bin/kb_evolution.sh

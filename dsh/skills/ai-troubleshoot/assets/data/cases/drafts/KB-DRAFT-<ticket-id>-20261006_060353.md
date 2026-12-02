@@ -1,7 +1,7 @@
 ---
-id: KB-DRAFT-Q2026100600013
+id: KB-DRAFT-<ticket-id>
 status: draft
-icare_id: Q2026100600013
+icare_id: <ticket-id>
 created_at: 2026-10-06 06:03:53
 description: 三节点HCI环境，113主机上虚拟机重启后变成离线状态，需手动点开机才能恢复
 keywords: 三节点HCI环境, 主机上虚拟机重启后变成离线状态, 需手动点开机才能恢复
@@ -9,7 +9,7 @@ scenarios: default
 error_codes: 0x0000000000FF0F8C, 0x0000000000FF0F8D, 0xFF0F8C, 0xFF0F8D
 ---
 
-# KB-DRAFT-Q2026100600013 - 三节点HCI环境，113主机上虚拟机重启后变成离线状态，需手动点开机才能恢复
+# KB-DRAFT-<ticket-id> - 三节点HCI环境，113主机上虚拟机重启后变成离线状态，需手动点开机才能恢复
 
 ## 状态
 
@@ -33,7 +33,7 @@ error_codes: 0x0000000000FF0F8C, 0x0000000000FF0F8D, 0xFF0F8C, 0xFF0F8D
 ```
 ### 1. QEMU 日志显示虚拟机收到「客户机内部重启」并执行了重启钩子
 
-文件：`/data/tickets/Q2026100600013/sp_192.168.4.113/.../sf/log/6/sfvt_qemu_8053979919227.log`
+文件：`/data/tickets/<ticket-id>/sp_<ip>/.../sf/log/6/sfvt_qemu_8053979919227.log`
 
 第一次（2026-10-06 11:07:27，QEMU PID 2419634）：
 
@@ -43,9 +43,9 @@ error_codes: 0x0000000000FF0F8C, 0x0000000000FF0F8D, 0xFF0F8C, 0xFF0F8D
 :350  11:07:27.915  pckbd.c(kbd_write_command):322 | kbd_write_command => qemu_system_reset_request
 :352  11:07:27.915  runstate_set() vm runstate transition: 'running' -> 'shutdown'
 :450  11:07:27.986  vl.c(qemu_cleanup):5236 | VM reset
-:453  11:07:27.990  exec [run-parts --exit-on-error --report --regex="^[0-9]{2}.*" '/sf/etc/hook.d/kvm/stop.d'    --arg='8053979919227' --arg='restart' --arg='0' 2>&1] start at 1 times
+:453  11:07:27.990  exec [run-parts --exit-on-error --report --regex="^[0-9]{2}.*" '/sf/etc/hook.d/kvm/stop.d'    --arg='<hex-id>' --arg='restart' --arg='0' 2>&1] start at 1 times
 :454  11:07:27.990  exec [... '/sf/etc/hook.d/kvm/stop.d'    ...] end at 1 times, OK
-:455  11:07:27.990  exec [run-parts ... '/sf/etc/hook.d/kvm/restart.d' --arg='8053979919227' --arg='restart' --arg='0' 2>&1] start at 1 times
+:455  11:07:27.990  exec [run-parts ... '/sf/etc/hook.d/kvm/restart.d' --arg='<hex-id>' --arg='restart' --arg='0' 2>&1] start at 1 times
 :456  11:07:27.994  exec [... '/sf/etc/hook.d/kvm/restart.d' ...] end at 1 times, OK
 :458  11:07:28.012  [spice] reds.cpp:4645:reds_exit begin reds exit
 :459  11:07:28.012  [spice] reds.cpp:4640:reds_cleanup finish reds exit   ← QEMU 干净退出
@@ -104,7 +104,7 @@ type=cmdproxy →  reset_vm_cmdproxy()          (第556行)
 
 ### 方案一（推荐，立即恢复）：恢复 113 节点被改名的钩子目录
 
-在 192.168.4.113 主机上执行（需 root）：
+在 <ip> 主机上执行（需 root）：
 
 ```bash
 cd /sf/etc/hook.d/kvm
@@ -116,5 +116,5 @@ cd /sf/etc/hook.d/kvm
 ---
 
 **生成时间**：2026-10-06 06:03:53
-**原始报告**：reports/Q2026100600013/README.md
+**原始报告**：reports/<ticket-id>/README.md
 **生成脚本**：scripts/bin/kb_evolution.sh

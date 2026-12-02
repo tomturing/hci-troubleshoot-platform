@@ -1,7 +1,7 @@
 ---
-id: KB-DRAFT-Q2026092201525
+id: KB-DRAFT-<ticket-id>
 status: draft
-icare_id: Q2026092201525
+icare_id: <ticket-id>
 created_at: 2026-10-02 02:44:48
 description: 691R1升级6113后NFS存储无法识别，回滚改动后sfvt_vtpstat.log仍报NFS server is lazy，无法使用nfs存储
 keywords: R1升级6113后NFS存储无法识别, 回滚改动后sfvt_vtpstat, log仍报NFS, server, is
@@ -9,7 +9,7 @@ scenarios: default
 error_codes: 0x01001BF4
 ---
 
-# KB-DRAFT-Q2026092201525 - 691R1升级6113后NFS存储无法识别，回滚改动后sfvt_vtpstat.log仍报NFS server is lazy，无法使用nfs存储
+# KB-DRAFT-<ticket-id> - 691R1升级6113后NFS存储无法识别，回滚改动后sfvt_vtpstat.log仍报NFS server is lazy，无法使用nfs存储
 
 ## 状态
 
@@ -37,9 +37,9 @@ error_codes: 0x01001BF4
 
 ```
 2026-09-30 00:00:03.179745 info NFSPlugin.pm(VTP::Storage::NFSPlugin::check_connection):712 |
-  [abc34e390781c1087d64e4fcf6793011:000000:9e60dc] check 192.168.70.222:/veeam-backup connection failed! - NFS server is lazy
+  [<hex-id>:000000:9e60dc] check <ip>:/veeam-backup connection failed! - NFS server is lazy
 2026-09-30 12:05:13.795114 info ... check_connection):712 |
-  [abcded9e31502fbb904c4b36687f3775:000000:bfbe68] check 192.168.70.222:/veeam-backup connection failed! - NFS server is lazy
+  [<hex-id>:000000:bfbe68] check <ip>:/veeam-backup connection failed! - NFS server is lazy
 ```
 ```
 
@@ -67,22 +67,22 @@ error_codes: 0x01001BF4
 - **分辨实验（用于区分"nconnect 引入" vs "QNAP 服务端自身异常"，请严格按序执行）**：
   ```bash
   # 第 0 步：先判定服务端本身是否可达/在服务（不依赖平台）
-  ping -c3 192.168.70.222
-  showmount --export 192.168.70.222        # 目标：能否列出 /veeam-backup
-  rpcinfo -p 192.168.70.222                # 目标：mountd/nfs 端口是否在监听
+  ping -c3 <ip>
+  showmount --export <ip>        # 目标：能否列出 /veeam-backup
+  rpcinfo -p <ip>                # 目标：mountd/nfs 端口是否在监听
 
   # 第 1 步：卸载坏挂载，先以【6.9.1 最小参数，不含 nconnect】重挂
-  umount -l /sf/data/9e6550ed6b49c325b64b83ce1ac57df9
+  umount -l /sf/data/<hex-id>
   mount -t nfs -o soft,sync,timeo=40,retrans=2,vers=3,noac,lookupcache=none \
-        192.168.70.222:/veeam-backup /sf/data/9e6550ed6b49c325b64b83ce1ac57df9
-  touch /sf/data/9e6550ed6b49c325b64b83ce1ac57df9/.probe && echo "MIN-OPTS OK"
+        <ip>:/veeam-backup /sf/data/<hex-id>
+  touch /sf/data/<hex-id>/.probe && echo "MIN-OPTS OK"
 
   # 第 2 步：卸载后以【6.11.3 参数，含 nconnect=4】重挂，对比
-  umount -l /sf/data/9e6550ed6b49c325b64b83ce1ac57df9
+  umount -l /sf/data/<hex-id>
   mount -t nfs -o soft,sync,nolock,extstor,noac,lookupcache=none,nosharecache,vers=3,\
 nconnect=4,retrans=0,conntimeo=8,timeo=350,rsize=524288,wsize=524288 \
-        192.168.70.222:/veeam-backup /sf/data/9e6550ed6b49c325b64b83ce1ac57df9
-  touch /sf/data/9e6550ed6b49c325b64b83ce1ac57df9/.probe && echo "NEW-OPTS OK"
+        <ip>:/veeam-backup /sf/data/<hex-id>
+  touch /sf/data/<hex-id>/.probe && echo "NEW-OPTS OK"
   dmesg | tail -20                        # 观察是否出现 xprt_lookup_rqst did not find xid
   ```
   **判读**：
@@ -97,5 +97,5 @@ nconnect=4,retrans=0,conntimeo=8,timeo=350,rsize=524288,wsize=524288 \
 ---
 
 **生成时间**：2026-10-02 02:44:48
-**原始报告**：reports/Q2026092201525/README.md
+**原始报告**：reports/<ticket-id>/README.md
 **生成脚本**：scripts/bin/kb_evolution.sh

@@ -1,7 +1,7 @@
 ---
-id: KB-DRAFT-Q2026100900821
+id: KB-DRAFT-<ticket-id>
 status: draft
-icare_id: Q2026100900821
+icare_id: <ticket-id>
 created_at: 2026-10-09 21:33:57
 description: 迁移虚拟机失败，迁移中止，同步虚拟磁盘数据失败，集群内检查基镜像状态失败，volume-worker-server获取读锁失败，基镜像卷锁flock残留写锁LOCK_EX未释放导致读锁超时
 keywords: 迁移虚拟机失败, 迁移中止, 同步虚拟磁盘数据失败, 集群内检查基镜像状态失败, volume
@@ -9,7 +9,7 @@ scenarios: default
 error_codes: 0x01000AFA, 0x01000C77, 0x010011AA, 0x010017D9, 0x01002A9D, 0x010039DE, 0x19000044, 0x19000098, 0x1900009C, 0x4020
 ---
 
-# KB-DRAFT-Q2026100900821 - 迁移虚拟机失败，迁移中止，同步虚拟磁盘数据失败，集群内检查基镜像状态失败，volume-worker-server获取读锁失败，基镜像卷锁flock残留写锁LOCK_EX未释放导致读锁超时
+# KB-DRAFT-<ticket-id> - 迁移虚拟机失败，迁移中止，同步虚拟磁盘数据失败，集群内检查基镜像状态失败，volume-worker-server获取读锁失败，基镜像卷锁flock残留写锁LOCK_EX未释放导致读锁超时
 
 ## 状态
 
@@ -31,9 +31,9 @@ error_codes: 0x01000AFA, 0x01000C77, 0x010011AA, 0x010017D9, 0x01002A9D, 0x01003
 ## 关键日志
 
 ```
-### 1. Perl 迁移层：用户可见的最终报错（源节点 10.253.1.47）
+### 1. Perl 迁移层：用户可见的最终报错（源节点 <ip>）
 
-文件：`/data/tickets/Q2026100900821/sp_10.253.1.47/.../sf/log/9/vt/sfvt_vtpdaemon.log`
+文件：`/data/tickets/<ticket-id>/sp_<ip>/.../sf/log/9/vt/sfvt_vtpdaemon.log`
 
 ```
 40963: 2026-10-09 14:21:00.958 err Interface.pm(VTP::Volume::Interface::check_volume_sync):405
@@ -68,7 +68,7 @@ error_codes: 0x01000AFA, 0x01000C77, 0x010011AA, 0x010017D9, 0x01002A9D, 0x01003
 
 ### 立即恢复（运维侧）
 
-1. **定位并清理残留的 flock 写锁（根治手段）**：在目的节点 10.253.1.51 上找出持有 `/var/run/volume_lock_volume_ba6e902ca7fe4cb58f6a17844608be6e` 写锁的进程并清理：
+1. **定位并清理残留的 flock 写锁（根治手段）**：在目的节点 <ip> 上找出持有 `/var/run/volume_lock_volume_ba6e902ca7fe4cb58f6a17844608be6e` 写锁的进程并清理：
    ```bash
    # 定位持锁进程（flock 是本地锁，必须在该节点执行）
    fuser /var/run/volume_lock_volume_ba6e902ca7fe4cb58f6a17844608be6e
@@ -86,5 +86,5 @@ error_codes: 0x01000AFA, 0x01000C77, 0x010011AA, 0x010017D9, 0x01002A9D, 0x01003
 ---
 
 **生成时间**：2026-10-09 21:33:57
-**原始报告**：reports/Q2026100900821/README.md
+**原始报告**：reports/<ticket-id>/README.md
 **生成脚本**：scripts/bin/kb_evolution.sh

@@ -191,7 +191,7 @@ grep "kvm" LOG_ps_user.txt
 **日志行格式**（go-zero logx，`FormatToRawTxt + EnableFields`）:
 
 ```
-2026-10-09 06:31:09.722561 info [conductor] [2026-10-09T06:31:09.722+0800] [INFO] [writevmconfig/writeconfigworkflow.go:24] [9999] [vmid=8145068149322] Do WriteConfigWorkflow {"trace": "ac8199d8...:3f9c172f:de02abb0"}
+2026-10-09 06:31:09.722561 info [conductor] [2026-10-09T06:31:09.722+0800] [INFO] [writevmconfig/writeconfigworkflow.go:24] [9999] [vmid=<hex-id>] Do WriteConfigWorkflow {"trace": "ac8199d8...:3f9c172f:de02abb0"}
 ```
 
 - 级别字段: `[INFO]` / `[WARN]` / `[ERROR]`
@@ -248,9 +248,9 @@ grep -oE "SF_DCODE 0x[0-9A-Fa-f]+" {log}/conductor.log
 **格式**：
 ```log
 [26-05-17 18:30:16]***********************************
-host-b0a3f20abfa8 # ping 10.10.1.9 -c 5
-PING 10.10.1.9 (10.10.1.9) 56(84) bytes of data.
---- 10.10.1.9 ping statistics ---
+host-<hex-id> # ping <ip> -c 5
+PING <ip> (<ip>) 56(84) bytes of data.
+--- <ip> ping statistics ---
 5 packets transmitted, 5 received, 0% packet loss, time 4085ms
 ```
 
@@ -278,9 +278,9 @@ grep "\[26-05-17 11:" LOG_ping_statistic.txt
 **格式**：
 ```log
 [26-08-29 00:00:53]***********************************
-host-b0a3f20bca3a # ping 10.50.2.21 -c 5
-PING 10.50.2.21 (10.50.2.21) 56(84) bytes of data.
---- 10.50.2.21 ping statistics ---
+host-<hex-id> # ping <ip> -c 5
+PING <ip> (<ip>) 56(84) bytes of data.
+--- <ip> ping statistics ---
 5 packets transmitted, 5 received, 0% packet loss, time 4073ms
 ```
 
@@ -294,7 +294,7 @@ PING 10.50.2.21 (10.50.2.21) 56(84) bytes of data.
 grep "100% packet loss" LOG_mgmt_ping_statistic.txt
 
 # 检测特定管理地址的连通性变化
-grep "ping 10.50.2.25 " LOG_mgmt_ping_statistic.txt | grep -E "100% packet loss|0% packet loss"
+grep "ping <ip> " LOG_mgmt_ping_statistic.txt | grep -E "100% packet loss|0% packet loss"
 
 # 提取丢包起止边界（用于定位管理网故障时段）
 awk '/^\[26-/{ts=$0} /ping .* -c 5/{addr=$3; next} /packets transmitted/{loss=$0; sub(/.*transmitted, /,"",loss); sub(/,.*/,"",loss); print ts" | "addr" | "loss}' LOG_mgmt_ping_statistic.txt
@@ -495,9 +495,9 @@ grep "Connection dropped" zk-managerd.log
 ```json
 {
   "new_onlines": [],
-  "offlines": ["host-3473790d0298", "host-3473790e82a5"],
-  "new_offlines": ["host-3473790d0298"],
-  "onlines": ["host-f46b8c0b3a7a", "host-b0a3f20abfa8"]
+  "offlines": ["host-<hex-id>", "host-<hex-id>"],
+  "new_offlines": ["host-<hex-id>"],
+  "onlines": ["host-<hex-id>", "host-<hex-id>"]
 }
 ```
 
@@ -560,7 +560,7 @@ grep "host-xxx" cluster-callback-recorder.log
 |------|--------|------|----------|
 | `sfvt_vtpdaemon.log*` | ⭐⭐⭐ | 应用层报错原文、调用链、UPID 任务 | `grep "check_storage_exhaustion"` `grep "my_die"` `grep "total size:"` |
 | `LOG_df_sffs.txt` | ⭐⭐⭐ | **sffs 文件系统层 df 视图**（决定性反证） | 查 `avail` 列是否为 `0`，对照其他存储是否正常 |
-| `LOG_sffs_stat.txt` | ⭐⭐⭐ | **sffs 内部 super_block 状态**（决定性反证） | 查 `free=` 字段是否为 `18446744073709551615`（uint64 溢出）或异常大值 |
+| `LOG_sffs_stat.txt` | ⭐⭐⭐ | **sffs 内部 super_block 状态**（决定性反证） | 查 `free=` 字段是否为 `<hex-id>`（uint64 溢出）或异常大值 |
 | `LOG_df.txt` | ⭐⭐⭐ | 块设备 / 文件系统 df 视图 | 查 `Use%` 是否真为 100% |
 | `LOG_mounts.txt` | ⭐⭐ | 挂载点 → 设备映射，确认报错存储对应哪个 `/dev/mapper/...` | `grep <storagename>` 或 `grep <mount_path>` |
 | `LOG_vs_mounts.txt` | ⭐⭐ | vs 路径挂载视图 | 同上 |
@@ -576,14 +576,14 @@ grep "host-xxx" cluster-callback-recorder.log
    - avail = 0 → 怀疑 sffs 异常
    - avail 正常但 vtpdaemon 报满 → 怀疑 VTP 计算逻辑 bug
 4. 在 LOG_sffs_stat.txt 中查同设备的 super_block 行
-   - free = 18446744073709551615 (= 0xFFFFFFFFFFFFFFFF) → 确认 sffs free 字段溢出
+   - free = <hex-id> (= 0xFFFFFFFFFFFFFFFF) → 确认 sffs free 字段溢出
    - used 实际很小（如 56196，~55GB）→ 物理上根本没满
 5. 形成对照表：
    | 数据源        | total      | used       | avail/free              | 结论        |
    |---------------|------------|------------|-------------------------|-------------|
-   | vtpdaemon 报错 | 76961518977024 | 76961518977024 | 0                  | VTP 误判 100% 满 |
+   | vtpdaemon 报错 | <hex-id> | <hex-id> | 0                  | VTP 误判 100% 满 |
    | LOG_df_sffs   | 73396224   | -          | 0                       | sffs 上报 avail=0 |
-   | LOG_sffs_stat | -          | 56196      | 18446744073709551615    | free 字段溢出 |
+   | LOG_sffs_stat | -          | 56196      | <hex-id>    | free 字段溢出 |
    | 物理真实状态   | ~70TB      | ~55GB      | ~70TB                   | 实际几乎空 |
 6. 根因判断优先级：物理真实 > sffs super_block > sffs df > vtpdaemon 报错
 ```

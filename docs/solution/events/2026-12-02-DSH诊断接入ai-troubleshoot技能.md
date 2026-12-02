@@ -41,7 +41,7 @@
   及对应文档；`repo_prepare` 显式返回 `repos_ready=false`，阶段 3 代码分析固定关闭，`code_refs` 只作为
   "代码位置热点"进报告。
 - **P0 修复**：`stage2_parallel_search.sh` 的 `reader` 为空，非 `.gz` 日志从未被读取（把日志文件当命令执行）。
-- **多节点覆盖**：`find … | head -10` 在 3 节点工单上按目录顺序截断。实测 `Q7288931785343`：
+- **多节点覆盖**：`find … | head -10` 在 3 节点工单上按目录顺序截断。实测 `<ticket-id>`：
   `sfvt_qemu_*.log` 命中 94 只取 10，`sfvt_vtpscheduled.log` 16→10，`vn-lcp.log` 12→10——排在后面的
   节点被整体丢弃。放宽到 200（循环体每文件 3 遍 grep，94 个 qemu 日志共 26MB，无性能风险）。
 - **工单布局**：所有可复制的 `grep` 命令改成 `$(find <工单> -name '<文件>' -not -name '*.gz' -type f)`。
@@ -94,11 +94,11 @@
 ## 验证
 
 - **端到端（本机，真实工单，`AT_TICKET_ROOT=/sf/tickets`）**
-  - `Q7288931785343`（新包，3 节点，21G）：35 秒完成，`log_ready=true`、`version=6.11.1_R1`、
+  - `<ticket-id>`（新包，3 节点，21G）：35 秒完成，`log_ready=true`、`version=6.11.1_R1`、
     50 条报错（强信号 30 / err 级 20）、`code_refs=10`、KB 命中 3、环境健康度 3/3 主机有数据、
     `next_action=vm_start`、`warnings=[]`。`log_files_found` 覆盖全部 3 个节点
     （qemu 42+26+26=94，与 `find` 命中数一致）。
-  - `Q2026112601073`（旧包，5 节点）：8.9 秒完成，`version=6.3.0_R2`，5 个节点全部进入命中文件集。
+  - `<ticket-id>`（旧包，5 节点）：8.9 秒完成，`version=6.3.0_R2`，5 个节点全部进入命中文件集。
   - 不存在的工单：退出码 1，输出合法 JSON，文案指引到管理台「DSH诊断」页工单同步面板的「同步日志」。
 - **自进化隔离**：运行 `run_evolution.sh` 前后对技能目录全文件 md5 对比，零改动；产物
   （`root_cause_store.jsonl`、`code_ref_stats.json`、`code_ref_hotspots.md`、`cases/drafts/KB-DRAFT-*.md`）
@@ -110,6 +110,10 @@
 - **契约测试**：`tests/unit/test_dsh_runtime_contract.py` 新增 9 项（镜像依赖与种子、构建计划覆盖、
   播种 opt-in 与不覆盖热编辑、Chart 默认关闭、仅显式调用、无抓取/代码仓组件、无凭据与旧日志根、
   已验证修复的锚点、产物由脚本生成），与构建计划测试合计 34 项通过。
+- **统一脱敏**：组装脚本最后一步把 IP、工单号、长十六进制标识、MAC、邮箱换成占位符
+  （内容与文件名都处理），错误码、版本号、日志路径与函数名保留。组装后自检要求残留为零，
+  PR 内不再携带客户现场标识；本文档里的验证工单号/IP 也按同一规则替换，原始证据仍在内部工单系统中。
+
 - **未在本次完成**：新镜像尚未构建部署，Pod 内端到端（镜像含 `python3`、播种后 `/ai-troubleshoot`
   可被用户调用、全局指令进入首个请求的指令链）待 staging 滚动后验收。
 
@@ -123,5 +127,5 @@
 - **版本号的 `build_time` 形态不一致**：旧包来自 `boot/firmware` 的第二行（已去掉 `build ` 前缀），
   新包来自 `version_info.json` 的 `vs[1]`，两者都归一成 `YYYY-MM-DD HH:MM:SS`，但语义未必完全等价。
 - **`fault_host` 是推断值**：未传 `-H` 时，环境健康度按（丢包率、CPU 峰值）打分选出的"最差主机"会被标成
-  故障主机（实测 `Q7288931785343` 标为 `sp_10.168.2.142`，而用户并未指认），报告须标注为推断，不能当结论。
+  故障主机（实测 `<ticket-id>` 标为 `sp_<ip>`，而用户并未指认），报告须标注为推断，不能当结论。
 - **离线实例零影响的前提**是环境仓不给它配置 `dsh.skills`；Chart 默认关闭，但环境仓的 values 可以覆盖。

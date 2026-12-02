@@ -23,12 +23,12 @@
 cd <skill-dir>/scripts/bin
 
 # 报告生成后调用自进化套件（依次跑 4 个子脚本）
-./run_evolution.sh -i Q2026031700155 -d "问题描述"
+./run_evolution.sh -i <ticket-id> -d "问题描述"
 
 # 自定义路径
-./run_evolution.sh -i Q2026031700155 -d "问题描述" \
-  -r reports/Q2026031700155/README.md \
-  -s reports/Q2026031700155/stage2_result.json
+./run_evolution.sh -i <ticket-id> -d "问题描述" \
+  -r reports/<ticket-id>/README.md \
+  -s reports/<ticket-id>/stage2_result.json
 
 # 排障前调用相似案例检索（已集成在 parallel_orchestrator.sh 中）
 ./search_similar_cases.sh -d "问题描述" -k 3
@@ -69,7 +69,7 @@ cd <skill-dir>/scripts/bin
 
 ```json
 {
-  "icare_id": "Q2026031700155",
+  "icare_id": "<ticket-id>",
   "index_modified": true,
   "suggested_default_logs_to_add": ["LOG_df_sffs.txt"],
   "suggested_default_keywords_to_add": ["存储空间不足"],

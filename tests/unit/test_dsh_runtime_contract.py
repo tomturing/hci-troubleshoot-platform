@@ -247,3 +247,41 @@ def test_ai_troubleshoot_is_generated_by_the_build_script() -> None:
         SKILL / "references" / "configuration.md"
     ).read_text(encoding="utf-8")
     assert "不要直接改" in (ROOT / "dsh" / "skills" / "README.md").read_text(encoding="utf-8")
+
+
+def test_ai_troubleshoot_skill_carries_no_customer_site_identifiers() -> None:
+    """客户现场标识必须在组装阶段统一脱敏；错误码/版本号是匹配知识，必须保留。"""
+    import re
+
+    patterns = (
+        re.compile(r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"),
+        re.compile(r"\bQ\d{13}\b"),
+        re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b"),
+        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{16,}(?![0-9A-Za-z_])"),
+    )
+    for rel, text in _skill_files():
+        for pat in patterns:
+            assert not pat.search(text), (rel, pat.pattern, text[max(0, pat.search(text).start()-30):pat.search(text).end()+30])
+    for path in SKILL.rglob("*"):
+        if path.is_file():
+            assert not re.search(r"Q\d{13}", path.name), path.name
+
+    # 脱敏规则必须落在组装脚本里，且在 build() 中调用，组装后自检残留
+    build = (ROOT / "dsh" / "skills" / "build" / "build_ai_troubleshoot.py").read_text(encoding="utf-8")
+    assert "def redact_sensitive_data()" in build
+    assert "redact_sensitive_data()" in build[build.index("def build()") :]
+    assert "客户标识残留" in build
+    # 模板源文件同样不能带真实标识（否则还会随 PR 发布）
+    template = (ROOT / "dsh" / "skills" / "build" / "templates" / "SKILL.md").read_text(encoding="utf-8")
+    for pat in patterns:
+        assert not pat.search(template), pat.pattern
+
+    # 匹配知识保留
+    files = dict(_skill_files())
+    assert "0x010015BF" in files["assets/data/cases/KB-040-启动超时无法连接到控制通道.md"]
+    assert sum(1 for v in files.values() if "0x01" in v) > 5
+    import json
+
+    index = json.loads(files["assets/data/log_index.json"])
+    assert "sfvt_vtpdaemon.log" in json.dumps(index, ensure_ascii=False)

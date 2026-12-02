@@ -1,7 +1,7 @@
 ---
-id: KB-DRAFT-Q2026090700566
+id: KB-DRAFT-<ticket-id>
 status: draft
-icare_id: Q2026090700566
+icare_id: <ticket-id>
 created_at: 2026-09-09 09:30:32
 description: 创建模板失败 VTP平台数据异常 转换为快速派生虚拟机 CHAINED_VM convertVM 麒麟2503
 keywords: 创建模板失败, VTP平台数据异常, 转换为快速派生虚拟机, CHAINED_VM, convertVM
@@ -9,7 +9,7 @@ scenarios: default
 error_codes: 0x000000000002306F, 0x00000000000230BD, 0x0000000000FF3FF8, 0x00000804010D002E, 0x01002ADE, 0x01002ADF, 0x01002AEA, 0x01002AF0, 0x01002AF8, 0x01002AFE, 0x01002AFF, 0x01002CF4, 0xAFFFFFFF
 ---
 
-# KB-DRAFT-Q2026090700566 - 创建模板失败 VTP平台数据异常 转换为快速派生虚拟机 CHAINED_VM convertVM 麒麟2503
+# KB-DRAFT-<ticket-id> - 创建模板失败 VTP平台数据异常 转换为快速派生虚拟机 CHAINED_VM convertVM 麒麟2503
 
 ## 状态
 
@@ -53,5 +53,5 @@ error_codes: 0x000000000002306F, 0x00000000000230BD, 0x0000000000FF3FF8, 0x00000
 ---
 
 **生成时间**：2026-09-09 09:30:32
-**原始报告**：reports/Q2026090700566/README.md
+**原始报告**：reports/<ticket-id>/README.md
 **生成脚本**：scripts/bin/kb_evolution.sh

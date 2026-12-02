@@ -1,7 +1,7 @@
 ---
-id: KB-DRAFT-Q2026101301014
+id: KB-DRAFT-<ticket-id>
 status: draft
-icare_id: Q2026101301014
+icare_id: <ticket-id>
 created_at: 2026-10-13 08:27:49
 description: 虚拟机指定运行位置240不是最优运行位置调度到211启动，240 CPU配置占用184/128=143.75%超90%阈值
 keywords: 虚拟机指定运行位置240不是最优运行位置调度到211启动, CPU配置占用184, 超90, 阈值
@@ -9,7 +9,7 @@ scenarios: default
 error_codes: none
 ---
 
-# KB-DRAFT-Q2026101301014 - 虚拟机指定运行位置240不是最优运行位置调度到211启动，240 CPU配置占用184/128=143.75%超90%阈值
+# KB-DRAFT-<ticket-id> - 虚拟机指定运行位置240不是最优运行位置调度到211启动，240 CPU配置占用184/128=143.75%超90%阈值
 
 ## 状态
 
@@ -31,7 +31,7 @@ error_codes: none
 ## 关键日志
 
 ```
-日志来源：`/data/tickets/Q2026101301014/scheduler.log.1`（同一次开机，trace=`acdc97af0fe170bf37b6d09d2c55c288:fe1a5f:48e886`）
+日志来源：`/data/tickets/<ticket-id>/scheduler.log.1`（同一次开机，trace=`<hex-id>:fe1a5f:48e886`）
 ```
 
 ## Code References
@@ -57,5 +57,5 @@ error_codes: none
 ---
 
 **生成时间**：2026-10-13 08:27:49
-**原始报告**：reports/Q2026101301014/README.md
+**原始报告**：reports/<ticket-id>/README.md
 **生成脚本**：scripts/bin/kb_evolution.sh

@@ -114,7 +114,7 @@
 
 | 参数 | 说明 |
 |------|------|
-| icare-id | 任务标识符 (如 Q2026022400301) |
+| icare-id | 任务标识符 (如 <ticket-id>) |
 | vmid | 虚拟机 ID |
 | host-ip | 主机 IP |
 | disk-file | 磁盘文件名 |

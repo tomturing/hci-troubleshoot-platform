@@ -129,7 +129,7 @@
       "pattern": "LOG_sffs_stat.txt",
       "type": "blackbox",
       "priority": 2,
-      "grep_keywords": "free=|used=|18446744073709551615|FFFFFFFFFFFFFFFF",
+      "grep_keywords": "free=|used=|<hex-id>|<hex-id>",
       "code_ref_regex": null,
       "desc": "SFFS super_block 状态（free 字段溢出检测）"
     },

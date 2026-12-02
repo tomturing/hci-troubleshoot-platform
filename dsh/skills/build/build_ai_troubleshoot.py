@@ -22,12 +22,15 @@
 - 版本识别：新包没有 boot/firmware，回退到 config_info/upgrade_info/version_info.json；
 - 降级误报：原逻辑“分支未切换即降级”在本部署恒成立，会让每个工单被误标版本未知；
 - 数据/产出与技能包分离：AT_DATA_DIR / AT_REPORTS_DIR；自进化加 flock，且不再改写技能包内的参考指令；
-- 安全：原始案例里有一处带明文口令的 scp 命令，整段替换，凭据不入库。
+- 安全：原始案例里有一处带明文口令的 scp 命令，整段替换，凭据不入库；
+- 脱敏：统一把 IP / 工单号 / 长十六进制标识 / MAC / 邮箱换成占位符（内容与文件名），
+  错误码、版本号、日志路径与函数名保留（它们是技能匹配知识）。
 
 新写的 SKILL.md / references/configuration.md 来自同目录的 templates/。
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -36,6 +39,21 @@ SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 DST = REPO_ROOT / "dsh" / "skills" / "ai-troubleshoot"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 CHECK_ONLY = "--check" in sys.argv
+
+# 客户现场标识 → 占位符。判定标准：能定位到具体客户/节点/会话的字符串才算敏感；
+# 错误码（0x…）、版本号、日志路径、函数名与文件名后缀是技能匹配知识，一律保留。
+# 顺序不能变：邮箱/MAC 先于十六进制，工单号先于 IP，IP 先于长十六进制。
+SENSITIVE_PATTERNS = (
+    (re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b"), "<mac>"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<email>"),
+    (re.compile(r"\bQ\d{13}\b"), "<ticket-id>"),
+    (
+        re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])"),
+        "<ip>",
+    ),
+    (re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{12,}(?![0-9A-Za-z_])"), "<hex-id>"),
+)
+TICKET_RE = SENSITIVE_PATTERNS[2][0]
 
 EXCLUDE_DIRS = {"reports", "docs"}
 EXCLUDE_FILES = {"README.md", ".gitignore", ".version"}
@@ -660,6 +678,40 @@ def rewrite_ticket_paths() -> None:
     print(f"旧路径改写：{len(changed)} 个文件")
 
 
+def redact_sensitive_data() -> None:
+    """统一脱敏组装结果：内容与文件名中的客户标识一律换成占位符。
+
+    放在所有改写之后执行，保证模板写入的 SKILL.md、原始包自带的 KB 案例/草稿/根因库
+    都经过同一套规则。错误码与版本号不受影响，技能的关键词匹配能力保留。
+    """
+    files = sorted(p for p in DST.rglob("*") if p.is_file())
+    changed = 0
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            # 二进制资源在导入阶段就不允许出现（-P0 约束），这里保守跳过而不是崩溃
+            continue
+        redacted = text
+        for pattern, placeholder in SENSITIVE_PATTERNS:
+            redacted = pattern.sub(placeholder, redacted)
+        if redacted != text:
+            path.write_text(redacted, encoding="utf-8")
+            changed += 1
+    # 文件名：KB 草稿名带工单号，内容替换不会改文件名，必须单独处理
+    renamed = 0
+    for path in sorted((p for p in DST.rglob("*") if p.is_file()), key=lambda p: len(p.parts), reverse=True):
+        new_name = TICKET_RE.sub("<ticket-id>", path.name)
+        if new_name == path.name:
+            continue
+        target = path.with_name(new_name)
+        if target.exists():
+            raise SystemExit(f"脱敏后文件名冲突：{target}")
+        path.rename(target)
+        renamed += 1
+    print(f"客户标识脱敏：{changed} 个文件内容、{renamed} 个文件名")
+
+
 def write_new_docs() -> None:
     (DST / "SKILL.md").write_text((TEMPLATE_DIR / "SKILL.md").read_text(encoding="utf-8"), encoding="utf-8")
     (DST / "references/configuration.md").write_text((TEMPLATE_DIR / "configuration.md").read_text(encoding="utf-8"), encoding="utf-8")
@@ -707,6 +759,7 @@ def build() -> None:
     patch_doc_rot()
     rewrite_ticket_paths()
     write_new_docs()
+    redact_sensitive_data()
     report()
 
 
@@ -727,7 +780,11 @@ def report() -> None:
             if k.endswith((".sh", ".py", ".md")) and k != "references/configuration.md"
             and re.search(r"log_fetcher\.sh -m|clone_repos\.sh|switch_branch\.sh|repos\.md|code-analyze\.md", v)
         ],
+        "客户标识残留": [k for k, v in texts.items() if any(p.search(v) for p, _ in SENSITIVE_PATTERNS)],
     }
+    leaked_names = [str(p.relative_to(DST)) for p in files if TICKET_RE.search(p.name)]
+    if leaked_names:
+        problems["文件名工单号残留"] = leaked_names
     failed = False
     for label, hits in problems.items():
         print(f"{label}：{hits or '无'}")
