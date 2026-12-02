@@ -1564,6 +1564,17 @@ jobs:
             -n0 -x -q \
             --cov=backend --cov-append \
             -m "not integration and not slow"
+          # tools/ 下的两套件此前从未被任何 job 执行（PR 快速路径只认 backend/<service>，
+          # 这里的完整路径也没列），表现为"测试写了但从不跑"的静默漏测。
+          # 源码不在 backend/ 内，不计入后端覆盖率，故两步都 --no-cov。
+          # 必须**分进程**跑：两个套件都以顶层包名 `app` 导入，合并成一个 pytest
+          # 进程时 sys.modules['app'] 会互相顶掉（与上面各服务分进程的原因相同）。
+          uv run pytest tools/log-server/tests/ \
+            -n0 -x -q --no-cov \
+            -m "not integration and not slow"
+          uv run pytest tools/ticket-sync/tests/ \
+            -n0 -x -q --no-cov \
+            -m "not integration and not slow"
           uv run pytest backend/diagnosis-service/tests/unit/ \
             -n0 -x -q \
             --cov=backend --cov-append \
