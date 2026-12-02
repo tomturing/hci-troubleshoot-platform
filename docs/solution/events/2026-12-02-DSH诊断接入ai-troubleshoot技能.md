@@ -91,6 +91,13 @@
 `scripts/ci/resolve_image_build_plan.py` 的 `DSH_IMAGE_PATHS` 加入 `dsh/skills/` 与 `dsh/agent-instructions/`，
 否则改了技能不会触发 DSH 镜像重建，合并了也到不了集群。
 
+镜像仍只有一个 `dsh` 构建目标，但写入环境仓的 deploy key 拆成 `dsh` 与 `dshOffline`：
+`dsh/skills/`、`dsh/agent-instructions/`、`dsh/dsh_v1_plugins/` 只推进 DSH 诊断；
+`dsh/dsh_v2_plugins/` 只推进离线实例；`dsh/Dockerfile`、入口脚本、`plugin-manifest.json`、
+`manage-plugins.mjs` 以及 manifest 中同时登记在 v1/v2 的共享插件（当前为 `ip-redactor`）双推。
+服务级补偿也按补偿区间内的路径定靶，避免“上一轮只升 v1、下一轮只改 v2”被补偿成双推。
+同步脚本按 key 只改对应 values；CI 提交前额外校验未被请求的 DSH values 必须保持原样。
+
 ## 验证
 
 - **端到端（本机，真实工单，`AT_TICKET_ROOT=/sf/tickets`）**

@@ -33,7 +33,7 @@ def _load_plan_module():
 def deploy_keys() -> set[str]:
     """镜像构建矩阵会写入环境仓库的 deploy key 集合。"""
     module = _load_plan_module()
-    return {key for _, _, key in module.ALL_SERVICES if key}
+    return {key for _, _, key in module.ALL_SERVICES if key} | set(module.DSH_DEPLOY_TARGETS)
 
 
 def sync_script_keys() -> set[str]:
@@ -59,8 +59,7 @@ def test_contract_scripts_are_reachable() -> None:
     assert len(sync_script_keys()) >= 10, "晋级脚本 case 分支过少，可能正则已失效"
 
 
-def test_dsh_sync_updates_ordinary_and_offline_tags_together(tmp_path: Path) -> None:
-    """DSH 使用固定插件目录后，共用镜像的两个实例必须在一次晋级中同步 tag。"""
+def _prepare_dsh_environment(tmp_path: Path) -> Path:
     environment = tmp_path / "environments" / "dev"
     environment.mkdir(parents=True)
     (environment / "values.yaml").write_text("dbMigrate:\n  image:\n    tag: old\n", encoding="utf-8")
@@ -76,18 +75,55 @@ def test_dsh_sync_updates_ordinary_and_offline_tags_together(tmp_path: Path) -> 
             "    entries: []\n",
             encoding="utf-8",
         )
+    return environment
 
+
+def _run_sync(tmp_path: Path, services_csv: str) -> None:
     env = os.environ.copy()
     env.update(
         {
             "ENV_REPO_PATH": str(tmp_path),
             "TARGET_ENV": "dev",
             "IMAGE_TAG": "new-tag",
-            "SERVICES_CSV": "dsh",
+            "SERVICES_CSV": services_csv,
             "SKIP_DB_MIGRATE": "true",
         }
     )
     subprocess.run(["bash", str(SYNC_SCRIPT)], check=True, env=env, capture_output=True, text=True)
+
+
+def test_dsh_sync_updates_only_ordinary_values(tmp_path: Path) -> None:
+    """deploy key dsh 只推进 DSH-V1，不能连带滚动离线实例。"""
+    environment = _prepare_dsh_environment(tmp_path)
+    _run_sync(tmp_path, "dsh")
+
+    ordinary = (environment / "dsh-values.yaml").read_text(encoding="utf-8")
+    offline = (environment / "dsh-offline-values.yaml").read_text(encoding="utf-8")
+    assert 'tag: "new-tag"' in ordinary
+    assert "file:/opt/dsh-plugins/v1/deepseek-harness-wecom" in ordinary
+    assert ".tgz" not in ordinary
+    assert "tag: old" in offline
+    assert "/opt/dsh-plugins/old.tgz" in offline
+
+
+def test_dsh_offline_sync_updates_only_offline_values(tmp_path: Path) -> None:
+    """deploy key dshOffline 只推进 DSH-V2，诊断实例必须保持原样。"""
+    environment = _prepare_dsh_environment(tmp_path)
+    _run_sync(tmp_path, "dshOffline")
+
+    ordinary = (environment / "dsh-values.yaml").read_text(encoding="utf-8")
+    offline = (environment / "dsh-offline-values.yaml").read_text(encoding="utf-8")
+    assert "tag: old" in ordinary
+    assert "/opt/dsh-plugins/old.tgz" in ordinary
+    assert 'tag: "new-tag"' in offline
+    assert "file:/opt/dsh-plugins/v2/hci-weknora-diagnosis" in offline
+    assert ".tgz" not in offline
+
+
+def test_dsh_sync_updates_both_when_both_keys_requested(tmp_path: Path) -> None:
+    """公共层/共享插件会给两个 key，同步脚本必须同时更新两份 values。"""
+    environment = _prepare_dsh_environment(tmp_path)
+    _run_sync(tmp_path, "dsh,dshOffline")
 
     for filename in ("dsh-values.yaml", "dsh-offline-values.yaml"):
         content = (environment / filename).read_text(encoding="utf-8")
@@ -113,3 +149,13 @@ def test_ci_remote_verification_checks_both_dsh_values_files() -> None:
     for call in calls:
         assert call.count('"${') == 3, f"verify_values_file 必须传三个文件参数：{call}"
     assert 'git show "origin/main:${DSH_OFFLINE_VALUES_FILE}"' in workflow, "远端复核没有读回 DSH-V2 values"
+
+
+def test_ci_verification_maps_dsh_offline_key_to_offline_values() -> None:
+    """dshOffline 是 deploy key，不是 values 块名；CI 必须映射到 dsh 块与 Offline 文件。"""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert 'elif [[ "${service}" == "dshOffline" ]]; then' in workflow
+    assert 'service_file="${dsh_offline_file}"' in workflow
+    assert 'key="dsh"' in workflow
+    # 未被请求的实例若被同步脚本误改，必须在提交前被拦下。
+    assert "未请求 dshOffline 标签更新" in workflow

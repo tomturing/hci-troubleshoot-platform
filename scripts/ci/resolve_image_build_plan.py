@@ -23,6 +23,9 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterable
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 BACKEND_SERVICES = (
     ("api-gateway", "backend/api-gateway/Dockerfile", "apiGateway"),
@@ -42,8 +45,8 @@ OTHER_SERVICES = (
     ("terminal-bridge", "terminal_bridge/Dockerfile", "terminalBridge"),
     # hci-sim 由独立 chart 消费，不同步到 hci-platform-env。
     ("hci-sim", "hci_sim/Dockerfile", None),
-    # DSH 由独立 chart hci-platform-dsh 消费（部署在 hci-dsh 命名空间），
-    # 镜像 tag 仍需同步到 hci-platform-env 的 dsh.image.tag，故提供 deploy_key。
+    # DSH 由独立 chart hci-platform-dsh 消费（部署在 hci-dsh 命名空间），但两个实例
+    # 共用同一个镜像：构建只做一次，tag 写入哪几个 values 由 dsh_deploy_keys() 按变更路径决定。
     ("dsh", "dsh/Dockerfile", "dsh"),
 )
 ALL_SERVICES = BACKEND_SERVICES + FRONTEND_SERVICES + OTHER_SERVICES
@@ -75,6 +78,58 @@ DSH_IMAGE_PATHS = (
     "dsh/agent-instructions/",
     "scripts/dsh/manage-plugins.mjs",
 )
+
+# 一个 dsh 镜像、两个部署目标。只有真正影响某实例的变更才推进该实例的 tag，
+# 避免诊断侧的技能改动让离线实例跟着滚动重启。
+DSH_DEPLOY_TARGETS = ("dsh", "dshOffline")
+# 公共层：两个实例的镜像内容都来自这些文件，必须双推。
+DSH_COMMON_PATHS = (
+    "dsh/Dockerfile",
+    "dsh/docker-entrypoint.sh",
+    "dsh/docker-compose-entrypoint.sh",
+    "dsh/patch-inflight-fork.mjs",
+    "dsh/plugin-manifest.json",
+    "scripts/dsh/manage-plugins.mjs",
+)
+# 只被诊断实例使用（技能与 v1 插件）。
+DSH_ORDINARY_PATHS = (
+    "dsh/dsh_v1_plugins/",
+    "dsh/skills/",
+    "dsh/agent-instructions/",
+)
+# 只被离线实例使用（v2 插件）；manifest 中同时登记在 v1/v2 的插件是公共插件，
+# 必须双推——否则独立 tag 会让两实例的脱敏等能力分叉。
+DSH_OFFLINE_PATHS = ("dsh/dsh_v2_plugins/",)
+
+
+def dsh_shared_plugin_paths() -> tuple[str, ...]:
+    """从 manifest 的 v1/v2 交集推导共享插件源码目录，避免硬编码插件名后漂移。"""
+    manifest = json.loads((REPO_ROOT / "dsh" / "plugin-manifest.json").read_text(encoding="utf-8"))
+    v1 = set(manifest.get("instances", {}).get("v1", []))
+    v2 = set(manifest.get("instances", {}).get("v2", []))
+    plugins = manifest.get("plugins", {})
+    missing = (v1 | v2) - set(plugins)
+    if missing:
+        raise ValueError(f"DSH manifest 实例引用了未登记插件：{sorted(missing)}")
+    return tuple(plugins[plugin_id]["source"].rstrip("/") for plugin_id in sorted(v1 & v2))
+
+
+def dsh_deploy_keys(paths: Iterable[str], *, force_all: bool = False) -> set[str]:
+    """按变更路径返回本次要推进 tag 的 DSH 部署目标（构建镜像仍只有 dsh 一个）。"""
+    if force_all:
+        return set(DSH_DEPLOY_TARGETS)
+    keys: set[str] = set()
+    shared_sources = dsh_shared_plugin_paths()
+    for path in paths:
+        if any(is_under(path, watched) for watched in DSH_COMMON_PATHS):
+            keys.update(DSH_DEPLOY_TARGETS)
+        if any(is_under(path, watched) for watched in DSH_ORDINARY_PATHS):
+            keys.add("dsh")
+        if any(is_under(path, watched) for watched in DSH_OFFLINE_PATHS):
+            keys.add("dshOffline")
+            if any(path == source or path.startswith(f"{source}/") for source in shared_sources):
+                keys.add("dsh")
+    return keys
 
 
 def is_under(path: str, prefix: str) -> bool:
@@ -239,6 +294,8 @@ def main() -> int:
         return 1
 
     selected, db_migrate = select_services(paths, force_all=force_all)
+    recovered: set[str] = set()
+    dsh_recovery_keys: set[str] = set()
     if event_name == "push":
         try:
             current_sha = os.environ.get("GITHUB_SHA", "")
@@ -247,12 +304,17 @@ def main() -> int:
                 raise ValueError("全局发布基线或当前 SHA 非法")
             # 服务镜像使用各自基线恢复；只有尚无独立基线的 db-migrate 需要
             # 继续检查全局发布区间，避免已完成的 hci-sim 源码被重复选中。
-            db_migrate = db_migrate or has_db_migrate_changes(changed_files_between(release_base, current_sha))
+            recovery_paths = changed_files_between(release_base, current_sha)
+            db_migrate = db_migrate or has_db_migrate_changes(recovery_paths)
             recovered = reconciliation_services(
                 os.environ.get("GITHUB_SERVICE_RELEASE_BASELINES", ""),
                 current_sha,
                 release_base,
             )
+            if "dsh" in recovered:
+                # DSH 补偿也必须按路径定靶：服务级恢复只返回服务名，若在这里无条件双推，
+                # 上一次只升 v1 的发布之后，下一次只改 v2 仍会被误升 v1，独立滚动就失效。
+                dsh_recovery_keys = dsh_deploy_keys(recovery_paths)
         except (OSError, subprocess.CalledProcessError, ValueError) as error:
             print(f"无法生成服务级发布补偿计划：{error}", file=sys.stderr)
             return 1
@@ -262,7 +324,18 @@ def main() -> int:
     by_name = {service: (dockerfile, deploy_key) for service, dockerfile, deploy_key in ALL_SERVICES}
     ordered = [service for service, _, _ in ALL_SERVICES if service in selected]
     matrix = [{"service": service, "context": ".", "dockerfile": by_name[service][0]} for service in ordered]
-    deploy_services = [by_name[service][1] for service in ordered if by_name[service][1]]
+    # dsh 镜像只构建一次，但 tag 目标按变更路径拆分：技能改动只升诊断实例，
+    # v2 插件改动只升离线实例，公共层/共享插件改动双升；补偿区间同样按路径判定。
+    dsh_keys = dsh_deploy_keys(paths, force_all=force_all) | dsh_recovery_keys
+    deploy_services: list[str] = []
+    for service in ordered:
+        key = by_name[service][1]
+        if not key:
+            continue
+        if service == "dsh":
+            deploy_services.extend(target for target in DSH_DEPLOY_TARGETS if target in dsh_keys)
+        else:
+            deploy_services.extend(part for part in key.split(",") if part)
 
     print("发布构建计划：")
     print(f"  event: {event_name}")

@@ -2461,23 +2461,27 @@ jobs:
               local file="$1"
               local dsh_file="$2"
               local dsh_offline_file="$3"
-              local service actual service_file
+              local service key actual service_file
               local services=()
               if [[ -n "${SERVICES_CSV}" ]]; then
                 IFS=',' read -r -a services <<< "${SERVICES_CSV}"
               fi
 
               for service in "${services[@]}"; do
-                # DSH 两个实例共用镜像；普通与 Offline values 必须同时得到新 tag。
+                # deploy key 与 values 文件一一对应；两个文件里的块名仍都是 dsh。
+                key="${service}"
                 service_file="${file}"
                 if [[ "${service}" == "dsh" ]]; then
                   service_file="${dsh_file}"
+                elif [[ "${service}" == "dshOffline" ]]; then
+                  service_file="${dsh_offline_file}"
+                  key="dsh"
                 fi
                 if [[ ! -f "${service_file}" ]]; then
                   echo "::error::未找到 ${service} 的 values 文件：${service_file}"
                   return 1
                 fi
-                actual="$(awk -v key="${service}" '
+                actual="$(awk -v key="${key}" '
                   $0 ~ "^" key ":$" { in_block=1; next }
                   in_block && $0 ~ /^[^[:space:]]/ { exit }
                   in_block && $0 ~ /^[[:space:]]+tag:[[:space:]]*/ {
@@ -2489,29 +2493,8 @@ jobs:
                   }
                 ' "${service_file}")"
                 if [[ "${actual}" != "${IMAGE_TAG}" ]]; then
-                  echo "::error::${service_file} 的 ${service}.image.tag=${actual:-<missing>}，期望 ${IMAGE_TAG}"
+                  echo "::error::${service_file} 的 ${key}.image.tag=${actual:-<missing>}，期望 ${IMAGE_TAG}"
                   return 1
-                fi
-                if [[ "${service}" == "dsh" ]]; then
-                  if [[ ! -f "${dsh_offline_file}" ]]; then
-                    echo "::error::未找到 dsh 的 Offline values 文件：${dsh_offline_file}"
-                    return 1
-                  fi
-                  actual="$(awk -v key="${service}" '
-                    $0 ~ "^" key ":$" { in_block=1; next }
-                    in_block && $0 ~ /^[^[:space:]]/ { exit }
-                    in_block && $0 ~ /^[[:space:]]+tag:[[:space:]]*/ {
-                      value=$0
-                      sub(/^.*tag:[[:space:]]*/, "", value)
-                      gsub(/["[:space:]]/, "", value)
-                      print value
-                      exit
-                    }
-                  ' "${dsh_offline_file}")"
-                  if [[ "${actual}" != "${IMAGE_TAG}" ]]; then
-                    echo "::error::${dsh_offline_file} 的 dsh.image.tag=${actual:-<missing>}，期望 ${IMAGE_TAG}"
-                    return 1
-                  fi
                 fi
               done
 
@@ -2536,6 +2519,16 @@ jobs:
 
             # 先核验工作区，再提交，避免同步脚本漏更新时仍产生“成功”提交。
             verify_values_file "${VALUES_FILE}" "${DSH_VALUES_FILE}" "${DSH_OFFLINE_VALUES_FILE}"
+            # 对抗性防护：未出现在 deploy_services 中的 DSH 实例必须保持原样。
+            # 否则同步脚本一旦回退到“dsh 就双推”，上面按 key 校验仍会误判成功。
+            if [[ ",${SERVICES_CSV}," != *",dsh,"* ]] && ! git diff --quiet -- "${DSH_VALUES_FILE}"; then
+              echo "::error::${env} 未请求 dsh 标签更新，但 ${DSH_VALUES_FILE} 被修改"
+              exit 1
+            fi
+            if [[ ",${SERVICES_CSV}," != *",dshOffline,"* ]] && ! git diff --quiet -- "${DSH_OFFLINE_VALUES_FILE}"; then
+              echo "::error::${env} 未请求 dshOffline 标签更新，但 ${DSH_OFFLINE_VALUES_FILE} 被修改"
+              exit 1
+            fi
             if git diff --quiet -- "${VALUES_FILE}" "${DSH_VALUES_FILE}" "${DSH_OFFLINE_VALUES_FILE}"; then
               echo "::error::${env} values.yaml 未发生镜像标签变更，拒绝宣称晋级成功（image_tag=${IMAGE_TAG}）"
               exit 1
@@ -2560,8 +2553,8 @@ jobs:
               fi
 
               # 推送成功后从远端 main 重新读取 values，确认环境仓库确实保存了本次 tag。
-              # DSH 的两个实例共用镜像，远端复核也必须读回 Offline values，否则这里会
-              # 只核对普通实例，把 Offline 停在旧 tag 的晋级误判为成功。
+              # 两份 DSH values 都读回，verify_values_file 再按本次 deploy key 精确核对，
+              # 既不漏掉 dshOffline，也不会把未请求的实例误判为失败。
               git fetch origin main
               REMOTE_VALUES="$(mktemp)"
               REMOTE_DSH_VALUES="$(mktemp)"

@@ -66,9 +66,9 @@ if [[ ! -f "$VALUES_FILE" ]]; then
   exit 1
 fi
 
-# DSH 两个实例共用同一镜像，分别由 dsh-values.yaml 与 dsh-offline-values.yaml
-# 管理。插件改为镜像内固定目录后，packages 不再随版本变化，因此同一次晋级必须
-# 把两个实例的 image.tag 一起推进，避免任一实例停留在旧插件源码。
+# DSH 两个实例共用同一镜像，但分别由 dsh-values.yaml 与 dsh-offline-values.yaml
+# 管理。deploy key dsh / dshOffline 只推进各自 values 的 image.tag 与 packages，
+# 避免只改诊断技能也让离线实例跟着滚动；公共层或共享插件变更会同时输出两个 key。
 DSH_VALUES_FILE="${ENV_REPO_PATH}/environments/${TARGET_ENV}/dsh-values.yaml"
 DSH_OFFLINE_VALUES_FILE="${ENV_REPO_PATH}/environments/${TARGET_ENV}/dsh-offline-values.yaml"
 APP_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -180,6 +180,28 @@ update_dsh_packages() {
   mv "$tmp" "$file"
 }
 
+dsh_values_file_for() {
+  case "$1" in
+    dsh) echo "$DSH_VALUES_FILE" ;;
+    dshOffline) echo "$DSH_OFFLINE_VALUES_FILE" ;;
+    *)
+      echo "错误：未知 DSH 部署 key：$1" >&2
+      return 1
+      ;;
+  esac
+}
+
+dsh_instance_for() {
+  case "$1" in
+    dsh) echo "v1" ;;
+    dshOffline) echo "v2" ;;
+    *)
+      echo "错误：未知 DSH 部署 key：$1" >&2
+      return 1
+      ;;
+  esac
+}
+
 service_repository() {
   case "$1" in
     apiGateway) echo "api-gateway" ;;
@@ -194,6 +216,7 @@ service_repository() {
     adminUI) echo "admin-ui" ;;
     terminalBridge) echo "terminal-bridge" ;;
     dsh) echo "dsh" ;;
+    dshOffline) echo "dsh" ;;
     weknoraUI) echo "weknora-ui" ;;
     dbMigrate) echo "db-migrate" ;;
     *)
@@ -222,21 +245,17 @@ if [[ -n "$SERVICES_CSV" ]]; then
       # chart 里 UI 的 values 路径是 frontend.image.tag，故块键用 frontend；
       # 顶层不能用 frontend 作为服务名，会与主 values 的 frontend 段冲突。
       update_service_tag "$WEKNORA_VALUES_FILE" "frontend" "$repository" "$IMAGE_TAG"
-    elif [[ "$svc" == "dsh" ]]; then
-      if [[ ! -f "$DSH_VALUES_FILE" ]]; then
-        echo "未找到 DSH 专属 values 文件: $DSH_VALUES_FILE" >&2
+    elif [[ "$svc" == "dsh" || "$svc" == "dshOffline" ]]; then
+      # 两个 key 写的是各自 values 文件里的同一个 dsh.image 块。
+      target_file="$(dsh_values_file_for "$svc")"
+      instance="$(dsh_instance_for "$svc")"
+      if [[ ! -f "$target_file" ]]; then
+        echo "未找到 ${svc} 的 DSH values 文件: $target_file" >&2
         exit 1
       fi
-      if [[ ! -f "$DSH_OFFLINE_VALUES_FILE" ]]; then
-        echo "未找到 DSH Offline 专属 values 文件: $DSH_OFFLINE_VALUES_FILE" >&2
-        exit 1
-      fi
-      update_service_tag "$DSH_VALUES_FILE" "$svc" "$repository" "$IMAGE_TAG"
-      update_service_tag "$DSH_OFFLINE_VALUES_FILE" "$svc" "$repository" "$IMAGE_TAG"
-      V1_PLUGIN_PACKAGES="$(node "$APP_REPO_ROOT/scripts/dsh/manage-plugins.mjs" packages v1)"
-      V2_PLUGIN_PACKAGES="$(node "$APP_REPO_ROOT/scripts/dsh/manage-plugins.mjs" packages v2)"
-      update_dsh_packages "$DSH_VALUES_FILE" "$V1_PLUGIN_PACKAGES"
-      update_dsh_packages "$DSH_OFFLINE_VALUES_FILE" "$V2_PLUGIN_PACKAGES"
+      update_service_tag "$target_file" "dsh" "$repository" "$IMAGE_TAG"
+      plugin_packages="$(node "$APP_REPO_ROOT/scripts/dsh/manage-plugins.mjs" packages "$instance")"
+      update_dsh_packages "$target_file" "$plugin_packages"
     else
       update_service_tag "$VALUES_FILE" "$svc" "$repository" "$IMAGE_TAG"
     fi

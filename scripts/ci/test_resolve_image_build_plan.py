@@ -221,6 +221,91 @@ def test_dsh_plugin_source_change_triggers_dsh_rebuild():
     assert "dsh" in selected
 
 
+def test_dsh_deploy_keys_are_scoped_to_affected_instance():
+    """一个镜像、两个 tag：只改某实例的输入时不能滚动另一个实例。"""
+    module = _load_module()
+    assert module.dsh_deploy_keys(["dsh/skills/ai-troubleshoot/SKILL.md"]) == {"dsh"}
+    assert module.dsh_deploy_keys(["dsh/agent-instructions/AGENTS.md"]) == {"dsh"}
+    assert module.dsh_deploy_keys(["dsh/dsh_v1_plugins/deepSeek-harness-wecom/src/index.ts"]) == {"dsh"}
+    assert module.dsh_deploy_keys(["dsh/dsh_v2_plugins/session-bi/src/index.ts"]) == {"dshOffline"}
+
+
+def test_dsh_common_and_shared_plugin_paths_update_both_deploy_keys():
+    """公共层与 manifest 定义的 v1/v2 共享插件必须双推，混改也必须双推。"""
+    module = _load_module()
+    both = {"dsh", "dshOffline"}
+    for path in (
+        "dsh/Dockerfile",
+        "dsh/plugin-manifest.json",
+        "scripts/dsh/manage-plugins.mjs",
+        "dsh/dsh_v2_plugins/ip-redactor/src/index.ts",
+    ):
+        assert module.dsh_deploy_keys([path]) == both, path
+    assert module.dsh_deploy_keys(["dsh/skills/ai-troubleshoot/SKILL.md", "dsh/dsh_v2_plugins/session-bi/x.ts"]) == both
+    assert module.dsh_deploy_keys([], force_all=True) == both
+
+
+def test_dsh_compensation_keeps_path_targeting(monkeypatch, tmp_path):
+    """服务级补偿不能把只改 v2 的历史漏发扩成双推。"""
+    module = _load_module()
+    release_base = "a" * 40
+    event_before = "b" * 40
+    current = "c" * 40
+    baselines = {service: event_before for service in module.SERVICE_NAMES}
+    output = tmp_path / "outputs"
+    changed = "dsh/dsh_v2_plugins/session-bi/src/index.ts\n"
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_RELEASE_BASE_SHA", release_base)
+    monkeypatch.setenv("GITHUB_EVENT_BEFORE", event_before)
+    monkeypatch.setenv("GITHUB_SHA", current)
+    monkeypatch.setenv("GITHUB_SERVICE_RELEASE_BASELINES", json.dumps(baselines))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+    class Result:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    def fake_run(command, **_kwargs):
+        assert command[-2] in {release_base, event_before}
+        return Result(changed)
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    assert module.main() == 0
+
+    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert json.loads(outputs["matrix"]) == [{"service": "dsh", "context": ".", "dockerfile": "dsh/Dockerfile"}]
+    assert outputs["deploy_services"] == "dshOffline"
+
+
+def test_dsh_common_compensation_updates_both_deploy_keys(monkeypatch, tmp_path):
+    """补偿区间里出现公共层变更时，两个 DSH tag 都必须推进。"""
+    module = _load_module()
+    release_base = "a" * 40
+    event_before = "b" * 40
+    current = "c" * 40
+    baselines = {service: event_before for service in module.SERVICE_NAMES}
+    output = tmp_path / "outputs"
+    changed = "dsh/Dockerfile\n"
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_RELEASE_BASE_SHA", release_base)
+    monkeypatch.setenv("GITHUB_EVENT_BEFORE", event_before)
+    monkeypatch.setenv("GITHUB_SHA", current)
+    monkeypatch.setenv("GITHUB_SERVICE_RELEASE_BASELINES", json.dumps(baselines))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+    class Result:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    monkeypatch.setattr(module.subprocess, "run", lambda command, **_kwargs: Result(changed))
+    assert module.main() == 0
+
+    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert outputs["deploy_services"] == "dsh,dshOffline"
+
+
 def test_dsh_design_document_does_not_trigger_image_rebuild():
     """设计文档不进入镜像，不能产生无意义的 DSH 发布。"""
     selected = _select(["dsh/hci-diagnosis-design/architecture-design.md"])
