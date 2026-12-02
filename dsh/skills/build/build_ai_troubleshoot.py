@@ -43,15 +43,17 @@ CHECK_ONLY = "--check" in sys.argv
 # 客户现场标识 → 占位符。判定标准：能定位到具体客户/节点/会话的字符串才算敏感；
 # 错误码（0x…）、版本号、日志路径、函数名与文件名后缀是技能匹配知识，一律保留。
 # 顺序不能变：邮箱/MAC 先于十六进制，工单号先于 IP，IP 先于长十六进制。
+# 边界不能用 \b：工单号与十六进制常作为 `root_cause_evo_Q…_xxx`、
+# `volume_<hex>_lock` 这类路径片段出现，紧邻下划线时 \b 不成立，会整片漏脱敏。
 SENSITIVE_PATTERNS = (
     (re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b"), "<mac>"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<email>"),
-    (re.compile(r"\bQ\d{13}\b"), "<ticket-id>"),
+    (re.compile(r"(?<![A-Za-z0-9])Q\d{13}(?!\d)"), "<ticket-id>"),
     (
         re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])"),
         "<ip>",
     ),
-    (re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{12,}(?![0-9A-Za-z_])"), "<hex-id>"),
+    (re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{12,}"), "<hex-id>"),
 )
 TICKET_RE = SENSITIVE_PATTERNS[2][0]
 

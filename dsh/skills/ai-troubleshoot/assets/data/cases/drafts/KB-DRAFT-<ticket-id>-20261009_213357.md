@@ -68,12 +68,12 @@ error_codes: 0x01000AFA, 0x01000C77, 0x010011AA, 0x010017D9, 0x01002A9D, 0x01003
 
 ### 立即恢复（运维侧）
 
-1. **定位并清理残留的 flock 写锁（根治手段）**：在目的节点 <ip> 上找出持有 `/var/run/volume_lock_volume_ba6e902ca7fe4cb58f6a17844608be6e` 写锁的进程并清理：
+1. **定位并清理残留的 flock 写锁（根治手段）**：在目的节点 <ip> 上找出持有 `/var/run/volume_lock_volume_<hex-id>` 写锁的进程并清理：
    ```bash
    # 定位持锁进程（flock 是本地锁，必须在该节点执行）
-   fuser /var/run/volume_lock_volume_ba6e902ca7fe4cb58f6a17844608be6e
+   fuser /var/run/volume_lock_volume_<hex-id>
    # 或
-   lsof /var/run/volume_lock_volume_ba6e902ca7fe4cb58f6a17844608be6e
+   lsof /var/run/volume_lock_volume_<hex-id>
    ```
    若指向的是一个**已卡死/无响应的 volume-worker 相关进程**，重启该进程即可释放 flock。
 2. **重启 volume-worker-server**：若无法直接定位持锁进程，重启目的节点的 volume-worker-server 会关闭其所有 fd，从而释放残留的 LOCK_EX（注意选择业务低峰，并确认无进行中的卷任务）。

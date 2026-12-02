@@ -38,10 +38,10 @@ error_codes: 0x04000053, 0x04000055, 0x04000056
 ```
 1491: 2026-10-09 00:31:07.387 ... backup_sysdisk_conf() begin to backup sysdisk conf to cluster
 1503: 2026-10-09 00:31:11.850 ERROR ...sysdisk.utils:243:remote_rename() exe remote rename backup pkg failed,
-      cmd:['ssh', u'root@<ip>', u'mv /sf/data/local/sysdisk_backup/tmp_e2d92e07..._host-d4f5ef203140_<ip>_6.11.1_20261009003110
-                                        /sf/data/local/sysdisk_backup/e2d92e07..._host-d4f5ef203140_<ip>_6.11.1_20261009003110'],
+      cmd:['ssh', u'root@<ip>', u'mv /sf/data/local/sysdisk_backup/tmp_e2d92e07..._host-<hex-id>_<ip>_6.11.1_<hex-id>
+                                        /sf/data/local/sysdisk_backup/e2d92e07..._host-<hex-id>_<ip>_6.11.1_<hex-id>'],
       Exit code: 1
-      Stderr: u"mv: cannot stat `/sf/data/local/sysdisk_backup/tmp_e2d92e07..._20261009003110': No such file or directory"
+      Stderr: u"mv: cannot stat `/sf/data/local/sysdisk_backup/tmp_e2d92e07..._<hex-id>': No such file or directory"
 1512: 2026-10-09 00:31:11.853 ERROR ...sysdisk.backup:125:backup_to_remote_host() backup conf to remote host(<ip>) failed,
       err:...执行远程主机命令（%(cmd)s）失败... InvisibleExRemoteHostCMDFail
 1518: 2026-10-09 00:31:12.892 ERROR ...server.manager:500:backup_sysdisk_conf() backup sysdisk conf failed,

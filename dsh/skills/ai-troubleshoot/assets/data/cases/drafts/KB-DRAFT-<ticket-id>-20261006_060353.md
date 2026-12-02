@@ -33,7 +33,7 @@ error_codes: 0x0000000000FF0F8C, 0x0000000000FF0F8D, 0xFF0F8C, 0xFF0F8D
 ```
 ### 1. QEMU 日志显示虚拟机收到「客户机内部重启」并执行了重启钩子
 
-文件：`/data/tickets/<ticket-id>/sp_<ip>/.../sf/log/6/sfvt_qemu_8053979919227.log`
+文件：`/data/tickets/<ticket-id>/sp_<ip>/.../sf/log/6/sfvt_qemu_<hex-id>.log`
 
 第一次（2026-10-06 11:07:27，QEMU PID 2419634）：
 

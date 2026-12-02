@@ -255,10 +255,11 @@ def test_ai_troubleshoot_skill_carries_no_customer_site_identifiers() -> None:
 
     patterns = (
         re.compile(r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"),
-        re.compile(r"\bQ\d{13}\b"),
+        # 路径片段里的 Q 单号/十六进制紧邻下划线，不能用 \b 否则会漏掉 report_path 与锁文件名。
+        re.compile(r"(?<![A-Za-z0-9])Q\d{13}(?!\d)"),
         re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b"),
         re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-        re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{16,}(?![0-9A-Za-z_])"),
+        re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{16,}"),
     )
     for rel, text in _skill_files():
         for pat in patterns:
@@ -277,8 +278,12 @@ def test_ai_troubleshoot_skill_carries_no_customer_site_identifiers() -> None:
     for pat in patterns:
         assert not pat.search(template), pat.pattern
 
-    # 匹配知识保留
+    # 路径字段也必须脱敏：工单号/十六进制曾藏在 report_path 的下划线后缀里逃过 \b 规则。
     files = dict(_skill_files())
+    assert "root_cause_evo_<ticket-id>" in files["assets/data/root_cause_store.jsonl"]
+    assert "volume_lock_volume_<hex-id>" in files["assets/data/root_cause_store.jsonl"]
+
+    # 匹配知识保留
     assert "0x010015BF" in files["assets/data/cases/KB-040-启动超时无法连接到控制通道.md"]
     assert sum(1 for v in files.values() if "0x01" in v) > 5
     import json
