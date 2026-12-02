@@ -1,0 +1,551 @@
+{
+  "_meta": {
+    "description": "HCI 日志索引 - 由 hci-logs-reference.md 衍生，供 stage2_parallel_search.sh 动态派发 Subagent 使用",
+    "version": "1.0",
+    "update_rule": "新增日志/场景时，更新本文件 + hci-logs-reference.md，无需改 stage2 源码"
+  },
+  "logs": {
+    "sfvt_vtpdaemon.log": {
+      "pattern": "sfvt_vtpdaemon.log*",
+      "type": "service",
+      "priority": 3,
+      "grep_keywords": "error|fail|exception|my_die|0x[0-9A-Fa-f]{4,}",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_]*\\.pm)\\(VTP::[A-Za-z0-9_:]+::([A-Za-z_][A-Za-z0-9_]*)\\):([0-9]+)",
+      "desc": "核心业务服务（VM 启动/停止/创建/迁移）"
+    },
+    "sfvt_vtpperlproxy.log": {
+      "pattern": "sfvt_vtpperlproxy.log*",
+      "type": "service",
+      "priority": 2,
+      "grep_keywords": "error|fail|exception|0x[0-9A-Fa-f]{4,}",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_]*\\.pm)\\(VTP::[A-Za-z0-9_:]+::([A-Za-z_][A-Za-z0-9_]*)\\):([0-9]+)",
+      "desc": "代理服务（API 代理问题）"
+    },
+    "sfvt_vtpscheduled.log": {
+      "pattern": "sfvt_vtpscheduled.log*",
+      "type": "service",
+      "priority": 2,
+      "grep_keywords": "error|fail|exception|timeout|0x[0-9A-Fa-f]{4,}",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_]*\\.pm)\\(VTP::[A-Za-z0-9_:]+::([A-Za-z_][A-Za-z0-9_]*)\\):([0-9]+)",
+      "desc": "转发服务（任务执行）"
+    },
+    "sfvt_vtpstatd.log": {
+      "pattern": "sfvt_vtpstatd.log*",
+      "type": "service",
+      "priority": 2,
+      "grep_keywords": "error|fail|disk.*size = 0|update_asan_iscsi|0x[0-9A-Fa-f]{4,}",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_]*\\.pm)\\(VTP::[A-Za-z0-9_:]+::([A-Za-z_][A-Za-z0-9_]*)\\):([0-9]+)",
+      "desc": "状态服务（存储/主机/VM 状态）"
+    },
+    "sfvt_vtp-vmstatusd.log": {
+      "pattern": "sfvt_vtp-vmstatusd.log*",
+      "type": "service",
+      "priority": 1,
+      "grep_keywords": "error|fail|exception",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_]*\\.pm)\\(VTP::[A-Za-z0-9_:]+::([A-Za-z_][A-Za-z0-9_]*)\\):([0-9]+)",
+      "desc": "虚拟机状态服务"
+    },
+    "sfvt_vtsn_server.log": {
+      "pattern": "sfvt_vtsn_server.log*",
+      "type": "service",
+      "priority": 2,
+      "grep_keywords": "error|fail|license|key|expire",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_]*\\.pm)\\(VTP::[A-Za-z0-9_:]+::([A-Za-z_][A-Za-z0-9_]*)\\):([0-9]+)",
+      "desc": "授权服务"
+    },
+    "sfvt_vtsn_tool.log": {
+      "pattern": "sfvt_vtsn_tool.log*",
+      "type": "service",
+      "priority": 1,
+      "grep_keywords": "error|fail|license|key",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_]*\\.pm)\\(VTP::[A-Za-z0-9_:]+::([A-Za-z_][A-Za-z0-9_]*)\\):([0-9]+)",
+      "desc": "授权工具"
+    },
+    "sfvt_vtpalertd.log": {
+      "pattern": "sfvt_vtpalertd.log*",
+      "type": "service",
+      "priority": 1,
+      "grep_keywords": "error|fail|alert",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_]*\\.pm)\\(VTP::[A-Za-z0-9_:]+::([A-Za-z_][A-Za-z0-9_]*)\\):([0-9]+)",
+      "desc": "告警服务"
+    },
+    "sfvt_qemu_vmid.log": {
+      "pattern": "sfvt_qemu_*.log*",
+      "type": "vm",
+      "priority": 3,
+      "grep_keywords": "error|fail|exception|io error|errno:5|virtio_blk_handle_rw_error|0x[0-9A-Fa-f]{4,}",
+      "code_ref_regex": null,
+      "desc": "QEMU 进程日志（VM 卡住、启动异常、IO 错误）"
+    },
+    "kernel.log": {
+      "pattern": "kernel.log*",
+      "type": "system",
+      "priority": 3,
+      "grep_keywords": "error|fail|panic|oops|scsi.*error|fc.*error|I/O error|Link is Down|reset|0x[0-9A-Fa-f]{4,}",
+      "code_ref_regex": null,
+      "desc": "内核日志（硬件错误、驱动、IO、网卡、RAID）"
+    },
+    "LOG_dmesg.txt": {
+      "pattern": "LOG_dmesg.txt",
+      "type": "blackbox",
+      "priority": 2,
+      "grep_keywords": "error|fail|panic|oops|scsi|sffs|I/O error|read-only|0x[0-9A-Fa-f]{4,}",
+      "code_ref_regex": null,
+      "desc": "内核 dmesg（驱动错误）"
+    },
+    "LOG_iostat.txt": {
+      "pattern": "LOG_iostat.txt",
+      "type": "blackbox",
+      "priority": 2,
+      "grep_keywords": "error|timeout|await|%util",
+      "code_ref_regex": null,
+      "desc": "CPU 及磁盘利用率（IO 瓶颈）"
+    },
+    "LOG_ps_user.txt": {
+      "pattern": "LOG_ps_user.txt",
+      "type": "blackbox",
+      "priority": 3,
+      "grep_keywords": "qemu-nbd|nbd|qemu-system|残留|占用|defunct|Z",
+      "code_ref_regex": null,
+      "desc": "应用层进程（镜像忙、进程残留）"
+    },
+    "LOG_df.txt": {
+      "pattern": "LOG_df.txt",
+      "type": "blackbox",
+      "priority": 2,
+      "grep_keywords": "100%|9[0-9]%",
+      "code_ref_regex": null,
+      "desc": "磁盘空间利用率（磁盘满）"
+    },
+    "LOG_df_sffs.txt": {
+      "pattern": "LOG_df_sffs.txt",
+      "type": "blackbox",
+      "priority": 2,
+      "grep_keywords": "avail|0",
+      "code_ref_regex": null,
+      "desc": "SFFS 文件系统 df 视图（sffs 存储状态）"
+    },
+    "LOG_sffs_stat.txt": {
+      "pattern": "LOG_sffs_stat.txt",
+      "type": "blackbox",
+      "priority": 2,
+      "grep_keywords": "free=|used=|<hex-id>|<hex-id>",
+      "code_ref_regex": null,
+      "desc": "SFFS super_block 状态（free 字段溢出检测）"
+    },
+    "LOG_free.txt": {
+      "pattern": "LOG_free.txt",
+      "type": "blackbox",
+      "priority": 1,
+      "grep_keywords": "MemAvailable|SwapFree",
+      "code_ref_regex": null,
+      "desc": "内存使用（内存不足）"
+    },
+    "LOG_cpuocp.txt": {
+      "pattern": "LOG_cpuocp.txt",
+      "type": "blackbox",
+      "priority": 1,
+      "grep_keywords": "%sys|%usr|100.0",
+      "code_ref_regex": null,
+      "desc": "CPU 利用率（CPU 高、负载高）"
+    },
+    "LOG_mounts.txt": {
+      "pattern": "LOG_mounts.txt",
+      "type": "blackbox",
+      "priority": 1,
+      "grep_keywords": null,
+      "code_ref_regex": null,
+      "desc": "挂载点→设备映射"
+    },
+    "sfvtk_all.log": {
+      "pattern": "sfvtk_all.log*",
+      "type": "storage",
+      "priority": 3,
+      "grep_keywords": "watchdog thread is stuck|heartbeat failed|ret=-5",
+      "code_ref_regex": null,
+      "desc": "SFFS 文件系统日志（存储挂载、IO 错误）"
+    },
+    "multipathd.log": {
+      "pattern": "multipathd.log*",
+      "type": "storage",
+      "priority": 2,
+      "grep_keywords": "3600b3422|path.*down|error",
+      "code_ref_regex": null,
+      "desc": "多路径服务日志"
+    },
+    "iscsid.log": {
+      "pattern": "iscsid.log*",
+      "type": "storage",
+      "priority": 1,
+      "grep_keywords": "error|fail|timeout|session",
+      "code_ref_regex": null,
+      "desc": "iSCSI 服务日志"
+    },
+    "corosync.log": {
+      "pattern": "corosync.log*",
+      "type": "ha",
+      "priority": 3,
+      "grep_keywords": "token was lost|processor failed|exiting with status|entering GATHER",
+      "code_ref_regex": null,
+      "desc": "Corosync 心跳日志"
+    },
+    "zk-managerd.log": {
+      "pattern": "zk-managerd.log*",
+      "type": "ha",
+      "priority": 3,
+      "grep_keywords": "heartbeat ping not received|Connection dropped|Transition to CONNECTING",
+      "code_ref_regex": null,
+      "desc": "Zookeeper 心跳日志"
+    },
+    "ha.log": {
+      "pattern": "ha.log*",
+      "type": "ha",
+      "priority": 3,
+      "grep_keywords": "error|fail|fence|state change",
+      "code_ref_regex": null,
+      "desc": "HA 集群状态变更"
+    },
+    "sfvt_vtprgm.log": {
+      "pattern": "sfvt_vtprgm.log*",
+      "type": "ha",
+      "priority": 2,
+      "grep_keywords": "error|fail|ha",
+      "code_ref_regex": null,
+      "desc": "HA 服务"
+    },
+    "cluster-callback-recorder.log": {
+      "pattern": "cluster-callback-recorder.log*",
+      "type": "ha",
+      "priority": 2,
+      "grep_keywords": "new_offlines|new_onlines|offlines|onlines",
+      "code_ref_regex": null,
+      "desc": "集群成员变更事件"
+    },
+    "LOG_ping_statistic.txt": {
+      "pattern": "LOG_ping_statistic.txt",
+      "type": "vn-blackbox",
+      "priority": 3,
+      "grep_keywords": "loss|timeout|100%",
+      "code_ref_regex": null,
+      "desc": "节点间 Ping 监控（网络分区证据）"
+    },
+    "LOG_mgmt_ping_statistic.txt": {
+      "pattern": "LOG_mgmt_ping_statistic.txt",
+      "type": "vn-blackbox",
+      "priority": 3,
+      "grep_keywords": "loss|timeout|100%",
+      "code_ref_regex": null,
+      "desc": "管理网 Ping 监控"
+    },
+    "vn-lcp.log": {
+      "pattern": "vn-lcp.log*",
+      "type": "network",
+      "priority": 1,
+      "grep_keywords": "error|fail|down",
+      "code_ref_regex": null,
+      "desc": "网络日志"
+    },
+    "apache_access.log": {
+      "pattern": "access.log*",
+      "type": "web",
+      "priority": 1,
+      "grep_keywords": "5[0-9][0-9] |4[0-9][0-9] ",
+      "code_ref_regex": null,
+      "desc": "Web 访问日志"
+    },
+    "conductor.log": {
+      "pattern": "conductor.log*",
+      "type": "vmman",
+      "priority": 3,
+      "grep_keywords": "\\[ERROR\\]|\\[WARN\\]|[Ee]rror|[Ff]ail|SF_DCODE|0x[0-9A-Fa-f]{6,}",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_./-]*\\.go):([0-9]+)",
+      "desc": "vmman conductor（6.12.0+ 虚机生命周期：开机/关机/编辑/迁移，Go）"
+    },
+    "domino.rpc.log": {
+      "pattern": "domino.rpc.log*",
+      "type": "vmman",
+      "priority": 3,
+      "grep_keywords": "\\[ERROR\\]|\\[WARN\\]|[Ee]rror|[Ff]ail|slowcall|SF_DCODE",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_./-]*\\.go):([0-9]+)",
+      "desc": "vmman domino（虚机配置管理 DSL，控制节点+计算节点，Go）"
+    },
+    "vmman-compute.log": {
+      "pattern": "vmman-compute.log*",
+      "type": "vmman",
+      "priority": 2,
+      "grep_keywords": "\\[ERROR\\]|\\[WARN\\]|[Ee]rror|[Ff]ail|SF_DCODE",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_./-]*\\.go):([0-9]+)",
+      "desc": "vmman compute（计算节点虚机操作 HTTP 服务，Go）"
+    },
+    "litevirt.log": {
+      "pattern": "litevirt.log*",
+      "type": "vmman",
+      "priority": 2,
+      "grep_keywords": "\\[ERROR\\]|\\[WARN\\]|[Ee]rror|[Ff]ail|qmp|SF_DCODE",
+      "code_ref_regex": "([A-Za-z_][A-Za-z0-9_./-]*\\.go):([0-9]+)",
+      "desc": "vmman litevirt（计算节点轻量虚拟化/QMP，Go）"
+    }
+  },
+  "scenarios": {
+    "vm_start_failure": {
+      "desc": "虚拟机开机失败/重启失败",
+      "keywords": [
+        "开机失败",
+        "启动失败",
+        "重启失败",
+        "开机",
+        "启动",
+        "vm start",
+        "boot fail"
+      ],
+      "logs": [
+        "sfvt_vtpdaemon.log",
+        "sfvt_qemu_vmid.log",
+        "kernel.log",
+        "LOG_ps_user.txt",
+        "conductor.log",
+        "domino.rpc.log",
+        "litevirt.log",
+        "vmman-compute.log"
+      ]
+    },
+    "vm_stop_failure": {
+      "desc": "关机失败",
+      "keywords": [
+        "关机失败",
+        "停止失败",
+        "shutdown",
+        "stop fail"
+      ],
+      "logs": [
+        "sfvt_vtpdaemon.log",
+        "LOG_ps_user.txt",
+        "conductor.log",
+        "domino.rpc.log"
+      ]
+    },
+    "disk_inaccessible": {
+      "desc": "磁盘不可访问/镜像不可访问",
+      "keywords": [
+        "磁盘不可访问",
+        "镜像不可访问",
+        "磁盘路径",
+        "disk inaccessible",
+        "镜像忙",
+        "image busy",
+        "编辑",
+        "修改配置",
+        "vm edit"
+      ],
+      "logs": [
+        "sfvt_vtpdaemon.log",
+        "kernel.log",
+        "LOG_dmesg.txt",
+        "LOG_ps_user.txt",
+        "conductor.log",
+        "domino.rpc.log"
+      ]
+    },
+    "image_busy": {
+      "desc": "虚拟机镜像忙",
+      "keywords": [
+        "镜像忙",
+        "image busy",
+        "qemu-nbd",
+        "nbd"
+      ],
+      "logs": [
+        "LOG_ps_user.txt",
+        "sfvt_vtpdaemon.log",
+        "sfvt_qemu_vmid.log"
+      ]
+    },
+    "vm_hang": {
+      "desc": "VM 卡住",
+      "keywords": [
+        "卡住",
+        "hang",
+        "无响应",
+        "vm hang"
+      ],
+      "logs": [
+        "sfvt_qemu_vmid.log",
+        "LOG_ps_user.txt",
+        "kernel.log",
+        "litevirt.log",
+        "conductor.log"
+      ]
+    },
+    "migration_failure": {
+      "desc": "迁移失败",
+      "keywords": [
+        "迁移失败",
+        "迁移中止",
+        "migrate",
+        "migration"
+      ],
+      "logs": [
+        "sfvt_vtpdaemon.log",
+        "sfvt_qemu_vmid.log",
+        "kernel.log",
+        "conductor.log",
+        "domino.rpc.log"
+      ]
+    },
+    "network_issue": {
+      "desc": "网络问题",
+      "keywords": [
+        "网络",
+        "network",
+        "ping",
+        "不通",
+        "网关",
+        "跨网段"
+      ],
+      "logs": [
+        "LOG_ping_statistic.txt",
+        "LOG_mgmt_ping_statistic.txt",
+        "kernel.log",
+        "LOG_dmesg.txt",
+        "vn-lcp.log"
+      ]
+    },
+    "host_offline": {
+      "desc": "主机离线/网络分区",
+      "keywords": [
+        "主机离线",
+        "网络分区",
+        "host offline",
+        "失联",
+        "token lost"
+      ],
+      "logs": [
+        "LOG_ping_statistic.txt",
+        "LOG_mgmt_ping_statistic.txt",
+        "corosync.log",
+        "zk-managerd.log",
+        "ha.log",
+        "cluster-callback-recorder.log"
+      ]
+    },
+    "license_issue": {
+      "desc": "授权问题",
+      "keywords": [
+        "授权",
+        "license",
+        "序列号",
+        "key",
+        "expire"
+      ],
+      "logs": [
+        "sfvt_vtsn_server.log",
+        "sfvt_vtsn_tool.log"
+      ]
+    },
+    "ha_failure": {
+      "desc": "HA 故障",
+      "keywords": [
+        "HA",
+        "ha.",
+        "fence",
+        "failover"
+      ],
+      "logs": [
+        "ha.log",
+        "sfvt_vtprgm.log"
+      ]
+    },
+    "storage_full": {
+      "desc": "存储空间不足/VTP 报存储满",
+      "keywords": [
+        "存储空间不足",
+        "空间不足",
+        "磁盘满",
+        "storage full",
+        "check_storage_exhaustion",
+        "存储满",
+        "my_die"
+      ],
+      "logs": [
+        "sfvt_vtpdaemon.log",
+        "LOG_df_sffs.txt",
+        "LOG_sffs_stat.txt",
+        "LOG_df.txt",
+        "LOG_mounts.txt",
+        "LOG_dmesg.txt"
+      ]
+    },
+    "io_error": {
+      "desc": "IO 读写失败/VM 挂起（存储问题）",
+      "keywords": [
+        "IO",
+        "io error",
+        "读写失败",
+        "挂起",
+        "errno:5",
+        "virtio_blk"
+      ],
+      "logs": [
+        "sfvtk_all.log",
+        "sfvt_qemu_vmid.log",
+        "sfvt_vtpstatd.log",
+        "multipathd.log",
+        "kernel.log"
+      ]
+    },
+    "cpu_high": {
+      "desc": "CPU 高",
+      "keywords": [
+        "CPU高",
+        "cpu high",
+        "负载高",
+        "load high"
+      ],
+      "logs": [
+        "LOG_cpuocp.txt",
+        "LOG_iostat.txt"
+      ]
+    },
+    "memory_full": {
+      "desc": "内存满",
+      "keywords": [
+        "内存满",
+        "内存不足",
+        "memory",
+        "OOM",
+        "out of memory"
+      ],
+      "logs": [
+        "LOG_free.txt",
+        "LOG_dmesg.txt"
+      ]
+    },
+    "disk_full": {
+      "desc": "磁盘满",
+      "keywords": [
+        "磁盘满",
+        "disk full",
+        "空间不足"
+      ],
+      "logs": [
+        "LOG_df.txt",
+        "LOG_dmesg.txt"
+      ]
+    },
+    "default": {
+      "desc": "默认场景（无关键词匹配时）",
+      "keywords": [],
+      "logs": [
+        "sfvt_vtpdaemon.log",
+        "LOG_dmesg.txt",
+        "kernel.log",
+        "LOG_ps_user.txt",
+        "conductor.log"
+      ]
+    }
+  },
+  "global_always_search": [
+    "sfvt_vtpdaemon.log",
+    "conductor.log"
+  ]
+}

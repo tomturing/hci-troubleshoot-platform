@@ -1,0 +1,148 @@
+{
+  "refs": {
+    "APIDaemon.pm:wait_childs:837": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "BaseInterface.pm:list_conf:127": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "CheckItem.pm:check_vs_iface_ip_conflict:2232": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "CheckItem.pm:__ANON__:119": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "Cluster.pm:cfs_lock_filename_full_raw:3178": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "Cluster.pm:cfs_lock_filename_full_raw:3184": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "Cluster.pm:cfs_lock_filename_full_raw:3204": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "Cluster.pm:cfs_read_file:1820": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "Cluster.pm:__ANON__:21451": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "Cmd.pm:run_cmd:423": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-09-15 03:07:48",
+      "last_seen": "2026-09-15 03:07:48",
+      "repo": ""
+    },
+    "QemuServer.pm:VTP::QemuServer::get_vnc_port:25925": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-10-06 06:04:03",
+      "last_seen": "2026-10-06 06:04:03",
+      "repo": ""
+    },
+    "QemuServer.pm:VTP::QemuServer::vm_backend_need_remove:13144": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-10-06 06:04:03",
+      "last_seen": "2026-10-06 06:04:03",
+      "repo": ""
+    },
+    "01restart.pl:reset_vm_async:320": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-10-06 06:04:03",
+      "last_seen": "2026-10-06 06:04:03",
+      "repo": ""
+    },
+    "01restart.pl:reset_vm_cmdproxy:556": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-10-06 06:04:03",
+      "last_seen": "2026-10-06 06:04:03",
+      "repo": ""
+    },
+    "00009-feature-scriptExecFunction.patch:vtp_script_execute:33": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-10-06 06:04:03",
+      "last_seen": "2026-10-06 06:04:03",
+      "repo": ""
+    },
+    "00011-feature-rebootByShutdownAndStart.patch:qemu_cleanup:27": {
+      "count": 1,
+      "icare_ids": [
+        "<ticket-id>"
+      ],
+      "first_seen": "2026-10-06 06:04:03",
+      "last_seen": "2026-10-06 06:04:03",
+      "repo": ""
+    }
+  }
+}

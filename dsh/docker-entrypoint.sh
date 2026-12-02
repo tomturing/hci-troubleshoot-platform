@@ -18,6 +18,10 @@
 #   DSH_PLUGIN_PACKAGES
 #                     以空格分隔的 npm bundle 包（可带版本），启动前通过
 #                     `dsh plugin --profile web add` 安装到 profile
+#   DSH_SEED_SKILLS  以空格分隔的技能名，启动前从镜像 /opt/dsh-skills 播种到
+#                     <DSH_HOME>/skills/<name>（目标已存在则保留现场版本）
+#   DSH_SEED_GLOBAL_INSTRUCTIONS
+#                     true 时把镜像内的全局指令覆盖写入 <DSH_HOME>/AGENTS.md
 #
 # 说明：token 只在抓取成功的那一刻写入一次。它每次进程启动都会变化，
 # 因此消费方（api-gateway）每次请求都实时拉取，不缓存、不落盘到集群外。
@@ -160,6 +164,59 @@ NODE
             fi
         done
     fi
+fi
+
+# ---- 技能种子与全局指令播种 ----
+# 镜像里的 /opt/dsh-skills 是"种子"（首装来源与灾备副本），运行时目录 <DSH_HOME>/skills
+# 才是 DSH 真正扫描的根（dsh-skill-filesystem 的 user-dsh 根）。两个开关都默认关闭：
+# 诊断实例与离线实例共用本镜像，离线实例不设置变量就不会拿到技能。
+#   DSH_SEED_SKILLS                空格分隔的技能名；为空不播种
+#   DSH_SEED_GLOBAL_INSTRUCTIONS   true 时把镜像内的全局指令写入 <DSH_HOME>/AGENTS.md
+SEED_SKILL_ROOT="${DSH_SEED_SKILL_ROOT:-/opt/dsh-skills}"
+if [ -n "${DSH_SEED_SKILLS:-}" ]; then
+    mkdir -p "${DSH_HOME}/skills"
+    for SKILL_NAME in ${DSH_SEED_SKILLS}; do
+        # 技能名会拼进目录路径，只允许 [A-Za-z0-9._-]，且不能是 . 或 ..
+        case "${SKILL_NAME}" in
+            .|..|*[!A-Za-z0-9._-]*)
+                echo "[dsh-entrypoint] ERROR: 非法技能名: ${SKILL_NAME}" >&2
+                exit 1
+                ;;
+        esac
+        SKILL_SRC="${SEED_SKILL_ROOT}/${SKILL_NAME}"
+        SKILL_DST="${DSH_HOME}/skills/${SKILL_NAME}"
+        if [ ! -f "${SKILL_SRC}/SKILL.md" ]; then
+            echo "[dsh-entrypoint] ERROR: 镜像内不存在技能: ${SKILL_SRC}" >&2
+            exit 1
+        fi
+        if [ -e "${SKILL_DST}" ]; then
+            # 技能目录支持热编辑（每次加载都重读文件），重启不得覆盖现场版本；
+            # 要让镜像里的新版生效，删掉这份持久化目录再重启。
+            echo "[dsh-entrypoint] 技能已存在，保留现场版本: ${SKILL_DST}"
+        else
+            # 先在 skills 根之外写临时目录再 mv：同一文件系统内 mv 是原子 rename，
+            # watcher 不会看到半成品，也不会把临时目录误认成第二个技能。
+            SKILL_TMP="${DSH_HOME}/.seed-${SKILL_NAME}.$$"
+            rm -rf "${SKILL_TMP}"
+            cp -R "${SKILL_SRC}" "${SKILL_TMP}" && mv "${SKILL_TMP}" "${SKILL_DST}" \
+                || { echo "[dsh-entrypoint] ERROR: 技能播种失败: ${SKILL_NAME}" >&2; rm -rf "${SKILL_TMP}"; exit 1; }
+            echo "[dsh-entrypoint] 已播种技能: ${SKILL_NAME} -> ${SKILL_DST}"
+        fi
+    done
+fi
+if [ "${DSH_SEED_GLOBAL_INSTRUCTIONS:-false}" = "true" ]; then
+    # 该文件是部署基线而不是用户数据：每次启动都覆盖，保证与镜像版本一致。
+    # 它在指令链里排在项目级诊断协议之前，内容只写"补充/例外"，不复制协议正文。
+    INSTRUCTION_SRC="${DSH_GLOBAL_INSTRUCTIONS_SOURCE:-/opt/dsh-agent-instructions/AGENTS.md}"
+    if [ ! -f "${INSTRUCTION_SRC}" ]; then
+        echo "[dsh-entrypoint] ERROR: 全局指令源不存在: ${INSTRUCTION_SRC}" >&2
+        exit 1
+    fi
+    mkdir -p "${DSH_HOME}"
+    INSTRUCTION_TMP="${DSH_HOME}/AGENTS.md.tmp.$$"
+    cp "${INSTRUCTION_SRC}" "${INSTRUCTION_TMP}" && mv "${INSTRUCTION_TMP}" "${DSH_HOME}/AGENTS.md" \
+        || { echo "[dsh-entrypoint] ERROR: 写入全局指令失败" >&2; rm -f "${INSTRUCTION_TMP}"; exit 1; }
+    echo "[dsh-entrypoint] 已写入全局指令: ${DSH_HOME}/AGENTS.md"
 fi
 
 # ConfigMap/bind mount 只读，部署基线作为 launcher 的 --patch invocation layer

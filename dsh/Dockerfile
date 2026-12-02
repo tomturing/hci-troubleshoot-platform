@@ -57,6 +57,13 @@ RUN node /tmp/patch-inflight-fork.mjs && rm /tmp/patch-inflight-fork.mjs
 RUN npm install -g --registry="${NPM_REGISTRY}" "pnpm@${PNPM_VERSION}" \
     && npm cache clean --force
 
+# ai-troubleshoot 技能的脚本只用 python3 标准库，不装 pip 包；flock 来自基础镜像自带的 util-linux。
+# 单独成层放在 pnpm 之后，DSH 与 pnpm 版本不变时技能依赖调整不会重装上面两层。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 --version
+
 # 预建可写目录；运行时由 emptyDir / PVC 覆盖挂载
 RUN mkdir -p /work /home/dsh /run/dsh \
     && chown -R node:node /work /home/dsh /run/dsh
@@ -68,6 +75,12 @@ COPY dsh/docker-compose-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.s
 # 插件以固定目录进入镜像。版本由镜像 tag 和目录内 package.json/.plugin-digest
 # 共同标识，Helm/环境仓无需再随每个插件版本改 tgz 文件名。
 COPY --from=plugin-builder /plugin-runtime /opt/dsh-plugins
+# 技能种子与诊断实例私有全局指令：只在镜像里放一份，启动时由 entrypoint 按
+# DSH_SEED_SKILLS / DSH_SEED_GLOBAL_INSTRUCTIONS 播种到 <DSH_HOME>。诊断与离线实例
+# 共用本镜像，离线实例不设置这两个变量，因此不会拿到技能（见 dsh/skills/README.md）。
+# 只复制技能目录本身，不带组装脚本与说明。
+COPY dsh/skills/ai-troubleshoot /opt/dsh-skills/ai-troubleshoot
+COPY dsh/agent-instructions /opt/dsh-agent-instructions
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
 
 # 固定以非 root 身份运行（node 官方镜像自带 node:node = 1000:1000）
