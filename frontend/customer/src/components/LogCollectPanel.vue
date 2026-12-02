@@ -277,6 +277,20 @@ type Stage =
   | 'done'
   | 'failed'
 
+interface HostHealthItem {
+  ip: string
+  /** plugin/manifest 缺失的绝对路径 */
+  missing?: string[]
+  /** 本次所选场景里缺原件的槽位（probe 阶段通常为空，create 前才带槽位） */
+  missing_slots?: string[]
+  /** 节点 spc 目录里现有原件的槽位名；空数组表示目录为空 */
+  available_slots?: string[]
+  /** /sf/data/local 可用 MB；-1 表示探测失败 */
+  available_mb?: number
+  disk_probed?: boolean
+  disk_low?: boolean
+}
+
 interface ProbeResult {
   architecture: string
   acli_installed: boolean
@@ -321,6 +335,13 @@ interface ProbeResult {
   hosts_error_type?: string
   /** 节点 help 真实列出的专项枚举（不补全）；展示与提交的能力边界以此为准 */
   node_modules?: string[]
+  /**
+   * 逐台安装完整性（bridge ≥ 对应版本才返回）。
+   *
+   * 旧 bridge 不返回该字段：必须区分「全部健康」与「未知」，
+   * 否则老客户端会静默跳过所有安装缺陷提示。
+   */
+  host_health?: HostHealthItem[]
   /** 日志服务器探测失败原因（bridge 原话，只做排障佐证，不参与结论） */
   note?: string
 }
@@ -931,6 +952,43 @@ const nodeSupportedModules = computed<Set<string> | null>(() => {
   if (data?.catalog_source !== 'acli_help' || !data.node_modules?.length) return null
   return new Set(data.node_modules)
 })
+/**
+ * 逐台安装完整性异常（probe.host_health）。
+ *
+ * 判据只有三条，都来自节点上的文件事实：
+ *   1. plugin/manifest 缺失；
+ *   2. /sf/data/local 可用低于 200MB（acli 连一个插件都解不开）；
+ *   3. spc 目录为空（插件壳在、场景原件没落盘，写入阶段必然 cp 失败）。
+ * 旧 bridge 不返回 host_health 时整段不渲染，保持存量行为。
+ */
+const hostHealthProblems = computed(() => {
+  const list = probeResult.value?.host_health
+  if (!Array.isArray(list) || !list.length) return []
+  return list
+    .filter((item) => {
+      if (item.missing?.length) return true
+      if (item.disk_probed && item.disk_low) return true
+      if (Array.isArray(item.available_slots) && item.available_slots.length === 0) return true
+      return false
+    })
+    .map((item) => {
+      if (item.disk_probed && item.disk_low) {
+        return `${item.ip} 插件目录空间不足（剩余 ${item.available_mb}MB，低于 200MB）`
+      }
+      if (item.missing?.length) return `${item.ip} 缺 plugin/manifest`
+      return `${item.ip} 场景原件目录为空`
+    })
+})
+const hostHealthAlertText = computed(() => {
+  const list = hostHealthProblems.value
+  if (!list.length) return ''
+  const shown = list.slice(0, 3).join('；')
+  return list.length > 3 ? `${shown} 等 ${list.length} 台` : shown
+})
+const showHostHealthAlert = computed(
+  () => !acliFailure.value && hostHealthProblems.value.length > 0,
+)
+
 /**
  * 可展示、可提交的场景：能力事实权威时只保留节点支持的项。
  *
@@ -2017,6 +2075,7 @@ const hasPinnedAlerts = computed(
     chatStore.logCollectRequiresTakeover === true ||
     prepareState.value === 'failed' ||
     Boolean(acliFailure.value) ||
+    showHostHealthAlert.value ||
     // 阶段二结论同样属于“必须让用户看到的结论”：它不阻断采集，但它是插件收敛的
     // 唯一客户端痕迹。漏进这个条件，下面的回执卡片会被整个固定提示区一起 v-if 掉。
     Boolean(acliPluginSyncBlocked.value) ||
@@ -3727,6 +3786,7 @@ async function handleStart() {
               hosts_error: probeResult.value.hosts_error,
               hosts_error_type: probeResult.value.hosts_error_type,
               node_modules: probeResult.value.node_modules,
+              host_health: probeResult.value.host_health,
               log_server_reachable: probeResult.value.log_server_reachable,
               http_code: probeResult.value.http_code,
               note: probeResult.value.note,
@@ -6430,6 +6490,36 @@ onBeforeUnmount(() => {
         </el-button>
       </el-alert>
       <!--
+        安装完整性提示：进入面板就暴露，不等用户点开始收集、更不等写入阶段。
+
+        过去只查 plugin/manifest，插件壳在就放行；spc 目录为空要等到 bridge 写节点
+        才报错，还被包装成「专项名不一致」（Q2026120200926）。这里把逐台文件事实
+        直接摆到固定区，并把唯一的修复入口「重新安装」一并给出。
+      -->
+      <el-alert
+        v-if="showHostHealthAlert"
+        class="lc-host-health"
+        type="error"
+        :closable="false"
+        show-icon
+        title="节点日志收集插件不完整，继续收集会失败"
+      >
+        <p class="lc-host-health-text">{{ hostHealthAlertText }}</p>
+        <p class="lc-host-health-hint">
+          点「重新安装」用平台当前版本覆盖安装并重新分发插件；提示空间不足的节点，需先在节点清理
+          /sf/data/local。
+        </p>
+        <el-button
+          size="small"
+          type="primary"
+          :loading="reinstalling"
+          :disabled="reinstalling"
+          @click="handleReinstallAcli"
+        >
+          重新安装
+        </el-button>
+      </el-alert>
+      <!--
         acli 安装失败兜底：必须同时给出“为什么失败”和“下一步做什么”。
         历史实现失败后只弹一句错误就不再管，用户唯一的办法是重头点“开始收集”（
         又一次 20~30MB 下载 + 上传），这恰恰是 2026-10-29 现场反复上传的原因之一。
@@ -7631,6 +7721,22 @@ onBeforeUnmount(() => {
 }
 .lc-prepare {
   margin-bottom: 12px;
+}
+/* 安装完整性提示：逐台事实一行说完，动作按钮紧跟说明，不与诊断卡抢层级 */
+.lc-host-health {
+  margin-bottom: 12px;
+}
+.lc-host-health-text {
+  margin: 2px 0 4px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--el-text-color-regular);
+}
+.lc-host-health-hint {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
 }
 /* 勾选组：全量平铺、自动换行；长标签（IP+名称+主控）允许折行，不再被下拉宽度截断 */
 .lc-checkbox-group {

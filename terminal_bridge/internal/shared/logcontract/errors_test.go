@@ -119,7 +119,7 @@ func TestValidationErrorCodeMapping(t *testing.T) {
 		"host_auth_failed":   ErrSpcSSHAuthFailed,
 		"host_timeout":       ErrSpcSSHTimeout,
 		"spc_write_failed":   ErrSpcAggregate,
-		"spc_module_missing": ErrPlugModuleMissing,
+		"spc_module_missing": ErrInstallPluginIncomplete,
 	}
 	for errType, want := range cases {
 		if got := ValidationErrorCode(errType); got != want {

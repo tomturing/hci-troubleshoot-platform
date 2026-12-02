@@ -33,6 +33,16 @@ const (
 	// 因此 create 之前不存在即代表安装/集群分发不完整，必须阻断。
 	logCollectPluginBinary   = "/sf/data/local/acli/plugins/log_collect/plugin"
 	logCollectPluginManifest = "/sf/data/local/acli/plugins/log_collect/manifest.json"
+	// spc 目录是本次所选场景的清单原件。它同样是安装包产物，不是运行时生成：
+	// 插件解压不完整（典型是目录空间不足）时 plugin/manifest 可能在、spc 却是空目录，
+	// 于是 create 能过、写入阶段才报 cp cannot stat（Q2026120200926）。
+	logCollectPluginSpcDir = "/sf/data/local/acli/plugins/log_collect/tools/lmt_collect_info/support_bundle_cluster/spc"
+	// 插件安装与前几次采集共用这个分区；df 必须按它取，不能按 /（可能是另一块盘）。
+	logCollectPluginDiskProbe = "/sf/data/local"
+	// 单插件约 100MB（acli.log: 至少需要 102.71 MB），7 个内置插件合计约 700MB。
+	// 200MB 是「必然装不上」的下限：低于它连一个插件都解不开，继续采集只会重复失败。
+	// 高于它但仍不足 700MB 的情况交给 acli 自己拒绝，避免平台误拦正常采集。
+	logCollectPluginMinFreeMB int64 = 200
 
 	// 运行时产物：progress.json 不是安装包自带的静态文件，而是节点
 	// sfd_main.py 在采集任务启动（create 之后）用 echo 覆盖写入的进度文件，
@@ -43,35 +53,130 @@ const (
 	logCollectRuntimeProgress = "/sf/data/local/acli/plugins/log_collect/tools/lmt_collect_info/progress.json"
 )
 
+// logCollectHostFinding 是一台节点的安装完整性结论。
+//
+// 第一性原理：采集失败只取决于「这台机器上，本次要用的文件在不在」。
+// 过去只查 plugin/manifest，等于只验证了「插件壳在」，没验证「本次场景的原件在」，
+// 于是把安装缺陷推迟到写入阶段，还包装成「专项名不一致」。
+type logCollectHostFinding struct {
+	IP string `json:"ip"`
+	// Missing 是 plugin/manifest 缺失的绝对路径。
+	Missing []string `json:"missing,omitempty"`
+	// MissingSlots 是本次所选场景里缺原件的槽位（spc/<slot>.json 不存在或为空）。
+	MissingSlots []string `json:"missing_slots,omitempty"`
+	// AvailableSlots 是节点 spc 目录里现有原件的槽位名（不带 .json）。
+	//
+	// 为什么 probe 阶段要带它：create 前才知道本次勾了什么，但"这个节点到底
+	// 能写哪些场景"在选场景时就必须可见，否则用户会勾一个注定失败的项，
+	// 直到点开始收集才被拒（Q2026120200926：192.168.20.3 的 spc 是空目录，
+	// 平台仍按发起节点的清单展示了全部场景）。
+	AvailableSlots []string `json:"available_slots,omitempty"`
+	// AvailableMB 是 /sf/data/local 的可用空间；-1 表示探测失败（不参与判定）。
+	AvailableMB int64 `json:"available_mb"`
+	DiskProbed  bool  `json:"disk_probed"`
+	DiskLow     bool  `json:"disk_low"`
+}
+
+// broken 表示插件文件层面不完整。
+func (f logCollectHostFinding) broken() bool {
+	return len(f.Missing) > 0 || len(f.MissingSlots) > 0
+}
+
+// code 给出这台节点应上报的错误码：空间不足优先。
+//
+// 为什么空间优先：文件缺失是结果，空间不足是原因。同时报两个码时，用户按
+// 「缺文件」去重装，重装仍会因为空间不足失败；先说空间，才是一次说清。
+func (f logCollectHostFinding) code() string {
+	if f.DiskLow {
+		return logcontract.ErrInstallPluginDiskLow
+	}
+	if f.broken() {
+		return logcontract.ErrInstallPluginIncomplete
+	}
+	return ""
+}
+
+// logCollectSpcFile 返回某个槽位对应的原件路径。slot 必须先过白名单。
+func logCollectSpcFile(slot string) string {
+	return logCollectPluginSpcDir + "/" + slot + ".json"
+}
+
 // logCollectInstallArtifacts 是 create 前唯一允许阻断的安装期清单。
 // 新增路径前必须先回答：它是否由 acli 安装器落盘？运行时生成的一律不许进。
 func logCollectInstallArtifacts() []string {
 	return []string{logCollectPluginBinary, logCollectPluginManifest}
 }
 
-// buildPluginProbeCommand 只读探测：安装期文件存在且非空才算完整。
-// 用 [ -s ] 而不是 [ -f ]：残留的空目录/空文件同样无法执行，必须判缺失。
-func buildPluginProbeCommand() string {
+// buildHostHealthCommand 返回一条只读探测命令：安装期文件、本次所选场景原件、分区余量。
+//
+// 用 [ -s ] 而不是 [ -f ]：空文件同样无法被 cp，必须判缺失。
+// slot 只接受白名单值，命令里不会出现调用方可控的任意字符串。
+func buildHostHealthCommand(slots []string) string {
 	var builder strings.Builder
 	for _, path := range logCollectInstallArtifacts() {
 		quoted := remote.ShellQuote(path)
-		builder.WriteString("if [ -s " + quoted + " ]; then printf 'OK %s\\n' " + quoted +
-			"; else printf 'MISSING %s\\n' " + quoted + "; fi; ")
+		builder.WriteString("if [ -s " + quoted + " ]; then :; else printf 'MISSING %s\\n' " + quoted + "; fi; ")
 	}
-	builder.WriteString("true")
+	for _, slot := range normalizePluginProbeSlots(slots) {
+		quoted := remote.ShellQuote(logCollectSpcFile(slot))
+		builder.WriteString("if [ -s " + quoted + " ]; then :; else printf 'SLOT_MISSING " + slot + "\\n'; fi; ")
+	}
+	// df -Pk 输出 POSIX 单行格式：第 4 列是可用 KB。取不到就留空，不做猜测。
+	builder.WriteString("free_kb=$(df -Pk " + remote.ShellQuote(logCollectPluginDiskProbe) +
+		" 2>/dev/null | awk 'NR==2{print $4}'); printf 'DISK %s\\n' \"$free_kb\"; ")
+	// 现有原件清单：probe 阶段还不知道用户勾什么，把"这台能写哪些槽位"先带回去。
+	builder.WriteString("slots=$(ls -1 " + remote.ShellQuote(logCollectPluginSpcDir) +
+		"/*.json 2>/dev/null | sed 's/.*\\///; s/\\.json$//' | tr '\\n' ' '); printf 'SPC_SLOTS %s\\n' \"$slots\"; true")
 	return builder.String()
 }
 
-// parsePluginProbe 只认 MISSING 行：其它输出一律忽略，避免把 shell 报错当路径。
-func parsePluginProbe(output string) []string {
-	missing := make([]string, 0, 3)
+// normalizePluginProbeSlots 过滤非白名单槽位并按固定顺序去重。
+// 顺序固定是为了让同一批节点的输出可逐字比对（排障时要能看出"哪台少了哪个"）。
+func normalizePluginProbeSlots(slots []string) []string {
+	seen := make(map[string]bool, len(slots))
+	out := make([]string, 0, len(slots))
+	for _, slot := range slots {
+		slot = strings.TrimSpace(slot)
+		if slot == "" || seen[slot] || !logCollectModules[slot] {
+			continue
+		}
+		seen[slot] = true
+		out = append(out, slot)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// parseHostHealthOutput 把探测命令输出解析成结构化结论。
+func parseHostHealthOutput(ip, output string) logCollectHostFinding {
+	finding := logCollectHostFinding{IP: ip, AvailableMB: -1}
 	for _, line := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "MISSING ") {
-			missing = append(missing, strings.TrimSpace(strings.TrimPrefix(line, "MISSING ")))
+		switch {
+		case strings.HasPrefix(line, "MISSING "):
+			finding.Missing = append(finding.Missing, strings.TrimSpace(strings.TrimPrefix(line, "MISSING ")))
+		case strings.HasPrefix(line, "SLOT_MISSING "):
+			finding.MissingSlots = append(finding.MissingSlots, strings.TrimSpace(strings.TrimPrefix(line, "SLOT_MISSING ")))
+		case strings.HasPrefix(line, "DISK "):
+			text := strings.TrimSpace(strings.TrimPrefix(line, "DISK "))
+			kb := int64(-1)
+			if _, err := fmt.Sscan(text, &kb); err == nil && kb >= 0 {
+				finding.DiskProbed = true
+				finding.AvailableMB = kb / 1024
+			}
+		case strings.HasPrefix(line, "SPC_SLOTS "):
+			for _, slot := range strings.Fields(strings.TrimPrefix(line, "SPC_SLOTS ")) {
+				if logCollectModules[slot] {
+					finding.AvailableSlots = append(finding.AvailableSlots, slot)
+				}
+			}
+			sort.Strings(finding.AvailableSlots)
 		}
 	}
-	return missing
+	if finding.DiskProbed {
+		finding.DiskLow = finding.AvailableMB < logCollectPluginMinFreeMB
+	}
+	return finding
 }
 
 // preflightTargetHosts 确定本次 create 前置插件校验的目标节点集合。
@@ -91,15 +196,23 @@ func preflightTargetHosts(requestedIPs string, clusterHosts []string) ([]string,
 	return out, "all"
 }
 
-// preflightLogCollectPlugin 逐台检查 log_collect 插件是否完整。
-// 返回 (缺失项 "ip:path", 是否真的枚举到了目标节点)。
-func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg EvidenceConfig, requestedIPs string) ([]string, bool) {
-	command := buildPluginProbeCommand()
-	missing := make([]string, 0, 6)
-	// 发起节点必查：acli 命令本身在这里执行，插件坏了连 create 都会失败。
-	if output, _, _, err := cluster.RunOnHostStreams(s, ctx, "", true, command); err == nil {
-		for _, path := range parsePluginProbe(output) {
-			missing = append(missing, "local:"+path)
+// preflightLogCollectPlugin 逐台检查插件壳 + 本次所选场景原件 + 分区余量。
+//
+// slots 为本次勾选的专项：没有原件就写不进平台清单，必须在 create 前拦下。
+// 返回 (有问题的节点结论, 是否真的枚举到了目标节点)。
+func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg EvidenceConfig, requestedIPs string, slots []string) ([]logCollectHostFinding, bool) {
+	command := buildHostHealthCommand(slots)
+	// 发起节点必查（只查插件壳）：acli 命令本身在这里执行，插件坏了连 create 都会失败。
+	// 它不一定是采集目标，所以不拿本次场景原件去要求它。
+	localCommand := buildHostHealthCommand(nil)
+	findings := make([]logCollectHostFinding, 0, 4)
+	if output, _, _, err := cluster.RunOnHostStreams(s, ctx, "", true, localCommand); err == nil {
+		// 发起节点的磁盘余量不参与阻断：采集产物落盘位置与插件目录可能不同分区，
+		// acli 自己会在 create 时按 6GB 阈值拒绝。这里只报缺失文件。
+		finding := parseHostHealthOutput(cfg.NodeIP, output)
+		finding.DiskLow = false
+		if finding.broken() {
+			findings = append(findings, finding)
 		}
 	}
 	selected := expectedHostsFromIPs(requestedIPs)
@@ -107,8 +220,7 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 	if len(selected) == 0 {
 		hosts := cluster.NodeList(s, ctx)
 		if len(hosts) == 0 {
-			sort.Strings(missing)
-			return missing, false
+			return findings, false
 		}
 		clusterIPs = make([]string, 0, len(hosts))
 		for _, host := range hosts {
@@ -116,51 +228,108 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 		}
 	}
 	targets, scope := preflightTargetHosts(requestedIPs, clusterIPs)
+	// 预检只是 create 的前置一步：create 的总预算是 180s，这里最多占 60s。
+	// 节点大面积 SSH 不通时回传已探到的结论，剩下的交给 spc 写入阶段各自的码。
+	preflightCtx, cancelPreflight := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelPreflight()
 	localIPs := cluster.LocalAddresses(s, ctx)
 	type probeResult struct {
-		paths []string
-		err   error
+		finding logCollectHostFinding
+		err     error
 	}
 	fanout := reconcile.Fanout{Concurrency: cluster.FanoutConcurrency, HostTimeout: -1, BatchMode: true}
-	results := fanout.Each(ctx, targets, func(ctx context.Context, ip string) reconcile.HostResult {
+	results := fanout.Each(preflightCtx, targets, func(ctx context.Context, ip string) reconcile.HostResult {
 		output, _, _, err := cluster.RunOnHostStreams(s, ctx, ip, localIPs[ip], command)
 		if err != nil {
 			// SSH 不可达不属于「插件不完整」：它有自己的 LC-ENV 码，
 			// 这里只记录，由调用方决定是否阻断。
 			return reconcile.HostResult{Host: ip, Value: probeResult{err: err}}
 		}
-		items := make([]string, 0, 3)
-		for _, path := range parsePluginProbe(output) {
-			items = append(items, ip+":"+path)
-		}
-		return reconcile.HostResult{Host: ip, Value: probeResult{paths: items}}
+		return reconcile.HostResult{Host: ip, Value: probeResult{finding: parseHostHealthOutput(ip, output)}}
 	})
 	unreachable := 0
 	for _, result := range results {
 		value, ok := result.Value.(probeResult)
-		if !ok {
+		if !ok || value.err != nil {
 			unreachable++
 			continue
 		}
-		if value.err != nil {
-			unreachable++
-			continue
+		if value.finding.broken() || value.finding.DiskLow {
+			findings = append(findings, value.finding)
 		}
-		missing = append(missing, value.paths...)
 	}
-	sort.Strings(missing)
+	sort.Slice(findings, func(i, j int) bool { return findings[i].IP < findings[j].IP })
 	// 事件里显式区分「阻断判据」与「仅观测项」以及预检范围：事后可直接核对
-	// 为什么只检选定节点或全集群。
-	evidence.Emit("INFO", "log_collect.plugin_preflight", "发起采集前校验内置插件", cfg.TraceID, cfg.CaseID, cfg.NodeIP, cfg.CustomUI, map[string]any{
+	// 为什么只检选定节点或全集群、以及每台的可用空间。
+	evidence.Emit("INFO", "log_collect.plugin_preflight", "发起采集前校验内置插件与场景原件", cfg.TraceID, cfg.CaseID, cfg.NodeIP, cfg.CustomUI, map[string]any{
 		"hosts":                  len(targets),
 		"scope":                  scope,
-		"missing":                missing,
+		"slots":                  normalizePluginProbeSlots(slots),
+		"findings":               findings,
 		"unreachable":            unreachable,
 		"task_id":                cfg.TaskID,
-		"blocking_paths":         logCollectInstallArtifacts(),
+		"blocking_paths":         append(logCollectInstallArtifacts(), logCollectPluginSpcDir+"/<slot>.json"),
 		"observation_only_paths": []string{logCollectRuntimeProgress},
 	})
-	return missing, true
+	return findings, true
+}
+
+// classifyPluginFindings 把逐台结论压成「一个码 + 一句可执行文案」。
+//
+// 码只有两种：空间不足（LC-INSTALL-011）与安装不完整（LC-INSTALL-010）。
+// 同一批里两种都有时按空间不足上报，并在文案里点名哪些节点缺文件——
+// 让用户先修因（清空间），再靠重装自动补齐结果（缺文件）。
+func classifyPluginFindings(findings []logCollectHostFinding) (code, errType, message string) {
+	diskLow := make([]logCollectHostFinding, 0, len(findings))
+	broken := make([]logCollectHostFinding, 0, len(findings))
+	for _, finding := range findings {
+		if finding.DiskLow {
+			diskLow = append(diskLow, finding)
+		}
+		if finding.broken() {
+			broken = append(broken, finding)
+		}
+	}
+	describeDisk := func(list []logCollectHostFinding) string {
+		parts := make([]string, 0, len(list))
+		for _, finding := range list {
+			parts = append(parts, fmt.Sprintf("%s 剩余 %dMB（低于 %dMB）", finding.IP, finding.AvailableMB, logCollectPluginMinFreeMB))
+		}
+		return joinLimited(parts, 3)
+	}
+	describeBroken := func(list []logCollectHostFinding) string {
+		parts := make([]string, 0, len(list))
+		for _, finding := range list {
+			issues := make([]string, 0, 2)
+			if len(finding.Missing) > 0 {
+				issues = append(issues, "缺 plugin/manifest")
+			}
+			if len(finding.MissingSlots) > 0 {
+				issues = append(issues, "缺场景原件 "+strings.Join(finding.MissingSlots, "、"))
+			}
+			parts = append(parts, finding.IP+" "+strings.Join(issues, "，"))
+		}
+		return joinLimited(parts, 3)
+	}
+	if len(diskLow) > 0 {
+		message = fmt.Sprintf("节点插件目录空间不足（%d 台异常）：%s。请先清理该分区，再点「重新安装」用平台版本覆盖安装。",
+			len(diskLow), describeDisk(diskLow))
+		if len(broken) > 0 {
+			message += "同时这些节点插件文件不完整：" + describeBroken(broken)
+		}
+		return logcontract.ErrInstallPluginDiskLow, "plugin_disk_low", message
+	}
+	message = fmt.Sprintf("节点日志收集插件不完整（%d 台异常）：%s。请点「重新安装」用平台版本覆盖安装后再采集。",
+		len(broken), describeBroken(broken))
+	return logcontract.ErrInstallPluginIncomplete, "plugin_incomplete", message
+}
+
+// joinLimited 截断逐台明细：超过 limit 条时只保留前 limit 条并注明总数。
+func joinLimited(parts []string, limit int) string {
+	if len(parts) <= limit {
+		return strings.Join(parts, "；")
+	}
+	return strings.Join(parts[:limit], "；") + fmt.Sprintf(" 等 %d 台", len(parts))
 }
 
 // pluginFailureDetail 把缺失项压成一句可读文案（最多 6 条，其余折叠）。
@@ -291,4 +460,56 @@ func detectLogCollectCreateOutputError(output string) (string, string, bool) {
 		}
 	}
 	return "", "", false
+}
+
+const (
+	// 逐台健康探测的整体预算：probe 的主超时是 90s，日志服务器 curl 还要占 8~15s。
+	// 给安装检查 20s 上限，节点多到探不完时只回传已完成的结论，绝不把整个探测拖超时。
+	logCollectHostHealthBudget = 20 * time.Second
+	// 单次 probe 最多探 64 台：超过这个规模的集群，逐台明细已无法在面板上读，
+	// 前 64 台足以让用户看到"有节点坏"，其余交给 create 前预检逐台阻断。
+	logCollectHostHealthLimit = 64
+)
+
+// probeLogCollectHostHealth 逐台采集安装完整性，随 probe 回包给前端。
+//
+// 这是「安装过程中就暴露问题」的入口：不依赖用户先点开始收集。
+// 节点清单为空时不做猜测——手填集群里无法枚举目标，等 create 前再逐台校验。
+func probeLogCollectHostHealth(s *sshx.SSHSession, ctx context.Context, result *logCollectProbeResult) {
+	if s == nil || len(result.Hosts) == 0 {
+		return
+	}
+	targets := make([]string, 0, len(result.Hosts))
+	for _, host := range result.Hosts {
+		if ip := strings.TrimSpace(host.IP); ip != "" {
+			targets = append(targets, ip)
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	if len(targets) > logCollectHostHealthLimit {
+		targets = targets[:logCollectHostHealthLimit]
+	}
+	healthCtx, cancelHealth := context.WithTimeout(ctx, logCollectHostHealthBudget)
+	defer cancelHealth()
+	command := buildHostHealthCommand(nil)
+	localIPs := cluster.LocalAddresses(s, ctx)
+	type probeFailure struct{ err error }
+	fanout := reconcile.Fanout{Concurrency: cluster.FanoutConcurrency, HostTimeout: -1, BatchMode: true}
+	results := fanout.Each(healthCtx, targets, func(ctx context.Context, ip string) reconcile.HostResult {
+		output, _, _, err := cluster.RunOnHostStreams(s, ctx, ip, localIPs[ip], command)
+		if err != nil {
+			return reconcile.HostResult{Host: ip, Value: probeFailure{err: err}}
+		}
+		return reconcile.HostResult{Host: ip, Value: parseHostHealthOutput(ip, output)}
+	})
+	health := make([]logCollectHostFinding, 0, len(results))
+	for _, item := range results {
+		if finding, ok := item.Value.(logCollectHostFinding); ok {
+			health = append(health, finding)
+		}
+	}
+	sort.Slice(health, func(i, j int) bool { return health[i].IP < health[j].IP })
+	result.HostHealth = health
 }

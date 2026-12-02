@@ -329,6 +329,11 @@ type logCollectProbeResult struct {
 	// spc_hosts_empty_output / spc_hosts_command_failed；与用户可见的
 	// LC-SPC-012 是「码不变、子类型细分」的关系。
 	HostsErrorType string `json:"hosts_error_type,omitempty"`
+	// HostHealth 是逐台安装完整性（插件壳、可用场景原件、分区余量）。
+	//
+	// 旧桥不返回该字段：前端必须把 nil 当成「未知」而不是「全部健康」，
+	// 否则老客户端会静默跳过所有提示。
+	HostHealth []logCollectHostFinding `json:"host_health,omitempty"`
 }
 
 // ── 日志服务器连通性：有界重试 ─────────────────────────────────────────────
@@ -412,6 +417,8 @@ func probeLogCollectEnv(s *sshx.SSHSession, ctx context.Context, logServerURL st
 	// 场景目录与节点清单必须在 curl 之前采集：日志服务器不可达（P3 路径）是常态，
 	// 早期 return 不能把它们一起丢掉。
 	probeLogCollectCatalog(s, ctx, &result)
+	// 逐台健康同样在 curl 之前：日志服务器不可达时，安装残缺才是更该先看的结论。
+	probeLogCollectHostHealth(s, ctx, &result)
 
 	spaceOut, _, _ := s.RunCommandPty(ctx, "df -P -m /sf/data/local | tail -1 | awk '{print $4}'", 10*time.Second)
 	result.AvailableMB, _ = strconv.ParseInt(strings.TrimSpace(spaceOut), 10, 64)

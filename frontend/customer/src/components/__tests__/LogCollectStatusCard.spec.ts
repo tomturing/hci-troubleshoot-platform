@@ -36,6 +36,16 @@ describe('LogCollectStatusCard - 插件不完整重新安装入口', () => {
     expect(wrapper.emitted('reinstall')).toHaveLength(1)
   })
 
+  it('LC-INSTALL-011（插件目录空间不足）同样给「重新安装」入口', async () => {
+    // 011 与 010 是同一个处置动作：清空间后重装。少了这个码，
+    // 空间不足的现场会在诊断卡上看到"重新安装"建议却点不到按钮。
+    const wrapper = mountCard('LC-INSTALL-011')
+    const button = reinstallButton(wrapper)
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    expect(wrapper.emitted('reinstall')).toHaveLength(1)
+  })
+
   it('其它错误码不显示该入口', () => {
     expect(reinstallButton(mountCard('LC-EXEC-003'))).toBeUndefined()
     expect(reinstallButton(mountCard(null))).toBeUndefined()

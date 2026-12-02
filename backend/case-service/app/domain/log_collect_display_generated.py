@@ -912,15 +912,21 @@ FAULT_CATALOG = {   'LC-HCI-001': {   'component': 'hci',
                           'stage': 'S6',
                           'business_stage': 'verify',
                           'title_zh': '安装后内置插件不完整',
-                          'problem': 'acli 安装器返回成功，但节点上的内置插件目录不完整',
-                          'action': 'acli 已安装，但节点上 log_collect 等内置插件缺少可执行文件或 manifest，继续采集必然失败。',
-                          'check': [   '确认节点 /sf/data/local/acli/plugins/log_collect/ 下 plugin 与 '
-                                       'manifest.json 都存在且非空。',
-                                       '查看 acli.log 中 built_in_plugin 初始化是否报 rsync/unlinkat 失败。'],
+                          'problem': 'acli 安装器返回成功，但节点上的内置插件文件不完整（缺可执行文件、manifest 或场景清单原件）',
+                          'action': '节点插件目录缺少本次采集需要的文件（常见为场景清单 spc '
+                                    '目录为空）。继续采集必然失败，请点下方「重新安装」用平台版本覆盖安装后再收集。',
+                          'check': [   '确认节点 /sf/data/local/acli/plugins/log_collect/ 下 '
+                                       'plugin、manifest.json 都存在且非空。',
+                                       '确认该目录下 tools/lmt_collect_info/support_bundle_cluster/spc/ '
+                                       '存在本次所选场景的 <专项>.json，且文件非空。',
+                                       '查看 acli.log 中 built_in_plugin 初始化是否报磁盘不足或 rsync/unlinkat '
+                                       '失败。'],
                           'fix': [   '点下方「重新安装」，用平台当前版本覆盖安装并重新分发插件；安装完成后点「重新收集」验证。',
+                                     '若 acli.log 报「磁盘空间不足」，先清理 /sf/data/local 再点「重新安装」，否则重装仍会失败。',
                                      '若重装后仍提示本错误，请再点一次「重新安装」；连续两次仍缺插件，再按 acli 内置插件安装缺陷反馈厂商。'],
-                          'admin_detail': '安装器 exit 0 不代表集群分发完整；逐节点校验 plugin/manifest '
-                                          '落盘，缺失即判安装失败。证据看 detail.failure_snapshot 与 acli.log。',
+                          'admin_detail': '安装器 exit 0 不代表集群分发完整；create 前逐节点校验 plugin/manifest '
+                                          '与本次所选场景的 spc 原件，缺失即判安装失败。证据看 detail.plugin_findings 与 '
+                                          'acli.log。',
                           'evidence': 'detail.failure_snapshot / bridge_execution_logs（INSTALL '
                                       '层原始输出）',
                           'tone': 'error',
@@ -928,6 +934,35 @@ FAULT_CATALOG = {   'LC-HCI-001': {   'component': 'hci',
                           'retryable': 'manual',
                           'http_status': 503,
                           'match_keywords': ['内置插件不完整', '插件缺失']},
+    'LC-INSTALL-011': {   'kind': 'runtime',
+                          'layer': 'INSTALL',
+                          'component': 'acli',
+                          'scope': 'intranet',
+                          'stage': 'S2',
+                          'business_stage': 'install',
+                          'title_zh': '插件目录空间不足，插件未安装完整',
+                          'problem': '节点 /sf/data/local 可用空间不足，acli 内置插件（含日志收集）未能完整安装',
+                          'action': '节点插件目录所在分区空间不足（可用低于 200MB），acli '
+                                    '无法解压场景清单等原件。请先清理该分区，再点下方「重新安装」；只清理不重装，残缺的插件目录不会自动补齐。',
+                          'check': [   '在节点执行 df -h /sf/data/local，确认可用空间大于 200MB。',
+                                       '查看 /sf/log/today/acli/acli.log 是否出现 Insufficient disk '
+                                       'space in /sf/data/local/acli/plugins。',
+                                       '确认 '
+                                       '.../log_collect/tools/lmt_collect_info/support_bundle_cluster/spc/ '
+                                       '下场景原件是否为空。'],
+                          'fix': [   '清理 /sf/data/local 后点「重新安装」，用平台版本覆盖安装并重新分发插件。',
+                                     '安装完成后点「重新收集」验证；空间未恢复时重装仍会失败。'],
+                          'admin_detail': 'acli 内置插件安装对 /sf/data/local 有硬要求（单个插件约 100MB，7 个合计约 '
+                                          '700MB）。create 前 preflight 逐台检查该分区可用空间与场景原件，低于阈值即出本码；证据见 '
+                                          'detail.plugin_findings 与节点 acli.log 的 Insufficient disk '
+                                          'space。',
+                          'evidence': 'detail.plugin_findings / bridge_execution_logs（INSTALL '
+                                      '层预检输出）',
+                          'tone': 'error',
+                          'owner': 'customer',
+                          'retryable': 'manual',
+                          'http_status': 503,
+                          'match_keywords': ['插件目录空间不足', '插件未安装完整']},
     'LC-EXEC-001': {   'kind': 'runtime',
                        'layer': 'EXEC',
                        'component': 'acli',
@@ -1296,14 +1331,14 @@ FAULT_CATALOG = {   'LC-HCI-001': {   'component': 'hci',
                          'scope': 'intranet',
                          'stage': 'S3',
                          'business_stage': 'create',
-                         'title_zh': '节点上没有所选专项',
-                         'problem': '节点上没有所选专项',
-                         'action': 'acli 明确拒绝：收集专项在节点上不存在。平台下发的专项名与节点 acli 内置清单不一致。',
-                         'check': [   '在节点执行 acli log_collect help，核对可用专项名。',
-                                      '确认平台场景配置下发的专项名与节点版本一致。'],
-                         'fix': ['修正场景/专项配置后重试。', '直接重试不会恢复，acli 会持续拒绝。'],
-                         'admin_detail': '在节点执行 acli log_collect help '
-                                         '核对内置专项名；修正场景/专项配置后重试。直接重试不会恢复。',
+                         'title_zh': '节点 acli 不支持所选专项',
+                         'problem': '节点 acli 内置清单里没有所选专项',
+                         'action': 'acli 明确拒绝：内置清单里没有该专项。通常是节点 acli 版本低于平台场景配置，不是场景名写错。',
+                         'check': [   '在节点执行 acli log_collect help，确认输出的专项清单里是否有该专项。',
+                                      '核对节点 acli 版本与平台场景配置要求的版本。'],
+                         'fix': ['升级节点 acli 到支持该专项的版本后重试。', '或改用节点已支持的专项重新收集；重装同版本 acli 不会补出该专项。'],
+                         'admin_detail': 'acli help 未列出该专项，属于版本能力差异。若 help 有该专项但节点 spc 目录缺原件，应出 '
+                                         'LC-INSTALL-010，不要按本码处理。',
                          'evidence': 'detail.spc_hosts / bridge_execution_logs（PLUGIN 层原始输出）',
                          'tone': 'error',
                          'owner': 'customer',

@@ -61,7 +61,7 @@ func TestSpcErrorTitle(t *testing.T) {
 		"host_timeout":       logcontract.ErrSpcSSHTimeout,
 		"spc_dir_missing":    logcontract.ErrSpcDirMissing,
 		"spc_file_missing":   logcontract.ErrSpcFileMissing,
-		"spc_module_missing": logcontract.ErrPlugModuleMissing,
+		"spc_module_missing": logcontract.ErrInstallPluginIncomplete,
 	}
 	for errType, code := range cases {
 		want := logcontract.Title(code)

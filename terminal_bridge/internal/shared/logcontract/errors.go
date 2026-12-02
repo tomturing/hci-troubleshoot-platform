@@ -48,7 +48,16 @@ const (
 	ErrInstallBusy = "LC-INSTALL-009"
 	// 安装器 exit 0 但内置插件未落盘：集群分发可能静默留下空目录，
 	// 带着它采集必然失败（Q2026112300134）。
+	//
+	// 2026-12-02 起也覆盖「插件目录半残」：plugin/manifest 在、但本次所选场景的
+	// spc/<slot>.json 不存在（Q2026120200926 的 192.168.20.3）。这类缺失同属安装
+	// 不完整，处置动作是重装，不是换专项——必须与 LC-PLUGIN-016 分开。
 	ErrInstallPluginIncomplete = "LC-INSTALL-010"
+	// 插件目录所在分区空间不足：acli 解压内置插件失败，插件目录停在半残状态。
+	// 与 LC-ENV-004 的区别：004 是采集期 acli 拒绝（需要至少 6GB 打包空间），
+	// 本码是安装期空间不足（单插件约 100MB、合计约 700MB）。两者处置不同：
+	// 004 清空间即可重采，本码必须清理后重装，否则残缺目录不会自愈。
+	ErrInstallPluginDiskLow = "LC-INSTALL-011"
 
 	// ── ARTIFACT：产物内容体检（按 zip 中央目录事实，不是传输失败）──────────
 	// 与 TRANSFER 区分：TRANSFER-001 是「包不存在」，ARTIFACT 是「包在但内容不可用」。
@@ -228,6 +237,7 @@ var logCollectErrorMeta = map[string]errorMeta{
 	ErrInstallTruncated:        {"INSTALL", "customer", "true", "install"},
 	ErrInstallBusy:             {"INSTALL", "platform", "true", "install"},
 	ErrInstallPluginIncomplete: {"INSTALL", "customer", "manual", "verify"},
+	ErrInstallPluginDiskLow:    {"INSTALL", "customer", "manual", "install"},
 
 	// 产物体检结论属于客户可处理项（放宽范围/换场景重采），不可自动重试：
 	// 同样的输入再跑一次只会得到同样的空包。
@@ -381,7 +391,10 @@ func ValidationErrorCode(errType string) string {
 	case "spc_write_failed":
 		return ErrSpcAggregate
 	case "spc_module_missing":
-		return ErrPlugModuleMissing
+		// 写入阶段 cp 不到原件，事实是插件文件不完整（安装没落全），
+		// 不是 acli 清单里没有该专项。处置是重装，因此归安装不完整；
+		// 归 016 会把用户引向"换专项/升级 acli"，重装入口也不会出现。
+		return ErrInstallPluginIncomplete
 	case "create_not_established":
 		return ErrPlugCreateNotEstablished
 	default:
