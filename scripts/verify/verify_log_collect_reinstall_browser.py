@@ -83,6 +83,17 @@ def main() -> int:
             assert "LC-INSTALL-010" in applied_text, "已重装卡丢了错误码"
             assert "如何检查" in applied_text and "如何处理" in applied_text, "已重装卡丢了客户三问"
 
+            # 5) 011（插件目录空间不足）必须有同一个人工可点的修复入口：
+            #    诊断建议"清理后重新安装"，却点不到按钮，等于把用户推回现场手工处理。
+            disk_low = page.locator('[data-testid="reinstall-011"]')
+            disk_low_text = disk_low.inner_text()
+            assert "LC-INSTALL-011" in disk_low_text, "011 卡缺错误码"
+            assert "空间不足" in disk_low_text, "011 卡缺少空间不足的事实"
+            disk_low_buttons = [b.inner_text() for b in disk_low.locator("button").all()]
+            assert any("重新安装" in text for text in disk_low_buttons), (
+                f"011 卡缺「重新安装」入口: {disk_low_buttons}"
+            )
+
             browser.close()
         print("重装入口收敛浏览器验收：全部通过")
         return 0

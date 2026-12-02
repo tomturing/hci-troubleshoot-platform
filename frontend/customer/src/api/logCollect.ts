@@ -142,6 +142,19 @@ export interface LogCollectTaskCreate {
     hosts_error_type?: string
     /** 节点 help 真实列出的专项枚举（不补全）；能力过滤与事后取证的唯一依据 */
     node_modules?: string[]
+    /**
+     * 逐台安装完整性快照：哪台缺插件壳、哪台 spc 为空、哪台分区余量不足。
+     * 失败任务事后要能回答"当时是哪个节点不完整"，只留在前端内存会丢。
+     */
+    host_health?: {
+      ip: string
+      missing?: string[]
+      missing_slots?: string[]
+      available_slots?: string[]
+      available_mb?: number
+      disk_probed?: boolean
+      disk_low?: boolean
+    }[]
     log_server_reachable?: boolean
     http_code?: number
     /**

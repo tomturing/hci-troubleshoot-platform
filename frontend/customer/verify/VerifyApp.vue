@@ -339,6 +339,15 @@ onMounted(triggerFault)
           :reinstall-applied="true"
         />
       </div>
+      <!-- 011 与 010 同一处置动作（清空间后重装），入口必须同样存在 -->
+      <div class="verify-customer" data-testid="reinstall-011">
+        <LogCollectStatusCard
+          variant="result"
+          code="LC-INSTALL-011"
+          :display="reinstallDisplay"
+          :show-diagnosis="true"
+        />
+      </div>
     </section>
 
     <section class="verify-section">

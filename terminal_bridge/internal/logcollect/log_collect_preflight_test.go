@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"terminal_bridge/internal/shared/logcontract"
 )
 
 // 目标节点快照只认点名模式：all/空 由节点侧决定集合，不能猜，否则会把
@@ -35,65 +37,98 @@ func TestExpectedHostsFromIPs(t *testing.T) {
 	}
 }
 
-func TestParsePluginProbeOnlyAcceptsMissing(t *testing.T) {
+// 探测输出只认结构化行：shell 报错、正常输出都不能被当成缺失结论。
+func TestParseHostHealthOutputOnlyAcceptsStructuredLines(t *testing.T) {
 	output := strings.Join([]string{
-		"OK /sf/data/local/acli/plugins/log_collect/plugin",
-		"MISSING /sf/data/local/acli/plugins/log_collect/manifest.json",
+		"MISSING " + logCollectPluginManifest,
+		"SLOT_MISSING storage",
+		"DISK 31744",
 		"/bin/sh: line 1: warning",
 		"",
 	}, "\n")
-	missing := parsePluginProbe(output)
-	if len(missing) != 1 || missing[0] != "/sf/data/local/acli/plugins/log_collect/manifest.json" {
-		t.Fatalf("只应解析出 1 条 MISSING：%v", missing)
+	finding := parseHostHealthOutput("192.168.20.3", output)
+	if len(finding.Missing) != 1 || finding.Missing[0] != logCollectPluginManifest {
+		t.Fatalf("只应解析出 1 条 MISSING：%v", finding.Missing)
+	}
+	if len(finding.MissingSlots) != 1 || finding.MissingSlots[0] != "storage" {
+		t.Fatalf("只应解析出 1 个缺失槽位：%v", finding.MissingSlots)
+	}
+	if !finding.DiskProbed || finding.AvailableMB != 31 || !finding.DiskLow {
+		t.Fatalf("31MB 应判为磁盘不足：%+v", finding)
+	}
+	if !finding.broken() || finding.code() != logcontract.ErrInstallPluginDiskLow {
+		t.Fatalf("空间不足必须优先归 LC-INSTALL-011：code=%q", finding.code())
 	}
 }
 
-// 插件探测必须用 [ -s ]：空目录/空文件同样无法执行，不能判为完整。
-// 但阻断清单只能含安装期产物：progress.json 由 sfd_main.py 在 create 之后生成，
-// 全新安装时必然不存在，把它算进来等于每次 create 都被误拦（2026-11-24 事故）。
-func TestPluginProbeOnlyChecksInstallArtifacts(t *testing.T) {
-	command := buildPluginProbeCommand()
-	if !strings.Contains(command, "[ -s ") {
-		t.Fatalf("插件探测必须要求文件非空：\n%s", command)
+// 磁盘探测失败（df 无输出）不得当成「空间不足」：宁可放行让 acli 自己拒绝，
+// 也不能在拿到确切事实前阻断客户采集。
+func TestParseHostHealthWithoutDiskDoesNotBlock(t *testing.T) {
+	finding := parseHostHealthOutput("192.168.20.9", "DISK \n")
+	if finding.DiskProbed || finding.DiskLow {
+		t.Fatalf("拿不到 df 输出时不得判空间不足：%+v", finding)
 	}
-	for _, path := range logCollectInstallArtifacts() {
-		if !strings.Contains(command, path) {
-			t.Fatalf("探测命令缺少 %s：\n%s", path, command)
+	if finding.code() != "" {
+		t.Fatalf("无异常时不应出码：%q", finding.code())
+	}
+}
+
+// 探测必须覆盖本次所选场景的原件：Q2026120200926 的 plugin/manifest 都在，
+// 只有 spc 目录是空的，旧探测因此放行，失败被推迟到写入阶段。
+func TestHostHealthCommandChecksSelectedSlots(t *testing.T) {
+	command := buildHostHealthCommand([]string{"storage", "network"})
+	if !strings.Contains(command, "[ -s ") {
+		t.Fatalf("探测必须要求文件非空：\n%s", command)
+	}
+	for _, slot := range []string{"storage", "network"} {
+		if !strings.Contains(command, logCollectSpcFile(slot)) {
+			t.Fatalf("探测命令缺少槽位 %s 的原件检查：\n%s", slot, command)
 		}
+	}
+	if strings.Contains(command, "vm_suspend") {
+		t.Fatalf("未勾选的槽位不得进入探测：\n%s", command)
 	}
 	if strings.Contains(command, logCollectRuntimeProgress) {
 		t.Fatalf("运行时进度文件不得进入 create 前的阻断清单：\n%s", command)
 	}
 }
 
-// 全新安装现场：plugin/manifest 都在、progress.json 尚未生成，create 必须放行；
-// 反向边界：真缺 plugin 时仍必须拒绝，不能因为放开运行时文件而丢掉 P0 的防护。
-func TestFreshInstallWithoutRuntimeProgressPasses(t *testing.T) {
-	fresh := strings.Join([]string{
-		"OK " + logCollectPluginBinary,
-		"OK " + logCollectPluginManifest,
-	}, "\n")
-	if missing := parsePluginProbe(fresh); len(missing) != 0 {
-		t.Fatalf("全新安装后 create 应放行，实际判缺失：%v", missing)
-	}
-	broken := strings.Join([]string{
-		"MISSING " + logCollectPluginBinary,
-		"OK " + logCollectPluginManifest,
-	}, "\n")
-	missing := parsePluginProbe(broken)
-	if len(missing) != 1 || missing[0] != logCollectPluginBinary {
-		t.Fatalf("plugin 缺失仍必须拒绝：%v", missing)
+// 槽位来自前端，必须先过白名单：拼进 shell 的任何非白名单值都是注入面。
+func TestNormalizePluginProbeSlotsRejectsUnknown(t *testing.T) {
+	got := normalizePluginProbeSlots([]string{"storage", " storage ", "core.json; rm -rf /", "", "network"})
+	want := "network,storage"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("槽位归一化结果 = %v, want %s", got, want)
 	}
 }
 
-// 判定层端到端仿真：真实 shell 执行生成的探测命令，把「命令 → 输出 → 阻断决策」
-// 整条链跑通。全新安装现场只放 plugin/manifest，不建 tools 目录，进度文件必须缺席。
-func TestPluginProbeCommandEndToEndOnFreshInstall(t *testing.T) {
+// 全新安装现场：plugin/manifest 都在、没有勾选专项（默认收集），create 必须放行；
+// 真缺 plugin 时仍必须拒绝，不能因为扩展判据而丢掉 P0 的防护。
+func TestFreshInstallWithoutSlotsPasses(t *testing.T) {
+	fresh := strings.Join([]string{
+		"OK " + logCollectPluginBinary,
+		"OK " + logCollectPluginManifest,
+		"DISK 512000",
+	}, "\n")
+	if finding := parseHostHealthOutput("192.168.8.11", fresh); finding.broken() || finding.DiskLow {
+		t.Fatalf("全新安装后 create 应放行，实际判异常：%+v", finding)
+	}
+	broken := strings.Join([]string{"MISSING " + logCollectPluginBinary, "DISK 512000"}, "\n")
+	if finding := parseHostHealthOutput("192.168.8.11", broken); finding.code() != logcontract.ErrInstallPluginIncomplete {
+		t.Fatalf("plugin 缺失仍必须拒绝：%+v", finding)
+	}
+}
+
+// 判定层端到端仿真：真实 shell 执行生成的探测命令，把「命令 → 输出 → 决策」跑通。
+// 只放 plugin/manifest、不建 spc 目录，模拟 Q2026120200926 的半残安装现场。
+func TestHostHealthCommandEndToEndOnBrokenInstall(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("依赖 sh 的判定层仿真只在 POSIX 环境执行")
 	}
 	dir := t.TempDir()
-	command := strings.ReplaceAll(buildPluginProbeCommand(), "/sf/data/local/acli/plugins/log_collect", dir)
+	command := strings.ReplaceAll(buildHostHealthCommand([]string{"storage"}), logCollectPluginSpcDir, filepath.Join(dir, "spc"))
+	command = strings.ReplaceAll(command, "/sf/data/local/acli/plugins/log_collect", dir)
+	command = strings.ReplaceAll(command, logCollectPluginDiskProbe, dir)
 	writeArtifact := func(name, content string) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
 			t.Fatalf("准备安装期文件失败：%v", err)
@@ -101,22 +136,55 @@ func TestPluginProbeCommandEndToEndOnFreshInstall(t *testing.T) {
 	}
 	writeArtifact("plugin", "binary")
 	writeArtifact("manifest.json", "{}")
-	run := func() []string {
+	run := func() logCollectHostFinding {
 		out, err := exec.Command("sh", "-c", command).CombinedOutput()
 		if err != nil {
 			t.Fatalf("探测命令执行失败：%v\n%s", err, out)
 		}
-		return parsePluginProbe(string(out))
+		return parseHostHealthOutput("192.168.20.3", string(out))
 	}
-	if missing := run(); len(missing) != 0 {
-		t.Fatalf("全新安装无 progress.json 时应放行，实际判缺失：%v", missing)
+	finding := run()
+	if len(finding.Missing) != 0 {
+		t.Fatalf("plugin/manifest 齐全时不应判缺失：%v", finding.Missing)
 	}
-	if err := os.Remove(filepath.Join(dir, "plugin")); err != nil {
-		t.Fatalf("移除 plugin 失败：%v", err)
+	if len(finding.MissingSlots) != 1 || finding.MissingSlots[0] != "storage" {
+		t.Fatalf("spc 为空时应判缺 storage 原件，实际：%v", finding.MissingSlots)
 	}
-	missing := run()
-	if len(missing) != 1 || !strings.HasSuffix(missing[0], "/plugin") {
-		t.Fatalf("plugin 缺失时仍必须拒绝：%v", missing)
+	if finding.code() != logcontract.ErrInstallPluginIncomplete {
+		t.Fatalf("半残安装应归 LC-INSTALL-010，实际：%q", finding.code())
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "spc"), 0o755); err != nil {
+		t.Fatalf("创建 spc 目录失败：%v", err)
+	}
+	writeArtifact("spc/storage.json", "{}")
+	if finding := run(); finding.broken() {
+		t.Fatalf("原件补齐后应放行，实际仍判异常：%+v", finding)
+	}
+}
+
+// 同批里既有空间不足又有文件缺失：按空间不足出码（先修因），文案必须点名两者，
+// 否则用户清完空间会以为已经修好。
+func TestClassifyPluginFindingsPrefersDiskAndNamesBoth(t *testing.T) {
+	code, errType, message := classifyPluginFindings([]logCollectHostFinding{
+		{IP: "192.168.20.3", MissingSlots: []string{"storage"}, AvailableMB: 31, DiskProbed: true, DiskLow: true},
+		{IP: "192.168.20.4", Missing: []string{logCollectPluginBinary}, AvailableMB: 8000, DiskProbed: true},
+	})
+	if code != logcontract.ErrInstallPluginDiskLow || errType != "plugin_disk_low" {
+		t.Fatalf("空间不足必须优先出码，实际 code=%q type=%q", code, errType)
+	}
+	for _, want := range []string{"192.168.20.3", "31MB", "192.168.20.4", "缺 plugin/manifest"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("文案缺少 %q：%s", want, message)
+		}
+	}
+	code, errType, message = classifyPluginFindings([]logCollectHostFinding{
+		{IP: "192.168.20.3", MissingSlots: []string{"storage", "network"}, AvailableMB: 8000, DiskProbed: true},
+	})
+	if code != logcontract.ErrInstallPluginIncomplete || errType != "plugin_incomplete" {
+		t.Fatalf("仅缺文件时应归 LC-INSTALL-010，实际 code=%q type=%q", code, errType)
+	}
+	if !strings.Contains(message, "缺场景原件 storage、network") {
+		t.Fatalf("文案必须点名缺失槽位：%s", message)
 	}
 }
 

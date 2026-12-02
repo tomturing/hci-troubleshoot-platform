@@ -173,7 +173,10 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 			"acli_supports_upload_header": probe.AcliSupportsUploadHeader,
 			"catalog_source":              probe.CatalogSource, "modules_count": len(probe.Modules),
 			"node_modules": probe.NodeModules,
-			"hosts_count":  len(probe.Hosts), "catalog_note": probe.CatalogNote,
+			// 逐台安装完整性：让「进入面板时就该看到的问题」在事后也能复核，
+			// 而不是只在用户截图里昙花一现。
+			"host_health": probe.HostHealth,
+			"hosts_count": len(probe.Hosts), "catalog_note": probe.CatalogNote,
 			// 节点清单为什么拿不到：过去只有 hosts_count=0，真因留在节点 acli.log。
 			"hosts_error": probe.HostsError, "hosts_error_type": probe.HostsErrorType,
 			"note": probe.Note, "key": key,
@@ -208,16 +211,22 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 		// 安装器 exit 0 不代表集群分发完整（Q2026112300134：3 台 plugins 空目录）。
 		// 带着缺插件的节点发起采集，只会把「安装不完整」包装成下游的
 		// LC-SPC-003 / LC-EXEC-xxx，把排查引向权限与磁盘。这里先查清楚。
+		//
+		// 2026-12-02：判据从「plugin/manifest 在不在」扩到「本次所选场景的原件在不在
+		// + 插件目录所在分区还有没有空间」。Q2026120200926 的 192.168.20.3 只过了
+		// 前两项，spc 目录是空的，失败被推迟到写入阶段并误报成「专项名不一致」。
 		preflightCfg, _ := EvidenceFor(msg.ExecID)
-		if missing, checked := preflightLogCollectPlugin(ctx, s, preflightCfg, msg.IPs); len(missing) > 0 {
-			reportFailureSnapshot(ctx, s, preflightCfg, "plugin_incomplete")
-			rejectConfigWithCode("plugin_incomplete", logcontract.ErrInstallPluginIncomplete,
-				"节点内置插件不完整，继续采集必然失败："+pluginFailureDetail(missing),
-				map[string]any{"plugin_missing": missing})
+		if findings, checked := preflightLogCollectPlugin(ctx, s, preflightCfg, msg.IPs, msg.Modules); len(findings) > 0 {
+			code, errType, message := classifyPluginFindings(findings)
+			reportFailureSnapshot(ctx, s, preflightCfg, errType)
+			rejectConfigWithCode(errType, code, message, map[string]any{
+				"plugin_findings": findings,
+			})
 			return
 		} else if checked {
-			evidence.Emit("INFO", "log_collect.plugin_preflight_ok", "内置插件校验通过", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			evidence.Emit("INFO", "log_collect.plugin_preflight_ok", "内置插件与场景原件校验通过", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
 				"task_id": msg.ExecID,
+				"slots":   normalizePluginProbeSlots(msg.Modules),
 			})
 		}
 

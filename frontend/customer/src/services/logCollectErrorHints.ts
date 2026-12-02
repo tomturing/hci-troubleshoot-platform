@@ -138,8 +138,13 @@ const HINTS: Record<string, LogCollectErrorHint> = {
   },
   "LC-INSTALL-010": {
     title: "安装后内置插件不完整",
-    check: ["确认节点 /sf/data/local/acli/plugins/log_collect/ 下 plugin 与 manifest.json 都存在且非空。", "查看 acli.log 中 built_in_plugin 初始化是否报 rsync/unlinkat 失败。"],
-    fix: ["点下方「重新安装」，用平台当前版本覆盖安装并重新分发插件；安装完成后点「重新收集」验证。", "若重装后仍提示本错误，请再点一次「重新安装」；连续两次仍缺插件，再按 acli 内置插件安装缺陷反馈厂商。"],
+    check: ["确认节点 /sf/data/local/acli/plugins/log_collect/ 下 plugin、manifest.json 都存在且非空。", "确认该目录下 tools/lmt_collect_info/support_bundle_cluster/spc/ 存在本次所选场景的 <专项>.json，且文件非空。", "查看 acli.log 中 built_in_plugin 初始化是否报磁盘不足或 rsync/unlinkat 失败。"],
+    fix: ["点下方「重新安装」，用平台当前版本覆盖安装并重新分发插件；安装完成后点「重新收集」验证。", "若 acli.log 报「磁盘空间不足」，先清理 /sf/data/local 再点「重新安装」，否则重装仍会失败。", "若重装后仍提示本错误，请再点一次「重新安装」；连续两次仍缺插件，再按 acli 内置插件安装缺陷反馈厂商。"],
+  },
+  "LC-INSTALL-011": {
+    title: "插件目录空间不足，插件未安装完整",
+    check: ["在节点执行 df -h /sf/data/local，确认可用空间大于 200MB。", "查看 /sf/log/today/acli/acli.log 是否出现 Insufficient disk space in /sf/data/local/acli/plugins。", "确认 .../log_collect/tools/lmt_collect_info/support_bundle_cluster/spc/ 下场景原件是否为空。"],
+    fix: ["清理 /sf/data/local 后点「重新安装」，用平台版本覆盖安装并重新分发插件。", "安装完成后点「重新收集」验证；空间未恢复时重装仍会失败。"],
   },
   "LC-PLATFORM-001": {
     title: "身份校验失败",
@@ -282,9 +287,9 @@ const HINTS: Record<string, LogCollectErrorHint> = {
     fix: ["换用节点内置专项做 A/B 对照后重试。", "这是下发未生效，不是任务被删除。"],
   },
   "LC-PLUGIN-016": {
-    title: "节点上没有所选专项",
-    check: ["在节点执行 acli log_collect help，核对可用专项名。", "确认平台场景配置下发的专项名与节点版本一致。"],
-    fix: ["修正场景/专项配置后重试。", "直接重试不会恢复，acli 会持续拒绝。"],
+    title: "节点 acli 不支持所选专项",
+    check: ["在节点执行 acli log_collect help，确认输出的专项清单里是否有该专项。", "核对节点 acli 版本与平台场景配置要求的版本。"],
+    fix: ["升级节点 acli 到支持该专项的版本后重试。", "或改用节点已支持的专项重新收集；重装同版本 acli 不会补出该专项。"],
   },
   "LC-SCRIPT-001": {
     title: "脚本目录不存在",

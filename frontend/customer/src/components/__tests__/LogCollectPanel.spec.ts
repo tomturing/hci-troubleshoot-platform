@@ -702,6 +702,83 @@ describe('LogCollectPanel', () => {
     mockStore.sshCurrentConfig = { host: '172.28.25.1', port: 22, username: 'root' }
   }
 
+  // 安装缺陷必须在「进入面板」就暴露：Q2026120200926 的 192.168.20.3
+  // plugin/manifest 都在、spc 目录为空、分区只剩 31MB，旧探测全放行，
+  // 一直拖到写入阶段才报「专项名不一致」，页面也没有重装入口。
+  it('探测发现节点插件不完整：进入面板即给提示与重新安装入口', async () => {
+    connectSsh()
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 0, items: [] } as any)
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      replyProbe({
+        status: 'ok',
+        log_data: probePayload({
+          node_modules: ['storage', 'network'],
+          host_health: [
+            {
+              ip: '192.168.20.3',
+              available_mb: 31,
+              disk_probed: true,
+              disk_low: true,
+              available_slots: [],
+            },
+            {
+              ip: '192.168.20.9',
+              available_mb: 21543,
+              disk_probed: true,
+              disk_low: false,
+              available_slots: ['storage', 'network'],
+            },
+          ],
+        }),
+      })
+      await flushPromises()
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      await flushPromises()
+
+      const alert = wrapper.find('.lc-host-health')
+      expect(alert.exists()).toBe(true)
+      expect(alert.text()).toContain('192.168.20.3')
+      expect(alert.text()).toContain('31MB')
+      // 只报异常节点：健康的 .9 不能出现在同一句里混淆判断
+      expect(alert.text()).not.toContain('192.168.20.9')
+      const button = alert.findAll('button').find((item) => item.text().includes('重新安装'))
+      expect(button).toBeTruthy()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('探测显示节点全部健康时不出现安装完整性提示', async () => {
+    connectSsh()
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 0, items: [] } as any)
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      replyProbe({
+        status: 'ok',
+        log_data: probePayload({
+          host_health: [
+            {
+              ip: '192.168.20.9',
+              available_mb: 21543,
+              disk_probed: true,
+              disk_low: false,
+              available_slots: ['storage', 'network'],
+            },
+          ],
+        }),
+      })
+      await flushPromises()
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      await flushPromises()
+      expect(wrapper.find('.lc-host-health').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('瞬态失败自动重试：第二次探测成功后更新界面，成功后停止重试', async () => {
     connectSsh()
     vi.useFakeTimers({ shouldAdvanceTime: true })

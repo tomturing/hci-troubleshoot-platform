@@ -56,11 +56,14 @@ const props = withDefaults(
 const emit = defineEmits<{ (e: 'reinstall'): void }>()
 
 /**
- * 需要「重新安装」专属入口的失败码：插件未落盘，但 acli 工具本身已装好。
+ * 需要「重新安装」专属入口的失败码：插件未落盘或未装完整，但 acli 工具本身已装好。
  * 这类失败不能复用 acliFailure 安装卡——那会谎报"工具未安装"，
  * 引导用户点一个并不解决插件缺失的重传按钮。
+ *
+ * 011 是「插件目录空间不足导致安装不完整」：与 010 同一处置动作（重装），
+ * 但要先清空间；诊断卡的检查项已经把这一步写在前面。
  */
-const REINSTALL_ERROR_CODES: readonly string[] = ['LC-INSTALL-010']
+const REINSTALL_ERROR_CODES: readonly string[] = ['LC-INSTALL-010', 'LC-INSTALL-011']
 const needsReinstall = computed(
   () =>
     props.showDiagnosis && REINSTALL_ERROR_CODES.includes(String(props.code || '').trim()),
