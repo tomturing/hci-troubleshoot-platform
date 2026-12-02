@@ -59,6 +59,14 @@ SERVICE_TEST_SCOPES = {
 # 扁平目录布局的后端服务（源码直接位于 backend/<service>/ 下，无 app/ 子目录）
 FLAT_LAYOUT_SERVICES = frozenset({"log-server"})
 
+# tools/ 下的独立工具没有 backend/<service>/ 的布局，但同样有需要跑的套件。
+# 登记值必须与 ci.yml 完整路径里实际执行的范围一字不差（否则快速路径会
+# 跑出完整路径没有覆盖到的集合，或反过来把新套件继续静默漏掉）。
+TOOL_TEST_SCOPES = {
+    "log-server": "tools/log-server/tests",
+    "ticket-sync": "tools/ticket-sync/tests",
+}
+
 GLOBAL_DEPENDENCY_PREFIXES = (
     "backend/shared/",
     "backend/conftest.py",
@@ -176,6 +184,19 @@ def _is_signal_fast_path(normalized: list[str]) -> bool:
     return all(path in SIGNAL_FAST_PATH_FILES or path.startswith(SIGNAL_FAST_PATH_PREFIXES) for path in code_paths)
 
 
+def _tool_test_target(repo_root: Path, changed_path: str) -> str | None:
+    """按 tools/<tool>/ 返回其套件范围；未登记的工具返回 None（保持原判定）。"""
+    parts = Path(changed_path).parts
+    if len(parts) < 2 or parts[0] != "tools":
+        return None
+    scope = TOOL_TEST_SCOPES.get(parts[1])
+    if scope is None:
+        return None
+    if not (repo_root / scope).is_dir():
+        return None
+    return scope
+
+
 def resolve_test_plan(changed_files: list[str], repo_root: Path) -> TestPlan:
     """从最小可验证集合推导计划；不确定依赖时绝不猜测。"""
     normalized = sorted({path.strip() for path in changed_files if path.strip()})
@@ -211,6 +232,14 @@ def resolve_test_plan(changed_files: list[str], repo_root: Path) -> TestPlan:
                 targets.add(service_target)
             else:
                 targets.add(path)
+            continue
+
+        if path.startswith("tools/"):
+            # tools/ 下已登记的工具按目录归属到自己的套件；未登记的（例如纯脚本
+            # 工具）保持原有判定，不因为"不在 backend 里"就升级成完整后端回归。
+            tool_target = _tool_test_target(repo_root, path)
+            if tool_target is not None:
+                targets.add(tool_target)
             continue
 
         if path.startswith("backend/") and path.endswith(".py"):

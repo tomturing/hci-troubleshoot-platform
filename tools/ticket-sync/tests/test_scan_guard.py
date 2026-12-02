@@ -153,5 +153,23 @@ class AutoDiscoverTest(unittest.IsolatedAsyncioTestCase):
             self._uninstall()
 
 
+    async def test_deep_scan_runs_when_monotonic_is_fresh(self) -> None:
+        """刚启动的机器 monotonic 只有几秒，不能被当成"刚补扫过"。
+
+        哨兵 `last_deep_scan_at=0.0` 表示"从未补扫"。若直接与单调时钟相减，
+        全新机器上 `now - 0` 远小于 300，重启后前 5 分钟的失败任务补扫会被
+        静默跳过（2026-12-02 接 CI 时在全新 runner 上被这条用例抓住）。
+        """
+        self.registry._retries["Q2026010100009"] = RetryState(failures=1)
+        self._install(today=[TODAY], recent=[TODAY, "Q2026010100009"], returns_job=True)
+        try:
+            with patch("app.main.time.monotonic", return_value=3.0):
+                await _auto_discover(self.cfg, self.registry, self.now)
+        finally:
+            self._uninstall()
+
+        self.assertEqual(self.calls, [1, 7])
+
+
 if __name__ == "__main__":
     unittest.main()
