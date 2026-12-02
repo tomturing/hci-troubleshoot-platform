@@ -71,6 +71,8 @@ DSH_IMAGE_PATHS = (
     "dsh/plugin-manifest.json",
     "dsh/dsh_v1_plugins/",
     "dsh/dsh_v2_plugins/",
+    "dsh/skills/",
+    "dsh/agent-instructions/",
     "scripts/dsh/manage-plugins.mjs",
 )
 

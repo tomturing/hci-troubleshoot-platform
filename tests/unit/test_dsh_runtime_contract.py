@@ -111,3 +111,139 @@ def test_dsh_entrypoint_uses_generic_profile_bundle_installation() -> None:
     assert 'dsh plugin --profile "$DSH_PROFILE" add "$PACKAGE"' in entrypoint
     assert "hci-offline-diagnosis-bundle" not in entrypoint
     assert "HCI_DIAGNOSIS_PYTHON" not in entrypoint
+
+
+# ---------------------------------------------------------------------------
+# ai-troubleshoot 技能：镜像种子、入口播种与 Chart 开关
+# ---------------------------------------------------------------------------
+
+SKILL = ROOT / "dsh" / "skills" / "ai-troubleshoot"
+CHART_VALUES = ROOT / "deploy" / "helm" / "hci-platform-dsh" / "values.yaml"
+CHART_DEPLOYMENT = ROOT / "deploy" / "helm" / "hci-platform-dsh" / "templates" / "deployment.yaml"
+
+
+def test_dsh_image_ships_skill_seed_with_its_only_runtime_dependency() -> None:
+    """技能脚本只依赖 python3 标准库；镜像必须带 python3，并把技能与全局指令放进固定目录。"""
+    dockerfile = DOCKERFILE.read_text()
+    assert "apt-get install -y --no-install-recommends python3" in dockerfile
+    assert "pip install" not in dockerfile
+    assert "COPY dsh/skills/ai-troubleshoot /opt/dsh-skills/ai-troubleshoot" in dockerfile
+    assert "COPY dsh/agent-instructions /opt/dsh-agent-instructions" in dockerfile
+    # 组装脚本与说明不进镜像
+    assert "COPY dsh/skills /opt" not in dockerfile
+
+
+def test_dsh_image_build_plan_covers_skill_paths() -> None:
+    """改技能或全局指令必须触发 DSH 镜像重建，否则合并了也不会到达集群。"""
+    plan = (ROOT / "scripts" / "ci" / "resolve_image_build_plan.py").read_text()
+    block = plan[plan.index("DSH_IMAGE_PATHS = (") : plan.index(")", plan.index("DSH_IMAGE_PATHS = ("))]
+    assert '"dsh/skills/"' in block
+    assert '"dsh/agent-instructions/"' in block
+
+
+def test_dsh_entrypoint_seeding_is_opt_in_and_never_overwrites_hot_edits() -> None:
+    """两个实例共用镜像：不设置变量就不播种；技能已存在时保留现场版本（热编辑不被重启覆盖）。"""
+    entrypoint = ENTRYPOINT.read_text()
+    assert 'if [ -n "${DSH_SEED_SKILLS:-}" ]; then' in entrypoint
+    assert 'if [ "${DSH_SEED_GLOBAL_INSTRUCTIONS:-false}" = "true" ]; then' in entrypoint
+    assert "技能已存在，保留现场版本" in entrypoint
+    # 技能名会拼进目录路径，必须拒绝路径分隔符与 . / ..
+    assert "非法技能名" in entrypoint
+    assert "镜像内不存在技能" in entrypoint
+    # 临时目录必须在 skills 根之外，避免被 watcher 当成第二个技能
+    assert 'SKILL_TMP="${DSH_HOME}/.seed-${SKILL_NAME}.$$"' in entrypoint
+    assert 'cp -R "${SKILL_SRC}" "${SKILL_TMP}" && mv "${SKILL_TMP}" "${SKILL_DST}"' in entrypoint
+    # 全局指令是部署基线：每次启动覆盖，而不是"不存在才写"
+    assert 'mv "${INSTRUCTION_TMP}" "${DSH_HOME}/AGENTS.md"' in entrypoint
+
+
+def test_dsh_chart_defaults_skills_off_and_wires_switches() -> None:
+    """Chart 默认全部关闭，由需要技能的实例在环境仓显式开启。"""
+    values = CHART_VALUES.read_text()
+    skills_block = values[values.index("  skills:") :]
+    assert "    seeds: []" in skills_block
+    assert "    globalInstructions: false" in skills_block
+    deployment = CHART_DEPLOYMENT.read_text()
+    assert "DSH_SEED_SKILLS" in deployment
+    assert "DSH_SEED_GLOBAL_INSTRUCTIONS" in deployment
+    assert ".Values.dsh.skills.env" in deployment
+
+
+def _skill_files() -> list[tuple[str, str]]:
+    return [
+        (str(p.relative_to(SKILL)), p.read_text(encoding="utf-8", errors="ignore"))
+        for p in sorted(SKILL.rglob("*"))
+        if p.is_file()
+    ]
+
+
+def test_ai_troubleshoot_skill_is_explicit_invocation_only() -> None:
+    """微信群里几乎每条消息都命中"排障/失败"类描述，所以技能必须从模型侧目录整体排除。"""
+    frontmatter = (SKILL / "SKILL.md").read_text(encoding="utf-8").split("---")[1]
+    assert "name: ai-troubleshoot" in frontmatter
+    assert "disable-model-invocation: true" in frontmatter
+    assert "user-invocable: true" in frontmatter
+    # DSH 不认 allowed_tools，不能拿它当权限边界
+    assert "allowed_tools" not in frontmatter
+
+
+def test_ai_troubleshoot_skill_has_no_remote_fetch_or_code_repo_components() -> None:
+    """本部署不做远程抓取、不接代码仓库：对应脚本与文档必须不存在，也不能被别处引用。"""
+    files = dict(_skill_files())
+    for rel in (
+        "scripts/bin/log_fetcher.sh",
+        "scripts/bin/clone_repos.sh",
+        "scripts/bin/switch_branch.sh",
+        "scripts/lib/vt_repos.sh",
+        "references/repos.md",
+        "references/stages/code-analyze.md",
+    ):
+        assert rel not in files, rel
+    for rel, text in files.items():
+        if rel == "references/configuration.md":
+            continue  # 迁移对照表会点名这些脚本
+        assert "clone_repos.sh" not in text, rel
+        assert "log_fetcher.sh -m" not in text, rel
+
+
+def test_ai_troubleshoot_skill_carries_no_credentials_or_stale_log_root() -> None:
+    """原始案例里有一处带明文口令的 scp 命令；日志根已不是 /sf/log/<工单>，两者都必须为零。"""
+    import re
+
+    for rel, text in _skill_files():
+        assert not re.search(r'-P "[^"]+"|sshpass -p', text), rel
+        if rel.endswith(".md"):
+            assert not re.search(r"/sf/log/(\{icare|\{id\}|Q\d{13})", text), rel
+            # `**` 在 bash 里没有 globstar 时只匹配一层，对新旧工单布局都匹配不上
+            assert "**/sf/log" not in text, rel
+
+
+def test_ai_troubleshoot_scripts_keep_the_verified_fixes() -> None:
+    """端到端验证时抓到的缺陷：空 reader、多节点截断、恒成立的降级判定、工单目录赋值。"""
+    files = dict(_skill_files())
+    stage2 = files["scripts/bin/stage2_parallel_search.sh"]
+    assert 'local reader="cat"' in stage2
+    assert "| head -10)" not in stage2
+    assert 'sort | head -200)' in stage2
+    orchestrator = files["scripts/bin/parallel_orchestrator.sh"]
+    assert 'BRANCH_SWITCHED" != "true" ] &&' not in orchestrator
+    assert '"repos_ready":false' in orchestrator
+    stage1 = files["scripts/bin/stage1_parallel_fetch.sh"]
+    # config.sh 会先把 LOG_DIR 设成缓存目录，这里必须无条件赋值
+    assert 'LOG_DIR="${AT_TICKET_ROOT:-/data/tickets}/${ICARE_ID}"' in stage1
+    env_collector = files["scripts/bin/env_collector.sh"]
+    assert "config_info/upgrade_info/version_info.json" in env_collector
+    # 自进化只写数据目录，不改技能包内的参考指令；并发时用 flock 互斥
+    assert 'HCI_REF="${DATA_DIR}/hci-logs-reference-changelog.md"' in files["scripts/bin/index_evolution.sh"]
+    assert "flock -w 5 9" in files["scripts/bin/run_evolution.sh"]
+
+
+def test_ai_troubleshoot_is_generated_by_the_build_script() -> None:
+    """技能目录是机械改写的产物：必须有组装脚本与模板，且 README 明确禁止手改产物。"""
+    build = ROOT / "dsh" / "skills" / "build"
+    assert (build / "build_ai_troubleshoot.py").is_file()
+    assert (build / "templates" / "SKILL.md").read_text(encoding="utf-8") == (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert (build / "templates" / "configuration.md").read_text(encoding="utf-8") == (
+        SKILL / "references" / "configuration.md"
+    ).read_text(encoding="utf-8")
+    assert "不要直接改" in (ROOT / "dsh" / "skills" / "README.md").read_text(encoding="utf-8")

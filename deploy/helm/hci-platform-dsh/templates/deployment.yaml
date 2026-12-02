@@ -73,6 +73,15 @@ spec:
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
+            {{- /* 技能播种：两个变量都始终注入，值由 values 决定；空列表等价于不播种。 */}}
+            - name: DSH_SEED_SKILLS
+              value: {{ join " " .Values.dsh.skills.seeds | quote }}
+            - name: DSH_SEED_GLOBAL_INSTRUCTIONS
+              value: {{ .Values.dsh.skills.globalInstructions | ternary "true" "false" | quote }}
+            {{- range $name, $value := .Values.dsh.skills.env }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
             {{- if or .Values.dsh.llm.enabled (gt (len .Values.dsh.plugins.entries) 0) }}
             - name: DSH_PROFILE_PATCH_SOURCE
               value: /seed/cordis.patch.yml

@@ -141,6 +141,21 @@ dsh:
   # 非敏感插件运行参数，直接渲染为 dsh 容器环境变量。
   pluginEnv: {}
 
+  # ======================== 技能（skill） ====================================
+  # 技能以镜像内的 /opt/dsh-skills 为种子，启动时由 entrypoint 播种到 <DSH_HOME>/skills
+  # （dsh-skill-filesystem 的 user-dsh 根，支持热编辑：每次加载都重读文件）。
+  # 诊断实例与 DSH-V2 实例共用镜像；默认全部关闭，由需要技能的实例在环境仓显式开启。
+  skills:
+    # 要播种的技能名列表。目标目录已存在时保留现场版本，重启不覆盖。
+    seeds: []
+    # 是否把镜像内的全局指令（dsh/agent-instructions/AGENTS.md，技能例外段）
+    # 覆盖写入 <DSH_HOME>/AGENTS.md。该文件在指令链里排在项目级诊断协议之前。
+    globalInstructions: false
+    # 技能运行时环境变量（非敏感）。ai-troubleshoot 的数据与报告必须落在持久卷：
+    # /work 是 emptyDir（Pod 重建即丢），所以放 <DSH_HOME>/ai-troubleshoot/ 之下，
+    # 否则 KB 案例库与根因库的积累随每次发版清零。
+    env: {}
+
   # 外部 LLM 凭据 Secret 名称（可选）。
   # 仅在需要引用外部预创建 Secret 时使用；通常由 secrets.dshLlmApiKey 自动渲染。
   llmSecretName: ""
