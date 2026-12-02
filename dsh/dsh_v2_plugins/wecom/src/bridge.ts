@@ -137,13 +137,6 @@ interface FeedbackRecord {
 
 interface SessionOpsFeedbackRuntime {
   recordFeedback(sessionId: string, feedback: FeedbackRecord): Promise<unknown>
-  updateTicket(sessionId: string, patch: { status?: string; labels?: readonly string[]; nextAction?: string; quality?: string }): Promise<unknown>
-}
-
-interface OperationsCardBinding {
-  readonly sessionId: string
-  readonly chatId: string
-  readonly createdAt: number
 }
 
 export type WeComClientFactory = (options: WSClientOptions) => WeComClientPort
@@ -156,7 +149,6 @@ export class WeComHarnessBridge {
   private readonly seenCardEvents: SeenMessageIds
   private readonly allowedHarnessCommands: ReadonlySet<string>
   private readonly feedbackBindings = new Map<string, FeedbackBinding>()
-  private readonly operationsCards = new Map<string, OperationsCardBinding>()
   private client: WeComClientPort | undefined
   private conversationsReady: Promise<void> = Promise.resolve()
   private stopping = false
@@ -325,45 +317,16 @@ export class WeComHarnessBridge {
       cardDiagnostic('callback ignored: duplicate msgid')
       return
     }
-    cardDiagnostic(
-      `callback received: task_id=${parsed.taskId}, event_key=${parsed.eventKey ?? '(none)'}, selections=${parsed.selections.length}`,
-    )
+    cardDiagnostic(`callback ignored: template cards are disabled; task_id=${parsed.taskId}`)
     const from = body.from as typeof body.from & { chat_id?: string }
     const bodyRecord = body as typeof body & { chat_id?: string }
     const chatId = body.chatid ?? bodyRecord.chat_id ?? from.chat_id
-    let result: { accepted: boolean; message: string }
     try {
-      result = parsed.taskId.startsWith('dsho_')
-        ? await this.applyOperationsCard(parsed.taskId, parsed.selections)
-        : parsed.taskId.startsWith('dsha_')
-        ? (() => {
-            const approval = this.conversations.decideApprovalCard(parsed.taskId, parsed.eventKey)
-            return approval === undefined
-              ? { accepted: false, message: '该审批卡片已失效或不属于当前会话。' }
-              : { accepted: true, message: approval.outcome === 'allowed-once' ? '已批准一次，正在继续执行。' : '已拒绝该操作。' }
-          })()
-        : this.conversations.answerQuestionCard(parsed.taskId, parsed.eventKey, parsed.selections)
-    } catch (error) {
-      this.log.error('WeCom template-card callback failed: %s', String(error))
-      cardDiagnostic(`callback failed: ${errorName(error)}`)
-      result = { accepted: false, message: '处理卡片提交时发生错误，请使用文本命令重试。' }
-    }
-    cardDiagnostic(`callback resolved: accepted=${String(result.accepted)}`)
-    try {
-      await this.requireClient().updateTemplateCard(frame, {
-        card_type: 'text_notice',
-        main_title: { title: result.accepted ? '已提交 ✅' : '提交失败' },
-        sub_title_text: truncateUtf8(result.message, 112, '…'),
-        card_action: { type: 0 },
-        task_id: parsed.taskId,
-      })
-      cardDiagnostic('card update succeeded')
-    } catch (error) {
-      this.log.error('WeCom template-card update failed: %s', String(error))
-      cardDiagnostic(`card update failed: ${errorName(error)}`)
-    }
-    try {
-      await this.sendMarkdown(chatId ?? body.from.userid, result.message, 'WeCom template-card result')
+      await this.sendMarkdown(
+        chatId ?? body.from.userid,
+        '企微卡片交互已关闭。请直接发送自然语言补充；工具审批请使用消息中给出的 `/approve` 或 `/reject` 命令。',
+        'WeCom disabled template-card notice',
+      )
       cardDiagnostic('result message succeeded')
     } catch (error) {
       this.log.error('WeCom template-card result message failed: %s', String(error))
@@ -491,8 +454,10 @@ export class WeComHarnessBridge {
         return
       }
       if (command?.name === 'feedback') {
-        await this.sendOperationsCard(message)
-        await this.sendReply(frame, { text: '已发送运营反馈卡片，请完成状态、质量和问题标签选择。', images: [] })
+        await this.sendReply(frame, {
+          text: '企微运营卡片已关闭。请直接在群内补充处理状态、结果质量和主要问题，后续人员可据此继续分析；结构化运营状态请在 Session BI 页面维护。',
+          images: [],
+        })
         return
       }
       if (command?.name === 'export') {
@@ -507,7 +472,6 @@ export class WeComHarnessBridge {
           message,
           command.line,
           text => this.sendReply(frame, { text, images: [] }),
-          card => this.sendTemplateCard(chatTarget(message), card),
         )
         await this.sendReply(frame, this.commandReply(command.name, outcome))
         return
@@ -579,19 +543,16 @@ export class WeComHarnessBridge {
           try {
             await this.sendActiveReply(chatTarget(message), deferredReply, feedbackId)
             await this.sendCompletionMention(message)
-            await this.sendOperationsCard(message)
           } catch (error) {
             this.log.error('WeCom deferred analysis reply failed: %s', String(error))
           }
         },
         textDelta => responseStream?.push(textDelta),
         () => responseStream?.defer() ?? Promise.resolve(),
-        card => this.sendTemplateCard(chatTarget(message), card),
       )
       if (reply !== undefined) {
         await responseStream.finish(reply)
         await this.sendCompletionMention(message)
-        await this.sendOperationsCard(message)
       }
     } catch (error) {
       this.log.error('WeCom message %s failed: %s', message.msgid, String(error))
@@ -608,7 +569,6 @@ export class WeComHarnessBridge {
         if (responseStream?.isStarted()) {
           await responseStream.finish(reply)
           await this.sendCompletionMention(message)
-          await this.sendOperationsCard(message)
         } else await this.sendReply(frame, reply)
       } catch (sendError) {
         this.log.error('WeCom error reply failed: %s', String(sendError))
@@ -627,7 +587,7 @@ export class WeComHarnessBridge {
       '/bot-image-test — 发送一张蓝色图片，检查图片出站链路',
       '/bot-file-test — 发送一个文本附件，检查文件出站链路',
       '/bot-status — 查看当前会话状态',
-      '/feedback — 重新发送当前会话的运营反馈卡片',
+      '/feedback — 说明如何补充运营反馈（企微不发送卡片）',
       '/bot-cancel — 取消当前生成',
       '/approve 123456 — 批准一次待处理工具调用',
       '/reject 123456 — 拒绝一次待处理工具调用',
@@ -790,20 +750,6 @@ export class WeComHarnessBridge {
     ))
   }
 
-  private async sendTemplateCard(target: string, card: TemplateCard): Promise<void> {
-    try {
-      await this.retry(async () => withTimeout(
-        this.requireClient().sendMessage(target, { msgtype: 'template_card', template_card: card }),
-        this.config.sendTimeoutMs,
-        'WeCom template-card send',
-      ))
-      cardDiagnostic(`card sent: card_type=${card.card_type}, task_id=${card.task_id ?? '(none)'}`)
-    } catch (error) {
-      cardDiagnostic(`card send failed: card_type=${card.card_type}, task_id=${card.task_id ?? '(none)'}, error=${errorName(error)}`)
-      throw error
-    }
-  }
-
   private async sendActiveReply(target: string, reply: ConversationReply, feedbackId?: string): Promise<void> {
     const fallback = reply.images.length > 0 ? '图片回复' : '处理完成。'
     await this.sendMarkdown(target, reply.text || fallback, 'WeCom deferred analysis reply', feedbackId)
@@ -828,75 +774,6 @@ export class WeComHarnessBridge {
     } catch (error) {
       this.log.warn('WeCom analysis completion mention failed: %s', String(error))
     }
-  }
-
-  private async sendOperationsCard(message: BaseMessage): Promise<void> {
-    const runtime = (this.ctx as Context & { get?: (key: string) => unknown }).get?.('sessionOps') as SessionOpsFeedbackRuntime | undefined
-    if (runtime === undefined) return
-    const taskId = generateReqId('dsho')
-    this.operationsCards.set(taskId, {
-      sessionId: this.conversations.sessionIdForMessage(message),
-      chatId: chatTarget(message),
-      createdAt: Date.now(),
-    })
-    while (this.operationsCards.size > this.config.maxSeenMessageIds) {
-      const oldest = this.operationsCards.keys().next().value as string | undefined
-      if (oldest === undefined) break
-      this.operationsCards.delete(oldest)
-    }
-    try {
-      await this.sendTemplateCard(chatTarget(message), {
-        card_type: 'multiple_interaction',
-        main_title: { title: '会话运营反馈', desc: '请补充本次分析结果' },
-        sub_title_text: '企微右键机器人回复可评价准确性；本卡片用于记录工单闭环和问题标签。',
-        select_list: [
-          { question_key: 'status', title: '处理状态', option_list: [
-            { id: 'o1', text: '已解决' }, { id: 'o2', text: '待验证' }, { id: 'o3', text: '未解决' },
-          ] },
-          { question_key: 'quality', title: '结果质量', option_list: [
-            { id: 'o1', text: '可用' }, { id: 'o2', text: '部分可用' }, { id: 'o3', text: '不可用' },
-          ] },
-          { question_key: 'tag', title: '主要问题', option_list: [
-            { id: 'o1', text: '缺日志' }, { id: 'o2', text: '缺信息' }, { id: 'o3', text: '规则缺陷' },
-            { id: 'o4', text: '分析错误' }, { id: 'o5', text: '无明显问题' },
-          ] },
-        ],
-        submit_button: { text: '提交运营反馈', key: 'submit' },
-        task_id: taskId,
-      })
-    } catch (error) {
-      this.operationsCards.delete(taskId)
-      this.log.warn('WeCom operations card send failed: %s', String(error))
-    }
-  }
-
-  private async applyOperationsCard(
-    taskId: string,
-    selections: readonly { questionKey: string; optionIds: string[] }[],
-  ): Promise<{ accepted: boolean; message: string }> {
-    const binding = this.operationsCards.get(taskId)
-    if (binding === undefined) return { accepted: false, message: '该运营反馈卡片已失效，请回复 /feedback 重新获取。' }
-    const selected = new Map(selections.map(item => [item.questionKey, item.optionIds[0] ?? '']))
-    const status = selected.get('status')
-    const quality = selected.get('quality')
-    const tag = selected.get('tag')
-    if (status === undefined || quality === undefined || tag === undefined || !/^o[1-3]$/u.test(status) || !/^o[1-3]$/u.test(quality) || !/^o[1-5]$/u.test(tag)) {
-      return { accepted: false, message: '请完成处理状态、结果质量和主要问题三项选择后再提交。' }
-    }
-    const runtime = (this.ctx as Context & { get?: (key: string) => unknown }).get?.('sessionOps') as SessionOpsFeedbackRuntime | undefined
-    if (runtime === undefined) return { accepted: false, message: '会话运营 BI 当前不可用，请稍后重试。' }
-    const ticketStatus = status === 'o1' ? 'resolved' : status === 'o2' ? 'waiting-validation' : 'closed-unresolved'
-    const operationalQuality = quality === 'o1' ? 'usable' : quality === 'o2' ? 'partial' : 'unusable'
-    const labels = tag === 'o1'
-      ? ['LOG_MISSING']
-      : tag === 'o2'
-        ? ['INFO_MISSING']
-        : tag === 'o3'
-          ? ['RULE_DEFECT']
-          : tag === 'o4' ? ['ANALYSIS_INCORRECT'] : []
-    await runtime.updateTicket(binding.sessionId, { status: ticketStatus, quality: operationalQuality, labels })
-    this.operationsCards.delete(taskId)
-    return { accepted: true, message: '运营反馈已记录，BI 台账已更新。' }
   }
 
   private rememberFeedback(id: string, binding: FeedbackBinding): void {

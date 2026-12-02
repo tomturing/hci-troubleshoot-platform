@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { zstdCompressSync } from 'node:zlib'
 import {
   archiveInventory, archiveRead, archiveSearch, definitions, inventory, read,
-  resolveEvidenceRoots, resolveRuleRoots, search, sqliteQuery, sqliteSchema,
+  resolveAssetRoots, resolveEvidenceRoots, resolveRuleRoots, search, sqliteQuery, sqliteSchema,
 } from '../integration/evidence-tools.mjs'
 
 function tar(entries) {
@@ -165,6 +165,43 @@ test('rule tools read only the materialized knowledge tree without producing E e
     const result = await registered.find(item => item.name.endsWith('rule_read')).execute({ path: 'logs/IMPORT_RESTORE.md' }, { agent })
     assert.equal(result.lines[0].text, '# 导入还原')
     assert.equal('citation_id' in result, false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('rule asset tools read only materialized assets without producing E evidence', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-weknora-assets-'))
+  try {
+    const source = resolve(root, 'workspace/Q1')
+    const materialized = resolve(root, 'analysis/Q1-v133')
+    await mkdir(source, { recursive: true })
+    await mkdir(resolve(materialized, 'knowledge'), { recursive: true })
+    await mkdir(resolve(materialized, 'assets'), { recursive: true })
+    await writeFile(resolve(materialized, 'assets/diskchecker.py'), '#!/usr/bin/env python\nREPAIR_THRESHOLD = 200\n')
+    await writeFile(resolve(materialized, 'assets/get_log_info.py'), '#!/usr/bin/env python\nLOG_ROOT = "/sf/log"\n')
+    await writeFile(resolve(materialized, 'AGENTS.md'), '规则正文\n')
+    await symlink(resolve(materialized, 'AGENTS.md'), resolve(materialized, 'assets/escaped.py'))
+    const agent = { id: 'web-session', session: { header: {} }, ctx: { get: name => name === 'sessionOps' ? {
+      sessionTask: id => id === 'web-session' ? { directory: source, materializedPath: materialized } : undefined,
+    } : undefined } }
+    const roots = await resolveAssetRoots(agent)
+    assert.equal(roots.root, await realpath(resolve(materialized, 'assets')))
+    const registered = definitions().filter(item => item.name.includes('rule_asset_'))
+    const listed = await registered.find(item => item.name.endsWith('rule_asset_inventory')).execute({ pattern: 'assets/*.py' }, { agent })
+    assert.deepEqual(listed.files, ['assets/diskchecker.py', 'assets/get_log_info.py'])
+    const result = await registered.find(item => item.name.endsWith('rule_asset_read')).execute({ path: 'assets/diskchecker.py' }, { agent })
+    assert.equal(result.lines[1].text, 'REPAIR_THRESHOLD = 200')
+    assert.equal(result.asset_path, 'assets/diskchecker.py')
+    assert.equal('citation_id' in result, false)
+    await assert.rejects(
+      registered.find(item => item.name.endsWith('rule_asset_read')).execute({ path: '../AGENTS.md' }, { agent }),
+      /relative path/,
+    )
+    await assert.rejects(
+      registered.find(item => item.name.endsWith('rule_asset_read')).execute({ path: 'escaped.py' }, { agent }),
+      /outside/,
+    )
   } finally {
     await rm(root, { recursive: true, force: true })
   }

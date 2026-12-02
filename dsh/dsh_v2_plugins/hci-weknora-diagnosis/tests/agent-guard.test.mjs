@@ -26,6 +26,7 @@ test('root can orchestrate while direct children only use HCI read tools', () =>
   assert.match(guards[0]({ name: 'subagent' }), /bounded workflow/)
   const child = { session: { header: { origin: 'subagent', delegationDepth: 1, parentSession: 'root' } } }
   assert.equal(guards[0]({ name: 'mcp__hci_weknora__support_read', agent: child }), undefined)
+  assert.equal(guards[0]({ name: 'mcp__hci_weknora__rule_asset_read', agent: child }), undefined)
   assert.equal(guards[0]({ name: 'structured_output', agent: child }), undefined)
   assert.match(guards[0]({ name: 'workflow', agent: child }), /read-only/)
   assert.match(guards[0]({ name: 'hci_finalize', agent: child }), /read-only/)

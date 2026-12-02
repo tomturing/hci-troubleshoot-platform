@@ -466,6 +466,12 @@ export class ConversationManager {
     sendPrompt: (text: string) => Promise<void>,
     sendCard?: ConversationCardSender,
   ): Promise<AskUserQuestionAnswer> {
+    if (request.questions.every(question => question.intent === undefined)) {
+      // 企微补充材料采用“本轮列明缺口、后续自然语言续问”，不悬挂当前轮等待卡片或命令式回答。
+      return Promise.resolve({
+        answers: request.questions.map(question => ({ id: question.id, selected: [] })),
+      })
+    }
     return this.questions.request(id, request, sendPrompt, (answer) => {
       const service = this.ctx.userQuestions as typeof this.ctx.userQuestions & {
         answer?: (agent: Agent, callId: string, answer: AskUserQuestionAnswer) => boolean
@@ -691,6 +697,7 @@ export class ConversationManager {
         const task = this.groupTasks.get(id)
         const parts = [
           this.config.systemPrompt,
+          '企微通道不发送模板卡片。普通补充信息不要调用 ask_user_question；请在本轮最终回复中明确列出所需材料、字段和用途，然后结束本轮。后续人员会用自然语言补充并触发新一轮。若普通问题工具返回空选择，必须按“待补充”处理，不得把空选择解释为用户否认或批准。安全审批仍使用纯文本审批命令。',
           ...(task === undefined ? [] : [`This WeCom group is permanently bound to log directory ${JSON.stringify(task.relativeDirectory)} `
             + `at ${JSON.stringify(task.absoluteDirectory)} under the shared workspace. Keep this group's analysis, `
             + 'commands, and generated artifacts scoped to that directory. Do not switch this group to another log '
@@ -752,11 +759,21 @@ export class ConversationManager {
   }
 
   private async collectReply(agent: Agent, events: readonly SessionEvent[]): Promise<ConversationReply> {
+    const assistantMessages = events.filter(event => event.type === 'assistant/message')
+    const hasDeliverableContent = (event: (typeof assistantMessages)[number]) =>
+      event.data.message.content.some(block =>
+        (block.type === 'text' && block.text.trim()) || block.type === 'image',
+      )
+    // 工具调用前的计划、进度和待门禁草稿都属于中间态；优先发送最后一条不再调用工具的正文。
+    // 若旧版 Agent 没有生成独立收尾消息，才回退到最后一条含可交付内容的助手消息。
+    const selected = [...assistantMessages].reverse().find(event =>
+      hasDeliverableContent(event) && !event.data.message.content.some(block => block.type === 'tool-call'),
+    ) ?? [...assistantMessages].reverse().find(hasDeliverableContent)
+
     const texts: string[] = []
     const images: ConversationReply['images'] = []
-    for (const event of events) {
-      if (event.type !== 'assistant/message') continue
-      for (const block of event.data.message.content) {
+    if (selected !== undefined) {
+      for (const block of selected.data.message.content) {
         if (block.type === 'text' && block.text.trim()) texts.push(block.text.trim())
         if (block.type === 'image') {
           const stored = await this.ctx.attachments.readImage(block.attachment)

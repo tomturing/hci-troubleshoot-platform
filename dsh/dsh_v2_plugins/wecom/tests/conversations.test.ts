@@ -87,12 +87,103 @@ describe('ConversationManager', () => {
     expect(mount).toHaveBeenCalledWith(expect.anything(), 'standard')
     expect(section).toHaveBeenCalledWith(expect.objectContaining({ name: 'channel:wecom', order: 190 }))
     expect(register).toHaveBeenCalledWith(expect.objectContaining({ name: 'wecom_send_file' }))
-    expect(promptDuringTurn).toBe(config.systemPrompt)
+    expect(promptDuringTurn).toContain(config.systemPrompt)
+    expect(promptDuringTurn).toContain('企微通道不发送模板卡片')
+    expect(promptDuringTurn).toContain('后续人员会用自然语言补充')
     expect(promptText?.()).toBe('')
     expect(agent.followup).toHaveBeenCalledOnce()
     expect(reply).toEqual({ text: 'Harness reply', images: [] })
     await manager.dispose()
     expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('sends only the final deliverable message after intermediate tool drafts', async () => {
+    const config = testConfig()
+    const events: unknown[] = []
+    const agent = {
+      status: 'idle',
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      session: { events },
+      ctx: { on: vi.fn(() => vi.fn()) },
+      followup: vi.fn(() => {
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [
+            { type: 'text', text: '正在建立排查计划。' },
+            { type: 'tool-call', name: 'support_inventory', arguments: '{}' },
+          ] } },
+        })
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [
+            { type: 'text', text: '这是一份尚未通过门禁的完整报告草稿。' },
+            { type: 'tool-call', name: 'hci_finalize', arguments: '{}' },
+          ] } },
+        })
+        events.push({
+          type: 'tool/result',
+          data: { message: { isError: true, content: [{ type: 'text', text: '报告门禁失败' }] } },
+        })
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: '这是通过门禁后的最终报告。' }] } },
+        })
+        events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+      }),
+      whenIdle: vi.fn(async () => undefined),
+    }
+    let live = false
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => []) },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: {
+        create: vi.fn(async () => {
+          live = true
+          return { agent, dispose: vi.fn(async () => { live = false }) }
+        }),
+        get: vi.fn(() => live ? agent : undefined),
+      },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    await manager.initialize()
+
+    await expect(manager.process(textMessage('u-final', 'm-final'), downloadPort)).resolves.toEqual({
+      text: '这是通过门禁后的最终报告。',
+      images: [],
+    })
+    await manager.dispose()
+  })
+
+  it('defers ordinary supplemental questions to a later natural-language turn', async () => {
+    const sendPrompt = vi.fn(async () => undefined)
+    const sendCard = vi.fn(async () => undefined)
+    const manager = new ConversationManager({} as never, testConfig(), vi.fn(async () => undefined))
+    const askQuestion = (manager as unknown as {
+      askQuestion(
+        id: string,
+        request: unknown,
+        prompt: typeof sendPrompt,
+        card: typeof sendCard,
+      ): Promise<{ answers: Array<{ id: string; selected: string[] }> }>
+    }).askQuestion.bind(manager)
+
+    await expect(askQuestion('session-1', {
+      questions: [{
+        id: 'alarm_text',
+        header: '告警口径',
+        question: '请补充告警原文。',
+        options: [{ label: '稍后补充' }],
+      }],
+    }, sendPrompt, sendCard)).resolves.toEqual({
+      answers: [{ id: 'alarm_text', selected: [] }],
+    })
+    expect(sendPrompt).not.toHaveBeenCalled()
+    expect(sendCard).not.toHaveBeenCalled()
   })
 
   it('restores the recorded agent preset before resuming a conversation', async () => {
