@@ -1,6 +1,6 @@
 # HCI 诊断（WeKnora）插件
 
-状态：0.3.2，2026-12-01。该目录是当前用于替代旧 `hci-diagnosis/` 实现及其
+状态：0.3.3，2026-12-02。该目录是当前用于替代旧 `hci-diagnosis/` 实现及其
 `hci-offline-diagnosis-bundle` 的新插件；旧目录不修改、不删除，仅作历史对照。部署时只加载一个 HCI Bundle。
 
 0.3.0 增加工单证据 fail-closed、面向大支持包的 pattern 优先搜索、多关键词覆盖状态、超长行续读、案例精确查找、SQLite 案件/报告/Outbox 持久化，以及已回读案例链接门禁；HCI Preset 不再暴露 Shell 和通用文件工具。
@@ -12,6 +12,10 @@
 正式取证仍由 Harness 基于现场证据完成。
 新增受控规则知识读取、tar/tar.gz/tar.zst 成员盘点/搜索/回读和 SQLite 只读查询；支持包目录盘点按
 案件缓存。案例正文的“来源”字段可作为原始链接，evidence status 在引用字段缺失时提前报错。
+
+0.3.3 新增 `rule_asset_inventory` / `rule_asset_read`，只读访问当前会话物化规则包的
+`assets/` 参考脚本与数据表；资产不能越界、不能执行，也不登记为现场 E 证据。现场日志仍只由
+`support_*` 工具读取，避免把规则源码误当成客户现场事实。
 
 当前架构是受控多 Agent：根 Agent 可以通过前台 workflow 委派独立只读任务，子 Agent 只能访问当前工单的证据/知识工具，不得再次委派或收尾。这里的边界是任务作用域和职责分工，不是“只能使用单 Agent”。
 
@@ -175,6 +179,8 @@ pnpm dsh --profile web --host 127.0.0.1 --port 3080 --no-open
 | `mcp__hci_weknora__support_inventory` | 盘点当前会话支持包 |
 | `mcp__hci_weknora__support_search` | 支持包字面导航搜索 |
 | `mcp__hci_weknora__support_read` | 回读原文并签发 E 引用 |
+| `mcp__hci_weknora__rule_asset_inventory` | 盘点当前会话物化规则包的只读参考资产 |
+| `mcp__hci_weknora__rule_asset_read` | 回读参考脚本/数据表，不签发 E 引用 |
 | `hci_finalize` | 检查 TopN 回读和最终 E/K 引用 |
 
 ## 本地检查

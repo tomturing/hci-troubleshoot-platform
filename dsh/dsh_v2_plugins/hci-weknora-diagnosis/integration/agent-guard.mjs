@@ -20,6 +20,8 @@ export const TOOL_NAMES = [
   'mcp__hci_weknora__support_sqlite_query',
   'mcp__hci_weknora__rule_inventory',
   'mcp__hci_weknora__rule_read',
+  'mcp__hci_weknora__rule_asset_inventory',
+  'mcp__hci_weknora__rule_asset_read',
   'hci_evidence_status',
 ]
 
@@ -37,7 +39,7 @@ export function apply(ctx) {
     agent.ctx.systemPrompt.section({
       name: 'tool:workflow',
       order: agent.ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
-      text: '诊断任务正式取证前必须先给用户展示“## 初始排查计划”，包含“### 诊断起点”与“### Harness 初步推测”。默认开启 WeKnora 排查思路检索：计划前最多做一次 hci_quick_ask 和少量 support_inventory/rule_read；计划必须分别列出“### Harness 初步推测”和“### 案例候选”，并给出验证目标与区分判据。明确关闭 WeKnora 时只列 Harness 推测并注明关闭。计划可与下一次工具调用放在同一条 Assistant 消息中。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。',
+      text: '诊断任务正式取证前必须先给用户展示“## 初始排查计划”，包含“### 诊断起点”与“### Harness 初步推测”。默认开启 WeKnora 排查思路检索：计划前最多做一次 hci_quick_ask 和少量 support_inventory/rule_read/rule_asset_read；计划必须分别列出“### Harness 初步推测”和“### 案例候选”，并给出验证目标与区分判据。明确关闭 WeKnora 时只列 Harness 推测并注明关闭。计划可与下一次工具调用放在同一条 Assistant 消息中。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。',
     })
   })
   if (typeof ctx.tools.presentAs === 'function') ctx.tools.presentAs('native')

@@ -7,6 +7,8 @@ const PRE_PLAN_LIMITS = new Map([
   ['mcp__hci_weknora__support_inventory', 3],
   ['mcp__hci_weknora__rule_inventory', 1],
   ['mcp__hci_weknora__rule_read', 3],
+  ['mcp__hci_weknora__rule_asset_inventory', 1],
+  ['mcp__hci_weknora__rule_asset_read', 3],
 ])
 
 const PROTECTED_TOOLS = new Set([
