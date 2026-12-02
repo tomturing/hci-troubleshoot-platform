@@ -5,6 +5,8 @@ __pycache__/
 *.so
 .Python
 build/
+# 例外：dsh/skills/build/ 是技能组装脚本与模板的源文件目录，不是编译产物
+!dsh/skills/build/
 develop-eggs/
 dist/
 downloads/
