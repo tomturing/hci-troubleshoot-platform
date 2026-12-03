@@ -1,4 +1,7 @@
 import { caseAgent } from './case-agent.mjs'
+import { caseStateContext, investigationSetting, issueContext } from './diagnosis-context.mjs'
+import { claimSchema, validateClaims } from './claim-validation.mjs'
+import { archiveRead, read, resolveEvidenceRoots, sqliteQuery } from './evidence-tools.mjs'
 
 export const name = 'hci-weknora-flow-gate'
 export const inject = ['tools']
@@ -6,33 +9,8 @@ export const inject = ['tools']
 const ledgers = new WeakMap()
 const DEFAULT_TOP_N = 3
 const INVESTIGATION_TOOLS = new Set(['hci_quick_ask', 'hci_reasoning_ask'])
-const INVESTIGATION_SEARCH_DIRECTIVE = /(?:^|[\r\n；;])\s*(?:[-*]\s*)?weknora排查思路是否检索\s*[:：]\s*(开启|关闭|true|false|yes|no|on|off|是|否|开|关|1|0)(?=\s*(?:$|[\r\n；;]))/giu
-
-function messageText(event) {
-  const message = event?.data?.message ?? event?.data
-  const content = Array.isArray(message?.content) ? message.content : []
-  return content
-    .filter(block => block?.type === 'text' && typeof block.text === 'string')
-    .map(block => block.text)
-    .join('\n')
-}
-
-function latestUserMessage(agent) {
-  const session = agent?.session
-  const events = typeof session?.snapshotEvents === 'function'
-    ? session.snapshotEvents()
-    : Array.isArray(session?.events) ? session.events : []
-  return [...events].reverse().find(event => event?.type === 'user/message'
-    && (event.data?.source === undefined || event.data.source?.kind === 'user'))
-}
-
 export function investigationKbSearchEnabled(agent, configuredDefault = true) {
-  const text = messageText(latestUserMessage(caseAgent(agent)))
-  let override
-  for (const match of text.matchAll(INVESTIGATION_SEARCH_DIRECTIVE)) {
-    override = !['false', 'no', 'off', '否', '关', '关闭', '0'].includes(match[1].toLowerCase())
-  }
-  return override ?? (configuredDefault !== false)
+  return investigationSetting(caseAgent(agent), configuredDefault)
 }
 
 function list(value) {
@@ -64,12 +42,30 @@ function classifyScope(requested, config) {
 
 function ledger(agent) {
   const owner = caseAgent(agent)
+  const { issueKey } = issueContext(owner)
   let value = ledgers.get(owner)
-  if (!value) {
-    value = { required: new Set(), read: new Set(), evidence: new Set(), evidenceRecords: new Map(), searches: [], documents: new Map(), originalIds: new Map(), originalTitles: new Map(), originalUrls: new Map() }
+  if (!value || value.issueKey !== issueKey) {
+    const { core, sessionId } = caseStateContext(owner)
+    const stored = sessionId ? core?.getDiagnosisState?.(sessionId, issueKey, 'ledger') : undefined
+    value = { issueKey, required: new Set(stored?.required), read: new Set(stored?.read), evidence: new Set(stored?.evidence), searches: stored?.searches ?? [] }
+    for (const key of ['evidenceRecords', 'documents', 'originalIds', 'originalTitles', 'originalUrls']) value[key] = new Map(stored?.[key])
+    value.judgments = stored?.judgments ?? []
+    value.mandatory = new Set(stored?.mandatory)
+    value.decisions = new Map(stored?.decisions)
+    if (!stored) restoreEvents(value, issueContext(owner).events)
     ledgers.set(owner, value)
   }
   return value
+}
+
+function saveLedger(agent) {
+  const owner = caseAgent(agent)
+  const { core, sessionId } = caseStateContext(owner)
+  if (!sessionId || !core) return
+  const state = ledger(owner)
+  const saved = { searches: state.searches, judgments: state.judgments }
+  for (const key of ['required', 'mandatory', 'decisions', 'read', 'evidence', 'evidenceRecords', 'documents', 'originalIds', 'originalTitles', 'originalUrls']) saved[key] = [...state[key]]
+  core.saveDiagnosisState(sessionId, state.issueKey, 'ledger', saved)
 }
 
 function durableContext(agent) {
@@ -86,6 +82,40 @@ function resultJson(result) {
   const text = Array.isArray(blocks) ? blocks.find(block => block?.type === 'text')?.text : undefined
   if (typeof text !== 'string') return undefined
   try { return JSON.parse(text) } catch { return undefined }
+}
+
+function rememberEvidence(state, payload, tool, args) {
+  if (typeof payload?.citation_id !== 'string' || typeof payload.path !== 'string' || !Array.isArray(payload.lines)) return
+  state.evidence.add(payload.citation_id)
+  state.evidenceRecords.set(payload.citation_id, {
+    path: payload.path, lines: payload.lines.map(line => line?.text).filter(line => typeof line === 'string'),
+    tool, arguments: args, sourceRoot: payload.support_root,
+  })
+}
+
+function restoreEvents(state, events) {
+  const calls = new Map()
+  for (const event of events) {
+    if (event.type === 'tool/call') {
+      try {
+        calls.set(event.data.callId, { name: event.data.name, arguments: typeof event.data.arguments === 'string' ? JSON.parse(event.data.arguments) : event.data.arguments })
+      } catch { /* 历史损坏参数不能用于恢复来源，须重新回读。 */ }
+    }
+    if (event.type !== 'tool/result' || event.data?.message?.isError) continue
+    const call = calls.get(event.data?.message?.toolCallId)
+    if (!call) continue
+    const payload = resultJson({ value: event.data.message })
+    if (['mcp__hci_weknora__support_read', 'mcp__hci_weknora__support_archive_read', 'mcp__hci_weknora__support_sqlite_query'].includes(call.name)) {
+      rememberEvidence(state, payload, call.name, call.arguments)
+    }
+    if (call.name === 'hci_kb_search') rememberDocumentLabels(state, payload)
+    if (call.name === 'hci_kb_read_document' && payload && call.arguments?.knowledge_id) {
+      const id = call.arguments.knowledge_id
+      state.read.add(id)
+      rememberDocument(state, id, payload.title)
+      rememberOriginalCase(state, id, payload)
+    }
+  }
 }
 
 function candidateDocuments(payload, count) {
@@ -196,14 +226,15 @@ function rememberSearch(agent, result, kind, limits) {
   const ids = candidateDocuments(payload, count)
   const state = ledger(agent)
   rememberDocumentLabels(state, payload)
-  ids.forEach(id => state.required.add(id))
+  // 当前搜索替换尚未采用的候选；已回读文档仍留在账本供追问复用。
+  state.required = new Set([...state.mandatory, ...ids])
   state.searches.push({ kind, ids })
 }
 
-export function validateSummary(agent, summary, rootCauseStatus = 'undetermined') {
+export function validateSummary(agent, summary, rootCauseStatus = 'undetermined', outputKind = 'report') {
   const state = ledger(agent)
-  const missing = [...state.required].filter(id => !state.read.has(id))
-  const citations = documentCitations(state, [...state.required])
+  let missing = [...state.required].filter(id => !state.read.has(id))
+  const citations = documentCitations(state, [...new Set([...state.required, ...state.read])])
   const caseLinkPattern = /\[原始案例\s*ID\s*[:：]\s*([A-Za-z0-9_-]+)\]\((https?:\/\/[^)\s]+)\)/giu
   const linkedCaseReferences = [...summary.matchAll(caseLinkPattern)]
   const summaryWithoutCaseLinks = summary.replace(caseLinkPattern, '')
@@ -215,6 +246,7 @@ export function validateSummary(agent, summary, rootCauseStatus = 'undetermined'
   })
   const cited = citations.filter(item => (item.title && summary.includes(item.title))
     || (item.original_id && new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegex(item.original_id)}(?![A-Za-z0-9_-])`, 'u').test(summary)))
+  if (outputKind === 'answer') missing = missing.filter(id => cited.some(item => item.knowledge_id === id))
   const missingOriginalIds = cited.filter(item => item.original_id === '')
   const missingCitations = cited.filter(item => item.original_id
     && !linkedCaseReferences.some(match => match[1] === item.original_id))
@@ -244,7 +276,7 @@ export function validateSummary(agent, summary, rootCauseStatus = 'undetermined'
   if (exposedKnowledgeIds.length) errors.push('面向用户的报告不得展示 WeKnora knowledge_id')
   if (/<kb\b|knowledge_id\s*[:：]/i.test(summary)) errors.push('面向用户的报告不得展示 WeKnora 内部引用标记')
   const evidenceCited = [...state.evidenceRecords.values()].some(record => evidenceExcerptInSummary(summary, record))
-  if (state.evidence.size > 0 && !evidenceCited) errors.push('最终报告必须包含已读取支持包的日志路径及代码块中的逐行原文摘录')
+  if (state.evidence.size > 0 && !evidenceCited && (outputKind !== 'answer' || rootCauseStatus !== 'undetermined')) errors.push('最终报告必须包含已读取支持包的日志路径及代码块中的逐行原文摘录')
   if (/\bE:[0-9a-f]{20}:[0-9a-f]{12}:[0-9a-f]{16}:L\d+-\d+\b/u.test(summary)) errors.push('面向用户的报告不得展示 E 哈希引用')
   if (rootCauseStatus !== 'undetermined' && state.evidence.size === 0) {
     errors.push('没有当前支持包 E 证据时，root_cause_status 只能是 undetermined')
@@ -320,15 +352,12 @@ export function apply(ctx, config = {}) {
       const payload = resultJson(result)
       const state = ledger(exec.agent)
       if (typeof payload?.citation_id === 'string') {
-        state.evidence.add(payload.citation_id)
-        if (typeof payload.path === 'string' && Array.isArray(payload.lines)) {
-          state.evidenceRecords.set(payload.citation_id, {
-            path: payload.path,
-            lines: payload.lines.map(line => line?.text).filter(line => typeof line === 'string'),
-          })
-        }
+        rememberEvidence(state, payload, exec.name, exec.arguments)
         try { caseCore?.recordEvidence?.(durable.sessionId, payload, durable.ticketDirectory) } catch { /* best effort */ }
       }
+    }
+    try { saveLedger(exec.agent) } catch (error) {
+      ctx.logger?.(name)?.warn('诊断状态持久化失败，重启恢复可能不完整：%s', String(error))
     }
     return result
   })
@@ -336,17 +365,37 @@ export function apply(ctx, config = {}) {
   ctx.tools.register({
     name: 'hci_evidence_status',
     description: 'Check HCI evidence and KB-read coverage before drafting the final report. Call this before hci_finalize to avoid rewriting a report around missing reads.',
-    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    parameters: { type: 'object', properties: {
+      output_kind: { type: 'string', enum: ['report', 'answer'] },
+      knowledge_ids: { type: 'array', items: { type: 'string' }, description: 'For a focused answer, only check knowledge documents used by this answer.' },
+      candidate_decisions: { type: 'array', items: {
+        type: 'object', additionalProperties: false,
+        properties: { knowledge_id: { type: 'string' }, disposition: { type: 'string', enum: ['adopt', 'exclude', 'irrelevant'] }, reason: { type: 'string', minLength: 1 } },
+        required: ['knowledge_id', 'disposition', 'reason'],
+      } },
+    }, additionalProperties: false },
     output: {
       schema: { type: 'object' },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
-    async execute(_args, exec) {
+    async execute(args, exec) {
       const state = ledger(exec.agent)
-      const required = [...state.required]
-      const documents = documentCitations(state, required)
+      for (const decision of args.candidate_decisions ?? []) {
+        if ((!state.required.has(decision.knowledge_id) && !state.documents.has(decision.knowledge_id)) || !decision.reason?.trim()) continue
+        // 采用项与关键排除项仍需回读；仅无关候选可以有理由地解除义务。
+        state.decisions.set(decision.knowledge_id, decision)
+        if (decision.disposition === 'irrelevant') {
+          if (!state.mandatory.has(decision.knowledge_id)) state.required.delete(decision.knowledge_id)
+        } else {
+          state.mandatory.add(decision.knowledge_id)
+          state.required.add(decision.knowledge_id)
+        }
+      }
+      saveLedger(exec.agent)
+      const required = args.output_kind === 'answer' ? list(args.knowledge_ids) : [...state.required]
+      const documents = documentCitations(state, [...new Set([...required, ...state.read])])
       const missing = required.filter(id => !state.read.has(id))
-      const citationMissing = documents.filter(item => !item.title || !item.original_id || !item.original_url)
+      const citationMissing = documents.filter(item => required.includes(item.knowledge_id) && (!item.title || !item.original_id || !item.original_url))
       return {
         ready: missing.length === 0 && citationMissing.length === 0,
         required,
@@ -357,6 +406,10 @@ export function apply(ctx, config = {}) {
         citation_templates: citationTemplates(documents),
         instruction: '先补齐 missing/citation_missing，再使用 citation_templates 原样引用；只列入与判断有关的案例，重复提及案例 ID 时也使用同一链接。报告先完成一次检查，再提交 hci_finalize。',
         evidence: [...state.evidence],
+        evidence_records: [...state.evidenceRecords].map(([id, record]) => ({ citation_id: id, path: record.path })),
+        judgments: state.judgments,
+        candidate_decisions: [...state.decisions.values()],
+        issue: issueContext(caseAgent(exec.agent)).issueKey,
       }
     },
   })
@@ -373,6 +426,8 @@ export function apply(ctx, config = {}) {
           enum: ['confirmed', 'probable', 'undetermined', 'multiple'],
           description: 'Evidence-qualified conclusion status. Without current E evidence this must be undetermined.',
         },
+        output_kind: { type: 'string', enum: ['report', 'answer'], description: 'Use answer for a focused follow-up; this still validates evidence but does not publish a full report revision.' },
+        claims: { ...claimSchema, description: 'List the principal judgments, scoped objects and actual evidence ids. Required for confirmed/probable/multiple conclusions; detection time is not occurrence time. Do not infer all-node power loss from partial-node restart evidence.' },
       },
       required: ['summary', 'root_cause_status'],
       additionalProperties: false,
@@ -383,15 +438,45 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) {
       const summary = String(args.summary ?? '')
-      const result = validateSummary(exec.agent, summary, String(args.root_cause_status ?? ''))
+      const result = validateSummary(exec.agent, summary, String(args.root_cause_status ?? ''), args.output_kind)
+      const state = ledger(exec.agent)
+      const claims = args.claims ?? []
+      if (args.root_cause_status !== 'undetermined' && claims.length === 0) result.errors.push('有确定程度的判断必须提交 claims，逐条关联对象与已回读证据')
+      result.errors.push(...validateClaims(claims, state.evidenceRecords, summary))
+      for (const claim of claims) {
+        if (claim.status !== 'undetermined' && !(claim.evidence_ids ?? []).some(id => {
+          const record = state.evidenceRecords.get(id)
+          return record && evidenceExcerptInSummary(summary, record)
+        })) result.errors.push(`判断“${claim.statement}”缺少本项支持证据的路径与原文，不能用其他判断的摘录替代`)
+      }
+      // 当前授权绑定重新解析，不能按历史记录中的根目录跨案件读取。
+      const selectedIds = new Set(claims.flatMap(claim => [...(claim.evidence_ids ?? []), ...(claim.counter_evidence_ids ?? [])]))
+      for (const id of selectedIds) {
+        const record = state.evidenceRecords.get(id)
+        if (!record?.sourceRoot) continue
+        try {
+          const roots = await resolveEvidenceRoots(exec.agent, config)
+          const reader = record.tool.endsWith('support_archive_read') ? archiveRead : record.tool.endsWith('support_sqlite_query') ? sqliteQuery : read
+          const current = await reader(roots, record.arguments)
+          if (current.citation_id !== id) result.errors.push(`证据 ${id} 来源已变化，请回读并修订受影响判断`)
+        } catch (error) { result.errors.push(`证据 ${id} 当前无法核验：${String(error)}`) }
+      }
+      result.valid = result.errors.length === 0
+      result.claims = claims
+      result.issue_key = state.issueKey
       if (!result.valid) {
         return { validated: false, ...result, citation_templates: citationTemplates(result.documents), instruction: '一次性修复 errors；案例引用使用 citation_templates 原样替换，包括重复提及处。保留已经核验的正文，只改错误段落；缺少回读时先调用 hci_evidence_status 补齐，再提交 hci_finalize。' }
       }
       const durable = durableContext(exec.agent)
       let published
+      state.judgments = claims
+      saveLedger(exec.agent)
+      if (args.output_kind === 'answer') return { validated: true, ...result, instruction: '局部答复校验通过，直接输出 summary，不重复完整报告。' }
       try {
         published = caseCore?.publishReport?.(durable.sessionId, summary, String(args.root_cause_status ?? ''), result, durable.ticketDirectory)
-      } catch { /* A persistence failure is visible through the missing report id but does not rewrite a validated report. */ }
+      } catch (error) {
+        return { validated: false, ...result, publication_error: String(error), instruction: '证据校验通过但报告保存失败；保留正文，重试保存，不要重新调查或声称报告已发布。' }
+      }
       return { validated: true, ...result, ...(published ?? {}), instruction: '门禁通过，可以输出与 summary 完全一致的报告。' }
     },
   })

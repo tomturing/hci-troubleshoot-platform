@@ -51,10 +51,35 @@ export class HciCaseCore {
       );
       CREATE INDEX IF NOT EXISTS idx_tool_query_session ON tool_query(session_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_report_session ON report_revision(session_id, created_at);
+      CREATE TABLE IF NOT EXISTS diagnosis_state (
+        session_id TEXT NOT NULL, issue_key TEXT NOT NULL, state_key TEXT NOT NULL,
+        state_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+        trace_id TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(session_id,issue_key,state_key)
+      );
+      CREATE TABLE IF NOT EXISTS case_evidence (
+        citation_id TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT, lines_json TEXT,
+        observed_at INTEGER NOT NULL, trace_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id,citation_id)
+      );
+      INSERT OR IGNORE INTO case_evidence(citation_id,session_id,path,lines_json,observed_at)
+        SELECT citation_id,session_id,path,lines_json,observed_at FROM evidence;
     `)
   }
 
-  ensureCase(sessionId, ticketDirectory) {
+  getDiagnosisState(sessionId, issueKey, key) {
+    const row = this.db.prepare('SELECT state_json FROM diagnosis_state WHERE session_id=? AND issue_key=? AND state_key=?')
+      .get(sessionId, issueKey, key)
+    return row ? JSON.parse(row.state_json) : undefined
+  }
+
+  saveDiagnosisState(sessionId, issueKey, key, value) {
+    // 恢复状态不能使用 boundedJson 截断，否则落盘成功却不能恢复原证据。
+    this.db.prepare(`INSERT INTO diagnosis_state(session_id,issue_key,state_key,state_json,updated_at) VALUES(?,?,?,?,?)
+      ON CONFLICT(session_id,issue_key,state_key) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at`)
+      .run(sessionId, issueKey, key, json(value), now())
+  }
+
+  ensureCase(sessionId, ticketDirectory, activate = true) {
     const timestamp = now()
     this.db.prepare(`INSERT INTO case_session(session_id,ticket_directory,created_at,updated_at)
       VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
@@ -62,21 +87,22 @@ export class HciCaseCore {
       .run(sessionId, ticketDirectory || null, timestamp, timestamp)
     const existing = this.db.prepare('SELECT run_id FROM run WHERE session_id=? AND status=? ORDER BY started_at DESC LIMIT 1').get(sessionId, 'active')
     if (existing?.run_id) return existing.run_id
+    if (!activate) return undefined
     const runId = `run-${randomUUID()}`
     this.db.prepare('INSERT INTO run(run_id,session_id,status,started_at) VALUES(?,?,?,?)').run(runId, sessionId, 'active', timestamp)
     return runId
   }
 
   recordTool(sessionId, toolName, args, result, isError, ticketDirectory) {
-    this.ensureCase(sessionId, ticketDirectory)
+    this.ensureCase(sessionId, ticketDirectory, toolName !== 'hci_finalize')
     this.db.prepare('INSERT INTO tool_query(session_id,tool_name,arguments_json,result_json,is_error,created_at) VALUES(?,?,?,?,?,?)')
       .run(sessionId, toolName, boundedJson(args), boundedJson(result), isError ? 1 : 0, now())
   }
 
   recordEvidence(sessionId, payload, ticketDirectory) {
     this.ensureCase(sessionId, ticketDirectory)
-    this.db.prepare(`INSERT INTO evidence(citation_id,session_id,path,lines_json,observed_at) VALUES(?,?,?,?,?)
-      ON CONFLICT(citation_id) DO UPDATE SET path=excluded.path,lines_json=excluded.lines_json,observed_at=excluded.observed_at`)
+    this.db.prepare(`INSERT INTO case_evidence(citation_id,session_id,path,lines_json,observed_at) VALUES(?,?,?,?,?)
+      ON CONFLICT(session_id,citation_id) DO UPDATE SET path=excluded.path,lines_json=excluded.lines_json,observed_at=excluded.observed_at`)
       .run(payload.citation_id, sessionId, payload.path ?? null, boundedJson(payload.lines), now())
   }
 
@@ -89,18 +115,26 @@ export class HciCaseCore {
   }
 
   publishReport(sessionId, summary, rootCauseStatus, validation, ticketDirectory) {
-    const runId = this.ensureCase(sessionId, ticketDirectory)
-    const existing = this.db.prepare('SELECT report_id,MAX(revision) revision FROM report_revision WHERE session_id=?').get(sessionId)
-    const reportId = existing?.report_id || `report-${randomUUID()}`
-    const revision = Number(existing?.revision ?? 0) + 1
-    const timestamp = now()
-    this.db.prepare('INSERT INTO report_revision(report_id,revision,session_id,root_cause_status,summary,validation_json,created_at) VALUES(?,?,?,?,?,?,?)')
-      .run(reportId, revision, sessionId, rootCauseStatus, summary, boundedJson(validation), timestamp)
-    this.db.prepare('UPDATE run SET status=?,completed_at=? WHERE run_id=?').run('completed', timestamp, runId)
+    const previous = this.db.prepare('SELECT * FROM report_revision WHERE session_id=? ORDER BY revision DESC LIMIT 1').get(sessionId)
     const channel = sessionId.startsWith('wecom-') ? 'wecom' : 'web'
-    this.db.prepare('INSERT OR IGNORE INTO outbox(id,report_id,revision,channel,status,created_at) VALUES(?,?,?,?,?,?)')
-      .run(`outbox-${randomUUID()}`, reportId, revision, channel, 'pending', timestamp)
-    return { report_id: reportId, revision, outbox_channel: channel }
+    if (previous?.summary === summary && previous.root_cause_status === rootCauseStatus) {
+      return { report_id: previous.report_id, revision: previous.revision, outbox_channel: channel }
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const runId = this.ensureCase(sessionId, ticketDirectory)
+      const existing = this.db.prepare('SELECT report_id,MAX(revision) revision FROM report_revision WHERE session_id=?').get(sessionId)
+      const reportId = existing?.report_id || `report-${randomUUID()}`
+      const revision = Number(existing?.revision ?? 0) + 1
+      const timestamp = now()
+      this.db.prepare('INSERT INTO report_revision(report_id,revision,session_id,root_cause_status,summary,validation_json,created_at) VALUES(?,?,?,?,?,?,?)')
+        .run(reportId, revision, sessionId, rootCauseStatus, summary, boundedJson(validation), timestamp)
+      this.db.prepare('UPDATE run SET status=?,completed_at=? WHERE run_id=?').run('completed', timestamp, runId)
+      this.db.prepare('INSERT OR IGNORE INTO outbox(id,report_id,revision,channel,status,created_at) VALUES(?,?,?,?,?,?)')
+        .run(`outbox-${randomUUID()}`, reportId, revision, channel, 'pending', timestamp)
+      this.db.exec('COMMIT')
+      return { report_id: reportId, revision, outbox_channel: channel }
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
 
   listCases(limit = 100) {
@@ -117,7 +151,7 @@ export class HciCaseCore {
       session,
       runs: this.db.prepare('SELECT * FROM run WHERE session_id=? ORDER BY started_at').all(sessionId),
       queries: this.db.prepare('SELECT id,tool_name,arguments_json,is_error,created_at FROM tool_query WHERE session_id=? ORDER BY id').all(sessionId),
-      evidence: this.db.prepare('SELECT * FROM evidence WHERE session_id=? ORDER BY observed_at').all(sessionId),
+      evidence: this.db.prepare('SELECT * FROM case_evidence WHERE session_id=? ORDER BY observed_at').all(sessionId),
       knowledge: this.db.prepare('SELECT * FROM knowledge_read WHERE session_id=? ORDER BY read_at').all(sessionId),
       reports: this.db.prepare('SELECT * FROM report_revision WHERE session_id=? ORDER BY revision').all(sessionId),
     }
@@ -177,12 +211,6 @@ export function apply(ctx, config = {}) {
       return new Response(JSON.stringify({ ok: true }), { headers: { 'content-type': 'application/json; charset=utf-8' } })
     },
   })
-  ctx.root.on('session/event', (session, event) => {
-    if (event.type !== 'assistant/message') return
-    const message = event.data?.message ?? event.data
-    const text = Array.isArray(message?.content)
-      ? message.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n') : ''
-    if (text) core.markDeliveredBySummary(String(session.id), text)
-  }, { global: true })
+  // 消息生成不代表企微送达；由渠道发送成功回执推进 outbox。
   ctx.effect(() => () => { listDisposer(); detailDisposer(); outboxDisposer(); core.db.close() }, `${name}: routes and database`)
 }

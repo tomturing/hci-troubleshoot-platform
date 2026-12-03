@@ -51,6 +51,24 @@ test('search scope is explicit and topN is document-deduplicated', async () => {
   assert.equal(state.valid, true)
 })
 
+test('only adopted or critical excluded candidates persist across further searches', async () => {
+  const { middleware, registered } = fixture()
+  const agent = {}
+  const search = ids => middleware[0]({ name: 'hci_kb_search', arguments: { knowledge_base_ids: ['kb-cases'] }, agent }, async () => ({ value: { results: ids.map(id => ({ knowledge_id: id, document: id })) } }))
+  await search(['old-a', 'old-b', 'old-c'])
+  await registered.get('hci_evidence_status').execute({ candidate_decisions: [
+    { knowledge_id: 'old-a', disposition: 'adopt', reason: '方案适用前提需回读核对' },
+    { knowledge_id: 'old-b', disposition: 'irrelevant', reason: '存储类型与本案不符' },
+  ] }, { agent })
+  await search(['new-a'])
+  const status = await registered.get('hci_evidence_status').execute({}, { agent })
+  assert.deepEqual(status.required, ['old-a', 'new-a'])
+  assert.equal(status.candidate_decisions.length, 2)
+  const focused = await registered.get('hci_evidence_status').execute({ output_kind: 'answer' }, { agent })
+  assert.equal(focused.ready, true)
+  assert.equal(validateSummary(agent, '当前资料不能确认该节点的掉电时间', 'undetermined', 'answer').valid, true)
+})
+
 test('investigation KB search defaults on and supports a per-message override', () => {
   const message = text => ({
     session: { snapshotEvents: () => [{
