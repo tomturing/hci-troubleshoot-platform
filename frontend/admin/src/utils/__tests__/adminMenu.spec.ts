@@ -41,6 +41,22 @@ describe('admin menu', () => {
     ])
   })
 
+  it('DSH 两个实例使用不同图标，且所有菜单图标名都能解析', () => {
+    const items = buildMenuItems(router.getRoutes())
+    const iconOf = (title: string) => items.find((item) => item.title === title)?.icon
+
+    // 两个入口代表不同实例，图标必须可区分，不能共用同一个图形
+    expect(iconOf('DSH小智')).not.toBe(iconOf('DSH小服'))
+    expect(iconOf('DSH小智')).toBe('ChatDotRound')
+    expect(iconOf('DSH小服')).toBe('Platform')
+
+    // 图标名写错会静默回退成 Tools，这里用「解析不得告警」把名字钉住
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    items.forEach((item) => expect(resolveMenuIcon(item.icon)).toBeTruthy())
+    expect(warn).not.toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
   it('所有已导出的 Element Plus 图标都能解析，未知值有可见回退', () => {
     expect(resolveMenuIcon('Setting')).toBeTruthy()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})

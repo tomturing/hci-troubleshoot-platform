@@ -27,14 +27,14 @@ const router = createRouter({
       path: '/dsh-diagnosis',
       name: 'DshDiagnosis',
       component: () => import('@/views/DshDiagnosisView.vue'),
-      meta: { title: 'DSH小智', icon: 'MagicStick', order: 4.5 },
+      meta: { title: 'DSH小智', icon: 'ChatDotRound', order: 4.5 },
     },
     {
       // 新版 DSH-V2（对外名称「DSH小服」）与旧诊断实例使用独立的 iframe 入口和会话空间。
       path: '/dsh-offline-diagnosis',
       name: 'DshOfflineDiagnosis',
       component: () => import('@/views/DshOfflineDiagnosisView.vue'),
-      meta: { title: 'DSH小服', icon: 'FirstAidKit', order: 4.6 },
+      meta: { title: 'DSH小服', icon: 'Platform', order: 4.6 },
     },
     {
       path: '/simulation',
