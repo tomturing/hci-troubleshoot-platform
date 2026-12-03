@@ -145,6 +145,20 @@ def test_every_route_keeps_the_skills_root_prefix(method, public_path, internal_
     assert captured["url"].split("?")[0].endswith(internal_path)
 
 
+def test_delete_file_forwards_query_and_path():
+    """删除文件必须把相对路径原样转给技能管理服务，且走写超时。"""
+    patcher, captured = _patch_upstream(200, {"deletedVersion": "delete-1"})
+    with patcher:
+        response = _admin_client().delete(
+            "/api/dsh/skills/ai-troubleshoot/file",
+            params={"path": "scripts/old.sh"},
+        )
+    assert response.status_code == 200
+    assert captured["method"] == "DELETE"
+    assert captured["url"].endswith("/__internal/skills/skills/ai-troubleshoot/file")
+    assert captured["params"] == {"path": "scripts/old.sh"}
+
+
 def test_upstream_failure_returns_503():
     """上游 5xx 统一收敛为 503，不向浏览器泄漏内部异常。"""
     patcher, _ = _patch_upstream(500, {"message": "boom"})

@@ -204,3 +204,33 @@ test('未开播种的实例拒绝写入但允许只读展示', async () => {
     offline.child.kill('SIGKILL')
   }
 })
+
+test('新建多层目录文件会生成版本，删除后清理空目录并再次生成版本', async () => {
+  const created = await call(server.base, 'PUT', '/skills/ai-troubleshoot/file', {
+    path: 'references/deep/new.md',
+    content: '# 新建文件\n',
+    note: '新增参考文档',
+  })
+  assert.equal(created.status, 200)
+  const liveFile = path.join(home, 'skills', 'ai-troubleshoot', 'references', 'deep', 'new.md')
+  assert.equal(await fs.readFile(liveFile, 'utf8'), '# 新建文件\n')
+
+  const removed = await call(
+    server.base,
+    'DELETE',
+    `/skills/ai-troubleshoot/file?path=${encodeURIComponent('references/deep/new.md')}`,
+  )
+  assert.equal(removed.status, 200)
+  assert.ok(removed.body.deletedVersion.startsWith('delete-'))
+  await assert.rejects(fs.access(liveFile))
+  await assert.rejects(fs.access(path.dirname(liveFile)))
+
+  const detail = await call(server.base, 'GET', '/skills/ai-troubleshoot')
+  assert.ok(detail.body.versionsDetail.some((item) => item.version === removed.body.deletedVersion))
+})
+
+test('SKILL.md 作为技能入口不能删除', async () => {
+  const removed = await call(server.base, 'DELETE', '/skills/ai-troubleshoot/file?path=SKILL.md')
+  assert.equal(removed.status, 409)
+  assert.equal(removed.body.code, 'skill_md_protected')
+})

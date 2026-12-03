@@ -229,6 +229,16 @@ def _register(prefix: str, instance: str) -> None:
             timeout=WRITE_TIMEOUT_SECONDS,
         )
 
+    @router.delete(f"{prefix}/skills/{{name}}/file")
+    async def delete_skill_file(name: str, path: str = Query(min_length=1, max_length=512)) -> dict:
+        return await _forward(
+            instance,
+            "DELETE",
+            f"/{_validate_skill_name(name)}/file",
+            params={"path": path},
+            timeout=WRITE_TIMEOUT_SECONDS,
+        )
+
     @router.post(f"{prefix}/skills/{{name}}/activate")
     async def activate_skill_version(name: str, body: ActivateSkillVersionBody) -> dict:
         return await _forward(
