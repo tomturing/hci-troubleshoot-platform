@@ -15,6 +15,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { TableInstance } from 'element-plus'
+import { Delete, Document, Refresh } from '@element-plus/icons-vue'
 import {
   BUCKET_LABELS,
   CONCLUSION_TONES,
@@ -1051,7 +1052,7 @@ const summaryCells = computed(() => [
     <el-card shadow="never">
       <div class="upload-toolbar">
         <!-- 周期切换即查询：选择后直接走与「查询」同一函数，避免用户忘记点按钮看到旧数据。 -->
-        <el-select v-model="filters.days" style="width: 120px" @change="search">
+        <el-select v-model="filters.days" style="width: 92px" @change="search">
           <el-option :value="1" label="当天" />
           <el-option :value="7" label="近 7 天" />
           <el-option :value="14" label="近 14 天" />
@@ -1062,14 +1063,14 @@ const summaryCells = computed(() => [
           v-model="filters.case_id"
           placeholder="工单号"
           clearable
-          style="width: 170px"
+          style="width: 124px"
           @keyup.enter="search"
         />
         <el-select
           v-model="filters.upload_mode"
           clearable
           placeholder="交付路径"
-          style="width: 140px"
+          style="width: 100px"
           @change="search"
         >
           <el-option value="acli_direct" label="P1 直传" />
@@ -1079,7 +1080,7 @@ const summaryCells = computed(() => [
           v-model="filters.status"
           clearable
           placeholder="采集状态"
-          style="width: 140px"
+          style="width: 100px"
           @change="search"
         >
           <el-option v-for="(text, value) in STATUS_TEXT" :key="value" :value="value" :label="text" />
@@ -1088,7 +1089,7 @@ const summaryCells = computed(() => [
           v-model="filters.delivery_status"
           clearable
           placeholder="交付结论"
-          style="width: 140px"
+          style="width: 100px"
           @change="search"
         >
           <el-option v-for="(text, value) in DELIVERY_TEXT" :key="value" :value="value" :label="text" />
@@ -1106,22 +1107,43 @@ const summaryCells = computed(() => [
           @click="handleToolbarSync"
         >同步</el-button>
         <div class="upload-toolbar-right">
-          <!-- 清理记录：解释「本地副本为什么不见了」。与批量删除同区，避免管理员
-               在删除后找不到任何可核对的痕迹。 -->
-          <el-button text type="primary" @click="openCleanupEvents">清理记录</el-button>
-          <el-button
-            type="danger"
-            plain
-            :loading="batchDeleting"
-            :disabled="!deletableSelectedIds.length || batchDeleting"
-            title="批量删除所选工单在平台本地的同步解压副本：原件不受影响，删除后不再自动同步"
-            @click="handleBatchDelete"
+          <!-- 三个次要操作收成图标 + 悬停提示：筛选条件较多，文字按钮会把这一行挤到
+               第二行；图标不换行，删除数量用角标继续可见。 -->
+          <el-tooltip content="自动清理记录" placement="top">
+            <el-button class="upload-icon-btn" circle aria-label="清理记录" @click="openCleanupEvents">
+              <el-icon><Document /></el-icon>
+            </el-button>
+          </el-tooltip>
+          <el-tooltip
+            :content="deletableSelectedIds.length
+              ? `批量删除所选 ${deletableSelectedIds.length} 个工单的本地副本`
+              : '勾选可删行后批量删除本地副本'"
+            placement="top"
           >
-            {{ batchDeleting
-              ? `删除中 ${batchProgress}`
-              : `批量删除副本${deletableSelectedIds.length ? `（${deletableSelectedIds.length}）` : ''}` }}
-          </el-button>
-          <el-button @click="load">刷新</el-button>
+            <el-badge
+              class="upload-icon-btn upload-batch-badge"
+              :value="batchDeleting ? batchProgress : deletableSelectedIds.length"
+              :hidden="!deletableSelectedIds.length"
+              :offset="[-4, 2]"
+            >
+              <el-button
+                type="danger"
+                plain
+                circle
+                aria-label="批量删除副本"
+                :loading="batchDeleting"
+                :disabled="!deletableSelectedIds.length || batchDeleting"
+                @click="handleBatchDelete"
+              >
+                <el-icon><Delete /></el-icon>
+              </el-button>
+            </el-badge>
+          </el-tooltip>
+          <el-tooltip content="刷新列表" placement="top">
+            <el-button class="upload-icon-btn" circle aria-label="刷新" @click="load">
+              <el-icon><Refresh /></el-icon>
+            </el-button>
+          </el-tooltip>
         </div>
       </div>
 
@@ -1585,15 +1607,29 @@ const summaryCells = computed(() => [
 .upload-toolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 12px;
   flex-wrap: wrap;
 }
 .upload-toolbar-right {
-  /* 两个按钮必须同一行：默认 inline 排列在工具栏换行时会被挤成上下两行。 */
+  /* 次要操作收成图标后仍排在行尾；gap 负责间距，两个按钮不再靠 margin 挤在一起。 */
   display: flex;
   align-items: center;
+  gap: 8px;
   margin-left: auto;
+}
+.upload-toolbar-right .el-button + .el-button {
+  margin-left: 0;
+}
+.upload-icon-btn {
+  flex: none;
+}
+/* 批量删除的数量角标：删除入口是图标，数量必须继续可见。 */
+.upload-batch-badge :deep(.el-badge__content) {
+  font-size: 10px;
+  height: 15px;
+  line-height: 15px;
+  padding: 0 4px;
 }
 /* 手动同步的结果行：工单号沿用次要文字，状态用 tag，避免和筛选条件混在一起。 */
 .upload-sync-line {

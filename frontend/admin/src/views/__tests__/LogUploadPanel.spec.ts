@@ -291,6 +291,19 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
+  it('工具栏次要操作以图标呈现，筛选栏保持单行不换行', async () => {
+    const wrapper = await mountPanel()
+    // 图标入口必须可定位、可读屏；文字只留在 tooltip 里，避免把筛选行挤到第二行。
+    for (const label of ['清理记录', '批量删除副本', '刷新']) {
+      expect(iconButton(wrapper, label).exists()).toBe(true)
+    }
+    const toolbarTexts = wrapper.findAll('.upload-toolbar button').map((item) => item.text().trim())
+    expect(toolbarTexts).not.toContain('清理记录')
+    expect(toolbarTexts).not.toContain('刷新')
+    expect(toolbarTexts).not.toContain('批量删除副本')
+    wrapper.unmount()
+  })
+
   const readyArtifact = {
     ticketId: 'Q2026111000244',
     phase: 'ready',
@@ -497,6 +510,16 @@ describe('LogUploadPanel', () => {
     return wrapper.findAll('.el-table__body-wrapper .el-checkbox')
   }
 
+  /** 工具栏次要操作已收成图标，按 aria-label 定位；文案只在 tooltip 里。 */
+  function iconButton(wrapper: Awaited<ReturnType<typeof mountPanel>>, label: string) {
+    return wrapper.find(`button[aria-label="${label}"]`)
+  }
+
+  /** 批量删除的数量角标：icon 入口下数量仍必须可见。 */
+  function batchBadge(wrapper: Awaited<ReturnType<typeof mountPanel>>) {
+    return wrapper.find('.upload-batch-badge .el-badge__content')
+  }
+
   /** 勾选必须走表格 API：直接点 label 在 happy-dom 里不会触发 selection-change。 */
   function selectRows(wrapper: Awaited<ReturnType<typeof mountPanel>>, rows: unknown[]) {
     const table = wrapper.findComponent({ name: 'ElTable' })
@@ -524,12 +547,12 @@ describe('LogUploadPanel', () => {
 
     selectRows(wrapper, [activeTask])
     await flushPromises()
-    expect(wrapper.text()).toContain('批量删除副本（1）')
+    expect(batchBadge(wrapper).text()).toBe('1')
 
     // 换查询条件后勾选必须清空：不能删掉当前看不见的工单
     await wrapper.findAll('button').find((item) => item.text() === '查询')!.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).not.toContain('批量删除副本（')
+    expect(batchBadge(wrapper).exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -539,9 +562,9 @@ describe('LogUploadPanel', () => {
     const wrapper = await mountPanel()
     selectRows(wrapper, [activeTask, doneTask])
     await flushPromises()
-    expect(wrapper.text()).toContain('批量删除副本（2）')
+    expect(batchBadge(wrapper).text()).toBe('2')
 
-    await wrapper.findAll('button').find((item) => item.text().startsWith('批量删除副本'))!.trigger('click')
+    await iconButton(wrapper, '批量删除副本').trigger('click')
     await flushPromises()
     await flushPromises()
 
@@ -578,7 +601,7 @@ describe('LogUploadPanel', () => {
     const wrapper = await mountPanel()
     selectRows(wrapper, [activeTask, doneTask])
     await flushPromises()
-    await wrapper.findAll('button').find((item) => item.text().startsWith('批量删除副本'))!.trigger('click')
+    await iconButton(wrapper, '批量删除副本').trigger('click')
     await flushPromises()
     await flushPromises()
 
@@ -596,7 +619,7 @@ describe('LogUploadPanel', () => {
     const wrapper = await mountPanel()
     selectRows(wrapper, [activeTask])
     await flushPromises()
-    await wrapper.findAll('button').find((item) => item.text().startsWith('批量删除副本'))!.trigger('click')
+    await iconButton(wrapper, '批量删除副本').trigger('click')
     await flushPromises()
     expect(syncApi.deleteSyncArtifact).not.toHaveBeenCalled()
     confirm.mockRestore()
@@ -1148,7 +1171,7 @@ describe('LogUploadPanel 自动清理记录', () => {
     syncApi.fetchCleanupEvents.mockResolvedValue(cleanupPayload)
     const wrapper = await mountPanel()
 
-    await wrapper.findAll('button').find((item) => item.text() === '清理记录')!.trigger('click')
+    await wrapper.find('button[aria-label="清理记录"]').trigger('click')
     await flushPromises()
 
     expect(syncApi.fetchCleanupEvents).toHaveBeenCalledWith(100)
@@ -1172,7 +1195,7 @@ describe('LogUploadPanel 自动清理记录', () => {
     syncApi.fetchCleanupEvents.mockRejectedValue(new Error('connect refused'))
     const wrapper = await mountPanel()
 
-    await wrapper.findAll('button').find((item) => item.text() === '清理记录')!.trigger('click')
+    await wrapper.find('button[aria-label="清理记录"]').trigger('click')
     await flushPromises()
 
     const text = wrapper.text()
