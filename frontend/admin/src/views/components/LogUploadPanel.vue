@@ -851,13 +851,15 @@ const summaryCells = computed(() => [
         </el-table-column>
         <el-table-column label="包大小 / 产物" min-width="220">
           <template #default="{ row }">
-            <div>{{ artifactText(row) }}</div>
+            <!-- 两个体积数字（压缩包、解压占用）共用 .upload-size，数量级对比要一眼可见，
+                 状态与时间才是次要信息。 -->
+            <div class="upload-size">压缩包 {{ artifactText(row) }}</div>
+            <div v-if="syncSizeText(row)" class="upload-size">{{ syncSizeText(row) }}</div>
             <div v-if="row.artifact" class="upload-sub">
               {{ row.artifact.quality_label }} · {{ row.artifact.reason_text }}
             </div>
             <div v-else class="upload-sub">包内容未探测</div>
             <div class="upload-sub">同步：{{ syncStatusText(row) }}</div>
-            <div v-if="syncSizeText(row)" class="upload-sub">{{ syncSizeText(row) }}</div>
             <div v-if="syncTimeText(row)" class="upload-sub">同步完成 {{ syncTimeText(row) }}</div>
           </template>
         </el-table-column>
@@ -1186,6 +1188,11 @@ const summaryCells = computed(() => [
 .upload-summary-value {
   font-size: 20px;
   font-weight: 600;
+}
+.upload-size {
+  font-size: var(--el-font-size-base, 14px);
+  color: var(--el-text-color-regular);
+  line-height: 1.6;
 }
 .upload-sub {
   font-size: 11.5px;
