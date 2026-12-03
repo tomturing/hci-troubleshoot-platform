@@ -3,7 +3,6 @@ import { onMounted, ref } from 'vue'
 import { FullScreen, Refresh } from '@element-plus/icons-vue'
 import { createApiClient } from '@hci/shared'
 import { getAccessToken } from '@/utils/auth'
-import DshTicketSyncPanel from '@/components/DshTicketSyncPanel.vue'
 import { useFullscreen } from '@/composables/useFullscreen'
 
 const apiClient = createApiClient('/api', undefined, getAccessToken)
@@ -43,8 +42,6 @@ onMounted(loadDshUrl)
 
 <template>
   <div ref="pageRef" class="dsh-container">
-    <DshTicketSyncPanel />
-
     <el-card class="dsh-card">
       <div v-loading="dshLoading" class="dsh-content">
         <div class="dsh-actions-bar">
