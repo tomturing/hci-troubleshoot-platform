@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { strToU8, unzipSync, zipSync } from 'fflate'
@@ -18,15 +18,16 @@ describe('RulePackageStore', () => {
       const workspace = join(root, 'workspace')
       const task = join(workspace, 'Q2026112601073')
       await mkdir(task, { recursive: true })
+      await writeFile(join(workspace, 'AGENTS.md'), '# Rules\n')
       await writeFile(join(task, 'collector.log'), 'evidence\n')
       const records = new SessionOpsStore(join(root, 'records.json'), 100)
       await records.initialize()
       const rules = new RulePackageStore(join(root, 'packages'), workspace, join(root, 'analysis'), records)
       await rules.initialize()
       const prepared = await rules.prepareWebSession('web-session', '目录：Q2026112601073；问题：备份失败')
-      expect(prepared?.materializationMode).toBe('copied')
+      expect(prepared?.materializationMode).toBe('linked')
       expect(rules.sessionTask('web-session')).toMatchObject({ directory: await realpath(task), materializedPath: prepared?.materializedPath })
-      expect(await readFile(join(prepared!.materializedPath!, 'collector.log'), 'utf8')).toBe('evidence\n')
+      expect(await readFile(join(prepared!.materializedPath!, 'AGENTS.md'), 'utf8')).toContain('# Rules')
       await expect(rules.prepareWebSession('outside', '目录：Q2026112601074；问题：备份失败')).rejects.toThrow()
       expect(records.get('outside')).toBeUndefined()
     } finally {
@@ -68,7 +69,7 @@ describe('RulePackageStore', () => {
     }
   })
 
-  it('seeds the workspace, copies a selected package into an empty task directory, and binds the session', async () => {
+  it('seeds the workspace, links the selected package directly, and binds the session', async () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-rules-'))
     try {
       const workspace = join(root, 'workspace')
@@ -89,10 +90,9 @@ describe('RulePackageStore', () => {
 
       const prepared = await rules.prepareSession('session-test', undefined, task)
       expect(prepared.key).toBe('workspace-default@1.0.0')
-      expect(prepared.materializationMode).toBe('copied')
-      expect(await readFile(join(analysisRoot, 'Q2026010100001-v100-workspace-default', 'AGENTS.md'), 'utf8')).toContain('# Rules')
-      expect((await lstat(join(analysisRoot, 'Q2026010100001-v100-workspace-default', 'collector.log'))).isSymbolicLink()).toBe(true)
-      expect(await readFile(join(analysisRoot, 'Q2026010100001-v100-workspace-default', 'collector.log'), 'utf8')).toContain('collector data')
+      expect(prepared.materializationMode).toBe('linked')
+      expect(await readFile(join(packageRoot, 'workspace-default', '1.0.0', 'AGENTS.md'), 'utf8')).toContain('# Rules')
+      expect(await readFile(join(packageRoot, 'workspace-default', '1.0.0', 'workflows', '01-identify.md'), 'utf8')).toContain('# Identify')
       expect(records.get('session-test')?.rulePackage).toBe('workspace-default@1.0.0')
       await records.bindRegistration('session-test', {
         responsiblePerson: '张三', responsibleGroup: 'HCI 二组', directory: task,
@@ -182,8 +182,8 @@ describe('RulePackageStore', () => {
       expect(first.materializedPath).not.toBe(second.materializedPath)
       expect(first.prompt).toContain('# 1.6.1-rc.1')
       expect(second.prompt).toContain('# 1.7.0-rc.1')
-      expect((await lstat(join(first.materializedPath as string, 'collector.log'))).isSymbolicLink()).toBe(true)
-      expect((await lstat(join(second.materializedPath as string, 'collector.log'))).isSymbolicLink()).toBe(true)
+      expect(await readFile(join(first.materializedPath as string, 'AGENTS.md'), 'utf8')).toContain('# 1.6.1-rc.1')
+      expect(await readFile(join(second.materializedPath as string, 'AGENTS.md'), 'utf8')).toContain('# 1.7.0-rc.1')
       expect(await readFile(join(task, 'collector.log'), 'utf8')).toContain('shared collector data')
     } finally {
       await rm(root, { recursive: true, force: true })

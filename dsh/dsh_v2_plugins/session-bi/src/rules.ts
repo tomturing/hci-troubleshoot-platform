@@ -29,7 +29,7 @@ export interface PreparedRulePackage {
   readonly key: string
   readonly prompt: string
   readonly materializedPath?: string
-  readonly materializationMode: 'copied' | 'existing' | 'prompt'
+  readonly materializationMode: 'linked' | 'copied' | 'existing' | 'prompt'
 }
 
 export interface SessionOpsRuntime {
@@ -100,7 +100,10 @@ export class RulePackageStore implements SessionOpsRuntime {
     const key = requested?.trim() || this.defaultKey
     const manifest = this.manifests.get(key)
     if (manifest === undefined) throw new Error(`规则包不存在：${key}。请在“会话运营 BI → 规则包管理”上传对应 ZIP 版本后重试。`)
-    const materialized = directory === undefined ? { mode: 'prompt' as const } : await this.materialize(manifest, directory, key)
+    // 规则包版本目录本身就是不可变来源；会话直接引用它，日志软链接由工作区负责。
+    const materialized = directory === undefined
+      ? { mode: 'prompt' as const }
+      : { mode: 'linked' as const, path: join(this.packageRoot, manifest.packageId, manifest.version) }
     const prompt = await this.readPrompt(manifest, directory, materialized.mode, materialized.path)
     const resolvedRegistration = await this.resolveRegistration(directory, registration)
     if (resolvedRegistration !== undefined) await this.records.bindRegistration(sessionId, resolvedRegistration)
@@ -181,7 +184,8 @@ export class RulePackageStore implements SessionOpsRuntime {
     if (key === undefined) return undefined
     const manifest = this.manifests.get(key)
     if (manifest === undefined) return undefined
-    const materializationMode = record?.ruleMaterializationMode === 'copied' || record?.ruleMaterializationMode === 'existing'
+    const materializationMode = record?.ruleMaterializationMode === 'linked'
+      || record?.ruleMaterializationMode === 'copied' || record?.ruleMaterializationMode === 'existing'
       ? record.ruleMaterializationMode
       : 'prompt'
     return {
@@ -271,7 +275,7 @@ export class RulePackageStore implements SessionOpsRuntime {
   private async readPrompt(
     manifest: RulePackageManifest,
     directory?: string,
-    mode: 'copied' | 'existing' | 'prompt' = 'prompt',
+    mode: 'linked' | 'copied' | 'existing' | 'prompt' = 'prompt',
     materializedPath?: string,
   ): Promise<string> {
     const root = join(this.packageRoot, manifest.packageId, manifest.version)
@@ -280,7 +284,7 @@ export class RulePackageStore implements SessionOpsRuntime {
     ]
     if (directory !== undefined) sections.push(`本次案件目录：${directory}`)
     if (materializedPath !== undefined) {
-      sections.push(`本次会话专属分析目录：${materializedPath}。该目录中的日志条目通过软链接指向案件目录，规则文件只属于当前规则版本。请优先在该分析目录下读取规则和日志。`)
+      sections.push(`本次会话规则目录：${materializedPath}。规则文件只属于当前规则版本；现场日志通过会话工作区的 logs 软链接读取。请优先读取该规则目录。`)
       const references = await listAssetReferenceFiles(root)
       if (references.length > 0) sections.push(`规则包参考资料（脚本/数据表，位于分析目录 assets/ 下）：${references.join('、')}。可用只读文件工具按需读取。`)
     }

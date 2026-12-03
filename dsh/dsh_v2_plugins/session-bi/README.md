@@ -53,8 +53,8 @@ DSH_SESSION_BI_RULE_PACKAGE_ROOT: /home/dsh/.dsh/session-bi/rule-packages
 DSH_SESSION_WORKSPACE_ROOT: /home/dsh/workspaces
 ```
 
-`/data/tickets` 继续挂载为只读。规则版本和 BI 台账由 `dsh_home` 持久卷保存；新会话如果 Q 目录可写，会把选定规则包复制到该目录，否则保留版本绑定并使用会话级提示加载。
-Session BI 同时为 Web 会话在该工作区根下创建 `<工单号>/<session-id>`，并建立 `logs`、`rules` 和 `AGENTS.md` 软链接；台账文件和规则物化目录仍保留在 `.dsh/session-bi/`，不会随工作区调整而迁移。
+`/data/tickets` 继续挂载为只读。规则版本和 BI 台账由 `dsh_home` 持久卷保存；新会话直接引用 `rule-packages/<package>/<version>` 的不可变规则版本，不再向工单目录复制，也不再创建分析目录。
+Session BI 同时为 Web 会话在该工作区根下创建 `<工单号>/<session-id>`，把选定规则包目录的全部顶层条目逐项软链接到会话目录，并建立 `logs` 软链接；台账文件和规则包仍保留在 `.dsh/session-bi/`，不会随工作区调整而迁移。旧版本已经存在的 `work-ticket-rules` 目录只用于兼容历史会话，新会话不再创建。
 
 规则版本可以在 Web 的“规则包管理”页通过“从当前 Workspace 导入版本”生成，也可以预先写入 `rulePackageRoot/<packageId>/<version>/`，其中必须包含 `manifest.json` 和规则文件。企微新会话可显式指定：
 

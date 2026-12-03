@@ -73,5 +73,5 @@ Harness 推测；Offline 默认先取得案例候选，再与 Harness 推测一�
 
 普通实例的默认规则源码为 `dsh/dsh_cockpit-rules/dsh_v1_cockpit-rule`，镜像内固定为 `/opt/dsh-rules/v1`，由
 `DSH_DEFAULT_RULE_ROOT` 指定。会话创建时把该规则包顶层条目逐项软链接到会话工作区，规则源保持只读；Offline
-实例继续使用 Session BI 版本化物化目录，并在会话工作区建立 `rules` 和 `AGENTS.md` 软链接。旧会话保留其持久化
+实例继续使用 Session BI 版本化规则包目录，并把选定版本目录的全部顶层条目逐项软链接到会话工作区。旧会话保留其持久化
 header 中的原 cwd，重启恢复不依赖新目录迁移。

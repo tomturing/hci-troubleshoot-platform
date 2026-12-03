@@ -14,8 +14,9 @@ export async function prepareSessionWorkspace(options: {
   await mkdir(join(directory, 'scratch'), { recursive: true })
   await mkdir(join(directory, 'output'), { recursive: true })
   if (options.ruleDirectory !== undefined && options.ruleDirectory.trim()) {
-    await ensureLink(join(directory, 'rules'), options.ruleDirectory)
-    await ensureLink(join(directory, 'AGENTS.md'), join(options.ruleDirectory, 'AGENTS.md'))
+    for (const entry of await readdir(options.ruleDirectory)) {
+      await ensureLink(join(directory, entry), join(options.ruleDirectory, entry))
+    }
   }
   if (options.ticketDirectory !== undefined) await ensureLink(join(directory, 'logs'), options.ticketDirectory)
   return directory
