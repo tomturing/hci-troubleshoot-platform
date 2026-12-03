@@ -28,6 +28,7 @@ from shared.observability.metrics import (
 from sqlalchemy import text
 from sqlalchemy.orm.attributes import set_committed_value
 
+from ..domain.log_collect_archive import is_size_only_backfill
 from ..domain.log_collect_display import snapshot_artifact_evidence
 from ..models.log_collect import LogCollectTask
 from ..repositories.log_collect_repo import LogCollectTaskRepository
@@ -157,6 +158,30 @@ def _canonical_sha256(payload: dict[str, Any]) -> str:
     """按固定序列化计算摘要：键序与空格都不能影响结果。"""
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _is_size_only_backfill(task: Any, incoming: Any, data: dict[str, Any]) -> bool:
+    """判断这次写入的 ``archive_size`` 是否属于「同路径串味」的无效回填。
+
+    判据统一在 :func:`app.domain.log_collect_archive.is_size_only_backfill`，
+    本函数只负责把 ORM 对象与本次 patch 适配成它的入参，保证与
+    ``put_runtime_state``（原生 UPDATE 路径）用同一套判据，避免两条写入路径分叉。
+    """
+    incoming_size = int(incoming) if isinstance(incoming, (int, float)) else None
+    # 同一次 patch 若把产物归属补齐（首次给出路径/摘要），体积属于正常登记而非串味。
+    completes_artifact = bool(
+        (not getattr(task, "archive_path", None) and data.get("archive_path"))
+        or (not getattr(task, "archive_sha256", None) and data.get("archive_sha256"))
+    )
+    return is_size_only_backfill(
+        incoming_size=incoming_size,
+        incoming_sha256=data.get("archive_sha256"),
+        current_size=getattr(task, "archive_size", None),
+        current_object_size=getattr(task, "object_size", None),
+        current_sha256=getattr(task, "archive_sha256", None),
+        integrity_state=getattr(task, "integrity_state", None),
+        completes_artifact=completes_artifact,
+    )
 
 
 # 可补登记的产物质量：包能读且不是空包/残缺包。
@@ -599,6 +624,31 @@ class LogCollectService:
                 else:
                     merged[key] = value
             data["detail"] = merged
+
+        # ── 同路径串味防护（Q2026120301306）───────────────────────────────
+        # 节点压缩包路径按工单号固定：`<log_collect>/<case_id>.zip`。同一工单换模块
+        # 重收时，新包会落在旧任务曾经用过的**同一路径**上，于是「按路径 stat 体积」
+        # 的探测会把新包的字节数回填给早已零产物结束的旧任务。
+        # 现场：f39fc5b2 从未生成过包，却在 10:45:55（新包生成之后）被写入
+        # archive_size=1339495228，配合 completed 在页面上显示成一次成功采集。
+        # 判据：只允许在「本任务即将被推进为有产物」时写体积；对已经以零产物
+        # 结束的任务，体积只能由带 sha256 的权威探测（合并/核验）回填。
+        incoming_size = data.get("archive_size")
+        if _is_size_only_backfill(task, incoming_size, data):
+            data.pop("archive_size", None)
+            marker = "archive_size(same_path_pollution_guard)"
+            if marker not in ignored:
+                ignored.append(marker)
+            logger.info(
+                "task.archive_size_backfill_ignored task_id=%s trace_id=%s size=%s reason=same_path_pollution",
+                task_id,
+                getattr(task, "trace_id", ""),
+                incoming_size,
+            )
+            if write_audit is not None:
+                write_audit.setdefault("ignored", [])
+                if marker not in write_audit["ignored"]:
+                    write_audit["ignored"].append(marker)
 
         for key, value in data.items():
             setattr(task, key, value)

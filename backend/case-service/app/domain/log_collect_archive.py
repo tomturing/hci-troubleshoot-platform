@@ -73,3 +73,44 @@ def judge_archive(
         return False, "size_mismatch", archived_size, archived_at
 
     return True, "verified", archived_size, archived_at
+
+
+def is_size_only_backfill(
+    *,
+    incoming_size: int | None,
+    incoming_sha256: str | None,
+    current_size: int | None,
+    current_object_size: int | None,
+    current_sha256: str | None,
+    integrity_state: str | None,
+    completes_artifact: bool,
+) -> bool:
+    """判断「只带体积、无摘要」的写入是否属于同路径串味，需要拦下。
+
+    事实基础：节点压缩包路径按工单号固定 ``<log_collect>/<case_id>.zip``。同一工单
+    换模块重收时，新包落在旧任务用过的**同一路径**上；而「按路径 stat 体积」的探测
+    只答"这个路径现在多大"，答不了"这份包是不是本任务产出的"。于是零产物的旧任务
+    会被回填成新包的字节数，配合 ``completed`` 在页面上显示成一次成功采集
+    （Q2026120301306：``f39fc5b2`` 从未出包，却被写入 1.25 GiB）。
+
+    判据（全部满足才拦，避免误伤正常登记）：
+
+    1. 本次只带了体积，未带 ``archive_sha256``——有摘要才有归属证明；
+    2. 本任务此前没有任何体积（``archive_size``/``object_size`` 皆空）——
+       已有体积说明是本任务自己的包，后续刷新属正常；
+    3. ``integrity_state`` 不是 ``verified``——已核验产物是权威事实；
+    4. 本次写入不是「首次登记产物」——若同一请求同时给出产物路径/摘要等归属证据
+       （P1/P2 正常完成登记），体积就是包的伴生事实，不拦。
+
+    平台侧真正可信的体积来源（P2 分片合并、5888 归档件扫描、evidence 核验）
+    都会带 ``archive_sha256`` 或 ``archive_bind_key``，因此不会被这条拦下。
+    """
+    if incoming_size is None or int(incoming_size) <= 0:
+        return False
+    if incoming_sha256 or current_sha256:
+        return False
+    if str(integrity_state or "") == "verified":
+        return False
+    if current_size or current_object_size:
+        return False
+    return not completes_artifact

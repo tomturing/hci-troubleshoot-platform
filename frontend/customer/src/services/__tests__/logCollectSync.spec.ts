@@ -642,7 +642,7 @@ describe('interpretArchiveProbe：探测回包的三态判据', () => {
     expect(outcome.failure?.message).toContain('重新采集')
   })
 
-  it('P2 中转任务缺包时（Q2026112500790）不得误报 P1 自动删除，应提示检查磁盘与过程日志', () => {
+  it('P2 中转任务缺包时（Q2026112500790）不得误报 P1 自动删除，应提示检查过程日志', () => {
     const outcome = interpretArchiveProbe(
       {
         status: 'ok',
@@ -653,8 +653,31 @@ describe('interpretArchiveProbe：探测回包的三态判据', () => {
     )
     expect(outcome.failure?.errorCode).toBe('LC-TRANSFER-001')
     expect(outcome.failure?.message).not.toContain('P1 发送成功后插件会自动删除')
-    expect(outcome.failure?.message).toContain('磁盘空间不足')
     expect(outcome.failure?.message).toContain('重新采集')
+  })
+
+  // Q2026120301306：文案自匹配事故。缺包提示曾写「常见原因为节点打包时磁盘空间不足」，
+  // 这句平台自己写的猜测经 classifyFault 又被归类成 LC-HCI-002，弹出
+  // 「HCI环境：HCI磁盘空间不足；请联系管理员确认/sf可用空间」的顶部横幅。
+  // 现场 df 可用 24G、探测器 available_mb=24588、全程无 ENOSPC，属凭空定罪。
+  it('缺包文案不得包含磁盘故障关键词，否则会被归类成 LC-HCI-002 误报（Q2026120301306）', async () => {
+    const { classifyFault, FAULT_CATALOG } = await import('@hci/shared')
+    for (const mode of ['bridge_relay', 'acli_direct', null]) {
+      const outcome = interpretArchiveProbe(
+        { status: 'ok', error_code: 'LC-TRANSFER-001', log_data: { exists: false, size: 0 } },
+        { uploadMode: mode },
+      )
+      const message = outcome.failure?.message ?? ''
+      // 不得命中任何磁盘类故障码；命中 do 就说明文案又自带了一个假结论。
+      const diskCodes = Object.keys(FAULT_CATALOG).filter((code) => {
+        const item = (FAULT_CATALOG as Record<string, { problem?: string }>)[code]
+        return String(item?.problem || '').includes('磁盘')
+      })
+      expect(classifyFault(message)).not.toBe('LC-HCI-002')
+      expect(diskCodes).not.toContain(classifyFault(message))
+      expect(message).not.toContain('磁盘空间不足')
+      expect(message).not.toContain('磁盘压力')
+    }
   })
 
   it('error 且无错误码时原样回显桥的 message，不丢失真因', () => {

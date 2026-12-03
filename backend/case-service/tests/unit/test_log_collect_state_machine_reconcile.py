@@ -297,13 +297,20 @@ class _FakeRuntimeSession:
             return res
         if "SELECT status, progress" in sql:
             res = MagicMock()
-            res.mappings.return_value.first.return_value = dict(self.row)
+            # 路由会读 object_size / integrity_state 判体积归属，fake 需给全列。
+            row = {"object_size": None, "integrity_state": None}
+            row.update(self.row)
+            res.mappings.return_value.first.return_value = row
             return res
         if "UPDATE log_collect_task" in sql and "SET status = :status" in sql:
             self.updates.append(dict(params))
             self.row["status"] = params["status"]
             self.row["progress"] = params["progress"]
             self.row["current_stage"] = params["stage"]
+            # 与真实 SQL 一致：archive_size 被显式写回，才能验证串味回填是否被拦。
+            self.row["archive_size"] = params["archive_size"]
+            self.row["archive_sha256"] = params["archive_sha256"]
+            self.row["detail"] = json.loads(params["detail"])
             return MagicMock()
         return MagicMock()
 
@@ -392,6 +399,88 @@ def test_runtime_state_recoverable_vs_unrecoverable_and_terminal_guard() -> None
     assert protected.json()["ignored"] is True
     assert protected.json()["reason"] == "terminal_protected"
     assert session.row["status"] == "completed"
+
+
+def test_runtime_state_rejects_same_path_size_backfill_for_zero_artifact_task() -> None:
+    """运行态上报不得把「同路径新包体积」回填给零产物任务（Q2026120301306）。
+
+    现场：f39fc5b2 从未出包，桥每 10 秒推一次 inspect_active，按固定路径
+    stat 到新包的 1.25 GiB 就写进来。该写入走原生 UPDATE，绕过 update_task，
+    数据订正后 11 分钟即被写回复发，因此必须在本路由独立拦截。
+    """
+    tid = uuid4()
+    ticket = LogCollectEvidenceTicket().issue(str(tid))
+    session = _FakeRuntimeSession(
+        {
+            "task_id": str(tid),
+            "case_id": "Q2026120301306",
+            "status": "completed",
+            "progress": 100,
+            "delivery_status": "none",
+            "current_stage": "S5",
+            # 关键：路径已被历史写死，但本任务从未产出过包（体积/摘要/核验全空）
+            "archive_path": "/sf/data/local/acli/tmp/data/log_collect/Q2026120301306.zip",
+            "archive_size": None,
+            "archive_sha256": None,
+            "detail": {},
+            "trace_id": "trace-rt-pollution",
+        }
+    )
+    client = _build_evidence_client(session)
+
+    res = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": ticket},
+        json={
+            "stage": "S5",
+            "status": "completed",
+            "progress": 100,
+            "recoverable": True,
+            "archive_size": 1339495228,
+            "source": "acli_progress",
+        },
+    )
+
+    assert res.status_code == 200
+    assert session.row["archive_size"] is None, "零产物任务不得被回填同路径新包体积"
+    assert session.row["detail"]["archive_size_backfill_ignored"]["size"] == 1339495228
+
+
+def test_runtime_state_accepts_size_when_task_already_has_own_artifact() -> None:
+    """本任务已有自己的产物时，体积刷新必须放行，否则进度/体积会永久卡住。"""
+    tid = uuid4()
+    ticket = LogCollectEvidenceTicket().issue(str(tid))
+    session = _FakeRuntimeSession(
+        {
+            "task_id": str(tid),
+            "case_id": "Q2026120301307",
+            "status": "uploading",
+            "progress": 80,
+            "delivery_status": "none",
+            "current_stage": "S5",
+            "archive_path": "/sf/data/local/acli/tmp/data/log_collect/Q2026120301307.zip",
+            "archive_size": 1000,
+            "archive_sha256": None,
+            "detail": {},
+            "trace_id": "trace-rt-growth",
+        }
+    )
+    client = _build_evidence_client(session)
+
+    res = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": ticket},
+        json={
+            "stage": "S5",
+            "status": "uploading",
+            "progress": 80,
+            "recoverable": True,
+            "archive_size": 2000,
+        },
+    )
+
+    assert res.status_code == 200
+    assert session.row["archive_size"] == 2000
 
 
 # ── 4. sync_case_entry 对账状态机路径测试 ────────────────────────────────────

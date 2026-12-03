@@ -31,6 +31,7 @@ from ..domain.log_collect_alerts import (
     is_collect_alert_source,
     merge_collect_alerts,
 )
+from ..domain.log_collect_archive import is_size_only_backfill
 from ..domain.log_collect_display_generated import (
     NETWORK_GRADE_LABELS,
     THRESHOLDS,
@@ -721,7 +722,8 @@ async def put_runtime_state(
         text(
             """
             SELECT status, progress, delivery_status, current_stage,
-                   archive_path, archive_size, archive_sha256, detail, trace_id
+                   archive_path, archive_size, archive_sha256, detail, trace_id,
+                   object_size, integrity_state
             FROM log_collect_task
             WHERE task_id = :task_id
             FOR UPDATE
@@ -833,8 +835,40 @@ async def put_runtime_state(
     cur_progress = int(row["progress"] or 0)
     next_progress = max(cur_progress, payload.progress) if payload.progress is not None else cur_progress
     next_archive_path = payload.archive_path or row["archive_path"]
-    next_archive_size = payload.archive_size if payload.archive_size is not None else row["archive_size"]
     next_archive_sha = payload.archive_sha256 or row["archive_sha256"]
+
+    # ── 同路径体积串味防护（Q2026120301306）──────────────────────────────
+    # 节点压缩包路径按工单号固定，同工单重收会复用同一路径。桥的 inspect_active
+    # 用「按路径 stat」得到体积，只能证明"该路径现在多大"，不能证明"这份包属于本任务"。
+    # 零产物的旧任务若被回填，就会显示成一次成功采集。
+    # 本条 UPDATE 是原生 SQL，绕过 update_task 的同类拦截，必须在此独立校验；
+    # 判据与 update_task 共用 domain 层单一事实源。
+    incoming_size = payload.archive_size
+    if is_size_only_backfill(
+        incoming_size=incoming_size,
+        incoming_sha256=payload.archive_sha256,
+        current_size=row["archive_size"],
+        current_object_size=row["object_size"],
+        current_sha256=row["archive_sha256"],
+        integrity_state=row["integrity_state"],
+        completes_artifact=bool(not row["archive_path"] and payload.archive_path),
+    ):
+        next_archive_size = row["archive_size"]
+        detail["archive_size_backfill_ignored"] = {
+            "at": now.isoformat(),
+            "size": int(incoming_size or 0),
+            "reason": "same_path_pollution",
+            "source": payload.source,
+        }
+        logger.info(
+            "log_collect.runtime_state_size_ignored task_id=%s size=%s source=%s trace_id=%s",
+            task_id,
+            incoming_size,
+            payload.source,
+            trace_id,
+        )
+    else:
+        next_archive_size = incoming_size if incoming_size is not None else row["archive_size"]
 
     await session.execute(
         text(

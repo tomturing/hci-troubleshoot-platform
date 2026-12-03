@@ -243,6 +243,34 @@ func TestArchiveTailWindows(t *testing.T) {
 	if len(got) != 2 || got[0] != archiveTailProbeBytes || got[1] != archiveTailMaxBytes {
 		t.Fatalf("大包应由小到大两档: %v", got)
 	}
+	// 体积为 0 时不能生成 `tail -c 0`：那只会拿到空输出，把"没有包"
+	// 误报成"包内容解析失败"。返回空窗口，交给调用方按 missing 上报。
+	if got := archiveTailWindows(0); len(got) != 0 {
+		t.Fatalf("体积为 0 不应生成读取窗口: %v", got)
+	}
+}
+
+func TestIsArchiveMissingStderr(t *testing.T) {
+	missing := []string{
+		"tail: cannot open `/sf/data/local/acli/tmp/data/log_collect/Q1.zip' for reading: No such file or directory",
+		"tail: cannot stat '/sf/x/Q2.zip'",
+	}
+	for _, stderr := range missing {
+		if !isArchiveMissingStderr(stderr) {
+			t.Fatalf("应判为包不存在: %s", stderr)
+		}
+	}
+	// 权限不足、命令缺失不是"包不存在"：误判会让平台建议重采而丢掉可救现场。
+	notMissing := []string{
+		"tail: cannot open '/sf/x/Q3.zip' for reading: Permission denied",
+		"sh: tail: command not found",
+		"",
+	}
+	for _, stderr := range notMissing {
+		if isArchiveMissingStderr(stderr) {
+			t.Fatalf("不应判为包不存在: %s", stderr)
+		}
+	}
 }
 
 func TestArchiveHealthVerdict(t *testing.T) {
@@ -257,6 +285,10 @@ func TestArchiveHealthVerdict(t *testing.T) {
 	}{
 		{"不可读", 8 << 20, 0, 0, false, "unreadable"},
 		{"体积未知", 0, 0, 0, true, "missing"},
+		// 读不出且没有体积 = 包不存在，不是"内容不可读"：
+		// 后者会让平台挂 LC-TRANSFER-014（请重新收集），与 archive_missing 的
+		// 「不要重复收集」矛盾（2026-12-03 Q2026120301306）。
+		{"读不出且无体积", 0, 0, 0, false, "missing"},
 		{"偏小", 1024, 1, 1024, true, "too_small"},
 		{"空包", 4 << 20, 0, 0, true, "empty_archive"},
 		{"仅元数据", 4 << 20, 2, 2048, true, "metadata_only"},

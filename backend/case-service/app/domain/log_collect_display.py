@@ -603,6 +603,22 @@ def build_network_view(probes: Iterable[Mapping[str, Any]] | None, upload_mode: 
     return _network_payload(probes, str(upload_mode or "") or None)
 
 
+def _package_failed_on_node(detail: Mapping[str, Any]) -> bool:
+    """节点侧是否已证明「压缩包没生成」。
+
+    只认采集告警里的 LC-COLLECT-003（打包命令非零退出），它来自节点自己的
+    collection_log.log，是「本次没有产物」的强证据。不用 node_zip 的 missing：
+    P1 上传成功后插件自删包，missing 在那条路径上是正常的。
+    """
+    alerts = detail.get("collect_alerts")
+    if not isinstance(alerts, list):
+        return False
+    return any(
+        isinstance(item, Mapping) and str(item.get("code") or "") == "LC-COLLECT-003"
+        for item in alerts
+    )
+
+
 def archive_verify_state(task: Any, *, now: datetime) -> str:
     """P1 归档核验的等待态判定（唯一判据）。
 
@@ -617,7 +633,8 @@ def archive_verify_state(task: Any, *, now: datetime) -> str:
         return "none"
     if str(_get(task, "status") or "") in {"failed", "cancelled"}:
         return "none"
-    check = _detail(task).get("p1_archive_check")
+    detail = _detail(task)
+    check = detail.get("p1_archive_check")
     if not isinstance(check, Mapping):
         return "none"
     if check.get("verified") is True:
@@ -627,7 +644,24 @@ def archive_verify_state(task: Any, *, now: datetime) -> str:
         return "mismatch"
     if reason not in _WAITING_ARCHIVE_REASONS:
         return "none"
-    checked = _sample_time({"created_at": check.get("checked_at")})
+    # 节点侧已经证明「包没有生成」（打包命令非零退出）时，等待日志服务器毫无意义：
+    # 5888 没收到任何字节，再等 10 分钟只会把结论从「采集端打包失败」错判成
+    # 「日志服务器未发布归档件」，把处置方向从重采甩给管理员核对 5888。
+    # 只认 collect_alerts 里的 LC-COLLECT-003：node_zip 的 missing 不可用——
+    # P1 上传成功后插件会自删压缩包，那时 missing 是正常现象（Q2026102701193）。
+    if _package_failed_on_node(detail):
+        return "none"
+    # 窗口锚点必须是「第一次看到这个否定结论」的时刻，不能是最近一次核验时刻。
+    # 前端对账每 5~15 秒自动调一次 verify-archive，每次都会刷新 checked_at：
+    # 拿它当起点，窗口永远从 0 重新计时，等待态就只能无限续期，超窗分支
+    # （归因 LC-5888-004）成为死代码（Q2026120301306：16 分钟仍显示「结果未知」）。
+    #
+    # 不拿任务完成时刻兜底：大包直传本身要几十分钟（现场最大 19 GB），
+    # 「完成时刻 + 10 分钟」会在上传仍在进行时提前判超期，把正常长传报成 5888 未发布。
+    # 历史行（改造前写入、只有被刷新的 checked_at）不需要特殊兜底——部署后
+    # 前端第一次核验就会补写 first_checked_at，窗口从那一刻起正常推进并收敛。
+    anchor = check.get("first_checked_at") or check.get("checked_at")
+    checked = _sample_time({"created_at": anchor})
     if checked is None:
         # 没有时间戳就不敢无限等待：宁可落到终态，也不能把任务永久挂起。
         return "none"
@@ -715,6 +749,11 @@ def _build_stages(
     error_message = str(_get(task, "error_message") or "")
 
     signals: list[tuple[str, str, bool]] = []
+    # 节点侧打包失败是 S4 的强事实，优先于任何下游（S5/S6）信号：
+    # 没有产物，就不该继续讨论"为什么没上传/为什么没发布归档名"。
+    package_failed = _package_failed_on_node(detail)
+    if package_failed:
+        signals.append(("S4", "LC-COLLECT-003", True))
     if archive_state == "waiting":
         signals.append(("S6", "LC-HTP-001", True))
     elif archive_state == "expired":
@@ -776,6 +815,11 @@ def _build_stages(
 
     if status in {"collecting", "packaging"}:
         statuses["S4"] = "running"
+    elif package_failed:
+        # 节点自己报告打包命令非零退出：S4 就是失败的，不能被 completed 掩盖。
+        # 插件完成信号早于打包（`cluster task collect success!` 在 zip 之后仍照打），
+        # 所以 status=completed 只是"插件跑完了"，不是"有产物"。
+        statuses["S4"] = "failed"
     elif status == "failed" and archive_bytes(task) is None:
         statuses["S4"] = "failed"
     elif archive_bytes(task) is not None or status == "completed":

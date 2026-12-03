@@ -41,6 +41,48 @@ _MISSING_RE = re.compile(r"not exists|No such file or directory", re.IGNORECASE)
 
 CODE_IO = "LC-COLLECT-001"
 CODE_PARTIAL = "LC-COLLECT-002"
+# 打包阶段写盘失败：包根本不存在。与 001/002 的区别是「有没有产物」，
+# 归因也不同（002 说"本次仍可用"，这个必须重采），所以必须是独立的码。
+CODE_PACKAGE_FAILED = "LC-COLLECT-003"
+
+# `use zip compress dir: <dir>, code: <n>, error: <stderr>` 是 sfd_main.py:698 的文案。
+# 完成信号早于打包：插件打包失败后仍会打印 `cluster task collect success!`，
+# 平台据此把任务写成 completed/100%，于是一条零产物的记录看起来"成功"
+# （2026-12-03 Q2026120301306）。这条规则是云端唯一能自己发现该形态的入口。
+_ZIP_FAIL_RE = re.compile(
+    r"use zip compress dir:\s*(?P<dir>\S+?),\s*code:\s*(?P<code>-?\d+)(?:,\s*error:\s*(?P<reason>.*))?$",
+    re.IGNORECASE,
+)
+# 打包失败的第二处证据：压缩包根本不存在，chmod 必然报 cannot access。
+_ZIP_MISSING_RE = re.compile(
+    r"chmod\s+777\s+'(?P<path>[^']*\.zip)'[^\n]*cannot access",
+    re.IGNORECASE,
+)
+
+# Info-ZIP 退出码语义：判死因时不能只看到"失败"两个字。
+#   14 ZE_WRITE  写目标文件失败（磁盘满/配额/只读）
+#   15 ZE_CREAT  无法创建目标文件（父目录缺失/无权限）
+#   18 ZE_READ   读源文件失败
+_ZIP_EXIT_HINTS = {
+    14: "ZE_WRITE 写目标失败（常见：磁盘空间不足、配额、只读挂载）",
+    15: "ZE_CREAT 无法创建目标文件（常见：父目录缺失或无写权限）",
+    18: "ZE_READ 读取源文件失败",
+}
+
+
+def _zip_evidence_line(raw: str, code: int, reason: str | None) -> str:
+    """打包失败证据行：原文 + 退出码语义 + stderr。
+
+    早期插件版本 error 字段为空（stderr 未捕获），必须把这一点显式写出来，
+    否则事后会误以为"没有错误信息"等于"没有错误"。
+    """
+    line = raw.strip()[:MAX_EVIDENCE_LINE]
+    hint = _ZIP_EXIT_HINTS.get(code)
+    if hint:
+        line = f"{line} | {hint}"
+    if not str(reason or "").strip():
+        line = f"{line} | 插件未捕获 stderr（error 字段为空）"
+    return line[:MAX_EVIDENCE_LINE]
 
 
 def is_collect_alert_source(path: object) -> bool:
@@ -65,7 +107,49 @@ def extract_collect_alerts(
         return []
     at = collected_at or datetime.now(UTC).isoformat()
     alerts: list[dict[str, Any]] = []
+    package_failed = False
     for raw in str(content).splitlines():
+        # ── 打包阶段：包压根没生成 ─────────────────────────────────────
+        # 这是比"个别文件没加进去"更严重的事实：没有产物，必须重采。
+        zip_match = _ZIP_FAIL_RE.search(raw)
+        if zip_match:
+            code = int(zip_match.group("code"))
+            # code=0 是正常打包，只有非零才代表失败。
+            if code != 0:
+                package_failed = True
+                alerts.append(
+                    {
+                        "code": CODE_PACKAGE_FAILED,
+                        "source": str(path),
+                        "node_ip": node_ip,
+                        "file": zip_match.group("dir"),
+                        # 插件把 stderr 打进 error 字段，早期版本为空；两者都要留档，
+                        # 否则事后只能看到"失败了"却不知道为什么（Q2026120301306）。
+                        "line": _zip_evidence_line(raw, code, zip_match.group("reason")),
+                        "exit_code": code,
+                        "collected_at": at,
+                        "trace_id": trace_id,
+                    }
+                )
+            continue
+        missing = _ZIP_MISSING_RE.search(raw)
+        if missing:
+            # chmod 报 cannot access 只作补充证据：若上面已有打包失败行，
+            # 它会命中同一个 (code, file) 去重键；否则单独成一条。
+            package_failed = True
+            alerts.append(
+                {
+                    "code": CODE_PACKAGE_FAILED,
+                    "source": str(path),
+                    "node_ip": node_ip,
+                    "file": missing.group("path"),
+                    "line": raw.strip()[:MAX_EVIDENCE_LINE],
+                    "collected_at": at,
+                    "trace_id": trace_id,
+                }
+            )
+            continue
+
         match = _FAILED_ADD_RE.search(raw)
         if not match:
             continue
@@ -87,6 +171,11 @@ def extract_collect_alerts(
                 "trace_id": trace_id,
             }
         )
+    if package_failed:
+        # 包没生成时，逐文件的 not exists 只是打包过程的中途记录，
+        # 留着会让人以为"本次包可用、只缺几个文件"（LC-COLLECT-002 的语义）。
+        # 只保留打包失败这一条，避免两种结论并存。
+        alerts = [item for item in alerts if item["code"] == CODE_PACKAGE_FAILED]
     return alerts
 
 
@@ -111,12 +200,18 @@ def merge_collect_alerts(
 
 
 def primary_collect_alert(detail: object) -> dict[str, Any] | None:
-    """从 detail 里取一个最严重的告警供客户侧展示（EIO 优先于文件缺失）。"""
+    """从 detail 里取一个最严重的告警供客户侧展示。
+
+    严重度按「产物还能不能用」排序：包都没生成（003）> 包有坏块（001）
+    > 个别文件没进去但包可用（002）。顺序写死在这里，不靠列表默认次序，
+    否则同一份数据在不同入口会显示出不同的"最主要问题"。
+    """
     alerts = detail.get("collect_alerts") if isinstance(detail, dict) else None
     if not isinstance(alerts, list):
         return None
+    rank = {CODE_PACKAGE_FAILED: 0, CODE_IO: 1}
     ranked = sorted(
         (item for item in alerts if isinstance(item, dict) and item.get("code")),
-        key=lambda item: 0 if item.get("code") == CODE_IO else 1,
+        key=lambda item: rank.get(item.get("code"), 2),
     )
     return ranked[0] if ranked else None

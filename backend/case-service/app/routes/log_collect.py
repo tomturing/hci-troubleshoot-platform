@@ -12,7 +12,7 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Mapping
 from uuid import UUID
 
 import httpx
@@ -1740,6 +1740,12 @@ async def verify_p1_archive(
     )
 
     checked_at = datetime.now(UTC)
+    # 否定观测的等待窗口必须以「第一次看到这个结论」为锚点。前端自动对账会反复
+    # 调用本端点，若每次都把起点刷成 now，10 分钟窗口永远跑不完，超窗归因
+    # （LC-5888-004）就永远不会出现（Q2026120301306：16 分钟仍「结果未知」）。
+    prev_detail = task.detail if isinstance(task.detail, dict) else {}
+    prev_check = prev_detail.get("p1_archive_check")
+    prev_first = prev_check.get("first_checked_at") if isinstance(prev_check, Mapping) else None
     check = {
         "verified": verified,
         "reason": reason,
@@ -1749,8 +1755,15 @@ async def verify_p1_archive(
         "expected_size_trustworthy": expected_size_trustworthy,
         "archived_size": archived_size,
         "source": check_source,
+        # last_checked_at 保留「最近一次观测」的语义，供排障看探测频率；
+        # checked_at 仍写本次时间以兼容既有读方（后台任务 SQL、管理端列）。
         "checked_at": checked_at.isoformat(),
+        "last_checked_at": checked_at.isoformat(),
     }
+    if isinstance(prev_first, str) and prev_first:
+        check["first_checked_at"] = prev_first
+    else:
+        check["first_checked_at"] = checked_at.isoformat()
     if receipt_view is not None:
         # 回执细节必须留档：事后要能回答"当时看到的是哪个会话、收了多少片"，
         # 而不是只有一句"未核验到归档件"。

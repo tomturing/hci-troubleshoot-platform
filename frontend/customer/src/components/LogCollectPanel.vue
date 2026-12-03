@@ -61,6 +61,7 @@ import { logCollectErrorHint } from '@/services/logCollectErrorHints'
 import {
   customerFaultText,
   showCustomerFault,
+  withFaultCode,
   type CustomerFaultToast,
 } from '@/utils/logCollectFault'
 import { UI_TEXT, MISSING_DATA_TEXT, RENDER_POLICY } from '@hci/shared'
@@ -5309,7 +5310,9 @@ async function adoptNodeTask() {
       stage.value = 'failed'
       // 此处失败补丁尚未落库，currentTask.error_code 可能是上一次的旧码，
       // 绝不拿它当本次权威码；交给 customerFaultText 按契约归类。
-      showCustomerFault(errorMessage.value)
+      // 传 error 本身而不是 errorMessage：异常上挂着桥给出的权威码（withFaultCode），
+      // 只传文本会让它退化到关键词猜测。
+      showCustomerFault(error)
       // 交付失败不写 status=failed：采集完成是真实结论，抹掉它会让用户
       // 既看不到包在哪、也找不到重试入口。失败只落在 delivery_* 上。
       //
@@ -5398,7 +5401,8 @@ async function correctFromNode() {
     errorMessage.value = normalizeErrorMessage(String(error?.message || error))
     failedStep.value = stepActive.value
     stage.value = 'failed'
-    showCustomerFault(errorMessage.value)
+    // 传 error 本身：异常上可能挂着桥给出的权威码，只传文本会退化成关键词猜测。
+    showCustomerFault(error)
   }
 }
 
@@ -5745,7 +5749,9 @@ async function probeArchiveOnNode(
     // 探测失败绝不能翻译成「包已删除」：把桥的原话（含 stat:exit=127 这类诊断）抛出去，
     // 让用户知道该等一等、还是该去节点确认，而不是白重采一遍。
     if (outcome.failure.errorCode) lastNodeErrorCode = outcome.failure.errorCode
-    throw new Error(outcome.failure.message)
+    // 码必须挂到异常上：上层 catch 只拿得到 message，若只写 lastNodeErrorCode，
+    // 提示链路就只能靠关键词猜已确认的失败（见 logCollectFault.withFaultCode 注释）。
+    throw withFaultCode(outcome.failure.message, outcome.failure.errorCode)
   }
   return { size: outcome.size, exists: outcome.exists }
 }

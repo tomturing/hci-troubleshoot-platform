@@ -452,6 +452,42 @@ class TestScopeComponentAttribution:
         assert display["fault_attribution"]["code"] == "LC-5888-003"
         assert next(s for s in display["stages"] if s["key"] == "S6")["status"] == "failed"
 
+    def test_node_package_failure_beats_archive_waiting(self):
+        """节点已证明打包失败时，不能再让用户等 5888（Q2026120301306）。
+
+        插件先打印完成、再打包：zip 返回 14 后仍打 `cluster task collect success!`，
+        平台据此写成 completed。若只看 archive_missing，会归因 S6「5888 未发布」，
+        把处置方向从「重采」错误甩给管理员核对日志服务器。
+        """
+        task = self.waiting_task(
+            detail={
+                "p1_archive_check": {
+                    "verified": False,
+                    "reason": "archive_missing",
+                    "checked_at": NOW.isoformat(),
+                    "first_checked_at": NOW.isoformat(),
+                },
+                "collect_alerts": [
+                    {
+                        "code": "LC-COLLECT-003",
+                        "source": "/sf/log/today/acli/plugins/log_collect/collection_log.log",
+                        "node_ip": "192.168.10.230",
+                        "file": "/sf/data/x/Q2026120301306",
+                        "line": "use zip compress dir: /sf/data/x/Q2026120301306, code: 14",
+                        "exit_code": 14,
+                    }
+                ],
+            }
+        )
+        display = derive(task, now=NOW)["display"]
+
+        assert display["fault_attribution"]["code"] == "LC-COLLECT-003"
+        assert display["fault_attribution"]["stage"] == "S4"
+        # S4 必须被标成失败：completed 只代表"插件跑完了"，不代表有产物
+        assert next(s for s in display["stages"] if s["key"] == "S4")["status"] == "failed"
+        # 不再停留在"核验中"
+        assert display["phase"] != "verifying"
+
     def test_delivered_flips_waiting_to_delivered_conclusion(self):
         """核验通过后同一任务必须自动刷新结论，不能停在等待态。"""
         assert derive(self.waiting_task(), now=NOW)["display"]["conclusion"] == "pending"

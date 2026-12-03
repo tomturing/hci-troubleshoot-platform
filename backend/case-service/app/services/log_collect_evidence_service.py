@@ -235,13 +235,25 @@ def derive_manifest_quality(
     entry_count: int,
     entry_total_bytes: int,
     readable: bool,
+    archive_health: str | None = None,
 ) -> tuple[str, str]:
     """从中央目录事实推导产物质量，返回 ``(quality, reason)``。
 
     只读 zip 中央目录，绝不用 ``unzip -t`` 判完整性：客户包全条目加密，
     密码不对时 ``unzip -t`` 会把一个完全正常的包报成损坏。
+
+    ``archive_health`` 是上报端（桥/5888 探测）给出的自证结论，仅用于区分
+    「包不存在」与「包在但读不出」这两种都表现为 readable=False 的物理事实。
+    readable=False 时不能一律判 unreadable：零产物被写成 LC-TRANSFER-014
+    （包内容无法读取）会给出「请重新收集」的建议，与同单 archive_missing 的
+    「不要重复收集」直接矛盾（2026-12-03 Q2026120301306）。
     """
     if not readable:
+        if str(archive_health or "").strip().lower() == "missing":
+            return "invalid", "missing"
+        if archive_size is None or archive_size <= 0:
+            # 没体积又读不出：物理上就是没有可读产物。
+            return "invalid", "missing"
         return "invalid", "unreadable"
     if archive_size is None or archive_size <= 0:
         return "invalid", "missing"
@@ -359,6 +371,7 @@ async def persist_artifact_manifest(
         entry_count=entry_count,
         entry_total_bytes=entry_total_bytes,
         readable=readable,
+        archive_health=str((evidence_extra or {}).get("archive_health") or "") or None,
     )
     missing_hosts, unexpected_hosts = reconcile_manifest_hosts(
         expected_hosts,

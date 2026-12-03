@@ -520,6 +520,15 @@ func inspectLocalArchive(path string) artifactManifest {
 // 「为什么页面说包不可用，而上传按钮又是灰的」。
 func archiveHealthVerdict(size int64, entryCount int, entryTotalBytes int64, readable bool) string {
 	if !readable {
+		// 读不出来有两种完全不同的物理原因，不能都叫 unreadable：
+		// 「文件不存在」（size 未知/为 0）是**没有产物**，属采集失败；
+		// 「文件在但中央目录读不出」才是内容不可读。
+		// 混为一谈会让平台把"零产物"写成 LC-TRANSFER-014（包内容无法读取），
+		// 文案是"请重新收集"，与同单另一条 archive_missing（"不要重复收集"）
+		// 直接矛盾（2026-12-03 Q2026120301306）。
+		if size <= 0 {
+			return "missing"
+		}
 		return "unreadable"
 	}
 	if size <= 0 {
@@ -595,18 +604,41 @@ func inspectNodeArchive(ctx context.Context, s *sshx.SSHSession, cfg EvidenceCon
 	}
 	quoted := remote.ShellQuote(path)
 	manifest := artifactManifest{Source: "node_zip", ArchivePath: path, ArchiveSize: size, Entries: []manifestEntry{}}
+	windows := archiveTailWindows(size)
+	if len(windows) == 0 {
+		// 体积未知/为 0：节点上根本没有可读的包。必须如实上报 missing——
+		// 这正是「插件打包失败」在证据链里的形态，平台据此重采而不是"重新读取内容"。
+		manifest.Evidence = map[string]any{
+			"reader":         "tail -c + archive/zip",
+			"reason":         "节点上未发现压缩包（体积未知或为 0），无内容可探测",
+			"archive_health": "missing",
+			"declared_size":  size,
+		}
+		postManifest(ctx, cfg, manifest, "log_collect.node_manifest_failed", "节点侧包内容探测上报失败")
+		return
+	}
 	var lastErr error
 	var lastWindow int64
-	for _, window := range archiveTailWindows(size) {
+	for _, window := range windows {
 		lastWindow = window
 		raw, stderr, code, err := s.RunQuickCommandBytes(ctx, "tail -c "+strconv.FormatInt(window, 10)+" "+quoted)
 		if err != nil || code != 0 {
+			// 先看 stderr：`tail: cannot open ... No such file or directory` 是
+			// 「包不存在」，与「包在但读不出」必须分开上报，否则平台会把零产物
+			// 翻译成 LC-TRANSFER-014（内容不可读），给出与事实相反的处置建议。
+			health := "unreadable"
+			reason := "节点侧读取包尾失败，仅保留体积证据"
+			if isArchiveMissingStderr(stderr) {
+				health = "missing"
+				reason = "节点上压缩包不存在（tail 报 No such file or directory）"
+			}
 			manifest.Evidence = map[string]any{
 				"reader":            "tail -c + archive/zip",
 				"exit_code":         code,
 				"stderr":            sshx.TruncateString(stderr, 400),
 				"tail_window_bytes": window,
-				"reason":            "节点侧读取包尾失败，仅保留体积证据",
+				"reason":            reason,
+				"archive_health":    health,
 			}
 			postManifest(ctx, cfg, manifest, "log_collect.node_manifest_failed", "节点侧包内容探测上报失败")
 			return
@@ -628,13 +660,41 @@ func inspectNodeArchive(ctx context.Context, s *sshx.SSHSession, cfg EvidenceCon
 		"reader":            "tail -c + archive/zip",
 		"tail_window_bytes": lastWindow,
 		"reason":            sshx.TruncateString(reason, 400),
-		"archive_health":    "unreadable",
+		"archive_health":    archiveHealthVerdict(manifest.ArchiveSize, manifest.EntryCount, manifest.EntryTotalBytes, false),
 	}
 	postManifest(ctx, cfg, manifest, "log_collect.node_manifest_failed", "节点侧包内容探测上报失败")
 }
 
+// isArchiveMissingStderr 判断 tail 的 stderr 是否在说「文件不存在」。
+//
+// 只认明确的缺失文案：把权限不足、命令缺失也归到 missing，会让平台把
+// 真正的读失败当成「没有产物」而建议重采，反而丢掉可救的现场。
+// 因此不能用裸 `cannot open`（权限不足也是这个前缀），必须连带判定原因短语。
+func isArchiveMissingStderr(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	// 这两种是"读不了"而不是"没有"：权限不足要去改权限，命令缺失要去查基础环境，
+	// 都不是重采能解决的，误判成 missing 会把可救的现场推成重采。
+	for _, exclude := range []string{"permission denied", "command not found", "not permitted"} {
+		if strings.Contains(lower, exclude) {
+			return false
+		}
+	}
+	for _, needle := range []string{"no such file or directory", "cannot stat", "no such file"} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // archiveTailWindows 给出由小到大的读取窗口，避免为一个小包一次拉 16 MiB。
 func archiveTailWindows(size int64) []int64 {
+	if size <= 0 {
+		// 体积为 0 说明包不存在或没量到：`tail -c 0` 只会拿到空输出，
+		// 后面必然走"解析失败"，把「没有包」误报成「包内容读不出」。
+		// 直接返回空窗口，由调用方按 missing 上报。
+		return nil
+	}
 	windows := []int64{archiveTailProbeBytes}
 	if size > archiveTailProbeBytes {
 		windows = append(windows, archiveTailMaxBytes)

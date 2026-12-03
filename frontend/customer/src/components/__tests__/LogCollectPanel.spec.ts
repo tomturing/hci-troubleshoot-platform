@@ -2521,7 +2521,10 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
     const text = wrapper.find('.lc-diagnosis').text()
     expect(text).toContain('LC-UNKNOWN-999')
     expect(text).toContain('任务详情')
-    expect(text).toContain('不要反复重试')
+    // Q2026120301306：兜底文案从"不要反复重试"升级为可执行的处置建议，
+    // 打包失败时先精简所选专项，避免在原配置上反复重试覆盖现场。
+    expect(text).toContain('精简所选专项')
+    expect(text).toContain('不要在原配置上反复重试')
     wrapper.unmount()
   })
 
