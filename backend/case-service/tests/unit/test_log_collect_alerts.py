@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.domain.log_collect_alerts import (
     CODE_IO,
+    CODE_PACKAGE_FAILED,
     CODE_PARTIAL,
     COLLECTION_LOG_SUFFIX,
     extract_collect_alerts,
@@ -82,3 +83,64 @@ def test_primary_is_none_without_alerts():
     assert primary_collect_alert({}) is None
     assert primary_collect_alert({"collect_alerts": "not-a-list"}) is None
     assert COLLECTION_LOG_SUFFIX.endswith("collection_log.log")
+
+
+# ── 打包阶段写盘失败（Q2026120301306）──────────────────────────────────────
+# 真实日志形态：打包返回 14（ZE_WRITE），error 字段为空（stderr 未捕获），
+# 随后 chmod 报 cannot access，最后插件仍打印 `cluster task collect success!`。
+ZIP_FAILURE_LOG = "\n".join(
+    [
+        "2026-12-03 16:17:34,455 - single_collect.py[line:265] - ERROR: "
+        "failed add /sf/etc/halt.d/K25filebeat to tar, error: file: "
+        "/sf/etc/halt.d/K25filebeat -> /sf/etc/init.d/filebeat not exists",
+        "2026-12-03 16:36:10,730 - sfd_main.py[line:698] - INFO: use zip compress dir: "
+        "/sf/data/local/acli/tmp/data/log_collect/Q2026120301306, code: 14, error:",
+        "2026-12-03 16:36:12,786 - sfd_main.py[line:855] - INFO: change result permission, "
+        "cmd: chmod 777 '/sf/data/local/acli/tmp/data/log_collect', code: 0, out: , error:",
+        "2026-12-03 16:36:12,789 - sfd_main.py[line:859] - INFO: change result permission, "
+        "cmd: chmod 777 '/sf/data/local/acli/tmp/data/log_collect/Q2026120301306.zip', "
+        "code: 1, out: , error: chmod: cannot access "
+        "`/sf/data/local/acli/tmp/data/log_collect/Q2026120301306.zip': "
+        "No such file or directory",
+        "2026-12-03 16:36:12,831 - sfd_main.py[line:884] - INFO: cluster task collect success!",
+    ]
+)
+
+
+def test_zip_failure_is_detected_with_exit_code_semantics():
+    """打包失败必须能被云端从节点日志里识别出来，且带上退出码含义。"""
+    alerts = extract_collect_alerts(PATH, ZIP_FAILURE_LOG, trace_id=TRACE, node_ip="192.168.10.230")
+    assert alerts, "zip 打包失败不能被静默忽略"
+    assert all(a["code"] == CODE_PACKAGE_FAILED for a in alerts)
+    first = alerts[0]
+    assert first["exit_code"] == 14
+    assert "ZE_WRITE" in first["line"]
+    # stderr 未捕获这件事本身也要留档，否则事后会以为"没有错误信息"
+    assert "未捕获 stderr" in first["line"]
+
+
+def test_zip_failure_suppresses_partial_file_alert():
+    """包都没生成时，不能说「本次日志仍可使用」——逐文件的 002 必须让位。"""
+    alerts = extract_collect_alerts(PATH, ZIP_FAILURE_LOG)
+    assert CODE_PARTIAL not in [a["code"] for a in alerts]
+
+
+def test_successful_zip_is_not_an_alert():
+    ok = "\n".join(
+        [
+            "2026-12-03 16:36:10,730 - sfd_main.py[line:698] - INFO: "
+            "use zip compress dir: /sf/data/x/Q1, code: 0, error:",
+            "2026-12-03 16:36:12,789 - sfd_main.py[line:859] - INFO: "
+            "chmod 777 '/sf/data/x/Q1.zip', code: 0, out: , error:",
+        ]
+    )
+    assert extract_collect_alerts(PATH, ok) == []
+
+
+def test_primary_prefers_package_failure_over_partial():
+    alerts = [
+        {"code": CODE_PARTIAL, "source": PATH, "file": "/a"},
+        {"code": CODE_IO, "source": PATH, "file": "/b"},
+        {"code": CODE_PACKAGE_FAILED, "source": PATH, "file": "/c"},
+    ]
+    assert primary_collect_alert({"collect_alerts": alerts})["code"] == CODE_PACKAGE_FAILED

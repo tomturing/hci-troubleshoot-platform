@@ -991,6 +991,9 @@ class LogCollectReconcileService:
             task.delivery_finished_at = task.delivery_finished_at or arch_time
             task.finished_at = task.finished_at or arch_time
             task.archive_bind_key = bind_key
+            # 体积不是「按节点路径 stat」得来的，而是 log-server 归档件自身的扫描结果，
+            # 且同一轮已写入 archive_bind_key（强绑定还写 sha256）；
+            # 因此不属于 log_collect_service._is_size_only_backfill 拦截的「同路径串味」场景。
             if arch_size and not task.archive_size:
                 task.archive_size = arch_size
             if arch_sha:

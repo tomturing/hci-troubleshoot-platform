@@ -38,6 +38,14 @@ var contractErrors = map[string]contractError{
 		Component: "acli",
 		Stage:     "S4",
 	},
+	"LC-COLLECT-003": {
+		Title:     "压缩包未能生成",
+		Problem:   "采集已完成，但打包压缩包时写入失败（节点写盘空间不足），压缩包没有生成",
+		Action:    "本次没有可交付的压缩包；请先精简所选专项（少选几个模块）再重新收集一次",
+		Layer:     "COLLECT",
+		Component: "acli",
+		Stage:     "S4",
+	},
 	"LC-ENV-001": {
 		Title:     "不支持的硬件架构",
 		Problem:   "不支持的硬件架构",
@@ -608,8 +616,8 @@ var contractErrors = map[string]contractError{
 	},
 	"LC-TRANSFER-001": {
 		Title:     "压缩包不存在",
-		Problem:   "压缩包不存在",
-		Action:    "未找到采集产物，可能已被清理。",
+		Problem:   "节点上没有可交付的压缩包",
+		Action:    "请先看任务详情的采集过程日志确认打包结果，再重新收集一次",
 		Layer:     "TRANSFER",
 		Component: "bridge",
 		Stage:     "S4",

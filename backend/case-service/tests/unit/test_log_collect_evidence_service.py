@@ -79,6 +79,40 @@ class TestManifestQuality:
             == "invalid"
         )
 
+    def test_unreadable_without_size_is_missing_not_unreadable(self):
+        """零产物不能被写成「包内容无法读取」（Q2026120301306）。
+
+        readable=False 有两种物理事实：文件不存在（无产物，要重采）与
+        文件在但中央目录读不出（内容问题）。都判 unreadable 会让平台挂
+        LC-TRANSFER-014，其建议是「请重新收集」，与同单 archive_missing 的
+        「不要重复收集」直接矛盾。
+        """
+        assert derive_manifest_quality(
+            archive_size=0, entry_count=0, entry_total_bytes=0, readable=False
+        ) == ("invalid", "missing")
+        assert derive_manifest_quality(
+            archive_size=None, entry_count=0, entry_total_bytes=0, readable=False
+        ) == ("invalid", "missing")
+
+    def test_reporter_health_missing_overrides_unreadable(self):
+        """上报端已判定 missing 时，即使传了体积也不能翻回 unreadable。"""
+        assert derive_manifest_quality(
+            archive_size=1024,
+            entry_count=0,
+            entry_total_bytes=0,
+            readable=False,
+            archive_health="missing",
+        ) == ("invalid", "missing")
+
+    def test_big_archive_unreadable_stays_unreadable(self):
+        """有体积、真读不出（加密/损坏）仍然是内容问题，不能被降级成 missing。"""
+        assert derive_manifest_quality(
+            archive_size=2 * 1024**3,
+            entry_count=0,
+            entry_total_bytes=0,
+            readable=False,
+        ) == ("invalid", "unreadable")
+
 
 class TestProbeGrade:
     @pytest.mark.parametrize(

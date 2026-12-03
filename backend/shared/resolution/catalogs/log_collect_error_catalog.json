@@ -621,8 +621,8 @@
       "owner": "customer",
       "retryable": "manual",
       "http_status": 404,
-      "user_hint": "未找到采集产物，可能已被清理。",
-      "ops_hint": "插件 help 明确要求完成后手动删除；归档后需以平台记录为准。"
+      "user_hint": "请先看任务详情的采集过程日志确认打包结果，再重新收集一次",
+      "ops_hint": "产物不存在有两种来源，处置相同（重采）但死因不同：① 打包阶段写盘失败——collection_log.log 有 `use zip compress dir ... code: 14/15/18` 且 chmod 报 cannot access，对应 detail.collect_alerts 的 LC-COLLECT-003；② 包曾被清理或从未落盘。注意插件完成信号早于打包/上传，`cluster task collect success!` 不代表有产物（2026-12-03 Q2026120301306）。"
     },
     {
       "code": "LC-TRANSFER-002",
@@ -997,6 +997,17 @@
       "http_status": 200,
       "user_hint": "本次日志仍可使用；若怀疑缺少某个具体文件，请重新收集",
       "ops_hint": "节点 collection_log.log 出现 `failed add ... to tar, error: file: ... -> ... not exists`：软链目标缺失或文件已被移除。此类跳过不破坏 tar 流结构，与 LC-COLLECT-001 的 EIO 损坏不同，故仅 warning。逐条文件名见 detail.collect_alerts[].evidence。"
+    },
+    {
+      "code": "LC-COLLECT-003",
+      "layer": "COLLECT",
+      "stage": "package",
+      "title_zh": "压缩包未能生成",
+      "owner": "customer",
+      "retryable": "manual",
+      "http_status": 200,
+      "user_hint": "本次没有可交付的压缩包；请先精简所选专项（少选几个模块）再重新收集一次",
+      "ops_hint": "节点 collection_log.log 出现 `use zip compress dir: <dir>, code: <n>, error:` 且 code 非 0：打包阶段写文件失败（Info-ZIP 14=ZE_WRITE 写目标失败，如磁盘满/配额/只读；15=ZE_CREAT 无法创建目标；18=ZE_READ 读源失败）。紧随其后的 `chmod ... <case>.zip` 报 `cannot access ... No such file or directory` 是同一事实的第二处证据——包确实不存在。注意：插件随后仍会打印 `cluster task collect success!`，因为完成信号早于打包/上传（2026-12-03 Q2026120301306 即此形态，平台据此写成 completed/100% 却没有产物）。证据原文见 log_collect_process_log.content_gz 的 collection_log.log 终态快照。"
     }
   ]
 }

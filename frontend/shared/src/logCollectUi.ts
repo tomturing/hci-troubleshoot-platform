@@ -31,7 +31,7 @@ export const UI_TEXT = {
     "uploading": "上传中"
   },
   "fallback": {
-    "no_code": "平台未记录到可定位的错误码：请先看下方诊断卡与任务详情里的 error_message / create_output，记录任务号与调用链ID后提交支持；不要反复重试，避免覆盖现场。",
+    "no_code": "平台未记录到可定位的错误码：请先看下方诊断卡与任务详情里的 error_message / create_output，记录任务号与调用链ID后提交支持；如节点打包阶段失败，可先精简所选专项（少选几个模块）重新收集，不要在原配置上反复重试覆盖现场。",
     "no_path": "平台不提供路径",
     "no_reason": "平台未记录失败原因（可在桥日志中按工单号检索）",
     "unknown": "—"
@@ -171,7 +171,7 @@ export const MISSING_DATA_TEXT = {
   "report_failed": "证据上报失败，请按调用链查看上报错误"
 } as const
 export const UI_FALLBACK = {
-  "no_code": "平台未记录到可定位的错误码：请先看下方诊断卡与任务详情里的 error_message / create_output，记录任务号与调用链ID后提交支持；不要反复重试，避免覆盖现场。",
+  "no_code": "平台未记录到可定位的错误码：请先看下方诊断卡与任务详情里的 error_message / create_output，记录任务号与调用链ID后提交支持；如节点打包阶段失败，可先精简所选专项（少选几个模块）重新收集，不要在原配置上反复重试覆盖现场。",
   "no_path": "平台不提供路径",
   "no_reason": "平台未记录失败原因（可在桥日志中按工单号检索）",
   "unknown": "—"

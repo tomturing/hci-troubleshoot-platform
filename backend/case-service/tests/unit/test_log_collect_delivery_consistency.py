@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from app.domain.log_collect_archive import is_size_only_backfill
 from app.models.log_collect import LogCollectTask
 from app.repositories.log_collect_repo import LogCollectTaskRepository
 from app.schemas.log_collect import LogCollectTaskPatch
@@ -212,3 +213,153 @@ async def test_p1_delivered_clears_stale_attest_error_code(task_service):
     assert task.delivery_status == "delivered"
     assert task.error_code is None
     assert task.error_message is None
+
+
+# ── 同路径体积串味防护（Q2026120301306）─────────────────────────────
+# 节点压缩包按工单号固定命名，同一工单重收会复用同一路径。旧任务以零产物
+# 结束时，若按路径 stat 到新包的体积并回填，就会把"从未产出"显示成
+# "completed + 1.25GB"，页面上看起来像一次成功采集。
+
+
+@pytest.mark.asyncio
+async def test_zero_artifact_task_rejects_size_only_backfill(task_service):
+    """零产物任务的体积只能由带 sha256 的权威探测回填。"""
+
+    service, repo = task_service
+    task = _task(
+        status="completed",
+        archive_path="/sf/data/local/acli/tmp/data/log_collect/Q2026120301306.zip",
+        archive_size=None,
+        object_size=None,
+        archive_sha256=None,
+        integrity_state="unverified",
+    )
+    repo.get_by_id.return_value = task
+
+    await service.update_task(uuid4(), LogCollectTaskPatch(archive_size=1339495228))
+
+    assert task.archive_size is None, "按路径 stat 到的体积不得回填给零产物任务"
+
+
+@pytest.mark.asyncio
+async def test_size_with_sha256_still_accepted(task_service):
+    """带摘要的体积是权威归属证明，必须放行。"""
+
+    service, repo = task_service
+    task = _task(status="completed", archive_size=None, archive_sha256=None,
+                 integrity_state="unverified")
+    repo.get_by_id.return_value = task
+
+    await service.update_task(
+        uuid4(),
+        LogCollectTaskPatch(archive_size=1339495228, archive_sha256="a" * 64),
+    )
+
+    assert task.archive_size == 1339495228
+
+
+@pytest.mark.asyncio
+async def test_existing_size_refresh_not_blocked(task_service):
+    """本任务已有体积时的正常刷新不属于串味。"""
+
+    service, repo = task_service
+    task = _task(status="uploading", archive_size=100, archive_sha256=None,
+                 integrity_state="unverified")
+    repo.get_by_id.return_value = task
+
+    await service.update_task(uuid4(), LogCollectTaskPatch(archive_size=200))
+
+    assert task.archive_size == 200
+
+
+@pytest.mark.asyncio
+async def test_verified_artifact_size_update_not_blocked(task_service):
+    """已核验产物是权威事实，后续体积更新不得被拦。"""
+
+    service, repo = task_service
+    task = _task(status="completed", archive_size=None, archive_sha256=None,
+                 integrity_state="verified")
+    repo.get_by_id.return_value = task
+
+    await service.update_task(uuid4(), LogCollectTaskPatch(archive_size=999))
+
+    assert task.archive_size == 999
+
+
+@pytest.mark.asyncio
+async def test_first_artifact_registration_with_size_passes(task_service):
+    """首次登记产物时体积是伴生事实，不能当成串味拦掉。
+
+    P1 插件自报完成时只给 archive_path + archive_size（桥不产 sha256），
+    若按"无摘要即串味"一刀切，正常任务的产物体积会被静默丢弃。
+    """
+
+    service, repo = task_service
+    task = _task(
+        status="uploading",
+        archive_path=None,
+        archive_size=None,
+        object_size=None,
+        archive_sha256=None,
+        integrity_state="unverified",
+    )
+    repo.get_by_id.return_value = task
+
+    await service.update_task(
+        uuid4(),
+        LogCollectTaskPatch(
+            archive_path="/sf/data/local/acli/tmp/data/log_collect/Q1.zip",
+            archive_size=1339495228,
+        ),
+    )
+
+    assert task.archive_size == 1339495228
+
+
+# ── 判据单一事实源：运行态原生 UPDATE 与 update_task 必须同判 ───────────
+# Q2026120301306 现场教训：只在 update_task 加拦截无效——桥每 10 秒推一次
+# runtime_state，走 put_runtime_state 的原生 UPDATE，绕过 ORM 层直接写体积。
+# 数据订正后 11 分钟就被写回同一数值。因此判据必须落在 domain 层。
+
+
+def test_size_only_backfill_rejects_zero_artifact_task():
+    """零产物 + 无摘要 + 纯体积 + 无归属补齐 → 拦。"""
+
+    assert is_size_only_backfill(
+        incoming_size=1339495228,
+        incoming_sha256=None,
+        current_size=None,
+        current_object_size=None,
+        current_sha256=None,
+        integrity_state="unverified",
+        completes_artifact=False,
+    )
+
+
+def test_size_only_backfill_allows_zero_size_and_none():
+    """没有体积或非正体积不属于串味（探测失败时的缺省值）。"""
+
+    for size in (None, 0, -1):
+        assert not is_size_only_backfill(
+            incoming_size=size,
+            incoming_sha256=None,
+            current_size=None,
+            current_object_size=None,
+            current_sha256=None,
+            integrity_state="unverified",
+            completes_artifact=False,
+        )
+
+
+def test_size_only_backfill_allows_artifact_completion_in_same_write():
+    """同一请求补齐归属证据时放行（正常完成登记）。"""
+
+    assert not is_size_only_backfill(
+        incoming_size=123,
+        incoming_sha256=None,
+        current_size=None,
+        current_object_size=None,
+        current_sha256=None,
+        integrity_state="unverified",
+        completes_artifact=True,
+    )

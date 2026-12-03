@@ -664,6 +664,37 @@ export const FAULT_CATALOG = {
     "title_zh": "个别文件未纳入压缩包",
     "tone": "warning"
   },
+  "LC-COLLECT-003": {
+    "action": "本次没有可交付的压缩包；请先精简所选专项（少选几个模块）再重新收集一次",
+    "admin_detail": "节点 collection_log.log 出现 `use zip compress dir: <dir>, code: <n>, error:` 且 code 非 0：打包阶段写文件失败（Info-ZIP 14=ZE_WRITE 写目标失败，如磁盘满/配额/只读；15=ZE_CREAT 无法创建目标；18=ZE_READ 读源失败）。紧随其后的 `chmod ... <case>.zip` 报 `cannot access ... No such file or directory` 是同一事实的第二处证据——包确实不存在。注意：插件随后仍会打印 `cluster task collect success!`，因为完成信号早于打包/上传（2026-12-03 Q2026120301306 即此形态，平台据此写成 completed/100% 却没有产物）。证据原文见 log_collect_process_log.content_gz 的 collection_log.log 终态快照。",
+    "business_stage": "package",
+    "check": [
+      "查看任务详情的「采集告警」一行，确认提示的是“压缩包未能生成”。",
+      "记录错误码 LC-COLLECT-003 与工单号，便于支持定位。"
+    ],
+    "component": "acli",
+    "evidence": "detail.collect_alerts[] (code=LC-COLLECT-003, source, node_ip, line, collected_at)、log_collect_process_log.content_gz",
+    "fix": [
+      "精简所选专项：只勾选本次排查真正需要的模块（如仅「其他」），缩小打包体积后重新收集；这是无需清理节点、最安全的处置方式。",
+      "若必须全量采集：请先由管理员确认节点 /sf/data 所在分区可用空间，再重新收集一次；平台不提供删除命令，不要自行清理节点文件。",
+      "若反复出现，请把工单号与错误码反馈给技术支持；不要在同一目录反复重试覆盖现场。"
+    ],
+    "http_status": 200,
+    "kind": "runtime",
+    "layer": "COLLECT",
+    "match_keywords": [
+      "压缩包未能生成",
+      "use zip compress dir",
+      "code: 14"
+    ],
+    "owner": "customer",
+    "problem": "采集已完成，但打包压缩包时写入失败（节点写盘空间不足），压缩包没有生成",
+    "retryable": "manual",
+    "scope": "intranet",
+    "stage": "S4",
+    "title_zh": "压缩包未能生成",
+    "tone": "error"
+  },
   "LC-ENV-001": {
     "action": "当前 HCI 节点架构不在支持范围（仅 x86_64 / aarch64），请确认节点类型。",
     "admin_detail": "检查 uname -m；若为客户定制架构需产品侧适配。",
@@ -1054,8 +1085,8 @@ export const FAULT_CATALOG = {
     "tone": "error"
   },
   "LC-HCI-002": {
-    "action": "请联系管理员确认/sf可用空间，不要自行删除文件",
-    "admin_detail": "用 probe.available_mb 与 archive_size 比对；磁盘压力会触发 Pod 驱逐并造成全栈中断，禁止在界面给出删除命令。",
+    "action": "清理不必要的文件或者减少收集专项",
+    "admin_detail": "用 probe.available_mb 与 archive_size 比对；磁盘压力会触发 Pod 驱逐并造成全栈中断，禁止在界面给出删除命令。注意 probe 是探测时刻的快照，采集/打包失败后插件会清理中间文件，事后 df 会恢复——不得用事后 df 否定事发时刻的满盘（2026-12-03 Q2026120301306：/sf/data 8.0M 挂载点 100% 满，/sf/log 20G 用 16G，zip 两次以 ZE_WRITE 失败，仅采「其他」单模块 1.25GiB 即成功）。",
     "check": [],
     "component": "hci",
     "evidence": "log_collect.probe.available_mb、archive_size_probe.diag",
@@ -1065,11 +1096,11 @@ export const FAULT_CATALOG = {
     "layer": "ATTRIBUTION",
     "match_keywords": [],
     "owner": "platform",
-    "problem": "HCI磁盘空间不足",
+    "problem": "磁盘空间不足，请检查/sf/data/local可用空间",
     "retryable": "manual",
     "scope": "intranet",
     "stage": "S4",
-    "title_zh": "HCI磁盘空间不足",
+    "title_zh": "磁盘空间不足",
     "tone": "error"
   },
   "LC-HCI-003": {
@@ -2705,16 +2736,18 @@ export const FAULT_CATALOG = {
     "tone": "error"
   },
   "LC-TRANSFER-001": {
-    "action": "未找到采集产物，可能已被清理。",
-    "admin_detail": "插件 help 明确要求完成后手动删除；归档后需以平台记录为准。",
+    "action": "请先看任务详情的采集过程日志确认打包结果，再重新收集一次",
+    "admin_detail": "产物不存在有两种来源，处置相同（重采）但死因不同：① 打包阶段写盘失败——collection_log.log 有 `use zip compress dir ... code: 14/15/18` 且 chmod 报 cannot access，对应 detail.collect_alerts 的 LC-COLLECT-003；② 包曾被清理或从未落盘。注意插件完成信号早于打包/上传，`cluster task collect success!` 不代表有产物（2026-12-03 Q2026120301306）。",
     "business_stage": "package",
     "check": [
-      "按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"
+      "按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。",
+      "若「采集告警」显示「压缩包未能生成」，说明是打包阶段写盘失败。"
     ],
     "component": "bridge",
-    "evidence": "detail.spc_hosts / bridge_execution_logs（TRANSFER 层原始输出）",
+    "evidence": "detail.spc_hosts / detail.collect_alerts / bridge_execution_logs（TRANSFER 层原始输出）",
     "fix": [
-      "未找到采集产物，可能已被清理。"
+      "先看任务详情里的采集过程日志确认打包是否失败，再重新收集一次。",
+      "若反复出现，请把工单号与错误码反馈给技术支持。"
     ],
     "http_status": 404,
     "kind": "runtime",
@@ -2723,7 +2756,7 @@ export const FAULT_CATALOG = {
       "压缩包不存在"
     ],
     "owner": "customer",
-    "problem": "压缩包不存在",
+    "problem": "节点上没有可交付的压缩包",
     "retryable": "manual",
     "scope": "local",
     "stage": "S4",
