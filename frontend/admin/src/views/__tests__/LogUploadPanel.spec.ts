@@ -37,6 +37,7 @@ const syncApi = vi.hoisted(() => ({
   fetchSyncArtifacts: vi.fn(),
   deleteSyncArtifact: vi.fn(),
   createSyncJob: vi.fn(),
+  cancelSyncJob: vi.fn(),
 }))
 
 vi.mock('@/api/ticketSync', async (importOriginal) => {
@@ -94,6 +95,7 @@ beforeEach(() => {
   syncApi.fetchSyncArtifacts.mockResolvedValue({ items: [], root: null })
   syncApi.deleteSyncArtifact.mockResolvedValue(undefined)
   syncApi.createSyncJob.mockResolvedValue(undefined)
+  syncApi.cancelSyncJob.mockResolvedValue(undefined)
   api.getAdminTask.mockResolvedValue({ ...doneTask, transfer: null, network: null })
   api.getHostResults.mockResolvedValue({ task_id: 'task-done', items: [], reported_at: null, source: 'bridge_execution_logs' })
   api.getTransferMetrics.mockResolvedValue({ task_id: 'task-done', items: [], latest: null })
@@ -362,6 +364,108 @@ describe('LogUploadPanel', () => {
     confirm.mockRestore()
     wrapper.unmount()
   })
+
+  it('「同步」按钮在「重置」之后，且工单号仍只有一个输入框', async () => {
+    const wrapper = await mountPanel()
+    const labels = wrapper.findAll('button').map((item) => item.text())
+    expect(labels.indexOf('同步')).toBeGreaterThan(labels.indexOf('重置'))
+    // 需求明确复用筛选框：多一个输入框会出现"两处工单号各写一半"的歧义。
+    const ticketInputs = wrapper.findAll('input').filter((item) => item.attributes('placeholder') === '工单号')
+    expect(ticketInputs).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('空工单号或格式错误时不发同步请求', async () => {
+    const wrapper = await mountPanel()
+    const syncButton = wrapper.findAll('button').find((item) => item.text() === '同步')!
+
+    await syncButton.trigger('click')
+    await flushPromises()
+    expect(syncApi.createSyncJob).not.toHaveBeenCalled()
+
+    const ticketInput = wrapper.find('input[placeholder="工单号"]')
+    await ticketInput.setValue('Q2026')
+    await syncButton.trigger('click')
+    await flushPromises()
+    expect(syncApi.createSyncJob).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('按工单号手动同步：无任务行的工单也能提交并显示最终结果', async () => {
+    // 手工上传到日志服务器的包没有采集任务行，只能靠这条入口发起同步。
+    const orphanTicket = 'Q2026111000999'
+    syncApi.fetchSyncArtifacts.mockResolvedValue({
+      items: [{ ...readyArtifact, ticketId: orphanTicket }],
+      root: '/sf/tickets',
+    })
+    const wrapper = await mountPanel()
+    const ticketInput = wrapper.find('input[placeholder="工单号"]')
+    await ticketInput.setValue(orphanTicket)
+    const syncButton = wrapper.findAll('button').find((item) => item.text() === '同步')!
+    await syncButton.trigger('click')
+    await flushPromises()
+
+    expect(syncApi.createSyncJob).toHaveBeenCalledWith(orphanTicket)
+    const line = wrapper.find('.upload-sync-line')
+    expect(line.exists()).toBe(true)
+    expect(line.text()).toContain(`同步 ${orphanTicket}`)
+    expect(line.text()).toContain('已同步解压')
+    expect(line.text()).toContain('解压占用 2.0 MiB')
+    wrapper.unmount()
+  })
+
+  it('手动同步进行中展示拉取进度，409 视为正在同步而不是失败', async () => {
+    const ticket = 'Q2026111000998'
+    syncApi.fetchSyncArtifacts.mockResolvedValue({
+      items: [{
+        ticketId: ticket,
+        phase: 'fetching',
+        directoryReady: false,
+        directoryUpdatedAt: null,
+        extractedBytes: null,
+        completedAt: null,
+        job: {
+          ticketId: ticket,
+          phase: 'fetching',
+          receivedBytes: 45 * 1024 * 1024,
+          totalBytes: 100 * 1024 * 1024,
+          extractedBytes: 0,
+          fileCount: 0,
+          currentArchive: null,
+          errorCode: null,
+          message: null,
+          acceptedAt: '2026-12-03T07:00:00Z',
+          startedAt: '2026-12-03T07:00:01Z',
+          updatedAt: '2026-12-03T07:00:20Z',
+        },
+      }],
+      root: '/sf/tickets',
+    })
+    const wrapper = await mountPanel()
+    await wrapper.find('input[placeholder="工单号"]').setValue(ticket)
+    const syncButton = wrapper.findAll('button').find((item) => item.text() === '同步')!
+    await syncButton.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.upload-sync-line').text()).toContain('拉取中 45%')
+    // 同步中必须有止损入口：这个按钮可能拉起几十 GB 的拉取。
+    const cancelButton = wrapper.findAll('button').find((item) => item.text() === '取消同步')!
+    expect(cancelButton.exists()).toBe(true)
+    await cancelButton.trigger('click')
+    await flushPromises()
+    expect(syncApi.cancelSyncJob).toHaveBeenCalledWith(ticket)
+    wrapper.unmount()
+
+    // 409：该工单已有在跑的任务，直接跟踪进度，不报"提交失败"。
+    syncApi.createSyncJob.mockRejectedValueOnce({ response: { status: 409 } })
+    const second = await mountPanel()
+    await second.find('input[placeholder="工单号"]').setValue(ticket)
+    await second.findAll('button').find((item) => item.text() === '同步')!.trigger('click')
+    await flushPromises()
+    expect(second.find('.upload-sync-line').text()).toContain('拉取中 45%')
+    expect(second.find('.upload-sync-line').text()).not.toContain('提交失败')
+    second.unmount()
+  })
+
 
   it('卸载时清理两个定时器，切走页签后不再轮询', async () => {
     const clearSpy = vi.spyOn(globalThis, 'clearInterval')
