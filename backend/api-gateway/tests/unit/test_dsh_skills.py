@@ -12,6 +12,7 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 _svc = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -115,11 +116,33 @@ def test_save_forwards_body_and_path():
             json={"path": "scripts/run.sh", "content": "#!/bin/sh\n", "note": "热修"},
         )
     assert response.status_code == 200
-    assert captured["url"].endswith("/__internal/skills/ai-troubleshoot/file")
+    assert captured["url"].endswith("/__internal/skills/skills/ai-troubleshoot/file")
     assert captured["method"] == "PUT"
     assert captured["json"]["path"] == "scripts/run.sh"
     assert captured["json"]["content"] == "#!/bin/sh\n"
     assert captured["json"]["note"] == "热修"
+
+
+@pytest.mark.parametrize(
+    ("method", "public_path", "internal_path", "body"),
+    [
+        ("GET", "/api/dsh/skills", "/__internal/skills/skills", None),
+        ("GET", "/api/dsh/skills/ai-troubleshoot", "/__internal/skills/skills/ai-troubleshoot", None),
+        ("GET", "/api/dsh/skills/ai-troubleshoot/history", "/__internal/skills/skills/ai-troubleshoot/history", None),
+        ("GET", "/api/dsh/skills/ai-troubleshoot/versions/v1/files", "/__internal/skills/skills/ai-troubleshoot/versions/v1/files", None),
+        ("GET", "/api/dsh/skills/ai-troubleshoot/versions/v1/file?path=SKILL.md", "/__internal/skills/skills/ai-troubleshoot/versions/v1/file", None),
+        ("PUT", "/api/dsh/skills/ai-troubleshoot/file", "/__internal/skills/skills/ai-troubleshoot/file", {"path": "SKILL.md", "content": "x"}),
+        ("POST", "/api/dsh/skills/ai-troubleshoot/activate", "/__internal/skills/skills/ai-troubleshoot/activate", {"version": "v1"}),
+        ("DELETE", "/api/dsh/skills/ai-troubleshoot/versions/v1", "/__internal/skills/skills/ai-troubleshoot/versions/v1", None),
+    ],
+)
+def test_every_route_keeps_the_skills_root_prefix(method, public_path, internal_path, body):
+    """所有 8 条路由都必须带上 /skills 根，否则详情/文件/版本会报「未知路径」。"""
+    patcher, captured = _patch_upstream(200, {})
+    with patcher:
+        response = _admin_client().request(method, public_path, json=body)
+    assert response.status_code == 200
+    assert captured["url"].split("?")[0].endswith(internal_path)
 
 
 def test_upstream_failure_returns_503():

@@ -10,8 +10,8 @@ DSH 技能管理代理路由（管理台专用）
 
 链路：
     admin-ui -> api-gateway(/api/dsh/skills, require_admin)
-             -> Service:8080/__internal/skills/  (dsh-proxy)
-             -> 127.0.0.1:<adminPort>            (技能管理服务)
+             -> Service:8080/__internal/skills/skills/...  (dsh-proxy 剥掉 /__internal/skills/ 前缀)
+             -> 127.0.0.1:<adminPort>/skills/... (技能管理服务路由根)
 
 安全约定：
 - 所有路由强制管理员；`/__internal/` 不匹配 Ingress 的 `/dsh` 前缀，公网不可达。
@@ -83,9 +83,15 @@ async def _forward(
     params: dict | None = None,
     timeout: float = READ_TIMEOUT_SECONDS,
 ) -> dict:
-    """把请求转发给 Pod 内技能管理服务，并统一错误语义。"""
+    """把请求转发给 Pod 内技能管理服务，并统一错误语义。
+
+    `path` 是技能管理服务 `/skills` 根下的相对路径。dsh-proxy 的
+    `location /__internal/skills/` 会把整个前缀剥掉再转给 127.0.0.1:3099，
+    所以内部 URL 必须包含两段 `skills`：外层是 nginx location，内层才是
+    技能管理服务的路由根。缺任何一段都会让上游返回 404「未知路径」或被 301。
+    """
     trace_id = get_current_trace_id()
-    url = f"{_service_url(instance)}/__internal/skills{path}"
+    url = f"{_service_url(instance)}/__internal/skills/skills{path}"
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -182,10 +188,7 @@ def _register(prefix: str, instance: str) -> None:
 
     @router.get(f"{prefix}/skills")
     async def list_skills() -> dict:
-        # 必须带一个路径段再进内部前缀：dsh-proxy 的 location 以斜杠结尾，
-        # 请求 `/__internal/skills` 会被 301 到 `/__internal/skills/`，
-        # 而 nginx 剥离前缀后剩下的 `skills` 才是技能管理服务的列表路径。
-        return await _forward(instance, "GET", "/skills")
+        return await _forward(instance, "GET", "")
 
     @router.get(f"{prefix}/skills/{{name}}")
     async def get_skill(name: str) -> dict:
