@@ -143,7 +143,6 @@ const filters = reactive({
   // 默认「当天」：管理员进入页面第一诉求是看今天的任务；近 7 天会把昨天的行混进来。
   days: 1,
   case_id: '',
-  node_ip: '',
   upload_mode: '',
   status: '',
   delivery_status: '',
@@ -190,7 +189,6 @@ function buildQuery(): AdminTaskFilters {
     page_size: pageSize.value,
     days: filters.days,
     case_id: filters.case_id.trim() || undefined,
-    node_ip: filters.node_ip.trim() || undefined,
     upload_mode: filters.upload_mode || undefined,
     status: filters.status || undefined,
     delivery_status: filters.delivery_status || undefined,
@@ -339,7 +337,7 @@ function handlePageSizeChange(nextSize: number) {
 
 function resetFilters() {
   Object.assign(filters, {
-    days: 1, case_id: '', node_ip: '', upload_mode: '', status: '', delivery_status: '',
+    days: 1, case_id: '', upload_mode: '', status: '', delivery_status: '',
     includeSynthetic: false,
   })
   search()
@@ -1065,13 +1063,6 @@ const summaryCells = computed(() => [
           placeholder="工单号"
           clearable
           style="width: 170px"
-          @keyup.enter="search"
-        />
-        <el-input
-          v-model="filters.node_ip"
-          placeholder="发起节点 IP"
-          clearable
-          style="width: 160px"
           @keyup.enter="search"
         />
         <el-select
