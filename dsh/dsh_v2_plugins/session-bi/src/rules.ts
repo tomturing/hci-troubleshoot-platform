@@ -6,6 +6,10 @@ import type { WeComFeedbackRecord, SessionOpsRecord, OperationalQuality } from '
 import type { TicketStatus } from './labels.js'
 import { parseSessionRegistration, parseTaskEnvelope } from './parser.js'
 
+export interface TicketOwnerLookup {
+  lookup(ticketId: string): Promise<string | undefined>
+}
+
 export interface RulePackageManifest {
   readonly packageId: string
   readonly version: string
@@ -66,6 +70,8 @@ export class RulePackageStore implements SessionOpsRuntime {
     workspaceRoot: string,
     analysisRoot: string,
     private readonly records: SessionOpsStore,
+    private readonly ticketOwnerLookup?: TicketOwnerLookup,
+    private readonly reportTicketOwnerLookupError: (message: string) => void = () => undefined,
   ) {
     this.packageRoot = resolve(packageRoot)
     this.workspaceRoot = resolve(workspaceRoot)
@@ -96,7 +102,8 @@ export class RulePackageStore implements SessionOpsRuntime {
     if (manifest === undefined) throw new Error(`规则包不存在：${key}。请在“会话运营 BI → 规则包管理”上传对应 ZIP 版本后重试。`)
     const materialized = directory === undefined ? { mode: 'prompt' as const } : await this.materialize(manifest, directory, key)
     const prompt = await this.readPrompt(manifest, directory, materialized.mode, materialized.path)
-    if (registration !== undefined) await this.records.bindRegistration(sessionId, registration)
+    const resolvedRegistration = await this.resolveRegistration(directory, registration)
+    if (resolvedRegistration !== undefined) await this.records.bindRegistration(sessionId, resolvedRegistration)
     await this.records.bindRulePackageWithMaterialization(sessionId, key, materialized.path, materialized.mode)
     return {
       packageId: manifest.packageId,
@@ -105,6 +112,33 @@ export class RulePackageStore implements SessionOpsRuntime {
       prompt,
       ...(materialized.path === undefined ? {} : { materializedPath: materialized.path }),
       materializationMode: materialized.mode,
+    }
+  }
+
+  private async resolveRegistration(
+    directory: string | undefined,
+    registration: {
+      readonly responsiblePerson?: string
+      readonly responsibleGroup?: string
+      readonly directory?: string
+      readonly problemDescription?: string
+    } | undefined,
+  ): Promise<typeof registration> {
+    if (
+      registration === undefined
+      || registration.responsiblePerson?.trim()
+      || directory === undefined
+      || this.ticketOwnerLookup === undefined
+    ) return registration
+
+    const ticketId = basename(directory)
+    try {
+      const responsiblePerson = await this.ticketOwnerLookup.lookup(ticketId)
+      if (responsiblePerson === undefined) return registration
+      return { ...registration, responsiblePerson }
+    } catch (error) {
+      this.reportTicketOwnerLookupError(`工单 ${ticketId} 责任人查询失败：${String(error)}`)
+      return registration
     }
   }
 

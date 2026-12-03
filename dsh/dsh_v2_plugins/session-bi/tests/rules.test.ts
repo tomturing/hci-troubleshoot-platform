@@ -33,6 +33,41 @@ describe('RulePackageStore', () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+  it('fills a missing responsible person from the ticket directory owner lookup', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-owner-'))
+    try {
+      const workspace = join(root, 'workspace')
+      const task = join(workspace, 'Q2026091200031')
+      await mkdir(task, { recursive: true })
+      const records = new SessionOpsStore(join(root, 'records.json'), 100)
+      await records.initialize()
+      const rules = new RulePackageStore(
+        join(root, 'packages'),
+        workspace,
+        join(root, 'analysis'),
+        records,
+        { lookup: async (ticketId) => ticketId === 'Q2026091200031' ? '陈怀86893' : undefined },
+      )
+      await rules.initialize()
+
+      await rules.prepareWebSession('owner-session', '目录：Q2026091200031；问题：scp 网口未连接')
+
+      expect(records.get('owner-session')).toMatchObject({
+        directory: await realpath(task),
+        problemDescription: 'scp 网口未连接',
+        responsiblePerson: '陈怀86893',
+        registrationStatus: 'registered',
+      })
+      await records.hydrate('owner-session', { id: 'owner-session', createdAt: 1 } as never, [])
+      expect(records.get('owner-session')).toMatchObject({
+        responsiblePerson: '陈怀86893',
+        registrationStatus: 'registered',
+      })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('seeds the workspace, copies a selected package into an empty task directory, and binds the session', async () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-rules-'))
     try {

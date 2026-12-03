@@ -1,3 +1,4 @@
+import type { SessionReview } from './operations.js'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { validIssueLabels } from './labels.js'
 
@@ -23,7 +24,7 @@ export interface SessionRegistration {
   readonly rawMessage: string
 }
 
-export interface SessionOpsRecord {
+export interface SessionOpsRecord extends SessionReview {
   readonly sessionId: string
   readonly createdAt: number
   readonly updatedAt: number

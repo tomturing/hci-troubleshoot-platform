@@ -124,6 +124,7 @@ function agentContext(
     commandId: 'test-command',
     result: { kind: 'success' as const, text: 'Harness command completed' },
   })),
+  intermediateEvents: unknown[] = [],
 ): never {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
   const events: unknown[] = []
@@ -134,6 +135,7 @@ function agentContext(
     session: { events },
     ctx: { on: vi.fn(() => vi.fn()) },
     followup: vi.fn(() => {
+      events.push(...intermediateEvents)
       events.push({
         type: 'assistant/message',
         data: {
@@ -287,6 +289,25 @@ describe('WeComHarnessBridge', () => {
     expect(client.replies[1]?.items).toHaveLength(1)
     expect(client.activeMarkdown).toEqual([])
     expect(client.activeCards).toEqual([])
+    await bridge.stop()
+  })
+
+  it('sends an initial diagnosis plan as a separate Markdown message before the final stream', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(agentContext(undefined, [{
+      type: 'assistant/message',
+      data: { message: { content: [
+        { type: 'text', text: '## 初始排查计划\n\n### 诊断起点\n- 故障现象：存储异常\n\n### Harness 初步推测\n- 可能原因：路径超时' },
+        { type: 'tool-call', name: 'support_inventory', arguments: '{}' },
+      ] } },
+    }]), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('请排查存储异常', 'm-plan'))
+
+    expect(client.activeMarkdown).toHaveLength(1)
+    expect(client.activeMarkdown[0]?.content).toContain('## 初始排查计划')
+    expect(client.replies.at(-1)?.content).toBe('# Model reply\n\n- first\n- second')
+    expect(client.replies.at(-1)?.finish).toBe(true)
     await bridge.stop()
   })
 
