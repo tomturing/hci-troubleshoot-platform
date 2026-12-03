@@ -47,10 +47,7 @@ onMounted(loadDshUrl)
     <el-card class="dsh-offline-card">
       <div v-loading="dshLoading" class="dsh-offline-content">
         <div class="dsh-actions-bar">
-          <div>
-            <div class="dsh-title">DSH小服</div>
-            <div class="dsh-subtitle">deepseek-harness-wecom + session-bi + DSH-V2</div>
-          </div>
+          <span class="dsh-info-text">DSH小服（deepseek-harness-wecom + session-bi + DSH-V2）</span>
           <div class="dsh-offline-actions">
             <el-button v-if="fullscreenSupported" size="small" @click="toggleFullscreen">
               <el-icon style="margin-right: 4px"><FullScreen /></el-icon>
@@ -134,23 +131,27 @@ onMounted(loadDshUrl)
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 14px;
+  /* 单行标题栏：与 DSH小智页对齐的内边距，不再给标题留第二行空间 */
+  padding: 8px 16px;
   margin-bottom: 12px;
   border-left: 4px solid #67c23a;
   background: #f8fff5;
   flex: none;
 }
 
-.dsh-title {
-  color: #303133;
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.dsh-subtitle {
-  margin-top: 4px;
-  color: #909399;
-  font-size: 12px;
+/*
+ * 标题固定单行：技术栈标识并入同一行，窄屏下用省略号截断，
+ * 避免再次换行把标题栏撑成两行（这正是本次要修的问题）。
+ */
+.dsh-info-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: #606266;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dsh-offline-actions {
