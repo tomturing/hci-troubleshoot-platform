@@ -887,17 +887,17 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
-  it('六个筛选项与压测开关全部进入请求，默认不含压测任务', async () => {
+  it('五个筛选项与压测开关全部进入请求，默认不含压测任务', async () => {
     const wrapper = await mountPanel()
     const firstCall = api.listAdminTasks.mock.calls[0][0]
     expect(firstCall.include_synthetic).toBeUndefined()
+    // 发起节点 IP 筛选已移除：节点仍作为列展示，但不再作为查询条件
+    expect(wrapper.findAll('input').some((item) => item.attributes('placeholder') === '发起节点 IP')).toBe(false)
 
     api.listAdminTasks.mockClear()
     const inputs = wrapper.findAll('input')
     const caseInput = inputs.find((item) => item.attributes('placeholder') === '工单号')
-    const ipInput = inputs.find((item) => item.attributes('placeholder') === '发起节点 IP')
     await caseInput!.setValue('Q123')
-    await ipInput!.setValue('10.10.10.1')
 
     const selects = wrapper.findAllComponents({ name: 'ElSelect' })
     // 顺序：周期 / 交付路径 / 采集状态 / 交付结论
@@ -916,12 +916,12 @@ describe('LogUploadPanel', () => {
     const lastCall = api.listAdminTasks.mock.calls.at(-1)?.[0]
     expect(lastCall).toMatchObject({
       case_id: 'Q123',
-      node_ip: '10.10.10.1',
       upload_mode: 'bridge_relay',
       status: 'creating',
       delivery_status: 'queued',
       include_synthetic: true,
     })
+    expect(lastCall).not.toHaveProperty('node_ip')
     wrapper.unmount()
   })
 
