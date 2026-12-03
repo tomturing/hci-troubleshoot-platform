@@ -14,6 +14,7 @@
  */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import type { TableInstance } from 'element-plus'
 import {
   BUCKET_LABELS,
   CONCLUSION_TONES,
@@ -95,6 +96,12 @@ const manualSync = reactive({
 const manualSyncBusy = ref(false)
 let manualSyncTimer: number | null = null
 let manualSyncTicks = 0
+// 批量删除本地副本：同步服务只提供单工单 DELETE，批量由前端串行发起。
+// 勾选只对「有可删副本」的行开放，避免选了却什么都不发生。
+const tableRef = ref<TableInstance | null>(null)
+const selectedRows = ref<AdminLogCollectTask[]>([])
+const batchDeleting = ref(false)
+const batchProgress = ref('')
 const detailVisible = ref(false)
 const detailTask = ref<AdminLogCollectTask | null>(null)
 const detailData = ref<AdminTaskDetail | null>(null)
@@ -252,9 +259,20 @@ async function pollProgress(includeDelivered = false) {
   }
 }
 
+/**
+ * 换查询条件或翻页即换了一批行：勾选必须清空。
+ * 表格开启了 reserve-selection（防止 10s 自动刷新把勾选清掉），代价是跨页保留，
+ * 所以这里必须显式清，避免用户删掉"当前根本看不见"的工单。
+ */
+function clearRowSelection() {
+  tableRef.value?.clearSelection()
+  selectedRows.value = []
+}
+
 function search() {
   page.value = 1
   progressSeq += 1
+  clearRowSelection()
   void load({ clearOnError: true }).then(() => pollProgress(true))
 }
 
@@ -267,6 +285,7 @@ function search() {
 function handlePageChange(nextPage: number) {
   page.value = nextPage
   progressSeq += 1
+  clearRowSelection()
   void load().then(() => pollProgress(true))
 }
 
@@ -275,6 +294,7 @@ function handlePageSizeChange(nextSize: number) {
   pageSize.value = nextSize
   page.value = 1
   progressSeq += 1
+  clearRowSelection()
   void load().then(() => pollProgress(true))
 }
 
@@ -539,6 +559,25 @@ function canManualSync(row: AdminLogCollectTask): boolean {
   return !RUNNING_PHASES.includes(item.phase)
 }
 
+/** 已被手动删除：本地副本没了，原件仍在日志源服务器上，且不会再被自动拉回。 */
+function isManuallyDeleted(row: AdminLogCollectTask): boolean {
+  const item = syncOf(row)
+  return !!item && item.phase === 'cleaned' && item.cleanupReason === 'manual'
+}
+
+/** 选中行里真正可删的工单号（去重：同一工单可能对应多条任务行）。 */
+const deletableSelectedIds = computed(() => {
+  const ids = new Set<string>()
+  for (const row of selectedRows.value) {
+    if (canDeleteSync(row) && row.case_id) ids.add(row.case_id)
+  }
+  return [...ids]
+})
+
+function handleSelectionChange(selection: AdminLogCollectTask[]) {
+  selectedRows.value = selection
+}
+
 function stopManualSyncPolling() {
   if (manualSyncTimer !== null) {
     window.clearInterval(manualSyncTimer)
@@ -697,24 +736,94 @@ async function handleDeleteSync(row: AdminLogCollectTask) {
     await deleteSyncArtifact(item.ticketId)
     ElMessage.success('本地副本已删除，后续不再自动同步')
     // 立即回写本地状态，避免等下一轮轮询按钮还停留在"删除副本"。
-    syncArtifacts.value = {
-      ...syncArtifacts.value,
-      [item.ticketId]: {
-        ...item,
-        phase: 'cleaned',
-        directoryReady: false,
-        extractedBytes: null,
-        completedAt: null,
-        syncedAt: item.completedAt ?? item.syncedAt ?? null,
-        cleanedAt: new Date().toISOString(),
-        cleanupReason: 'manual',
-      },
-    }
+    markManuallyDeleted(item.ticketId)
   } catch (error: any) {
     ElMessage.error(`删除失败：${error?.response?.data?.message ?? error?.message ?? error}`)
   } finally {
     void loadSyncArtifacts()
   }
+}
+
+/** 本地先把工单标成「手动删除」：删除接口已返回，界面不必等下一轮 /artifacts 扫描。 */
+function markManuallyDeleted(ticketId: string) {
+  const item = syncArtifacts.value[ticketId]
+  if (!item) return
+  const now = new Date().toISOString()
+  syncArtifacts.value = {
+    ...syncArtifacts.value,
+    [ticketId]: {
+      ...item,
+      phase: 'cleaned',
+      directoryReady: false,
+      extractedBytes: null,
+      completedAt: null,
+      // 墓碑里的原同步时刻：删掉 completedAt 之后，界面上仍能说清"什么时候同步过"。
+      syncedAt: item.completedAt ?? item.syncedAt ?? now,
+      cleanedAt: now,
+      cleanupReason: 'manual',
+    },
+  }
+}
+
+/**
+ * 批量删除本地副本。
+ *
+ * 同步服务只有单工单 DELETE，没有批量端点；前端串行发起即可：
+ * 每次删除在服务端是「移入回收站 + 后台清空」，并发发起只会放大磁盘抖动，
+ * 也不会带来任何原子性收益（每个工单本来就是独立事务）。
+ */
+async function handleBatchDelete() {
+  const ids = deletableSelectedIds.value
+  if (!ids.length || batchDeleting.value) return
+  try {
+    // 与单条删除同一套约束：只说本地副本与后续影响，不出现路径与删除命令。
+    await ElMessageBox.confirm(
+      `将删除选中的 ${ids.length} 个工单在平台本地的同步解压副本（同一工单的其它任务也会失去本地副本）；日志源服务器上的原件不受影响。删除后这些工单不再自动同步，需要恢复请逐个点「手动同步」。`,
+      `批量删除本地副本（${ids.length} 个工单）`,
+      { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  batchDeleting.value = true
+  const failed: Array<{ id: string; reason: string }> = []
+  let alreadyGone = 0
+  try {
+    for (let index = 0; index < ids.length; index += 1) {
+      const ticketId = ids[index]
+      batchProgress.value = `${index + 1}/${ids.length}`
+      try {
+        await deleteSyncArtifact(ticketId)
+        markManuallyDeleted(ticketId)
+      } catch (error: any) {
+        // 404 = 期间被自动清理或别人删掉了：不是失败，单独计数，别吓用户。
+        if (error?.response?.status === 404) {
+          alreadyGone += 1
+          continue
+        }
+        failed.push({ id: ticketId, reason: error?.response?.data?.message ?? error?.message ?? String(error) })
+      }
+    }
+  } finally {
+    batchDeleting.value = false
+    batchProgress.value = ''
+  }
+
+  const deleted = ids.length - failed.length - alreadyGone
+  if (failed.length) {
+    ElMessage.warning(
+      `已删除 ${deleted} 个，${failed.length} 个失败：${failed[0].id} ${failed[0].reason}`,
+    )
+  } else if (deleted === 0) {
+    ElMessage.info('所选工单的本地副本已被清理，无需重复删除')
+  } else {
+    ElMessage.success(`已删除 ${deleted} 个本地副本，此后不再自动同步`)
+  }
+  tableRef.value?.clearSelection()
+  selectedRows.value = []
+  // 服务端是唯一事实源：批量结束后以 /artifacts 为准，不被本地推断长期覆盖。
+  void loadSyncArtifacts()
+  void load()
 }
 
 async function handleManualSync(row: AdminLogCollectTask) {
@@ -967,6 +1076,18 @@ const summaryCells = computed(() => [
           @click="handleToolbarSync"
         >同步</el-button>
         <div class="upload-toolbar-right">
+          <el-button
+            type="danger"
+            plain
+            :loading="batchDeleting"
+            :disabled="!deletableSelectedIds.length || batchDeleting"
+            title="批量删除所选工单在平台本地的同步解压副本：原件不受影响，删除后不再自动同步"
+            @click="handleBatchDelete"
+          >
+            {{ batchDeleting
+              ? `删除中 ${batchProgress}`
+              : `批量删除副本${deletableSelectedIds.length ? `（${deletableSelectedIds.length}）` : ''}` }}
+          </el-button>
           <el-button @click="load">刷新</el-button>
         </div>
       </div>
@@ -984,13 +1105,18 @@ const summaryCells = computed(() => [
       <div v-if="errorText" class="upload-error">{{ errorText }}</div>
 
       <el-table
+        ref="tableRef"
         v-loading="loading"
         :data="rows"
         row-key="task_id"
         size="small"
         border
         empty-text="所选时间范围内没有日志收集任务"
+        @selection-change="handleSelectionChange"
       >
+        <!-- 只有「已有本地副本可删」的行才能勾选：否则用户会选中一堆删不掉的工单。
+             reserve-selection 让 10s 自动刷新不会清掉勾选（换查询/翻页时显式清）。 -->
+        <el-table-column type="selection" width="42" :selectable="canDeleteSync" reserve-selection />
         <el-table-column label="工单号" width="165">
           <template #default="{ row }"><code class="upload-code">{{ row.case_id }}</code></template>
         </el-table-column>
@@ -1043,8 +1169,10 @@ const summaryCells = computed(() => [
               {{ row.artifact.quality_label }} · {{ row.artifact.reason_text }}
             </div>
             <div v-else class="upload-sub">包内容未探测</div>
-            <div class="upload-sub">同步：{{ syncStatusText(row) }}</div>
-            <div v-if="syncTimeText(row)" class="upload-sub">同步完成 {{ syncTimeText(row) }}</div>
+            <div class="upload-sub">同步：<span v-if="isManuallyDeleted(row)"><el-tag size="small" type="info">副本已删除</el-tag> 不再自动同步</span><span v-else>{{ syncStatusText(row) }}</span></div>
+            <div v-if="syncTimeText(row)" class="upload-sub">
+              {{ isManuallyDeleted(row) ? '原同步完成' : '同步完成' }} {{ syncTimeText(row) }}
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="速率 / ETA" width="170">
@@ -1391,6 +1519,9 @@ const summaryCells = computed(() => [
   flex-wrap: wrap;
 }
 .upload-toolbar-right {
+  /* 两个按钮必须同一行：默认 inline 排列在工具栏换行时会被挤成上下两行。 */
+  display: flex;
+  align-items: center;
   margin-left: auto;
 }
 /* 手动同步的结果行：工单号沿用次要文字，状态用 tag，避免和筛选条件混在一起。 */
