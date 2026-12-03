@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     LOG_COLLECT_RECONCILE_INTERVAL_SECONDS: int = 30
     LOG_COLLECT_RECONCILE_BATCH_SIZE: int = 50
     LOG_COLLECT_RECONCILE_LOOKBACK_DAYS: int = 7
+    # 管理端「当天 / 近 N 天」按自然日切分，必须有一个明确的业务时区：
+    # 库内存 UTC，界面按浏览器本地时间展示，二者不能互相推断。
+    # 2026-12-03 现场：按滚动 24h 解释「当天」，下午打开会把昨天下午的任务算进来。
+    LOG_COLLECT_QUERY_TIMEZONE: str = "Asia/Shanghai"
 
     # DSH 诊断会话归档：只读挂载 DSH 容器内 $DSH_HOME/sessions 的副本。
     # 目录不存在时（未部署 DSH / 未配挂载）静默跳过，不能让工单详情接口因此 500。

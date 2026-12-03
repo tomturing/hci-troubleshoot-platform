@@ -90,6 +90,23 @@ def test_filters_all_time_has_no_time_boundary_and_valid_sql():
     assert params == {}
 
 
+def test_query_window_uses_calendar_days_in_business_timezone():
+    """「当天」必须是业务时区的自然日零点，不能是滚动 24 小时。
+
+    2026-12-03 现场：下午打开「当天」看到 12-02 19:37 的任务，根因就是滚动窗口。
+    """
+    now = datetime(2026, 12, 3, 3, 49, tzinfo=UTC)  # 北京时间 11:49
+    since, until = routes._query_window(1, now)
+    assert until == now
+    assert since == datetime(2026, 12, 2, 16, 0, tzinfo=UTC)  # 北京 12-03 00:00
+
+    since7, _ = routes._query_window(7, now)
+    assert since7 == datetime(2026, 11, 26, 16, 0, tzinfo=UTC)  # 含今天的 7 个自然日
+
+    # days=0 仍是「全部」哨兵，不能退化成更大的天数。
+    assert routes._query_window(0, now) == (None, None)
+
+
 def test_synthetic_tasks_excluded_unless_explicitly_included():
     """运营看板默认排除压测任务；NULL error_message 不能被正则误伤。"""
     kwargs = {
