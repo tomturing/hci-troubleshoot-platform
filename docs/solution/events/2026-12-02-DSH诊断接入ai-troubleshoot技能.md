@@ -133,6 +133,8 @@
   `<DSH_HOME>/skills/<name>` 再重启；PR2 的 publisher 会把这一步做成版本目录 + 激活指针。
 - **publisher 尚未落地**：`dsh.skills.env` 只解决"能跑"，admin-ui 编辑与发布是 PR2。届时写入入口
   必须带 NetworkPolicy 或内部 token——当前 `networkPolicy.enabled: false`。
+  （后续：PR2 已于 2026-12-03 落地 Pod 内技能管理服务与「DSH技能」页，写入入口只监听 127.0.0.1、
+  经 `require_admin` 网关暴露；见 `docs/solution/events/2026-12-03-DSH技能热编辑与版本管理.md`。）
 - **工单保留期**：`/data/tickets` 由 ticket-sync 清理，过期后技能只能报错并指引同步，不会自动补拉。
 - **版本号的 `build_time` 形态不一致**：旧包来自 `boot/firmware` 的第二行（已去掉 `build ` 前缀），
   新包来自 `version_info.json` 的 `vs[1]`，两者都归一成 `YYYY-MM-DD HH:MM:SS`，但语义未必完全等价。

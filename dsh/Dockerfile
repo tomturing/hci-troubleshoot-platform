@@ -80,6 +80,9 @@ COPY --from=plugin-builder /plugin-runtime /opt/dsh-plugins
 # 共用本镜像，离线实例不设置这两个变量，因此不会拿到技能（见 dsh/skills/README.md）。
 # 只复制技能目录本身，不带组装脚本与说明。
 COPY dsh/skills/ai-troubleshoot /opt/dsh-skills/ai-troubleshoot
+# 技能管理服务：只带运行时脚本，不带测试与组装工具。它只监听 127.0.0.1，
+# 由 entrypoint 以子进程方式拉起，经 dsh-proxy 的 /__internal/skills/ 暴露给集群。
+COPY dsh/skills/admin/server.mjs /opt/dsh-skill-admin/server.mjs
 COPY dsh/agent-instructions /opt/dsh-agent-instructions
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
 

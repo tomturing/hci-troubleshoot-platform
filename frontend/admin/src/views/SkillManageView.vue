@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Search, Edit, Delete, FullScreen, Document, Upload } from '@element-plus/icons-vue'
+import { Plus, Search, Edit, Delete, FullScreen, Document, Upload, Files } from '@element-plus/icons-vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { strFromU8, unzipSync } from 'fflate'
@@ -35,6 +36,7 @@ interface SkillDefinition {
 }
 
 // ===== 响应式状态 =====
+const router = useRouter()
 const skills = ref<SkillDefinition[]>([])
 const loading = ref(false)
 const searchQuery = ref('')
@@ -635,6 +637,9 @@ onMounted(() => {
           <p class="page-desc">基于 Agent Skills Open Standard 的领域专业知识包管理，每个 Skill 是过程性知识与诊断流程的封装，而非函数接口。</p>
         </div>
         <div class="header-actions">
+          <!-- 两个技能入口事实源不同：本页是数据库 skill_definition，
+               DSH 实例技能是 Pod 内的文件目录，必须分开展示。 -->
+          <el-button :icon="Files" @click="router.push('/dsh-skills')">DSH 实例技能</el-button>
           <el-button :icon="Upload" @click="openImportDialog">导入技能</el-button>
           <el-button type="primary" :icon="Plus" @click="openCreateDialog()">新建技能</el-button>
         </div>

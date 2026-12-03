@@ -16,6 +16,27 @@
 - 运行时数据与技能目录分离：`AT_DATA_DIR`（KB 案例、根因库、索引自进化产物）与 `AT_REPORTS_DIR`
   （报告）必须指向持久化可写目录（Chart 的 `dsh.skills.env`），自进化只写数据目录，不改技能目录。
 
+## 管理台热编辑与版本（`admin/server.mjs`）
+
+管理台「DSH技能」页通过 Pod 内的 `admin/server.mjs` 读写技能目录，链路：
+
+```
+admin-ui -> api-gateway(/api/dsh/skills, require_admin)
+         -> Service:8080/__internal/skills/ (dsh-proxy)
+         -> 127.0.0.1:3099 (本服务)
+```
+
+- **只监听 127.0.0.1**，`/__internal/` 不匹配 Ingress 的 `/dsh` 前缀，公网不可达。
+- **保存即热生效**：原子替换现场文件（`SKILL.md` 最后写），watcher 收到变更后目录刷新；
+  技能正文每次加载都会重读，脚本与参考文档同样是热更新。
+- **版本快照**放在 `<DSH_HOME>/.skill-store/<name>/`（`skills` 的同级目录，watcher 不扫描），
+  回滚就是把旧快照重新物化到现场目录。
+- **启用边界**：只有 `DSH_SEED_SKILLS` 白名单内的技能可写；离线实例白名单为空，管理台对它只读。
+  启用/停用技能必须改环境仓 values，不能在管理台绕过。
+
+测试：`node --test dsh/skills/admin/server.test.mjs`。
+设计说明：`docs/solution/events/2026-12-03-DSH技能热编辑与版本管理.md`。
+
 ## `ai-troubleshoot` 不是手写的
 
 `ai-troubleshoot/` 由 `build/build_ai_troubleshoot.py` 从原始技能包**机械改写**得到，每一处替换都断言
