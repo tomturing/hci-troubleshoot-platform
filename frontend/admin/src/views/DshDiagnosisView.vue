@@ -45,7 +45,7 @@ onMounted(loadDshUrl)
     <el-card class="dsh-card">
       <div v-loading="dshLoading" class="dsh-content">
         <div class="dsh-actions-bar">
-          <span class="dsh-info-text">嵌入式 DSH 小智诊断工作台（DeepSeek Harness）</span>
+          <span class="dsh-info-text">DSH小智（DeepSeek Harness）</span>
           <div class="dsh-actions">
             <el-button v-if="fullscreenSupported" size="small" @click="toggleFullscreen">
               <el-icon style="margin-right: 4px"><FullScreen /></el-icon>
@@ -126,21 +126,32 @@ onMounted(loadDshUrl)
   min-height: 0;
 }
 
+/* 标题栏样式与「DSH小服」页逐项一致：同样的内边距、配色与单行截断规则 */
 .dsh-actions-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 16px;
   padding: 8px 16px;
-  background-color: #f5f7fa;
-  border-radius: 6px;
-  border-left: 4px solid #409eff;
+  margin-bottom: 12px;
+  background: #f8fff5;
+  border-left: 4px solid #67c23a;
   flex: none;
 }
 
+/*
+ * 标题固定单行：窄屏用省略号截断，不退回两行把标题栏撑高
+ * （与 DshOfflineDiagnosisView 的 .dsh-info-text 保持同一套规则）。
+ */
 .dsh-info-text {
+  flex: 1;
+  min-width: 0;
   font-size: 14px;
   color: #606266;
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dsh-actions {
@@ -160,7 +171,6 @@ onMounted(loadDshUrl)
   flex: 1;
   width: 100%;
   min-height: 480px;
-  margin-top: 12px;
   border: 1px solid #dcdfe6;
   border-radius: 6px;
   overflow: hidden;
