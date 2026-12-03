@@ -53,6 +53,8 @@ jobs:
       # 部署配置契约与 Go 运行时验证各自的输入判定，见下方 filters 定义。
       deploy_config: ${{ steps.filter.outputs.deploy_config }}
       dsh_plugins: ${{ steps.filter.outputs.dsh_plugins }}
+      # 技能管理服务（Node）自守输出：漏掉这一行会让 node --test 步骤永远 skipped。
+      dsh_skill_admin: ${{ steps.filter.outputs.dsh_skill_admin }}
       go_code: ${{ steps.filter.outputs.go_code }}
       docs: ${{ steps.filter.outputs.docs }}
       module_docs: ${{ steps.filter.outputs.module_docs }}
