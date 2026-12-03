@@ -194,16 +194,6 @@ mappings:
     dynamic_values: true
     comparison: identity
 
-  - id: offline.wecom_rule_workspace
-    compose_env: DSH_OFFLINE_WECOM_RULE_WORKSPACE_ROOT
-    compose_service: dsh-offline
-    helm_chart: deploy/helm/hci-platform-dsh
-    helm_values: [dsh.pluginEnv.WECOM_RULE_WORKSPACE_ROOT]
-    rendered_env: [WECOM_RULE_WORKSPACE_ROOT]
-    template_selector: dsh.pluginEnv
-    dynamic_values: true
-    comparison: identity
-
   - id: offline.wecom_agent_preset
     compose_env: DSH_OFFLINE_WECOM_AGENT_PRESET
     compose_service: dsh-offline

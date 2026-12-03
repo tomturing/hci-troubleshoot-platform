@@ -142,7 +142,7 @@ dsh:
   pluginEnv: {}
   # 会话工作区与规则源由环境仓显式注入：工作区位于 home 持久卷，规则源位于镜像只读层。
   # 普通实例使用 DSH_SESSION_WORKSPACE_ROOT + DSH_DEFAULT_RULE_ROOT；offline 只使用前者，
-  # 规则仍由 Session BI 在 .dsh/session-bi/work-ticket-rules 中按版本物化。
+  # 规则直接链接到 .dsh/session-bi/rule-packages/<package>/<version>，旧的 analysisRoot 仅兼容历史会话。
 
   # ======================== 技能（skill） ====================================
   # 技能以镜像内的 /opt/dsh-skills 为种子，启动时由 entrypoint 播种到 <DSH_HOME>/skills
