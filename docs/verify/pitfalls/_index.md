@@ -2,7 +2,7 @@
 status: active
 category: verify
 audience: agent
-last_updated: 2026-10-21
+last_updated: 2026-12-03
 owner: team
 update_trigger: 新增验证坑 / 发现代码/服务类问题 / PIT 编号变更
 ---
@@ -15,7 +15,7 @@ update_trigger: 新增验证坑 / 发现代码/服务类问题 / PIT 编号变�
 > 2. 再写入对应分类文件
 > 3. 同一 commit/PR 提交，不允许分开提交
 >
-> **下一个可用编号：V-038**（旧格式延续：PIT-042）
+> **下一个可用编号：V-039**（旧格式延续：PIT-042）
 
 ---
 
@@ -41,6 +41,7 @@ update_trigger: 新增验证坑 / 发现代码/服务类问题 / PIT 编号变�
 
 | 编号 | 文件 | 描述 |
 |------|------|------|
+| V-038 | debugging.md | 多轮诊断计划按轮重置、预检额度按 Agent 累计导致追问重走首轮和门禁自锁；计划与证据须按问题恢复 |
 | V-001 | frontend.md | pnpm v9 构建脚本禁止 |
 | V-002 | frontend.md | 大命令输出不能在浏览器/HTTP 之后才截断 |
 | V-003 | frontend.md | 展示序号不能作为跨层业务身份 |

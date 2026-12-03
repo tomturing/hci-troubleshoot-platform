@@ -53,6 +53,9 @@ export function resolvePreset(config = {}) {
   const plugins = (config.plugins ?? []).map(entry => {
     if (localPlugins.has(entry.name)) {
       const resolvedEntry = { ...entry, name: fileURLToPath(new URL(entry.name, import.meta.url)) }
+      if (entry.id === 'hci-weknora-agent-guard') {
+        resolvedEntry.config = { ...entry.config, investigationKbSearchEnabled }
+      }
       if (entry.id === 'hci-weknora-evidence-tools') {
         resolvedEntry.config = {
           ...entry.config,
@@ -70,6 +73,10 @@ export function resolvePreset(config = {}) {
           caseTopN,
           playbookTopN,
           investigationKbSearchEnabled,
+          workspaceRoot,
+          fallbackSupportRoot,
+          allowFallbackSupportRoot,
+          ruleWorkspaceRoot: process.env.WECOM_RULE_WORKSPACE_ROOT || '',
         }
       }
       if (entry.id === 'hci-weknora-find-document') {

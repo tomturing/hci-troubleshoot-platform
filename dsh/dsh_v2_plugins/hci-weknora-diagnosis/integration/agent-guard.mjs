@@ -1,4 +1,4 @@
-import { createPlanGate } from './plan-gate.mjs'
+import { createPlanGate, visiblePlanState } from './plan-gate.mjs'
 
 export const name = 'hci-weknora-agent-guard'
 export const inject = ['tools', 'systemPrompt']
@@ -29,7 +29,8 @@ const FORBIDDEN = new Set(['subagent', 'subagent_fork'])
 const UNSCOPED = new Set(['bash', 'pwsh', 'read', 'write', 'edit', 'glob', 'grep'])
 const CHILD_TOOLS = new Set([...TOOL_NAMES.filter(name => name !== 'hci_evidence_status'), 'structured_output'])
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
+  const searchDefault = config.investigationKbSearchEnabled !== false
   ctx.on('agent/created', ({ agent }) => {
     agent.ctx.systemPrompt.section({
       name: 'hci:investigation-efficiency',
@@ -39,7 +40,18 @@ export function apply(ctx) {
     agent.ctx.systemPrompt.section({
       name: 'tool:workflow',
       order: agent.ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
-      text: '诊断任务正式取证前必须先给用户展示“## 初始排查计划”，包含“### 诊断起点”与“### Harness 初步推测”。默认开启 WeKnora 排查思路检索：计划前最多做一次 hci_quick_ask 和少量 support_inventory/rule_read/rule_asset_read；计划必须分别列出“### Harness 初步推测”和“### 案例候选”，并给出验证目标与区分判据。明确关闭 WeKnora 时只列 Harness 推测并注明关闭。计划可与下一次工具调用放在同一条 Assistant 消息中。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。',
+      text: '同一诊断问题只在首次正式取证前展示初始排查计划，包含诊断起点、Harness 初步推测、可能原因、验证目标与区分判据；开启案例检索时先取一次案例候选，失败则注明限制。追问、质疑、补充日志、继续和重启恢复均沿用已有计划与证据。新增材料只说明本轮复核重点；局部追问直接回答，不重跑三阶段、不重复案例检索。检索开关表示本轮允许检索，不表示必须调用；只有新机制、竞争解释冲突或用户明确要求才追加知识检索。用户明确以“新问题：”“新的故障：”“新诊断问题：”“重新开始诊断：”开启独立问题时建立新的计划；不明确时先沿用当前问题，必要时澄清。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。',
+    })
+    agent.ctx.systemPrompt.section({
+      name: 'hci:continuation-state', order: 195,
+      text: () => {
+        const state = visiblePlanState(agent, searchDefault)
+        return `当前诊断接续状态：issue=${state.issueKey}，mode=${state.mode}，已有有效计划=${state.required && state.ready}，本轮允许案例检索=${state.weknora}。已有计划时直接接续；先回答本轮问题，只补受影响检查。逐条区分观察、检测时间与实际发生时间、直接失败条件与上游原因，不将部分节点证据推广到全部节点。`
+      },
+    })
+    agent.ctx.systemPrompt.section({
+      name: 'hci:scoped-judgments', order: 196,
+      text: '所有诊断性答复都先调用 hci_evidence_status，复用 evidence_records 中的有效引用；新增材料只重新核验受影响来源。hci_finalize 的 output_kind=answer 用于局部追问，report 用于首次完整报告或有实质变化的报告。非 undetermined 判断须提交 claims：statement 与答复逐字一致，subjects 使用已读原文的稳定主机/VM 标识，逐条列出支持与反对的 evidence_ids、判断层级、时间依据和限制。每项主要判断必须有相邻路径与必要原文。告警巡检、成员检测或采样时间只能证明检测时状态，不能直接当成掉电、卡死的发生时间；两台启动记录不证明四台全部同时掉电。只有处理关键反证后才能提高确认程度，缺证保留未知。不得把门禁通过宣称为因果自动验证。support_inventory/search 使用 directory 先限制节点或子目录；按 next_after_path/next_after_byte/next_after_line 接续，不重扫全包。',
     })
   })
   if (typeof ctx.tools.presentAs === 'function') ctx.tools.presentAs('native')
@@ -64,5 +76,5 @@ export function apply(ctx) {
     }
     return undefined
   })
-  ctx.tools.guard(createPlanGate(true))
+  ctx.tools.guard(createPlanGate(searchDefault))
 }
