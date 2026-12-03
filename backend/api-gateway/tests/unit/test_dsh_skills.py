@@ -50,6 +50,7 @@ def _patch_upstream(status_code: int, payload):
         captured.update(kwargs)
         upstream = MagicMock()
         upstream.status_code = status_code
+        upstream.headers = {"content-type": "application/json"}
         upstream.json.return_value = payload
         return upstream
 
@@ -80,7 +81,7 @@ def test_admin_lists_skills_from_diagnosis_instance():
         response = _admin_client().get("/api/dsh/skills")
     assert response.status_code == 200
     assert response.json()["skills"][0]["name"] == "ai-troubleshoot"
-    assert captured["url"] == f"{settings.DSH_SERVICE_URL}/__internal/skills"
+    assert captured["url"] == f"{settings.DSH_SERVICE_URL}/__internal/skills/skills"
     assert captured["method"] == "GET"
 
 
@@ -90,7 +91,7 @@ def test_offline_instance_uses_its_own_service():
     with patcher:
         response = _admin_client().get("/api/dsh-offline/skills")
     assert response.status_code == 200
-    assert captured["url"] == f"{settings.DSH_OFFLINE_SERVICE_URL}/__internal/skills"
+    assert captured["url"] == f"{settings.DSH_OFFLINE_SERVICE_URL}/__internal/skills/skills"
 
 
 def test_business_rejection_is_passed_through():
@@ -128,6 +129,26 @@ def test_upstream_failure_returns_503():
         response = _admin_client().get("/api/dsh/skills")
     assert response.status_code == 503
     assert "boom" not in response.text
+
+
+def test_upstream_redirect_is_reported_as_redirect():
+    """缺尾斜杠时 dsh-proxy 返回 301，必须报成路径问题而不是「无法解析的响应」。"""
+    patcher, captured = _patch_upstream(301, None)
+    with patcher:
+        response = _admin_client().get("/api/dsh/skills")
+    assert response.status_code == 502
+    assert "重定向" in response.json()["detail"]
+    assert captured["url"].endswith("/__internal/skills/skills")
+
+
+def test_upstream_non_json_body_is_reported():
+    """上游返回非 JSON 时给出带状态码的 502，便于定位。"""
+    patcher, _ = _patch_upstream(200, None)
+    with patcher:
+        response = _admin_client().get("/api/dsh/skills")
+    assert response.status_code == 502
+    assert "无法解析" in response.json()["detail"]
+    assert "200" in response.json()["detail"]
 
 
 def test_unreachable_returns_503():

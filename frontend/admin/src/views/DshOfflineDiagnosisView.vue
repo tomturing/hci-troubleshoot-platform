@@ -28,11 +28,11 @@ async function loadDshUrl() {
   } catch (error: any) {
     const status = error?.response?.status
     if (status === 503) {
-      dshError.value = 'DSH-V2 正在启动，尚未生成会话凭据，请稍后点击「重新连接」。'
+      dshError.value = 'DSH小服（DSH-V2）正在启动，尚未生成会话凭据，请稍后点击「重新连接」。'
     } else if (status === 403) {
-      dshError.value = '当前账号不具备管理员权限，无法取得 DSH-V2 会话凭据。'
+      dshError.value = '当前账号不具备管理员权限，无法取得 DSH小服（DSH-V2）会话凭据。'
     } else {
-      dshError.value = '未能取得 DSH-V2 会话入口，请稍后重试。'
+      dshError.value = '未能取得 DSH小服（DSH-V2）会话入口，请稍后重试。'
     }
     dshReady.value = Boolean(dshUrl.value)
   } finally {
@@ -50,7 +50,7 @@ onMounted(loadDshUrl)
       <div v-loading="dshLoading" class="dsh-offline-content">
         <div class="dsh-actions-bar">
           <div>
-            <div class="dsh-title">DSH-V2</div>
+            <div class="dsh-title">DSH小服</div>
             <div class="dsh-subtitle">deepseek-harness-wecom + session-bi + DSH-V2</div>
           </div>
           <div class="dsh-offline-actions">

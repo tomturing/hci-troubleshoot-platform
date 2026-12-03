@@ -1,21 +1,24 @@
 <script setup lang="ts">
 /**
- * DSH 实例技能管理
+ * DSH 实例技能（技能管理页的「小智技能」/「小服技能」两个页签）
  *
- * 与「技能管理」页的区别（必须保持）：
- * - 技能管理页读写的是数据库 skill_definition，服务对象是平台自身 agent；
+ * 与「通用技能」页的区别（必须保持）：
+ * - 通用技能页读写的是数据库 skill_definition，服务对象是平台自身 agent；
  * - 本页读写的是 DSH Pod 内 <DSH_HOME>/skills 目录，服务对象是 DSH 两个实例。
  *
  * 交互约束：
  * - 默认只读展示；点击「编辑」才进入可写状态，避免误触改动线上技能。
  * - 保存即生成新版本并原子替换现场文件，DSH 下一次加载技能即生效（无需重启）。
  * - 「启用」不在本页做：技能是否播种由环境仓 values 决定，本页只能改内容。
+ * - 实例由父页签通过 props 指定，本页不再提供实例切换控件。
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, EditPen, View, Clock, Check } from '@element-plus/icons-vue'
 
 type InstanceKey = 'dsh' | 'dsh-offline'
+
+const props = withDefaults(defineProps<{ instance?: InstanceKey }>(), { instance: 'dsh' })
 
 interface SkillFrontmatter {
   name?: string
@@ -57,18 +60,34 @@ interface SkillFileEntry {
   size: number
 }
 
-const instances: Array<{ key: InstanceKey; label: string; hint: string }> = [
-  { key: 'dsh', label: 'DSH 诊断', hint: '已开启 ai-troubleshoot 播种' },
-  { key: 'dsh-offline', label: 'DSH-V2 离线诊断', hint: '默认不播种技能，本页只读' },
-]
+interface InstanceMeta {
+  label: string
+  subtitle: string
+  hint: string
+}
 
-const instance = ref<InstanceKey>('dsh')
+const INSTANCE_META: Record<InstanceKey, InstanceMeta> = {
+  dsh: {
+    label: '小智技能',
+    subtitle:
+      'DSH 小智（诊断实例）Pod 内的文件技能。保存后立即写入现场目录并生成版本，DSH 下次加载技能即生效，无需重启。',
+    hint: '已开启 ai-troubleshoot 播种',
+  },
+  'dsh-offline': {
+    label: '小服技能',
+    subtitle:
+      'DSH 小服（V2 离线诊断实例）Pod 内的文件技能。该实例默认不播种技能，本页只读。',
+    hint: '默认不播种技能，本页只读',
+  },
+}
+
+const meta = computed(() => INSTANCE_META[props.instance])
 const skills = ref<DshSkill[]>([])
 const seeds = ref<string[]>([])
 const loading = ref(false)
 const keyword = ref('')
 
-const apiBase = computed(() => (instance.value === 'dsh' ? '/api/dsh' : '/api/dsh-offline'))
+const apiBase = computed(() => (props.instance === 'dsh' ? '/api/dsh' : '/api/dsh-offline'))
 
 const filteredSkills = computed(() => {
   const q = keyword.value.trim().toLowerCase()
@@ -331,20 +350,21 @@ async function deleteVersion(version: string) {
 }
 
 onMounted(loadSkills)
-watch(instance, async () => {
-  drawerVisible.value = false
-  await loadSkills()
-})
+watch(
+  () => props.instance,
+  async () => {
+    drawerVisible.value = false
+    await loadSkills()
+  },
+)
 </script>
 
 <template>
   <div class="dsh-skill-page">
     <div class="page-header">
       <div>
-        <h2>DSH 实例技能</h2>
-        <p class="subtitle">
-          技能以文件为事实源，保存后立即写入 DSH 现场目录并生成版本；DSH 下次加载技能即生效，无需重启。
-        </p>
+        <h2>{{ meta.label }}</h2>
+        <p class="subtitle">{{ meta.subtitle }}</p>
       </div>
       <el-button :icon="Refresh" :loading="loading" @click="loadSkills">刷新</el-button>
     </div>
@@ -354,17 +374,12 @@ watch(instance, async () => {
       :closable="false"
       show-icon
       class="scope-tip"
-      title="为什么这里和「技能管理」不是同一份数据"
-      description="技能管理页维护的是平台自身 agent 的数据库技能目录；本页维护 DSH 两个实例 Pod 内的文件技能。技能是否启用由环境仓 values 的播种白名单决定，本页只能改内容，不能开启未播种的技能。"
+      title="这一页维护的是 DSH 实例 Pod 内的文件技能"
+      description="「通用技能」页维护平台自身 agent 的数据库技能目录，与这里不是同一份数据。技能是否启用由环境仓 values 的播种白名单决定，本页只能改内容，不能开启未播种的技能。"
     />
 
     <div class="toolbar">
-      <el-radio-group v-model="instance">
-        <el-radio-button v-for="item in instances" :key="item.key" :value="item.key">
-          {{ item.label }}
-        </el-radio-button>
-      </el-radio-group>
-      <span class="instance-hint">{{ instances.find(item => item.key === instance)?.hint }}</span>
+      <span class="instance-hint">{{ meta.hint }}</span>
       <el-input
         v-model="keyword"
         placeholder="搜索技能名或描述"

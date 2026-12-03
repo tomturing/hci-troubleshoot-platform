@@ -48,7 +48,7 @@ onMounted(loadDshUrl)
     <el-card class="dsh-card">
       <div v-loading="dshLoading" class="dsh-content">
         <div class="dsh-actions-bar">
-          <span class="dsh-info-text">嵌入式 DSH 诊断工作台（DeepSeek Harness）</span>
+          <span class="dsh-info-text">嵌入式 DSH 小智诊断工作台（DeepSeek Harness）</span>
           <div class="dsh-actions">
             <el-button v-if="fullscreenSupported" size="small" @click="toggleFullscreen">
               <el-icon style="margin-right: 4px"><FullScreen /></el-icon>
