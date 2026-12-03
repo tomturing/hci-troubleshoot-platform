@@ -18,6 +18,7 @@ export interface Config {
   rulePackageRoot: string
   ruleSourceRoot: string
   analysisRoot: string
+  sessionWorkspaceRoot?: string
   ticketOwnerAppStoreUrl: string
   ticketOwnerClientId: string
   ticketOwnerClientSecret: string
@@ -33,6 +34,7 @@ export const Config: z<Config> = z.object({
   rulePackageRoot: z.string().default(join(DSH_HOME, 'session-bi', 'rule-packages')),
   ruleSourceRoot: z.string().default(process.env.WECOM_WORKSPACE_ROOT ?? process.cwd()),
   analysisRoot: z.string().default(process.env.WECOM_RULE_WORKSPACE_ROOT ?? DEFAULT_ANALYSIS_ROOT),
+  sessionWorkspaceRoot: z.string().default(process.env.DSH_SESSION_WORKSPACE_ROOT ?? ''),
   ticketOwnerAppStoreUrl: z.string().default(''),
   ticketOwnerClientId: z.string().default(''),
   ticketOwnerClientSecret: z.string().default(''),

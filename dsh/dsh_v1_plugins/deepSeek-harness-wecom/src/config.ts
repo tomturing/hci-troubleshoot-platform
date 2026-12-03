@@ -26,6 +26,10 @@ export interface Config {
   secretRef: string
   accountId: string
   cwd: string
+  /** 会话工作区根目录，按工单和 session 分层。 */
+  sessionWorkspaceRoot?: string
+  /** 普通实例随镜像发布的默认规则包根目录。 */
+  ruleRoot?: string
   agentPreset?: string
   websocketUrl: string
   scene: number
@@ -61,6 +65,8 @@ export const Config: z<Config> = z.object({
   secretRef: z.string().default('WECOM_BOT_SECRET'),
   accountId: z.string().default('default'),
   cwd: z.string().required(),
+  sessionWorkspaceRoot: z.string().default(process.env.DSH_SESSION_WORKSPACE_ROOT ?? ''),
+  ruleRoot: z.string().default(process.env.DSH_DEFAULT_RULE_ROOT ?? ''),
   agentPreset: z.string(),
   websocketUrl: z.string().default('wss://openws.work.weixin.qq.com'),
   scene: z.number().step(1).min(0).default(1),

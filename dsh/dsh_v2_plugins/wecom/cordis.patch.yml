@@ -10,5 +10,6 @@
         botId: !!js process.env.WECOM_BOT_ID
         secretRef: WECOM_BOT_SECRET
         cwd: !!js process.env.WECOM_WORKSPACE_ROOT ?? process.env.DSH_WECOM_CWD ?? process.cwd()
+        sessionWorkspaceRoot: !!js process.env.DSH_SESSION_WORKSPACE_ROOT ?? ''
         agentPreset: !!js process.env.WECOM_AGENT_PRESET
         groupTaskRouting: true

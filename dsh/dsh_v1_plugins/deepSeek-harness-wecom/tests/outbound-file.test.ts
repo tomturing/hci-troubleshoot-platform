@@ -49,4 +49,15 @@ describe('resolveOutboundFile', () => {
     await expect(resolveOutboundFile(workspace, 'folder', 100)).rejects.toThrow('not a regular file')
     await expect(resolveOutboundFile(workspace, 'large.txt', 4)).rejects.toThrow('configured limit is 4 bytes')
   })
+
+  it('allows a bound read-only ticket root in addition to the session workspace', async () => {
+    const parent = await temporaryDirectory()
+    const workspace = join(parent, 'workspace')
+    const ticket = join(parent, 'ticket')
+    await mkdir(workspace)
+    await mkdir(ticket)
+    const path = join(ticket, 'log.txt')
+    await writeFile(path, 'log')
+    await expect(resolveOutboundFile(workspace, path, 100, [ticket])).resolves.toMatchObject({ name: 'log.txt', bytes: 3 })
+  })
 })

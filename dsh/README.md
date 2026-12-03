@@ -64,3 +64,14 @@ Session BI 规则包原始内容位于 `dsh/dsh_cockpit-rules/`，它与 DSH 插
 诊断对象、主故障事件、时间窗口、关键线索），再给出「### Harness 初步推测」。普通实例只展示
 Harness 推测；Offline 默认先取得案例候选，再与 Harness 推测一同展示，随后由 Harness
 使用现场证据验证。
+
+## 会话工作区与规则链接
+
+`/data/tickets` 在两个实例中都只读挂载，继续作为原始工单材料来源。新会话的可写工作区由环境配置的
+`DSH_SESSION_WORKSPACE_ROOT` 提供，按 `<工单号>/<session-id>` 分层并落在各自 home hostPath；工作区自动建立
+`logs -> /data/tickets/<工单号>` 软链接，报告、临时文件和发送文件分别放在 `reports/`、`scratch/`、`output/`。
+
+普通实例的默认规则源码为 `dsh/dsh_cockpit-rules/dsh_v1_cockpit-rule`，镜像内固定为 `/opt/dsh-rules/v1`，由
+`DSH_DEFAULT_RULE_ROOT` 指定。会话创建时把该规则包顶层条目逐项软链接到会话工作区，规则源保持只读；Offline
+实例继续使用 Session BI 版本化物化目录，并在会话工作区建立 `rules` 和 `AGENTS.md` 软链接。旧会话保留其持久化
+header 中的原 cwd，重启恢复不依赖新目录迁移。

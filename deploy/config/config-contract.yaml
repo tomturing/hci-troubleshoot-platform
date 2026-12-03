@@ -98,6 +98,11 @@ compose_only:
   - WECOM_BOT_ID
   - WECOM_BOT_SECRET
   - WECOM_WORKSPACE_ROOT
+  - DSH_SESSION_WORKSPACE_ROOT
+  - DSH_SANDBOX_WORKSPACE_ROOT
+  - DSH_DEFAULT_RULE_ROOT
+  - DSH_OFFLINE_SESSION_WORKSPACE_ROOT
+  - DSH_OFFLINE_SANDBOX_WORKSPACE_ROOT
 
 # 跨部署形态的关键运行时配置。value_paths 是 Helm 默认值的来源；template_env
 # 是渲染后容器看到的环境变量。derived 表示值由多个 Helm 值组合生成。

@@ -84,6 +84,8 @@ COPY dsh/skills/ai-troubleshoot /opt/dsh-skills/ai-troubleshoot
 # 由 entrypoint 以子进程方式拉起，经 dsh-proxy 的 /__internal/skills/ 暴露给集群。
 COPY dsh/skills/admin/server.mjs /opt/dsh-skill-admin/server.mjs
 COPY dsh/agent-instructions /opt/dsh-agent-instructions
+# 普通 DSH 的默认 cockpit 规则包。运行时只读使用，具体会话通过软链接挂入自己的工作区。
+COPY dsh/dsh_cockpit-rules/dsh_v1_cockpit-rule /opt/dsh-rules/v1
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
 
 # 固定以非 root 身份运行（node 官方镜像自带 node:node = 1000:1000）

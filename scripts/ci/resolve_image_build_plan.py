@@ -72,6 +72,7 @@ DSH_IMAGE_PATHS = (
     "dsh/docker-compose-entrypoint.sh",
     "dsh/patch-inflight-fork.mjs",
     "dsh/plugin-manifest.json",
+    "dsh/dsh_cockpit-rules/",
     "dsh/dsh_v1_plugins/",
     "dsh/dsh_v2_plugins/",
     "dsh/skills/",
@@ -94,6 +95,7 @@ DSH_COMMON_PATHS = (
 # 只被诊断实例使用（技能与 v1 插件）。
 DSH_ORDINARY_PATHS = (
     "dsh/dsh_v1_plugins/",
+    "dsh/dsh_cockpit-rules/",
     "dsh/skills/",
     "dsh/agent-instructions/",
 )
