@@ -32,6 +32,9 @@ DSH_PUBLIC_URL="${DSH_PUBLIC_URL:-http://127.0.0.1:${DSH_PORT}/}"
 DSH_TRUSTED_HOST="${DSH_TRUSTED_HOST:-localhost}"
 DSH_PROFILE="${DSH_PROFILE:-web}"
 DSH_HOME="${DSH_HOME:-${HOME}/.dsh}"
+# 技能管理服务是独立子进程，必须从环境变量拿到同一个 DSH_HOME，
+# 否则它会退回 ~/.dsh 默认值，在 DSH_HOME 被覆盖时写到错误目录。
+export DSH_HOME
 TOKEN_DIR="${TOKEN_DIR:-/run/dsh}"
 LOG_FILE="${TOKEN_DIR}/dsh.log"
 TOKEN_FILE="${TOKEN_DIR}/token"
@@ -234,6 +237,21 @@ mkdir -p "$TOKEN_DIR"
 # api-gateway 继续下发旧 token，浏览器随后收到 DSH 的 404（一次性 token 已失效）。
 rm -f "$TOKEN_FILE" "${TOKEN_FILE}.tmp"
 : > "$LOG_FILE"
+
+# ---- 技能管理服务 ----
+# 管理台写入链路：api-gateway(/api/dsh/skills, require_admin) -> Service:8080
+#   -> dsh-proxy(/__internal/skills/) -> 127.0.0.1:${DSH_SKILL_ADMIN_PORT}
+# 只监听回环地址，不新增公网暴露面；服务崩溃由本循环重启，不影响 DSH 主进程。
+if [ "${DSH_SKILL_ADMIN_ENABLED:-true}" = "true" ]; then
+    (
+        while true; do
+            node /opt/dsh-skill-admin/server.mjs || true
+            echo "[dsh-entrypoint] WARN: 技能管理服务退出，2s 后重启" >&2
+            sleep 2
+        done
+    ) &
+    echo "[dsh-entrypoint] 已启动技能管理服务: 127.0.0.1:${DSH_SKILL_ADMIN_PORT:-3099}"
+fi
 
 # 只绑定 127.0.0.1：非 loopback 绑定会触发上游的暴露告警，
 # 而 0.0.0.0 会被上游在加载期直接拒绝。

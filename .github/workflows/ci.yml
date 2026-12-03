@@ -53,6 +53,8 @@ jobs:
       # 部署配置契约与 Go 运行时验证各自的输入判定，见下方 filters 定义。
       deploy_config: ${{ steps.filter.outputs.deploy_config }}
       dsh_plugins: ${{ steps.filter.outputs.dsh_plugins }}
+      # 技能管理服务（Node）自守输出：漏掉这一行会让 node --test 步骤永远 skipped。
+      dsh_skill_admin: ${{ steps.filter.outputs.dsh_skill_admin }}
       go_code: ${{ steps.filter.outputs.go_code }}
       docs: ${{ steps.filter.outputs.docs }}
       module_docs: ${{ steps.filter.outputs.module_docs }}
@@ -130,6 +132,12 @@ jobs:
               - 'dsh/dsh_v1_plugins/**'
               - 'dsh/dsh_v2_plugins/**'
               - 'scripts/dsh/manage-plugins.mjs'
+            # 技能管理服务（Pod 内热编辑/版本管理）：只改这个目录也必须跑它的
+            # node --test，否则"测试写了但从不跑"，与 tools/ 的历史漏测同型。
+            dsh_skill_admin:
+              - 'dsh/skills/admin/**'
+              - 'dsh/Dockerfile'
+              - 'dsh/docker-entrypoint.sh'
             # Go 运行时验证的输入：hci_sim/** 与 offline-collector/** 同样不在
             # backend filter 内，此前这类 PR 没有任何 job 验证 Go 代码。
             go_code:
@@ -1440,7 +1448,8 @@ jobs:
         (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.backend_gate_required == 'true') ||
         github.event_name == 'merge_group' ||
         (github.event_name == 'pull_request' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.unit_test_mode == 'full')) ||
-        needs.changes.outputs.deploy_config == 'true'
+        needs.changes.outputs.deploy_config == 'true' ||
+        needs.changes.outputs.dsh_skill_admin == 'true'
       )
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1462,6 +1471,14 @@ jobs:
 
       - name: 安装依赖
         run: uv sync --group dev
+
+      # 技能管理服务是 Pod 内的 Node 进程，与后端 pytest 无关；
+      # 用 node --test 跑它自己的边界用例（热更新、版本回滚、未开播种拒绝写入）。
+      - name: 运行 DSH 技能管理服务测试
+        if: needs.changes.outputs.dsh_skill_admin == 'true'
+        run: |
+          node --version
+          node --test dsh/skills/admin/server.test.mjs
 
       - name: 运行 PR 受影响单元测试
         if: github.event_name == 'pull_request' && needs.changes.outputs.unit_test_mode == 'targeted'

@@ -134,6 +134,14 @@ const router = createRouter({
       meta: { title: '技能管理', icon: 'Briefcase', order: 9 },
     },
     {
+      // order 9.5 紧跟在「技能管理」之后：两者都是技能，但事实源不同
+      // （数据库 skill_definition vs DSH 实例内的文件目录），必须分开呈现。
+      path: '/dsh-skills',
+      name: 'DshSkillManage',
+      component: () => import('@/views/DshSkillManageView.vue'),
+      meta: { title: 'DSH技能', icon: 'Files', order: 9.5 },
+    },
+    {
       path: '/prompts',
       name: 'PromptManage',
       component: () => import('@/views/PromptManageView.vue'),

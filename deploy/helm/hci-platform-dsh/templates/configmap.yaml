@@ -74,6 +74,19 @@ data:
                 return 200 "ok";
             }
 
+            # 技能管理服务（热编辑/版本管理）。同样不匹配 /dsh 前缀，
+            # 公网不可达；集群内由 api-gateway 的 require_admin 路由调用。
+            location /__internal/skills/ {
+                proxy_pass http://127.0.0.1:{{ .Values.dsh.skills.adminPort }}/;
+                proxy_http_version 1.1;
+                proxy_set_header Host $host;
+                proxy_set_header X-Real-IP $remote_addr;
+                # 技能文件按文本保存，单文件不超过 2MB；请求体上限留 4 倍余量。
+                client_max_body_size 8m;
+                proxy_read_timeout 60s;
+                proxy_send_timeout 60s;
+            }
+
             # ── 对外入口 ────────────────────────────────────────────
             # 不带斜线的实例路径也必须落到带斜线路径：上游只在根路径接受 token 交换。
             location = {{ $ingressPath }} {

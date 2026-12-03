@@ -33,10 +33,12 @@ describe('admin menu', () => {
     // 排在 DSH诊断 之前，不再属于「Catalog基线」(5.5) 那一组配置文案。
     // 「WeK知识库」(4.7) 紧邻 DSH-V2：知识库是诊断辅助入口，
     // 挂在 DSH 之后比留在 KBD管理 之后更贴使用路径。
+    // 「DSH技能」(9.5) 紧跟「技能管理」(9)：两者都是技能，但事实源不同
+    // （数据库 skill_definition vs DSH 实例内的文件目录），必须相邻呈现。
     expect(buildMenuItems(router.getRoutes()).map((item) => item.title)).toEqual([
       '仪表盘', '用户管理', '工单管理', '可观测性', '日志收集', 'DSH诊断', 'DSH-V2', 'WeK知识库',
-      '分类基线', 'Catalog基线', 'KBD管理', 'SOP管理', '工具管理', '技能管理', 'Prompt管理', '离线诊断',
-      'Console审计', '仿真测试', 'Bundle工厂', '模板实例库',
+      '分类基线', 'Catalog基线', 'KBD管理', 'SOP管理', '工具管理', '技能管理', 'DSH技能', 'Prompt管理',
+      '离线诊断', 'Console审计', '仿真测试', 'Bundle工厂', '模板实例库',
     ])
   })
 

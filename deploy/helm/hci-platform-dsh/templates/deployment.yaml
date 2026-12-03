@@ -82,6 +82,9 @@ spec:
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
+            # 技能管理服务端口：与 dsh-proxy 的 /__internal/skills/ 必须一致。
+            - name: DSH_SKILL_ADMIN_PORT
+              value: {{ .Values.dsh.skills.adminPort | quote }}
             {{- if or .Values.dsh.llm.enabled (gt (len .Values.dsh.plugins.entries) 0) }}
             - name: DSH_PROFILE_PATCH_SOURCE
               value: /seed/cordis.patch.yml

@@ -38,6 +38,7 @@ from app.routes import (
     conversations,
     diagnosis,
     dsh,
+    dsh_skills,
     environments,
     health,
     kb,
@@ -156,6 +157,10 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
         # acli 插件规格含完整脚本与附加文件（如 netdoctor 近 1MB 脚本），
         # 保存规格是管理员操作，走管理端 JWT；整族放行到 10MB 上限。
         "/api/v1/acli-plugins/",
+        # DSH 技能文件同样是管理员操作（require_admin）：单个技能文件上限 2MB，
+        # 默认 1MB 会先被这里拦掉，表现为"保存大脚本 413"。
+        "/api/dsh/skills/",
+        "/api/dsh-offline/skills/",
     ]
 
     async def dispatch(self, request: Request, call_next):
@@ -256,6 +261,8 @@ app.include_router(log_collect_admin.tasks_router)
 app.include_router(signal_dry_run.router)
 app.include_router(diagnosis.router)
 app.include_router(dsh.router)
+# DSH 技能管理（热编辑 + 版本）：转发到 Pod 内技能管理服务，仅管理员可用。
+app.include_router(dsh_skills.router)
 app.include_router(weknora.router)
 app.include_router(auth.router)
 
