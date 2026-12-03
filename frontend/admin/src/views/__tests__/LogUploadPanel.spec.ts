@@ -699,6 +699,8 @@ describe('LogUploadPanel', () => {
 
   it('周期下拉含「当天」与「全部」，切换后立即查询且无需点查询按钮', async () => {
     const wrapper = await mountPanel()
+    // 默认就是「当天」：进入页面不应该先给一屏昨天的任务。
+    expect(api.listAdminTasks.mock.calls[0][0]).toMatchObject({ days: 1, page: 1 })
     api.listAdminTasks.mockClear()
     const daysSelect = wrapper.findAllComponents({ name: 'ElSelect' })[0]
     expect(daysSelect).toBeTruthy()

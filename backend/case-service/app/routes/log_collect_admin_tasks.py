@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -346,11 +347,28 @@ async def _page_probes(task_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
     return grouped
 
 
+def _query_window(days: int, now: datetime) -> tuple[datetime | None, datetime | None]:
+    """把「当天 / 近 N 天」解释为业务时区内的自然日窗口。
+
+    第一性原理：用户说的「当天」是日历上的今天（本地 00:00 起），不是「最近 24 小时」。
+    按滚动窗口实现时，下午打开「当天」必然把昨天下午的任务混进来（2026-12-03 现场反馈：
+    «当天» 列表出现 12-02 19:37 的记录）。「近 7 天」同理是含今天的 7 个自然日。
+
+    days=0 仍是「全部」哨兵：返回 None 表示不追加时间边界。
+    """
+    if days == 0:
+        return None, None
+    tz = ZoneInfo(settings.LOG_COLLECT_QUERY_TIMEZONE)
+    local_now = now.astimezone(tz)
+    start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
+    return start_local.astimezone(UTC), now
+
+
 @admin_router.get("", response_model=AdminLogCollectTaskListResponse)
 async def list_admin_tasks(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    days: int = Query(7, ge=0, le=90, description="时间范围（天），默认近 7 天；0 表示全部"),
+    days: int = Query(1, ge=0, le=90, description="自然日范围（天），默认当天；0 表示全部"),
     case_id: str | None = Query(None, max_length=20),
     node_ip: str | None = Query(None, max_length=64),
     upload_mode: str | None = Query(None, description="acli_direct / bridge_relay / none"),
@@ -367,7 +385,8 @@ async def list_admin_tasks(
     started = time.monotonic()
     now = datetime.now(UTC)
     # days=0 是前端「全部」选项的哨兵：不设时间下界，而不是当成更大的天数。
-    since, until = (None, None) if days == 0 else (now - timedelta(days=days), now)
+    # 其余值按业务时区自然日切分（见 _query_window），不用滚动 24h。
+    since, until = _query_window(days, now)
     where, params = _build_filters(
         since=since,
         until=until,
