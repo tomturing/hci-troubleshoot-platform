@@ -225,3 +225,15 @@ AUTH failed: WRONGPASS invalid username-password pair or user is disabled.
 **正确做法**：摘要不一致时先 `dsh plugin remove <包名>` 再 `dsh plugin add <同一路径>`，并在 add 后重新读取 installed `.plugin-digest` 与源码摘要比对；不一致直接 fail loud。禁止只看 stdout 的 pnpm 解析行就认定安装成功。
 
 **参考案例**：2026-12-02 `session-bi` 0.2.1→0.2.2 与 `hci-weknora-diagnosis-bundle` 0.3.1→0.3.2 升级后，profile 内仍是旧版本，源码摘要与 installed 摘要不一致。
+
+## D-032：本地只跑 `pnpm run build` 不刷新 `.plugin-digest`，Compose 挂载源码目录时插件更新被跳过安装
+
+**触发场景**：Compose 把 `dsh/dsh_v2_plugins` 以只读 bind mount 覆盖 `/opt/dsh-plugins/v2`（与镜像内目录同路径），入口脚本用 `.plugin-digest` 比对「挂载源码 vs 持久化 profile 中的已安装副本」决定是否重装。开发者在本地只执行 `pnpm run build` 更新了 `dist/`，但 `.plugin-digest` 仍停留在上一次 `manage-plugins.mjs` 构建时写入的值。
+
+**症状**：镜像已重建、容器也已 `down/up` 重建，日志却打印 `profile bundle 已全部满足，跳过插件安装`；镜像内 `/opt/dsh-plugins/.../dist` 含新代码，但持久化 profile 内 `node_modules/<name>/dist` 仍是旧代码，浏览器里插件 Web 面板新功能不出现。与 D-031 的区别：D-031 是摘要已变化但 `add` 不刷新 node_modules；本条是摘要压根没变化，根本不进入安装流程。
+
+**根因**：`.plugin-digest` 由 `scripts/dsh/manage-plugins.mjs` 在构建后按当次打包内容计算写入；`pnpm run build` 只产出 `dist/`，不重写摘要文件。挂载源码目录的旧摘要与 profile 中已安装副本的旧摘要相等，入口脚本判定「无变化」跳过重装，profile 持续使用旧插件。
+
+**正确做法**：插件源码变更后执行 `node scripts/dsh/manage-plugins.mjs build <plugin-id>`（内部完成 install/check/build 并按新产物重写 `.plugin-digest`），再重启对应 DSH 容器，让入口脚本检测到摘要差异走 remove + add 强制重装。验收判据：容器日志出现 `digest 已变化，移除旧插件` 且 installed `.plugin-digest` 与源码一致，而不是只看「跳过插件安装」日志。
+
+**参考案例**：2026-12-03 `session-bi` 0.2.4/0.2.5（BI 面板刷新与运营弹窗改造）本地 `pnpm run check` 构建后，Compose 环境 `down/build/up` 全套执行仍加载旧面板；重算摘要并 `restart dsh-offline` 后恢复。
