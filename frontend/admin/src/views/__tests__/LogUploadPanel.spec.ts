@@ -467,6 +467,140 @@ describe('LogUploadPanel', () => {
   })
 
 
+  /** 两行都有可删副本；删除后按真实语义返回 cleaned + manual。 */
+  function mockArtifactsWithDeletion() {
+    const deleted = new Set<string>()
+    const ticketIds = ['Q2026111000243', 'Q2026111000244']
+    syncApi.fetchSyncArtifacts.mockImplementation(async () => ({
+      items: ticketIds.map((ticketId) => (deleted.has(ticketId)
+        ? {
+            ...readyArtifact,
+            ticketId,
+            phase: 'cleaned',
+            directoryReady: false,
+            extractedBytes: null,
+            completedAt: null,
+            cleanupReason: 'manual',
+          }
+        : { ...readyArtifact, ticketId })),
+      root: '/sf/tickets',
+    }))
+    syncApi.deleteSyncArtifact.mockImplementation(async (ticketId: string) => {
+      deleted.add(ticketId)
+    })
+    return deleted
+  }
+
+  function bodyCheckboxes(wrapper: Awaited<ReturnType<typeof mountPanel>>) {
+    return wrapper.findAll('.el-table__body-wrapper .el-checkbox')
+  }
+
+  /** 勾选必须走表格 API：直接点 label 在 happy-dom 里不会触发 selection-change。 */
+  function selectRows(wrapper: Awaited<ReturnType<typeof mountPanel>>, rows: unknown[]) {
+    const table = wrapper.findComponent({ name: 'ElTable' })
+    for (const row of rows) {
+      ;(table.vm as unknown as { toggleRowSelection: (row: unknown, selected: boolean) => void })
+        .toggleRowSelection(row, true)
+    }
+  }
+
+  it('没有本地副本的行不可勾选', async () => {
+    const wrapper = await mountPanel()
+    const boxes = bodyCheckboxes(wrapper)
+    expect(boxes.length).toBeGreaterThan(0)
+    expect(boxes.filter((item) => item.classes().includes('is-disabled'))).toHaveLength(boxes.length)
+    wrapper.unmount()
+  })
+
+  it('勾选可删行后按钮显示数量，换查询条件即清空', async () => {
+    mockArtifactsWithDeletion()
+    const wrapper = await mountPanel()
+    const boxes = bodyCheckboxes(wrapper)
+    expect(boxes).toHaveLength(2)
+    // 两行都 ready 且目录存在：都可勾选
+    expect(boxes.filter((item) => item.classes().includes('is-disabled'))).toHaveLength(0)
+
+    selectRows(wrapper, [activeTask])
+    await flushPromises()
+    expect(wrapper.text()).toContain('批量删除副本（1）')
+
+    // 换查询条件后勾选必须清空：不能删掉当前看不见的工单
+    await wrapper.findAll('button').find((item) => item.text() === '查询')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('批量删除副本（')
+    wrapper.unmount()
+  })
+
+  it('批量删除副本：二次确认、串行删除并标记为已删除', async () => {
+    mockArtifactsWithDeletion()
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await mountPanel()
+    selectRows(wrapper, [activeTask, doneTask])
+    await flushPromises()
+    expect(wrapper.text()).toContain('批量删除副本（2）')
+
+    await wrapper.findAll('button').find((item) => item.text().startsWith('批量删除副本'))!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    expect(syncApi.deleteSyncArtifact).toHaveBeenCalledTimes(2)
+    expect(syncApi.deleteSyncArtifact.mock.calls.map((call) => call[0]).sort()).toEqual([
+      'Q2026111000243',
+      'Q2026111000244',
+    ])
+    // 确认框与单条删除同一约束：不得出现路径与删除命令
+    const message = String(confirm.mock.calls[0][0])
+    expect(message).toContain('2 个工单')
+    expect(message).toContain('不再自动同步')
+    expect(message).not.toContain('/sf/')
+    expect(message).not.toContain('rm ')
+
+    // 删除成功的行必须被标记，且只剩「手动同步」一条恢复路径
+    expect(wrapper.text()).toContain('副本已删除')
+    const labels = wrapper.findAll('button').map((item) => item.text())
+    expect(labels).toContain('手动同步')
+    expect(labels).not.toContain('删除副本')
+    // 批量删除不是同步：不得偷偷触发手动同步
+    expect(syncApi.createSyncJob).not.toHaveBeenCalled()
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('批量删除部分失败：成功的照常标记，失败的保留再删入口', async () => {
+    const deleted = mockArtifactsWithDeletion()
+    syncApi.deleteSyncArtifact.mockImplementation(async (ticketId: string) => {
+      if (ticketId === 'Q2026111000243') throw { response: { status: 500, data: { message: '磁盘忙' } } }
+      deleted.add(ticketId)
+    })
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await mountPanel()
+    selectRows(wrapper, [activeTask, doneTask])
+    await flushPromises()
+    await wrapper.findAll('button').find((item) => item.text().startsWith('批量删除副本'))!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    expect(syncApi.deleteSyncArtifact).toHaveBeenCalledTimes(2)
+    const labels = wrapper.findAll('button').map((item) => item.text())
+    expect(labels).toContain('删除副本')
+    expect(wrapper.text()).toContain('副本已删除')
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('批量删除取消确认后不调用接口', async () => {
+    mockArtifactsWithDeletion()
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue(new Error('取消'))
+    const wrapper = await mountPanel()
+    selectRows(wrapper, [activeTask])
+    await flushPromises()
+    await wrapper.findAll('button').find((item) => item.text().startsWith('批量删除副本'))!.trigger('click')
+    await flushPromises()
+    expect(syncApi.deleteSyncArtifact).not.toHaveBeenCalled()
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
   it('卸载时清理两个定时器，切走页签后不再轮询', async () => {
     const clearSpy = vi.spyOn(globalThis, 'clearInterval')
     const wrapper = await mountPanel()
@@ -727,8 +861,10 @@ describe('LogUploadPanel', () => {
     const wrapper = await mountPanel()
     const headers = wrapper.findAll('.el-table__header th').map((item) => item.text().trim())
     const indexOf = (label: string) => headers.findIndex((item) => item === label)
-    expect(indexOf('创建 / 完成')).toBe(1)
-    expect(indexOf('错误')).toBe(2)
+    // 第 0 列是批量删除的勾选框，工单号从第 1 列开始。
+    expect(indexOf('工单号')).toBe(1)
+    expect(indexOf('创建 / 完成')).toBe(2)
+    expect(indexOf('错误')).toBe(3)
     expect(indexOf('客户 / client_id')).toBeGreaterThan(indexOf('最近核验'))
     expect(indexOf('发起节点')).toBeGreaterThan(indexOf('客户 / client_id'))
     wrapper.unmount()
