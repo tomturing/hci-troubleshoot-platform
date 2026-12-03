@@ -27,14 +27,14 @@ const router = createRouter({
       path: '/dsh-diagnosis',
       name: 'DshDiagnosis',
       component: () => import('@/views/DshDiagnosisView.vue'),
-      meta: { title: 'DSH诊断', icon: 'MagicStick', order: 4.5 },
+      meta: { title: 'DSH小智', icon: 'MagicStick', order: 4.5 },
     },
     {
-      // 新版 DSH-V2 与旧诊断实例使用独立的 iframe 入口和会话空间。
+      // 新版 DSH-V2（对外名称「DSH小服」）与旧诊断实例使用独立的 iframe 入口和会话空间。
       path: '/dsh-offline-diagnosis',
       name: 'DshOfflineDiagnosis',
       component: () => import('@/views/DshOfflineDiagnosisView.vue'),
-      meta: { title: 'DSH-V2', icon: 'FirstAidKit', order: 4.6 },
+      meta: { title: 'DSH小服', icon: 'FirstAidKit', order: 4.6 },
     },
     {
       path: '/simulation',
@@ -85,7 +85,7 @@ const router = createRouter({
       meta: { title: 'Catalog基线', icon: 'Collection', order: 5.5 },
     },
     {
-      // order 取 4.1：归入「可观测性」(4) 分组，排在 DSH诊断(4.5) 之前。
+      // order 取 4.1：归入「可观测性」(4) 分组，排在 DSH小智(4.5) 之前。
       // 页面已含「日志上传 / 默认场景 / 自定义场景」三个页签，主入口是采集进展，
       // 不再是纯文案字典，所以文案改为「日志收集」并从配置基线组移出。
       path: '/log-collect-scenarios',
@@ -101,7 +101,7 @@ const router = createRouter({
     },
     {
       // WeK 知识库（WeKnora）：问答与管理台两个页签，均为同源 iframe。
-      // order 取 4.7，落在「DSH-V2」(4.6) 与「分类基线」(5) 之间：
+      // order 取 4.7，落在「DSH小服」(4.6) 与「分类基线」(5) 之间：
       // 知识库属于诊断辅助入口，与 DSH 相邻比挂在 KBD 管理之后更符合使用路径。
       path: '/knowledge/weknora',
       name: 'KnowledgeBase',
@@ -131,15 +131,16 @@ const router = createRouter({
       path: '/skills',
       name: 'SkillManage',
       component: () => import('@/views/SkillManageView.vue'),
+      // 与「工具管理」一致：侧边栏一个父入口，页内页签切换
+      // 通用技能 / 小智技能 / 小服技能 三个子页面。
       meta: { title: '技能管理', icon: 'Briefcase', order: 9 },
     },
     {
-      // order 9.5 紧跟在「技能管理」之后：两者都是技能，但事实源不同
-      // （数据库 skill_definition vs DSH 实例内的文件目录），必须分开呈现。
+      // 「DSH技能」曾经是顶层页面，2026-12-03 起并入「技能管理」的页签。
+      // 保留旧地址重定向，避免历史书签/文档链接 404。
       path: '/dsh-skills',
-      name: 'DshSkillManage',
-      component: () => import('@/views/DshSkillManageView.vue'),
-      meta: { title: 'DSH技能', icon: 'Files', order: 9.5 },
+      redirect: { path: '/skills', query: { tab: 'xiaozhi' } },
+      meta: { hidden: true },
     },
     {
       path: '/prompts',

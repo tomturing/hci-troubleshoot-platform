@@ -101,6 +101,24 @@ async def _forward(
         )
         raise HTTPException(status_code=503, detail="DSH 技能管理服务不可用") from exc
 
+    if 300 <= response.status_code < 400:
+        # 2026-12-03 现场：dsh-proxy 的 location 是 `/__internal/skills/`（结尾带斜杠），
+        # 请求 `/__internal/skills` 会被 nginx 301 到带斜杠的地址；网关不跟随重定向，
+        # 把 301 的 HTML 当业务响应解析，最终报成「无法解析的响应」。
+        # 这里单独给出可定位的错误，避免下次再把路径问题伪装成序列化问题。
+        logger.error(
+            event="dsh_skill_upstream_redirect",
+            message="技能管理服务返回重定向",
+            instance=instance,
+            method=method,
+            upstream_status=response.status_code,
+            trace_id=trace_id,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"技能管理服务返回了重定向（HTTP {response.status_code}），请检查内部转发路径",
+        )
+
     if response.status_code >= 500:
         logger.error(
             event="dsh_skill_upstream_error",
@@ -135,7 +153,19 @@ async def _forward(
         raise HTTPException(status_code=response.status_code, detail=message or "技能管理请求被拒绝")
 
     if not isinstance(payload, dict):
-        raise HTTPException(status_code=502, detail="技能管理服务返回了无法解析的响应")
+        logger.error(
+            event="dsh_skill_upstream_unparsable",
+            message="技能管理服务响应不是 JSON 对象",
+            instance=instance,
+            method=method,
+            upstream_status=response.status_code,
+            content_type=response.headers.get("content-type", ""),
+            trace_id=trace_id,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"技能管理服务返回了无法解析的响应（HTTP {response.status_code}）",
+        )
 
     logger.info(
         event="dsh_skill_request_ok",
@@ -152,7 +182,10 @@ def _register(prefix: str, instance: str) -> None:
 
     @router.get(f"{prefix}/skills")
     async def list_skills() -> dict:
-        return await _forward(instance, "GET", "")
+        # 必须带一个路径段再进内部前缀：dsh-proxy 的 location 以斜杠结尾，
+        # 请求 `/__internal/skills` 会被 301 到 `/__internal/skills/`，
+        # 而 nginx 剥离前缀后剩下的 `skills` 才是技能管理服务的列表路径。
+        return await _forward(instance, "GET", "/skills")
 
     @router.get(f"{prefix}/skills/{{name}}")
     async def get_skill(name: str) -> dict:
