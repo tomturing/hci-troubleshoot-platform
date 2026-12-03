@@ -33,6 +33,7 @@ test('preset mounts local guards and the official WeKnora plugin', () => {
   const gate = preset.plugins.find(item => item.id === 'hci-weknora-flow-gate')
   assert.deepEqual(gate.config.caseKnowledgeBaseIds, ['kb-cases'])
   assert.equal(gate.config.investigationKbSearchEnabled, false)
+  assert.equal(preset.plugins.find(item => item.id === 'hci-weknora-agent-guard').config.investigationKbSearchEnabled, false)
   assert.match(persona.config.prefix, /默认关闭/)
   const find = preset.plugins.find(item => item.id === 'hci-weknora-find-document')
   assert.match(find.name, /integration\/find-document\.mjs$/)

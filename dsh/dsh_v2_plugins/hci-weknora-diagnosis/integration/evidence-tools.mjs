@@ -138,26 +138,33 @@ function globRegex(pattern) {
   return new RegExp(out + '$')
 }
 
-async function buildInventory(root, sourceRoot) {
+async function buildInventory(root, sourceRoot, directory = '', afterPath = '', entryLimit = MAX_FILES) {
   const files = []
   const skipped = []
   let complete = true
   let entriesVisited = 0
+  let lastVisited = null
   async function walk(directory, prefix = '') {
     let handle
     try {
       handle = await opendir(directory)
       const entries = []
       for await (const entry of handle) entries.push(entry)
-      entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
+      const sortKey = entry => entry.name + (entry.isDirectory() ? '/' : '')
+      entries.sort((left, right) => sortKey(left) < sortKey(right) ? -1 : sortKey(left) > sortKey(right) ? 1 : 0)
       for (const entry of entries) {
-        entriesVisited += 1
-        if (entriesVisited > MAX_FILES) {
+        const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
+        // 直接剪掉游标之前的子树，使清单上限后的文件也能接续发现。
+        if ((relativePath + (entry.isDirectory() ? '/' : '')) < afterPath
+          && (!entry.isDirectory() || !afterPath.startsWith(relativePath + '/'))) continue
+        const alreadyVisited = relativePath === afterPath || (entry.isDirectory() && afterPath.startsWith(relativePath + '/'))
+        if (!alreadyVisited) entriesVisited += 1
+        if (entriesVisited > entryLimit) {
           complete = false
           return
         }
         const absolute = resolve(directory, entry.name)
-        const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
+        if (!alreadyVisited) lastVisited = entry.isDirectory() ? `${relativePath}/.` : relativePath
         // 直接使用 readdir 的类型信息，避免大支持包逐文件串行 lstat。
         // 实际读取仍通过 resolveSourceFile 重新核对真实路径与文件类型。
         if (entry.isSymbolicLink()) {
@@ -184,14 +191,18 @@ async function buildInventory(root, sourceRoot) {
       await handle?.close().catch(() => undefined)
     }
   }
-  await walk(root)
+  const narrowed = await realpath(resolve(root, directory))
+  if (!inside(root, narrowed) && !(sourceRoot && inside(sourceRoot, narrowed))) throw new Error('Inventory directory is outside approved source root')
+  await walk(narrowed, directory)
   // 游标使用字符串比较，排序必须采用同一口径（不能使用 localeCompare）。
-  return { files: files.sort(), skipped, complete, entriesVisited }
+  return { files: files.sort(), skipped, complete, entriesVisited, nextInventoryPath: complete ? null : lastVisited }
 }
 
-async function inventoryPaths(root, sourceRoot, matcher = () => true, refresh = false) {
-  const key = `${root}\0${sourceRoot ?? ''}`
-  if (refresh) inventoryCache.delete(key)
+async function inventoryPaths(root, sourceRoot, matcher = () => true, refresh = false, directory = '', afterPath = '', entryLimit = MAX_FILES) {
+  const key = `${root}\0${sourceRoot ?? ''}\0${directory}\0${afterPath}\0${entryLimit}`
+  if (refresh) {
+    for (const cachedKey of inventoryCache.keys()) if (cachedKey.startsWith(`${root}\0${sourceRoot ?? ''}\0`)) inventoryCache.delete(cachedKey)
+  }
   // 同步完成标记变化或目录被原子替换时丢弃旧清单；未标记的嵌套修改由 refresh 显式刷新。
   const fingerprint = info => info ? `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}` : ''
   const rootInfo = await stat(root)
@@ -206,7 +217,7 @@ async function inventoryPaths(root, sourceRoot, matcher = () => true, refresh = 
     while (inventoryCache.size >= MAX_INVENTORY_CACHE_ENTRIES) {
       inventoryCache.delete(inventoryCache.keys().next().value)
     }
-    cached = { generation, pending: buildInventory(root, sourceRoot) }
+    cached = { generation, pending: buildInventory(root, sourceRoot, directory, afterPath, entryLimit) }
     inventoryCache.set(key, cached)
   }
   let found
@@ -406,7 +417,7 @@ export async function archiveInventory(roots, args = {}) {
   }
 }
 
-function lineCollector({ startLine = 1, lineCount = 120, maxChars = 32000, queries, matchMode = 'any', matchLimit = 30 }) {
+function lineCollector({ startLine = 1, lineCount = 120, maxChars = 32000, columnStart = 0, queries, matchMode = 'any', matchLimit = 30 }) {
   const decoder = new TextDecoder('utf-8', { fatal: true })
   let remainder = ''
   let line = 0
@@ -425,16 +436,19 @@ function lineCollector({ startLine = 1, lineCount = 120, maxChars = 32000, queri
     }
     if (line < startLine || lines.length >= lineCount || chars >= maxChars) return
     const available = maxChars - chars
-    const sliced = value.slice(0, available)
-    lines.push({ line, text: sliced, ...(sliced.length < value.length ? { line_truncated: true, total_chars: value.length, next_column: sliced.length } : {}) })
+    const sliced = value.slice(columnStart, columnStart + available)
+    lines.push({ line, text: sliced, ...(columnStart > 0 ? { column_start: columnStart } : {}),
+      ...(columnStart > 0 || sliced.length < value.length ? { line_truncated: true, total_chars: value.length, next_column: columnStart + sliced.length < value.length ? columnStart + sliced.length : null } : {}) })
     chars += sliced.length + 1
   }
   return {
+    get done() { return lines.length >= lineCount || chars >= maxChars },
     consume(chunk) {
       if (chunk.includes(0)) { binary = true; return }
       const value = decoder.decode(chunk, { stream: true })
       const parts = (remainder + value).split(/\r?\n/u)
       remainder = parts.pop() ?? ''
+      if (remainder.length > MAX_SOURCE_BYTES) throw new Error('Single source line exceeds 64 MiB adapter limit')
       for (const part of parts) accept(part)
     },
     finish() {
@@ -567,14 +581,19 @@ export async function inventory(roots, args = {}) {
   const matcher = globRegex(pattern)
   const offset = bounded(args.offset, 0, 0, MAX_FILES, 'offset')
   const limit = bounded(args.limit, 100, 1, 200, 'limit')
-  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true)
-  const matches = found.files
+  const directory = args.directory ? relativePath(args.directory) : ''
+  const afterPath = args.after_path ? relativePath(args.after_path) : ''
+  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true, directory, afterPath,
+    bounded(args.entry_limit, MAX_FILES, 1, MAX_FILES, 'entry_limit'))
+  const matches = found.files.filter(path => !afterPath || path > afterPath)
   const files = matches.slice(offset, offset + limit)
   return {
     ...scope(roots), pattern, files, matched_count: matches.length,
     inventory_complete: found.complete,
     entries_visited: found.entriesVisited,
     next_offset: offset + files.length < matches.length ? offset + files.length : null,
+    next_after_path: found.nextInventoryPath,
+    directory,
     skipped_count: found.skipped.length,
     skipped: found.skipped.slice(0, 100),
     skipped_truncated: found.skipped.length > 100,
@@ -587,6 +606,36 @@ export async function read(roots, args = {}) {
   const lineCount = bounded(args.line_count, 120, 1, 400, 'line_count')
   const columnStart = bounded(args.column_start, 0, 0, 10000000, 'column_start')
   const maxChars = bounded(args.max_chars, 32000, 1, 64000, 'max_chars')
+  const resolved = await resolveSourceFile(roots, args.path)
+  if (resolved.info.size > MAX_SOURCE_BYTES) {
+    const collector = lineCollector({ startLine, lineCount, maxChars, columnStart })
+    const stream = createReadStream(resolved.target)
+    const started = Date.now()
+    let bytes = 0
+    let exhausted = true
+    try {
+      for await (const chunk of stream) {
+        bytes += chunk.length
+        collector.consume(chunk)
+        if (collector.done) { exhausted = false; break }
+        if (bytes >= MAX_ARCHIVE_STREAM_BYTES || Date.now() - started > DEFAULT_ARCHIVE_TIME_MS) throw new Error('Large source read budget exhausted; narrow the line range')
+      }
+    } finally { stream.destroy() }
+    const result = collector.finish()
+    const after = await stat(resolved.target)
+    if (after.size !== resolved.info.size || after.mtimeMs !== resolved.info.mtimeMs) throw new Error('Source changed during read')
+    if (result.binary) throw new Error('Binary source unsupported; use a source adapter')
+    if (!result.lines.length) throw new Error('start_line exceeds source length')
+    const endLine = result.lines.at(-1).line
+    // 大文件引用采用与归档一致的来源版本指纹，不冒充全文 SHA256。
+    const identity = hash(`${resolved.path}:${after.size}:${after.mtimeMs}:${after.ctimeMs}`)
+    const currentScope = scope(roots)
+    return { ...currentScope, path: resolved.path, source_fingerprint: identity,
+      citation_id: `E:${currentScope.scope_id}:${hash(resolved.path).slice(0, 12)}:${identity.slice(0, 16)}:L${startLine}-${endLine}`,
+      start_line: startLine, end_line: endLine, lines: result.lines, total_lines: exhausted ? result.total_lines : null,
+      truncated: !exhausted || endLine < result.total_lines, next_line: !exhausted || endLine < result.total_lines ? endLine + 1 : null,
+      file_mtime_ms: after.mtimeMs, mtime_is_event_time: false }
+  }
   const source = await readSource(roots, args.path)
   if (startLine > Math.max(1, source.lines.length)) throw new Error('start_line exceeds source length')
   const lines = []
@@ -627,6 +676,50 @@ export async function read(roots, args = {}) {
   }
 }
 
+// 从行边界按字节接续，避免大文件超过 64 MiB 后整文件跳过或每次从头扫描。
+async function searchFile(roots, path, queries, matchMode, limit, byteBudget, startByte = 0, startLine = 0) {
+  const source = await resolveSourceFile(roots, path)
+  const matches = []
+  let bytesRead = 0
+  let cursorByte = startByte
+  let line = startLine
+  let pending = Buffer.alloc(0)
+  let limited = false
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  const consume = (raw, bytes) => {
+    if (raw.includes(0)) throw new Error('Binary source unsupported; use a source adapter')
+    const text = decoder.decode(raw).replace(/\r$/u, '')
+    line += 1
+    cursorByte += bytes
+    const matchedQueries = queries.filter(item => text.includes(item))
+    if (matchMode === 'all' ? matchedQueries.length === queries.length : matchedQueries.length > 0) {
+      matches.push({ path, line, text: text.slice(0, 1200), matched_queries: matchedQueries, excerpt_truncated: text.length > 1200, needs_read: true })
+    }
+    return matches.length >= limit
+  }
+  if (startByte < source.info.size) {
+    const stream = createReadStream(source.target, { start: startByte, end: startByte + byteBudget - 1 })
+    try {
+      for await (const chunk of stream) {
+        bytesRead += chunk.length
+        pending = Buffer.concat([pending, chunk])
+        let newline
+        while ((newline = pending.indexOf(10)) >= 0) {
+          const reached = consume(pending.subarray(0, newline), newline + 1)
+          pending = pending.subarray(newline + 1)
+          if (reached) { limited = true; break }
+        }
+        if (limited) break
+      }
+    } finally { stream.destroy() }
+    const eof = startByte + bytesRead >= source.info.size
+    if (!limited && eof && pending.length) consume(pending, pending.length)
+  }
+  const after = await stat(source.target)
+  if (source.info.size !== after.size || source.info.mtimeMs !== after.mtimeMs) throw new Error('Source changed during search')
+  return { matches, bytesRead, cursorByte, line, complete: cursorByte >= source.info.size, limited }
+}
+
 export async function search(roots, args = {}) {
   const started = performance.now()
   const query = typeof args.query === 'string' ? args.query : ''
@@ -637,12 +730,17 @@ export async function search(roots, args = {}) {
   const limit = bounded(args.limit, 30, 1, 100, 'limit')
   const matchMode = args.match_mode === 'all' ? 'all' : 'any'
   const afterPath = typeof args.after_path === 'string' ? relativePath(args.after_path) : undefined
+  const afterByte = bounded(args.after_byte, 0, 0, Number.MAX_SAFE_INTEGER, 'after_byte')
+  const afterLine = bounded(args.after_line, 0, 0, 10000000, 'after_line')
+  if ((afterByte || afterLine) && !afterPath) throw new Error('after_path is required for a line/byte cursor')
+  const directory = args.directory ? relativePath(args.directory) : ''
   if (queries.length === 0 || queries.length > 20 || queries.some(item => item.length > 1000)) {
     throw new Error('Expected 1-20 literal queries (1-1000 characters each)')
   }
   const matcher = globRegex(pattern)
-  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true)
-  const candidates = found.files.filter(path => afterPath === undefined || path > afterPath)
+  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true, directory, afterPath ?? '',
+    bounded(args.entry_limit, MAX_FILES, 1, MAX_FILES, 'entry_limit'))
+  const candidates = found.files.filter(path => afterPath === undefined || path > afterPath || (path === afterPath && afterByte > 0))
   const matches = []
   const skipped = [...found.skipped]
   let bytesScanned = 0
@@ -650,6 +748,8 @@ export async function search(roots, args = {}) {
   let complete = found.complete
   let stopReason = found.complete ? undefined : 'inventory_limit'
   let lastCompletePath = afterPath ?? null
+  let nextByte = 0
+  let nextLine = 0
   for (const path of candidates) {
     if (bytesScanned >= MAX_SEARCH_BYTES || matches.length >= limit) {
       complete = false
@@ -657,28 +757,20 @@ export async function search(roots, args = {}) {
       break
     }
     try {
-      const source = await readSource(roots, path, Math.min(MAX_SOURCE_BYTES, MAX_SEARCH_BYTES - bytesScanned))
-      bytesScanned += source.raw.length
+      const source = await searchFile(roots, path, queries, matchMode, limit - matches.length, MAX_SEARCH_BYTES - bytesScanned,
+        path === afterPath ? afterByte : 0, path === afterPath ? afterLine : 0)
+      bytesScanned += source.bytesRead
       filesScanned += 1
-      const sha = hash(source.raw)
-      for (let index = 0; index < source.lines.length; index += 1) {
-        const matchedQueries = queries.filter(item => source.lines[index].includes(item))
-        if ((matchMode === 'all' && matchedQueries.length === queries.length)
-          || (matchMode === 'any' && matchedQueries.length > 0)) {
-          matches.push({
-            path, line: index + 1, text: source.lines[index].slice(0, 1200),
-            matched_queries: matchedQueries,
-            excerpt_truncated: source.lines[index].length > 1200,
-            source_sha256: sha, needs_read: true,
-          })
-          if (matches.length >= limit) {
-            complete = false
-            stopReason = 'result_limit'
-            break
-          }
-        }
+      matches.push(...source.matches)
+      lastCompletePath = path
+      if (!source.complete) {
+        complete = false
+        stopReason = source.limited ? 'result_limit' : 'byte_budget'
+        nextByte = source.cursorByte
+        nextLine = source.line
+        if (nextByte === 0) skipped.push({ path, reason: 'single_line_exceeds_search_budget; use support_read column slices' })
+        break
       }
-      if (matches.length < limit) lastCompletePath = path
     } catch (error) {
       skipped.push({ path, reason: error instanceof Error ? error.message : String(error) })
     }
@@ -692,7 +784,10 @@ export async function search(roots, args = {}) {
     ...scope(roots), ...(queries.length === 1 ? { query: queries[0] } : {}), queries, match_mode: matchMode, pattern, matches,
     coverage,
     search_complete: coverage === 'complete',
-    next_after_path: coverage === 'partial_byte_budget' || coverage === 'partial_inventory_limit' ? lastCompletePath : null,
+    next_after_path: stopReason === 'inventory_limit' ? found.nextInventoryPath : complete ? null : lastCompletePath,
+    next_after_byte: nextByte,
+    next_after_line: nextLine,
+    directory,
     files_scanned: filesScanned,
     candidate_files: candidates.length,
     entries_visited: found.entriesVisited,
@@ -833,7 +928,8 @@ export function definitions(config = {}) {
     }, assetRead),
     definition('support_inventory', 'Discover files only in this session\'s bound HCI support package. Reuse the cached file list; set refresh=true after material changes.', {
       type: 'object', properties: {
-        pattern: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' }, refresh: { type: 'boolean' },
+        pattern: { type: 'string' }, directory: { type: 'string', description: 'Relative node/subdirectory to prune traversal before inventory limits.' }, after_path: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' }, refresh: { type: 'boolean' },
+        entry_limit: { type: 'integer', minimum: 1, maximum: MAX_FILES },
       }, additionalProperties: false,
     }, inventory, config),
     definition('support_read', 'Read UTF-8 source lines from this session\'s bound HCI support package and return an E citation.', {
@@ -848,6 +944,10 @@ export function definitions(config = {}) {
         match_mode: { type: 'string', enum: ['any', 'all'] }, pattern: { type: 'string' },
         after_path: { type: 'string' }, limit: { type: 'integer' },
         refresh: { type: 'boolean' },
+        directory: { type: 'string', description: 'Relative node/subdirectory to restrict traversal before scanning.' },
+        after_byte: { type: 'integer', description: 'Use next_after_byte with next_after_path and next_after_line to resume the same file.' },
+        after_line: { type: 'integer' },
+        entry_limit: { type: 'integer', minimum: 1, maximum: MAX_FILES },
       }, anyOf: [{ required: ['query'] }, { required: ['queries'] }], additionalProperties: false,
     }, search, config),
     definition('support_archive_inventory', 'List members of one bound .tar/.tar.gz/.tar.zst archive without extracting it.', {

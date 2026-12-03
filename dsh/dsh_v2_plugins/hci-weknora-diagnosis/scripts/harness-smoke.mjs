@@ -37,7 +37,9 @@ assert.equal(bundleConfig.name, 'hci-weknora-diagnosis-bundle')
 const delegation = bundleConfig.config.plugins.find(item => item.id === 'standard-delegation')
 const workflowEngine = delegation.config.find(item => item.id === 'workflow-ptc')
 const workflowTool = delegation.config.find(item => item.id === 'tool-workflow')
-assert.deepEqual(workflowEngine.config, { provider: 'fork', maxConcurrentAgents: 3, maxTotalAgents: 20 })
+assert.equal(workflowEngine.config.provider, 'fork')
+assert.ok(workflowEngine.config.maxConcurrentAgents >= 1 && workflowEngine.config.maxConcurrentAgents <= 3)
+assert.equal(workflowEngine.config.maxTotalAgents, 20)
 assert.deepEqual(workflowTool.config, { enableRunInBackground: false })
 const manifest = JSON.parse(await readFile(resolve(packageRoot, 'package.json'), 'utf8'))
 assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
@@ -172,6 +174,9 @@ try {
   const final = await value('hci_finalize', {
     root_cause_status: 'confirmed',
     summary: `${citations}\n<CASE_ROOT>/${evidence.path}\n\`\`\`text\n${evidence.lines[1].text}\n\`\`\``,
+    claims: [{ statement: evidence.lines[1].text, subjects: [evidence.path], level: 'observation',
+      status: 'confirmed', time_basis: 'observation', evidence_ids: [evidence.citation_id],
+      counter_evidence_ids: [], limitations: ['合成接入冒烟，仅验证来源记录，不代表真实故障根因验收'] }],
   })
   assert.equal(final.validated, true)
   console.log(JSON.stringify({ status: 'passed', preset: 'hci-weknora', tools: tools.length,

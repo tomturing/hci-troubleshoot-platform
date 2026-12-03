@@ -61,6 +61,67 @@ test('cached inventory refreshes explicitly and cursor order does not drop sibli
   }
 })
 
+test('directory pruning and same-file search continuation preserve every match', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-search-cursor-'))
+  try {
+    await mkdir(resolve(root, 'node-a'))
+    await mkdir(resolve(root, 'node-b'))
+    await writeFile(resolve(root, 'node-a/a.log'), 'needle 中文\nneedle two\nneedle three\n')
+    await writeFile(resolve(root, 'node-b/a.log'), 'needle outside query scope\n')
+    const roots = { root: await realpath(root) }
+    const results = []
+    let args = { directory: 'node-a', query: 'needle', limit: 1 }
+    for (let page = 0; page < 4; page += 1) {
+      const current = await search(roots, args)
+      results.push(...current.matches)
+      if (current.search_complete) break
+      args = { ...args, after_path: current.next_after_path, after_byte: current.next_after_byte, after_line: current.next_after_line }
+    }
+    assert.deepEqual(results.map(item => [item.path, item.line]), [['node-a/a.log', 1], ['node-a/a.log', 2], ['node-a/a.log', 3]])
+    assert.deepEqual((await inventory(roots, { directory: 'node-b' })).files, ['node-b/a.log'])
+    await assert.rejects(inventory(roots, { directory: '../' }), /relative path/)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('inventory traversal can resume past an entry limit without losing sibling subtrees', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-inventory-limit-'))
+  try {
+    for (const path of ['a.log', 'a/z.log', 'a/z/1.log', 'b.log', 'c/1.log', 'c/2.log', 'd.log']) {
+      await mkdir(resolve(root, path, '..'), { recursive: true })
+      await writeFile(resolve(root, path), 'needle\n')
+    }
+    const roots = { root: await realpath(root) }
+    const files = []
+    let after
+    for (let page = 0; page < 10; page += 1) {
+      const current = await inventory(roots, { entry_limit: 3, after_path: after })
+      files.push(...current.files)
+      if (current.inventory_complete) break
+      assert.notEqual(current.next_after_path, after)
+      after = current.next_after_path
+    }
+    assert.deepEqual(files, ['a.log', 'a/z.log', 'a/z/1.log', 'b.log', 'c/1.log', 'c/2.log', 'd.log'])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('streaming search and read support a source beyond the former 64 MiB ceiling', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-large-source-'))
+  try {
+    const text = 'x'.repeat(1023) + '\n'
+    await writeFile(resolve(root, 'large.log'), text.repeat(65537) + 'node-a needle\n')
+    const roots = { root: await realpath(root) }
+    const first = await search(roots, { query: 'needle' })
+    assert.equal(first.coverage, 'partial_byte_budget')
+    const second = await search(roots, { query: 'needle', after_path: first.next_after_path, after_byte: first.next_after_byte, after_line: first.next_after_line })
+    assert.equal(second.matches[0].line, 65538)
+    assert.equal(second.search_complete, true)
+    const excerpt = await read(roots, { path: 'large.log', start_line: 65538, line_count: 1 })
+    assert.equal(excerpt.lines[0].text, 'node-a needle')
+    assert.ok(excerpt.source_fingerprint)
+    assert.equal(excerpt.source_sha256, undefined)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('evidence tools bind one session and allow only approved source symlinks', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'hci-weknora-evidence-'))
   try {

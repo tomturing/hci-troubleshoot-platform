@@ -542,6 +542,7 @@ export class WeComHarnessBridge {
         async (deferredReply) => {
           try {
             await this.sendActiveReply(chatTarget(message), deferredReply, feedbackId)
+            this.confirmReportDelivery(message, deferredReply)
             await this.sendCompletionMention(message)
           } catch (error) {
             this.log.error('WeCom deferred analysis reply failed: %s', String(error))
@@ -552,6 +553,7 @@ export class WeComHarnessBridge {
       )
       if (reply !== undefined) {
         await responseStream.finish(reply)
+        this.confirmReportDelivery(message, reply)
         await this.sendCompletionMention(message)
       }
     } catch (error) {
@@ -693,6 +695,15 @@ export class WeComHarnessBridge {
       },
       finish: final,
     }
+  }
+
+  private confirmReportDelivery(message: BaseMessage, reply: ConversationReply): void {
+    // 仅确认成功发送的完整正文；截断或仅生成消息均不能视为完整报告送达。
+    if (Buffer.byteLength(reply.text, 'utf8') > this.config.maxReplyBytes) return
+    const core = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('hciCaseCore') as
+      { markDeliveredBySummary(sessionId: string, summary: string): boolean } | undefined
+    try { core?.markDeliveredBySummary(this.conversations.sessionIdForMessage(message), reply.text) }
+    catch (error) { this.log.warn('WeCom 报告已发送但送达状态写回失败：%s', String(error)) }
   }
 
   private async sendReply(frame: WsFrame<BaseMessage>, reply: ConversationReply): Promise<void> {

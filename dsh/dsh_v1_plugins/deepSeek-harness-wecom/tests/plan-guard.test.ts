@@ -38,5 +38,14 @@ describe('ordinary visible diagnosis plan gate', () => {
     ] } }
     expect(ordinaryVisiblePlanReady(current)).toEqual({ required: false, ready: true })
   })
+
+  it('reuses a prior plan for a diagnostic follow-up but resets an explicit new issue', () => {
+    const events = [...agent('## 初始排查计划\n诊断起点\nHarness 初步推测\n可能原因和验证目标').session.snapshotEvents()]
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '那两台是否更早离线，继续查原因' }] } })
+    const resumed = { session: { header: {}, snapshotEvents: () => events } }
+    expect(ordinaryPlanGuardReason({ name: 'read', agent: resumed })).toBeUndefined()
+    events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '[WeCom log task directory: "Q1"]\n新问题：虚拟机备份失败，查原因' }] } })
+    expect(ordinaryPlanGuardReason({ name: 'read', agent: resumed })).toContain('初始排查计划')
+  })
 })
 

@@ -290,6 +290,25 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
+  it('confirms report delivery only after successful full channel output', async () => {
+    for (const failFinal of [false, true]) {
+      const client = new FakeClient()
+      const delivered = vi.fn()
+      const ctx = Object.assign(agentContext(), { get: (name: string) => name === 'hciCaseCore' ? { markDeliveredBySummary: delivered } : undefined })
+      const send = client.replyStream.bind(client)
+      client.replyStream = async (...args) => {
+        if (failFinal && args[3] === true) throw new Error('test delivery failed')
+        return send(...args)
+      }
+      const bridge = new WeComHarnessBridge(ctx, testConfig({ sendRetries: 0 }), () => client as never)
+      await bridge.start()
+      await client.message(textMessage('hello model', `delivery-${failFinal}`))
+      if (failFinal) expect(delivered).not.toHaveBeenCalled()
+      else expect(delivered).toHaveBeenCalledWith(expect.any(String), '# Model reply\n\n- first\n- second')
+      await bridge.stop()
+    }
+  })
+
   it('keeps operations feedback in plain text without sending a card', async () => {
     const client = new FakeClient()
     const bridge = new WeComHarnessBridge(agentContext(), testConfig(), () => client as never)
