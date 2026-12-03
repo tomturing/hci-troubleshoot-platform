@@ -15,4 +15,4 @@ The ordinary dsh instance uses this plugin for WeCom group tasks and Web first-t
 目录：Q2026112601073；问题：虚拟机备份失败
 ```
 
-The directory must exist below `WECOM_WORKSPACE_ROOT`. WeCom creates a bound group Session; a Web Session validates the same directory before its first model step and records a durable task marker and scoped instruction. This plugin does not install Session BI or create versioned `Q...-v...` rule directories.
+The directory must exist below `WECOM_WORKSPACE_ROOT`. WeCom creates a bound group Session; a Web Session validates the same directory before its first model step and records a durable task marker and scoped instruction. When `DSH_SESSION_WORKSPACE_ROOT` is configured, each session gets a writable `<ticket>/<session-id>` directory with a read-only `logs` link and links to the complete `DSH_DEFAULT_RULE_ROOT` package. This plugin does not install Session BI or create versioned `Q...-v...` rule directories.

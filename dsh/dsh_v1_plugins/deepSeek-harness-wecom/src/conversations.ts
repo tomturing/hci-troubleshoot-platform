@@ -35,6 +35,7 @@ import {
 } from './questions.js'
 import { inspectPersistedSession, readListedSessionHeader, readSessionEvents } from './session-events.js'
 import { chatTarget, sessionIdFor, withTimeout } from './util.js'
+import { prepareSessionWorkspace } from './session-workspace.js'
 
 declare module '@deepseek-ai/dsh-session' {
   interface SessionHeader {
@@ -170,7 +171,8 @@ export class ConversationManager {
   private readonly questions = new WeComQuestionRegistry()
   private readonly deferred = new Set<Promise<void>>()
   private persistedIds = new Set<string>()
-  private workspace: Workspace | undefined
+  private readonly workspaces = new Map<string, Workspace>()
+  private readonly sessionWorkspaces = new Map<string, string>()
 
   constructor(
     private readonly ctx: Context,
@@ -187,10 +189,13 @@ export class ConversationManager {
     this.persistedIds = new Set(headers.map(header => String(header.id)))
     const registry = this.ctx.workspaceRegistry as typeof this.ctx.workspaceRegistry | undefined
     if (registry === undefined) return
-    this.workspace = await registry.create(this.config.cwd)
     for (const header of headers) {
-      if (!String(header.id).startsWith('wecom-v2-') || header.cwd !== this.workspace.path) continue
-      await this.workspace.attachSession(header.id)
+      if (!String(header.id).startsWith('wecom-')) continue
+      if (typeof header.cwd !== 'string' || !header.cwd) continue
+      this.sessionWorkspaces.set(String(header.id), header.cwd)
+      const workspace = await registry.create(header.cwd)
+      this.workspaces.set(header.cwd, workspace)
+      await workspace.attachSession(header.id)
     }
   }
 
@@ -212,6 +217,7 @@ export class ConversationManager {
     return this.enqueue(baseId, async () => {
       const route = await this.sessionForMessage(baseId, message, requestedTask)
       await this.prepareRuleForSession(route.id, requestedTask, route.created)
+      await this.prepareSessionWorkspace(route.id, requestedTask)
       if (route.created || sendStarted !== undefined) {
         await this.getOrCreate(route.id)
         await this.attachWorkspace(route.id)
@@ -453,11 +459,35 @@ export class ConversationManager {
   }
 
   private async attachWorkspace(id: string): Promise<void> {
-    const workspace = this.workspace
-    if (workspace === undefined) return
+    const path = this.sessionWorkspaces.get(id)
+    if (path === undefined) return
+    let workspace = this.workspaces.get(path)
+    if (workspace === undefined) {
+      const registry = this.ctx.workspaceRegistry as typeof this.ctx.workspaceRegistry | undefined
+      if (registry === undefined) return
+      workspace = await registry.create(path)
+      this.workspaces.set(path, workspace)
+    }
     const sessionId = SessionId(id)
     if (workspace.sessionIds.includes(sessionId)) return
     await workspace.attachSession(sessionId)
+  }
+
+  private async prepareSessionWorkspace(id: string, requestedTask?: GroupTaskBinding): Promise<void> {
+    if (this.sessionWorkspaces.has(id)) return
+    const root = this.config.sessionWorkspaceRoot?.trim()
+    if (!root) {
+      this.sessionWorkspaces.set(id, this.config.cwd)
+      return
+    }
+    const task = requestedTask ?? await this.taskForSession(id)
+    const path = await prepareSessionWorkspace({
+      root,
+      sessionId: id,
+      ...(task === undefined ? {} : { ticketDirectory: task.absoluteDirectory }),
+      ...(this.config.ruleRoot?.trim() ? { ruleRoot: this.config.ruleRoot } : {}),
+    })
+    this.sessionWorkspaces.set(id, path)
   }
 
   private askQuestion(
@@ -618,7 +648,7 @@ export class ConversationManager {
       handle = await this.ctx.agents.create({
         sessionId,
         meta: {
-          cwd: this.config.cwd,
+          cwd: this.sessionWorkspaces.get(id) ?? this.config.cwd,
           agentPreset,
           ...(task === undefined ? {} : {
             wecomTaskDirectory: task.relativeDirectory,
@@ -747,7 +777,13 @@ export class ConversationManager {
           throw new Error('wecom_send_file: no active WeCom turn; this tool cannot send files from another channel')
         }
         exec.signal.throwIfAborted()
-        const file = await resolveOutboundFile(this.config.cwd, args.path, this.config.maxOutboundFileBytes)
+        const taskRoot = this.groupTasks.get(id)?.absoluteDirectory
+        const file = await resolveOutboundFile(
+          this.sessionWorkspaces.get(id) ?? this.config.cwd,
+          args.path,
+          this.config.maxOutboundFileBytes,
+          taskRoot === undefined ? [] : [taskRoot],
+        )
         exec.signal.throwIfAborted()
         await this.sendFile(target, file)
         return { name: file.name, bytes: file.bytes }

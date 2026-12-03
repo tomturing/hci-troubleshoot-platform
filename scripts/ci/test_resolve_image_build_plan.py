@@ -227,6 +227,7 @@ def test_dsh_deploy_keys_are_scoped_to_affected_instance():
     assert module.dsh_deploy_keys(["dsh/skills/ai-troubleshoot/SKILL.md"]) == {"dsh"}
     assert module.dsh_deploy_keys(["dsh/agent-instructions/AGENTS.md"]) == {"dsh"}
     assert module.dsh_deploy_keys(["dsh/dsh_v1_plugins/deepSeek-harness-wecom/src/index.ts"]) == {"dsh"}
+    assert module.dsh_deploy_keys(["dsh/dsh_cockpit-rules/dsh_v1_cockpit-rule/AGENTS.md"]) == {"dsh"}
     assert module.dsh_deploy_keys(["dsh/dsh_v2_plugins/session-bi/src/index.ts"]) == {"dshOffline"}
 
 

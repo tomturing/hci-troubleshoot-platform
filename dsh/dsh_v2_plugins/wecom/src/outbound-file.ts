@@ -29,6 +29,7 @@ export async function resolveOutboundFile(
   cwd: string,
   requestedPath: string,
   maxBytes: number,
+  additionalRoots: readonly string[] = [],
 ): Promise<OutboundFile> {
   if (requestedPath.trim().length === 0) throw new Error('wecom_send_file: path must not be empty')
 
@@ -40,8 +41,12 @@ export async function resolveOutboundFile(
     throw error
   }
   const rootInfo = await stat(root)
-  if (!rootInfo.isDirectory()) {
-    throw new Error(`wecom_send_file: configured cwd is not a directory: ${JSON.stringify(cwd)}`)
+  if (!rootInfo.isDirectory()) throw new Error(`wecom_send_file: configured cwd is not a directory: ${JSON.stringify(cwd)}`)
+  const roots = [root]
+  for (const candidate of additionalRoots) {
+    try { roots.push(await realpath(candidate)) } catch (error) {
+      if (!isMissing(error)) throw error
+    }
   }
 
   const unresolved = isAbsolute(requestedPath) ? requestedPath : resolve(root, requestedPath)
@@ -54,7 +59,7 @@ export async function resolveOutboundFile(
     }
     throw error
   }
-  if (isOutside(root, path)) {
+  if (roots.every(candidate => isOutside(candidate, path))) {
     throw new Error(`wecom_send_file: file resolves outside configured cwd: ${JSON.stringify(requestedPath)}`)
   }
 

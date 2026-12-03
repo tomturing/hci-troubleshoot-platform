@@ -9,6 +9,56 @@ sources:
   compose: deploy/docker/docker-compose.yml
 
 mappings:
+  - id: ordinary.session_workspace_root
+    compose_env: DSH_SESSION_WORKSPACE_ROOT
+    compose_service: dsh
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.DSH_SESSION_WORKSPACE_ROOT]
+    rendered_env: [DSH_SESSION_WORKSPACE_ROOT]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
+  - id: ordinary.sandbox_workspace_root
+    compose_env: DSH_SANDBOX_WORKSPACE_ROOT
+    compose_service: dsh
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.DSH_SANDBOX_WORKSPACE_ROOT]
+    rendered_env: [DSH_SANDBOX_WORKSPACE_ROOT]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
+  - id: ordinary.default_rule_root
+    compose_env: DSH_DEFAULT_RULE_ROOT
+    compose_service: dsh
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.DSH_DEFAULT_RULE_ROOT]
+    rendered_env: [DSH_DEFAULT_RULE_ROOT]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
+  - id: offline.session_workspace_root
+    compose_env: DSH_OFFLINE_SESSION_WORKSPACE_ROOT
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.DSH_SESSION_WORKSPACE_ROOT]
+    rendered_env: [DSH_SESSION_WORKSPACE_ROOT]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
+  - id: offline.sandbox_workspace_root
+    compose_env: DSH_OFFLINE_SANDBOX_WORKSPACE_ROOT
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.DSH_SANDBOX_WORKSPACE_ROOT]
+    rendered_env: [DSH_SANDBOX_WORKSPACE_ROOT]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
   - id: ordinary.permission_mode
     compose_env: DSH_PERMISSION_MODE
     compose_service: dsh

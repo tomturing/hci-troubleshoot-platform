@@ -16,6 +16,7 @@ import { SessionOpsStore, type QueryOptions } from './store.js'
 import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
 import { shouldPrepareWebTask } from './parser.js'
 import { TicketOwnerClient } from './ticket-owner.js'
+import { prepareSessionWorkspace } from './session-workspace.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -85,11 +86,24 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
       return next()
     }
     let firstUse = false
+    let sessionWorkspace: string | undefined
     if (prepared !== undefined) {
+      const task = rules.sessionTask(String(agent.id))
+      if (config.sessionWorkspaceRoot?.trim() && task !== undefined) {
+        sessionWorkspace = await prepareSessionWorkspace({
+          root: config.sessionWorkspaceRoot,
+          sessionId: String(agent.id),
+          ticketDirectory: task.directory,
+          ...(task.materializedPath === undefined ? {} : { ruleDirectory: task.materializedPath }),
+        })
+      }
       const current = webRuleSections.get(agent)
-      if (current !== undefined) current.text = prepared.prompt
+      const prompt = sessionWorkspace === undefined
+        ? prepared.prompt
+        : `${prepared.prompt}\n\n本会话可写工作区：${sessionWorkspace}。报告、临时文件和发送文件必须写入该目录；原始日志通过其 logs 软链接只读访问。`
+      if (current !== undefined) current.text = prompt
       else {
-        const section = { text: prepared.prompt }
+        const section = { text: prompt }
         agent.ctx.systemPrompt.section({ name: 'session-bi:web-rule', order: 190, text: () => section.text })
         webRuleSections.set(agent, section)
         firstUse = true
@@ -98,7 +112,7 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
     const decision = await next()
     if (!firstUse || prepared === undefined || decision.kind !== 'enter') return decision
     return { ...decision, messages: [...decision.messages, createUserMessage({
-      content: [{ type: 'text', text: prepared.prompt }], source: { kind: 'plugin:session-bi' },
+      content: [{ type: 'text', text: sessionWorkspace === undefined ? prepared.prompt : `${prepared.prompt}\n\n本会话可写工作区：${sessionWorkspace}。` }], source: { kind: 'plugin:session-bi' },
     })] }
   }, { global: true })
   const persistence = ctx.sessionPersistence as unknown as SessionPersistenceCompat
