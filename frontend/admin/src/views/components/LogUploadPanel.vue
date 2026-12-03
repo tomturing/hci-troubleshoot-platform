@@ -52,10 +52,13 @@ import {
   type TransferMetricsResponse,
 } from '@/api/logCollectAdminTasks'
 import {
+  RUNNING_PHASES,
   TICKET_ID_PATTERN,
+  cancelSyncJob,
   cleanupKindText,
   createSyncJob,
   deleteSyncArtifact,
+  errorText as syncErrorText,
   fetchSyncArtifacts,
   mib,
   phaseText,
@@ -65,6 +68,10 @@ import {
 const LIST_REFRESH_MS = 10_000
 const PROGRESS_REFRESH_MS = 30_000
 const PROGRESS_CONCURRENCY = 5
+// 手动同步的进度轮询：2 秒一次与 DSH 同步面板一致；最多跟踪 30 分钟，
+// 到点主动停表，避免服务端卡死时页面里留一个永远在跑的定时器。
+const MANUAL_SYNC_POLL_MS = 2_000
+const MANUAL_SYNC_MAX_TICKS = 900
 
 const rows = ref<AdminLogCollectTask[]>([])
 const total = ref(0)
@@ -77,6 +84,17 @@ const progressMap = ref<Record<string, DestinationProgress>>({})
 // 关联。它与任务列表是两个系统：不能从 AdminLogCollectTask 里读这些字段。
 const syncArtifacts = ref<Record<string, SyncArtifact>>({})
 let syncSeq = 0
+// 按工单号手动同步：面向「手工上传到日志服务器、任务进展里没有采集任务行」的日志包。
+// 工单号复用顶部筛选框，不另起一个输入框——同一个工单号在页面上只能有一份输入。
+const manualSync = reactive({
+  ticketId: '',
+  text: '',
+  tone: 'info' as 'info' | 'success' | 'warning' | 'danger',
+  running: false,
+})
+const manualSyncBusy = ref(false)
+let manualSyncTimer: number | null = null
+let manualSyncTicks = 0
 const detailVisible = ref(false)
 const detailTask = ref<AdminLogCollectTask | null>(null)
 const detailData = ref<AdminTaskDetail | null>(null)
@@ -277,6 +295,8 @@ onUnmounted(() => {
   destroyed = true
   if (listTimer) clearInterval(listTimer)
   if (progressTimer) clearInterval(progressTimer)
+  // 手动同步的轮询同样必须随页面卸载停掉，否则离开页面后仍在打同步服务。
+  stopManualSyncPolling()
   progressSeq += 1
 })
 
@@ -477,8 +497,8 @@ function syncOf(row: AdminLogCollectTask): SyncArtifact | null {
   return TICKET_ID_PATTERN.test(caseId) ? syncArtifacts.value[caseId] ?? null : null
 }
 
-function syncStatusText(row: AdminLogCollectTask): string {
-  const item = syncOf(row)
+/** 同步副本状态 → 一句结论。列内展示与「按工单号手动同步」共用，避免两处口径漂移。 */
+function syncPhaseLabel(item: SyncArtifact | null): string {
   if (!item) return '未同步'
   // 手动删除必须说清"不再自动同步"，否则用户会等它自己恢复。
   if (item.phase === 'cleaned' && item.cleanupReason === 'manual') {
@@ -490,6 +510,10 @@ function syncStatusText(row: AdminLogCollectTask): string {
   if (item.phase === 'failed') return '同步失败 · 可手动重试'
   if (item.phase === 'cancelled' || item.phase === 'interrupted') return '已中断 · 可手动同步'
   return `同步中 · ${phaseText(item.phase)}`
+}
+
+function syncStatusText(row: AdminLogCollectTask): string {
+  return syncPhaseLabel(syncOf(row))
 }
 
 function syncSizeText(row: AdminLogCollectTask): string {
@@ -511,7 +535,147 @@ function canDeleteSync(row: AdminLogCollectTask): boolean {
 function canManualSync(row: AdminLogCollectTask): boolean {
   const item = syncOf(row)
   if (!item || canDeleteSync(row)) return false
-  return !['queued', 'fetching', 'extracting'].includes(item.phase)
+  return !RUNNING_PHASES.includes(item.phase)
+}
+
+function stopManualSyncPolling() {
+  if (manualSyncTimer !== null) {
+    window.clearInterval(manualSyncTimer)
+    manualSyncTimer = null
+  }
+  manualSync.running = false
+}
+
+/** 手动同步的进度文案：要能回答"现在到哪一步、还要多久、结果是什么"。 */
+function describeManualSync(item: SyncArtifact | null): { text: string; tone: 'info' | 'success' | 'warning' | 'danger' } {
+  // 提交成功后服务端可能还没把它写进 /artifacts：此时显示"未同步"会让人以为没提交上。
+  if (!item) return { text: '已提交，等待同步服务接单', tone: 'info' }
+  if (item.phase === 'ready') {
+    const size = typeof item.extractedBytes === 'number' && item.extractedBytes > 0
+      ? ` · 解压占用 ${mib(item.extractedBytes)}`
+      : ''
+    // 服务端在"没有新归档"时也会给出 ready：这句话是判断"为什么这么快"的唯一依据，
+    // 不能只显示一句"已同步解压"让人以为刚拉完一份新包。
+    const message = item.job?.message?.trim()
+    return { text: `已同步解压${size}${message ? `（${message}）` : ''}`, tone: 'success' }
+  }
+  if (item.phase === 'failed') {
+    return { text: `同步失败：${syncErrorText(item.job?.errorCode ?? null, item.job?.message ?? null)}`, tone: 'danger' }
+  }
+  if (item.phase === 'cleaned') {
+    const reason = item.cleanupReason ? `（${cleanupKindText(item.cleanupReason)}）` : ''
+    return { text: `本地副本已清理${reason}`, tone: 'info' }
+  }
+  if (item.phase === 'cancelled' || item.phase === 'interrupted') {
+    return { text: `${phaseText(item.phase)}，可再次同步`, tone: 'warning' }
+  }
+  if (item.phase === 'fetching') {
+    const job = item.job
+    const total = job?.totalBytes ?? 0
+    if (job && total > 0) {
+      const percent = Math.min(100, Math.round((job.receivedBytes / total) * 100))
+      return { text: `拉取中 ${percent}% · ${mib(job.receivedBytes)} / ${mib(total)}`, tone: 'warning' }
+    }
+    return { text: `拉取中 · ${mib(job?.receivedBytes ?? 0)}`, tone: 'warning' }
+  }
+  if (item.phase === 'extracting') {
+    return { text: `解压中 · ${mib(item.job?.extractedBytes ?? item.extractedBytes ?? 0)}`, tone: 'warning' }
+  }
+  return { text: '排队中', tone: 'warning' }
+}
+
+/**
+ * 按工单号跟踪刚提交的同步任务。
+ * 工单可能在任务进展里没有对应行（手工上传到 5888 的包），所以结果只能挂在按钮旁，
+ * 不能指望某一行自己变绿。
+ */
+async function trackManualSync(ticketId: string) {
+  stopManualSyncPolling()
+  manualSyncTicks = 0
+  manualSync.running = true
+
+  const tick = async () => {
+    manualSyncTicks += 1
+    await loadSyncArtifacts()
+    // 用户改点了另一个工单：旧轮询必须立刻退出，否则会覆盖新工单的状态。
+    if (manualSync.ticketId !== ticketId) {
+      stopManualSyncPolling()
+      return
+    }
+    const item = syncArtifacts.value[ticketId] ?? null
+    const described = describeManualSync(item)
+    manualSync.text = described.text
+    manualSync.tone = described.tone
+    const finished = !!item && !RUNNING_PHASES.includes(item.phase)
+    if (finished) {
+      stopManualSyncPolling()
+      if (item!.phase === 'ready') ElMessage.success(`工单 ${ticketId} 已同步并解压`)
+      else if (item!.phase === 'failed') ElMessage.error(`工单 ${ticketId} 同步失败`)
+      // 该工单若在列表里，任务行的「包大小 / 产物」列要跟着变，不能等 10s 自动刷新。
+      void load()
+      return
+    }
+    if (manualSyncTicks >= MANUAL_SYNC_MAX_TICKS) {
+      stopManualSyncPolling()
+      manualSync.text = '跟踪超时，已停止自动刷新；请点「刷新」查看最新状态'
+      manualSync.tone = 'warning'
+    }
+  }
+
+  await tick()
+  // tick 已经在终态时自己停表，这里只负责启动后续轮询。
+  if (manualSync.running && manualSyncTimer === null) {
+    manualSyncTimer = window.setInterval(() => void tick(), MANUAL_SYNC_POLL_MS)
+  }
+}
+
+/** 取消正在跑的同步：新入口能启动几十 GB 的拉取，误点必须能就地止损。 */
+async function handleManualSyncCancel() {
+  const ticketId = manualSync.ticketId
+  if (!ticketId || !manualSync.running) return
+  try {
+    await cancelSyncJob(ticketId)
+    ElMessage.info(`已提交取消请求：工单 ${ticketId}`)
+    // 取消不是瞬时完成：继续跟到 cancelled 终态再停表，避免状态行停在"拉取中"。
+  } catch (error: any) {
+    ElMessage.error(`取消失败：${error?.response?.data?.message ?? error?.message ?? error}`)
+  }
+}
+
+async function handleToolbarSync() {
+  // 工单号复用工单号筛选框：手工上传到日志服务器的包在任务进展里没有行，
+  // 只能按工单号发起同步。格式错误当场拦下，不发无意义的请求。
+  const ticketId = filters.case_id.trim()
+  if (!ticketId) {
+    ElMessage.warning('请先在工单号输入框填入工单号')
+    return
+  }
+  if (!TICKET_ID_PATTERN.test(ticketId)) {
+    ElMessage.warning('工单号格式错误，应为 Q + 13 位数字')
+    return
+  }
+  manualSyncBusy.value = true
+  try {
+    await createSyncJob(ticketId)
+    manualSync.ticketId = ticketId
+    manualSync.text = '已提交，等待同步服务接单'
+    manualSync.tone = 'info'
+    ElMessage.success(`已提交工单 ${ticketId} 的同步任务`)
+    void trackManualSync(ticketId)
+  } catch (error: any) {
+    // 409 表示该工单已有在跑的任务：不是失败，直接接着跟踪它的进度。
+    if (error?.response?.status === 409) {
+      manualSync.ticketId = ticketId
+      manualSync.text = '该工单正在同步中'
+      manualSync.tone = 'warning'
+      ElMessage.info('该工单正在同步中，已开始跟踪进度')
+      void trackManualSync(ticketId)
+      return
+    }
+    ElMessage.error(`提交失败：${error?.response?.data?.message ?? error?.message ?? error}`)
+  } finally {
+    manualSyncBusy.value = false
+  }
 }
 
 async function handleDeleteSync(row: AdminLogCollectTask) {
@@ -792,9 +956,28 @@ const summaryCells = computed(() => [
         <el-checkbox v-model="filters.includeSynthetic" @change="search">包含验证/压测</el-checkbox>
         <el-button type="primary" @click="search">查询</el-button>
         <el-button @click="resetFilters">重置</el-button>
+        <!-- 按工单号手动同步：手工上传到日志服务器的包在任务进展里没有采集任务行，
+             只能用这个入口补一次同步。工单号复用左侧筛选框，不另设输入框。 -->
+        <el-button
+          type="primary"
+          plain
+          :loading="manualSyncBusy"
+          title="按工单号手动同步日志：用于手工上传到日志服务器、任务进展里没有采集任务的包"
+          @click="handleToolbarSync"
+        >同步</el-button>
         <div class="upload-toolbar-right">
           <el-button @click="load">刷新</el-button>
         </div>
+      </div>
+
+      <div v-if="manualSync.ticketId" class="upload-sync-line">
+        <span class="upload-sub">同步 {{ manualSync.ticketId }}</span>
+        <el-tag :type="manualSync.tone" size="small" :effect="manualSync.running ? 'plain' : 'light'">
+          {{ manualSync.text }}
+        </el-tag>
+        <el-button v-if="manualSync.running" link type="danger" size="small" @click="handleManualSyncCancel">
+          取消同步
+        </el-button>
       </div>
 
       <div v-if="errorText" class="upload-error">{{ errorText }}</div>
@@ -1208,6 +1391,13 @@ const summaryCells = computed(() => [
 }
 .upload-toolbar-right {
   margin-left: auto;
+}
+/* 手动同步的结果行：工单号沿用次要文字，状态用 tag，避免和筛选条件混在一起。 */
+.upload-sync-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
 }
 .upload-code {
   font-family: Consolas, Monaco, monospace;
