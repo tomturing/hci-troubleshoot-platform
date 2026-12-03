@@ -104,7 +104,8 @@ function processLogPhaseLabel(phase: string | undefined): string {
 }
 
 const filters = reactive({
-  days: 7,
+  // 默认「当天」：管理员进入页面第一诉求是看今天的任务；近 7 天会把昨天的行混进来。
+  days: 1,
   case_id: '',
   node_ip: '',
   upload_mode: '',
@@ -261,7 +262,7 @@ function handlePageSizeChange(nextSize: number) {
 
 function resetFilters() {
   Object.assign(filters, {
-    days: 7, case_id: '', node_ip: '', upload_mode: '', status: '', delivery_status: '',
+    days: 1, case_id: '', node_ip: '', upload_mode: '', status: '', delivery_status: '',
     includeSynthetic: false,
   })
   search()
