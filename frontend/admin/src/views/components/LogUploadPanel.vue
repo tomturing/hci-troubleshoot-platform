@@ -533,6 +533,17 @@ function hasArchiveFact(task: AdminLogCollectTask): boolean {
   return check?.verified === true
 }
 
+/** 最近一次 DSH 诊断会话活动；缺失即「该工单没有已归档会话」，不拿任务时间兜底。 */
+function dshActivityText(task: AdminLogCollectTask): string {
+  return task.dsh_last_activity_at ? formatTime(task.dsh_last_activity_at) : '无会话'
+}
+
+/** 会话条数只在确实有会话时展示，避免在有值/无值之间来回跳一行空白。 */
+function dshSessionCountText(task: AdminLogCollectTask): string {
+  const count = task.dsh_session_count ?? 0
+  return count > 0 ? `${count} 个会话` : ''
+}
+
 /** 结论/环节/条件一律来自平台派生字段；缺失时降级为兼容文案，不自己拼。 */
 function conclusionOf(task: AdminLogCollectTask) {
   const display = task.display
@@ -566,6 +577,7 @@ function syncPhaseLabel(item: SyncArtifact | null): string {
   if (item.phase === 'cleaned') return '已清理 · 可手动同步'
   if (item.phase === 'ready' && item.directoryReady) return '已同步解压'
   if (item.phase === 'ready') return '已同步 · 目录已清理'
+  // 失败原因由 syncFailureOf 单独渲染：这里只留结论，避免同一句话在列里出现两遍。
   if (item.phase === 'failed') return '同步失败 · 可手动重试'
   if (item.phase === 'cancelled' || item.phase === 'interrupted') return '已中断 · 可手动同步'
   return `同步中 · ${phaseText(item.phase)}`
@@ -573,6 +585,28 @@ function syncPhaseLabel(item: SyncArtifact | null): string {
 
 function syncStatusText(row: AdminLogCollectTask): string {
   return syncPhaseLabel(syncOf(row))
+}
+
+/**
+ * 同步失败的可解释信息。
+ *
+ * 为什么不能只留一句「同步失败 · 可手动重试」：那句话在每种失败下都一样，
+ * 管理员无法判断是磁盘水位、密码、包损坏还是 SSH 不通，只能去翻服务日志。
+ * 服务端已经把具体依据写在 job.message（例如「解压后文件数 107185 超过上限 50000」），
+ * 错误码写在 job.errorCode；两者都必须上屏，且要能追溯到失败时刻。
+ */
+function syncFailureOf(
+  row: AdminLogCollectTask,
+): { reason: string; code: string | null; at: string | null } | null {
+  const item = syncOf(row)
+  if (!item || item.phase !== 'failed') return null
+  const code = item.job?.errorCode ?? null
+  const message = item.job?.message ?? null
+  return {
+    reason: syncErrorText(code, message),
+    code,
+    at: item.job?.updatedAt ?? null,
+  }
 }
 
 function syncSizeText(row: AdminLogCollectTask): string {
@@ -1171,29 +1205,40 @@ const summaryCells = computed(() => [
       >
         <!-- 只有「已有本地副本可删」的行才能勾选：否则用户会选中一堆删不掉的工单。
              reserve-selection 让 10s 自动刷新不会清掉勾选（换查询/翻页时显式清）。 -->
-        <el-table-column type="selection" width="42" :selectable="canDeleteSync" reserve-selection />
-        <el-table-column label="工单号" width="165">
+        <el-table-column type="selection" width="34" :selectable="canDeleteSync" reserve-selection />
+        <!-- 列宽一律按「内容最长能有多长」给：工单号固定 14 字符 + code 内边距，
+             时间固定「YYYY-MM-DD HH:mm」16 字符，结论标签最长 5 个汉字。
+             旧值（165/140/240）明显过宽，每列右侧都留着一大片空白。 -->
+        <el-table-column label="工单号" width="132">
           <template #default="{ row }"><code class="upload-code">{{ row.case_id }}</code></template>
         </el-table-column>
-        <el-table-column label="创建 / 完成" width="140">
+        <el-table-column label="创建 / 完成 / 活动" width="126">
           <template #default="{ row }">
-            <div class="upload-sub">{{ formatTime(row.created_at) }}</div>
-            <div class="upload-sub">{{ formatTime(row.finished_at) }}</div>
+            <!-- 三行同一格式、同一字号，纵向对比才成立：创建 → 完成 → 最近诊断活动。 -->
+            <div class="upload-sub" title="任务创建时间">{{ formatTime(row.created_at) }}</div>
+            <div class="upload-sub" title="任务完成时间">{{ formatTime(row.finished_at) }}</div>
+            <div
+              class="upload-sub upload-activity"
+              :title="`最近 DSH 会话活动：${dshActivityText(row)}${dshSessionCountText(row) ? `（${dshSessionCountText(row)}）` : ''}`"
+            >{{ dshActivityText(row) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="错误" min-width="140">
+        <el-table-column label="错误" min-width="110">
           <template #default="{ row }">
             <span class="upload-sub">{{ row.error_code || row.error_message || '—' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="交付路径" width="100">
+        <!-- 交付路径：标签文案固定为「P1 直传日志服务器」（9 字 + 左右各 7px 内边距
+             + 1px 边框 ≈ 117px），列内边距左右各 8px，故最小 135px。
+             旧值 100 / 88 都会把标签裁掉后半截，属于「收窄过头的回归」。 -->
+        <el-table-column label="交付路径" width="136">
           <template #default="{ row }">
             <el-tag size="small" :type="row.upload_mode === 'acli_direct' ? 'warning' : 'info'">
               {{ MODE_TEXT[row.upload_mode] ?? '未定' }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="环节 / 结论" min-width="180">
+        <el-table-column label="环节 / 结论" min-width="150">
           <template #default="{ row }">
             <div>
               <span class="upload-sub">{{ conclusionOf(row).phase }} · </span>
@@ -1211,10 +1256,10 @@ const summaryCells = computed(() => [
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="日志服务器真实进度" min-width="240">
+        <el-table-column label="日志服务器真实进度" min-width="180">
           <template #default="{ row }"><span class="upload-sub">{{ progressText(row) }}</span></template>
         </el-table-column>
-        <el-table-column label="包大小 / 产物" min-width="220">
+        <el-table-column label="包大小 / 产物" min-width="190">
           <template #default="{ row }">
             <!-- 两个体积数字（压缩包、解压占用）共用 .upload-size，数量级对比要一眼可见，
                  状态与时间才是次要信息。 -->
@@ -1225,44 +1270,52 @@ const summaryCells = computed(() => [
             </div>
             <div v-else class="upload-sub">包内容未探测</div>
             <div class="upload-sub">同步：<span v-if="isManuallyDeleted(row)"><el-tag size="small" type="info">副本已删除</el-tag> 不再自动同步</span><span v-else>{{ syncStatusText(row) }}</span></div>
+            <!-- 失败原因必须在这里展开：只给「可手动重试」等于把排查成本转给管理员。 -->
+            <div v-if="syncFailureOf(row)" class="upload-sub upload-sync-error">
+              原因：{{ syncFailureOf(row)!.reason }}
+            </div>
+            <div v-if="syncFailureOf(row)?.code" class="upload-sub upload-sync-error">
+              错误码 {{ syncFailureOf(row)!.code }}
+              <template v-if="syncFailureOf(row)!.at">· {{ formatTime(syncFailureOf(row)!.at) }} 失败</template>
+            </div>
             <div v-if="syncTimeText(row)" class="upload-sub">
               {{ isManuallyDeleted(row) ? '原同步完成' : '同步完成' }} {{ syncTimeText(row) }}
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="速率 / ETA" width="170">
+        <el-table-column label="速率 / ETA" width="150">
           <template #default="{ row }">
             <div class="upload-sub">{{ rateText(row.transfer) }}</div>
             <div class="upload-sub">预计完成 {{ etaText(row.transfer) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="耗时" width="120">
+        <el-table-column label="耗时" width="100">
           <template #default="{ row }"><span class="upload-sub">{{ elapsedText(row) }}</span></template>
         </el-table-column>
-        <el-table-column label="交付事实" width="100">
+        <el-table-column label="交付事实" width="90">
           <template #default="{ row }">
             <el-tag size="small" :type="deliveryTagType(row.delivery_status)">
               {{ DELIVERY_TEXT[row.delivery_status] ?? row.delivery_status }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="最近核验" width="140">
+        <el-table-column label="最近核验" width="126">
           <template #default="{ row }">
             <span class="upload-sub">
               {{ formatTime((row.archive_check?.checked_at as string) ?? row.delivery_finished_at) }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="客户 / client_id" min-width="180">
+        <el-table-column label="客户 / client_id" min-width="150">
           <template #default="{ row }">
             <div>{{ row.customer_name || '未关联客户' }}</div>
             <div class="upload-sub">{{ row.client_id || '—' }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="发起节点" width="130">
+        <el-table-column label="发起节点" width="118">
           <template #default="{ row }"><span class="upload-sub">{{ row.origin_node_ip || '—' }}</span></template>
         </el-table-column>
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column label="操作" width="170" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="openDetail(row)">详情</el-button>
             <el-button
@@ -1658,6 +1711,17 @@ const summaryCells = computed(() => [
   font-family: Consolas, Monaco, monospace;
   font-size: 11.5px;
   word-break: break-all;
+}
+/* 最近诊断活动是「同一列里的第三个时间」，但要能和上面两个任务时间区分：
+   用比 .upload-sub 稍深的颜色标记它来自另一套系统（DSH 会话），不额外加图标。 */
+.upload-activity {
+  color: var(--el-text-color-regular);
+}
+/* 同步失败原因允许换行：截断会把"解压后文件数 107185 超过上限 50000"这类
+   唯一的行动依据吃掉，而那正是这一行存在的意义。 */
+.upload-sync-error {
+  color: var(--el-color-danger);
+  word-break: break-word;
 }
 .upload-error {
   color: var(--el-color-danger);

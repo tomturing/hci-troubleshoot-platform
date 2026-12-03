@@ -184,7 +184,24 @@ export function errorText(code: string | null, fallback: string | null = null): 
     // 服务端 message 带具体依据（如"解压后文件数 107185 超过上限 50000"）。
     // 固定文案给结论、message 给依据，拼接而不是互相覆盖，
     // 否则用户永远只能看到一句无法行动的话。
-    return `${base}：${fallback}`
+    // 但 message 可能整段重述固定文案（实测 low-disk：
+    // "磁盘剩余 244.1 GiB，低于安全水位 250 GiB，已暂停写入（自动清理执行中，稍后重试）"），
+    // 直接拼会把同一句行动指引说两遍、把真正有用的磁盘数值挤到后面。
+    // 这里只做两件确定的事：先剔掉与固定文案尾部括号完全相同的提示，
+    // 再逐段（按逗号）去掉末尾与固定文案重复的分句；其余内容一律保留。
+    const trailing = /[（(][^（()）]*[）)]\s*$/.exec(base)
+    let evidence = trailing ? fallback.split(trailing[0]).join('') : fallback
+    const parts = evidence.split(/[，,]/)
+    // 逐段（含只剩一段的情况）去掉与固定文案重复的分句：整段都被去掉时
+    // 说明 message 没有带来任何新信息，只保留固定文案。
+    while (
+      parts.length > 0 &&
+      base.includes(parts[parts.length - 1].replace(/[（(][\s\S]*$/, '').trim())
+    ) {
+      parts.pop()
+    }
+    evidence = parts.join('，').replace(/[，,、\s]+$/, '').trim()
+    return evidence ? `${base}：${evidence}` : base
   }
   return fallback || '同步失败，请稍后重试'
 }

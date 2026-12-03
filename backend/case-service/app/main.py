@@ -32,6 +32,7 @@ from app.routes import (
     log_collect_scenarios,
     log_collect_scripts,
 )
+from app.services import dsh_diagnosis_service
 
 # 在应用创建前初始化 OpenTelemetry
 init_telemetry(settings.SERVICE_NAME)
@@ -76,12 +77,31 @@ async def lifespan(app: FastAPI):
     relay_reconcile = asyncio.create_task(log_collect.reconcile_relays_loop())
     running_cases_reconcile = asyncio.create_task(log_collect.reconcile_running_cases_loop())
     p1_archives_reconcile = asyncio.create_task(log_collect.reconcile_p1_archives_loop())
+    # DSH 会话归档的常驻增量入库：日志收集列表的「最近会话活动」与工单详情的
+    # 诊断记录读同一张表，此前只有人点开详情才会扫描，导致该列长期停在旧值。
+    # 目录未部署时循环内部会静默跳过，不影响其它后台任务。
+    dsh_sessions_ingest = (
+        asyncio.create_task(
+            dsh_diagnosis_service.ingest_loop(
+                database_manager,
+                root=settings.DSH_SESSIONS_DIR,
+                max_files=settings.DSH_SESSIONS_BACKGROUND_MAX_FILES,
+                max_bytes=settings.DSH_SESSIONS_MAX_BYTES,
+                interval=settings.DSH_SESSIONS_INGEST_INTERVAL_SECONDS,
+            )
+        )
+        if settings.DSH_SESSIONS_INGEST_ENABLED
+        else None
+    )
 
     yield
 
     # 关闭
     logger.info(event="service_stopping", message=f"Stopping {settings.SERVICE_NAME}")
-    for bg_task in (relay_reconcile, running_cases_reconcile, p1_archives_reconcile):
+    bg_tasks = [relay_reconcile, running_cases_reconcile, p1_archives_reconcile]
+    if dsh_sessions_ingest is not None:
+        bg_tasks.append(dsh_sessions_ingest)
+    for bg_task in bg_tasks:
         bg_task.cancel()
         with suppress(asyncio.CancelledError):
             await bg_task
