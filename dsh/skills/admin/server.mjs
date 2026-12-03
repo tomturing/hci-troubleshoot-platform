@@ -703,6 +703,65 @@ async function route(request, response) {
     })
   }
 
+  // /skills/:name/file?path=...  (DELETE) — 删除技能文件并生成新版本
+  if (segments.length === 3 && segments[2] === 'file' && request.method === 'DELETE') {
+    requireWritable(name)
+    const relative = url.searchParams.get('path') || ''
+    // SKILL.md 是 DSH 发现技能的唯一入口，删除等于让技能消失；只能编辑内容。
+    if (relative === 'SKILL.md') {
+      throw new HttpError(409, 'skill_md_protected', 'SKILL.md 是技能入口文件，不能删除，请编辑内容')
+    }
+    const skillDir = path.join(SKILLS_DIR, name)
+    if (!(await pathExists(path.join(skillDir, 'SKILL.md')))) {
+      throw new HttpError(404, 'skill_absent', `技能 ${name} 尚未播种，无法删除文件`)
+    }
+    await ensureStore(name)
+
+    const deleted = await withLock(name, async () => {
+      const absolute = safeJoin(skillDir, relative)
+      let stat
+      try {
+        stat = await fsp.stat(absolute)
+      } catch {
+        throw new HttpError(404, 'file_not_found', '文件不存在')
+      }
+      if (!stat.isFile()) throw new HttpError(400, 'not_a_file', '目标不是普通文件')
+      await fsp.rm(absolute, { force: true })
+
+      // 清理因此变空的父目录，不越过技能根目录。
+      const skillRoot = path.resolve(skillDir)
+      let dir = path.dirname(absolute)
+      while (dir !== skillRoot && dir.startsWith(`${skillRoot}${path.sep}`)) {
+        const entries = await fsp.readdir(dir).catch(() => [])
+        if (entries.length > 0) break
+        await fsp.rmdir(dir)
+        dir = path.dirname(dir)
+      }
+
+      const paths = storePaths(name)
+      const version = await uniqueVersion(paths.root, `delete-${timestampVersion()}`)
+      const meta = await snapshot({
+        name,
+        sourceDir: skillDir,
+        version,
+        source: 'admin',
+        note: `删除文件 ${relative}`,
+        actor: 'admin',
+      })
+      await appendHistory(name, {
+        action: 'delete_file',
+        file: relative,
+        version,
+        actor: 'admin',
+      })
+      log('dsh_skill_file_deleted', { skill: name, file: relative, version })
+      return meta.version
+    })
+    // 详情在锁外计算，避免 describeSkill 内的 ensureStore 形成自死锁。
+    sendJson(response, 200, { ...(await describeSkill(name)), deletedVersion: deleted })
+    return
+  }
+
   // /skills/:name/activate  (POST) — 版本切换 / 回滚
   if (segments.length === 3 && segments[2] === 'activate' && request.method === 'POST') {
     requireWritable(name)

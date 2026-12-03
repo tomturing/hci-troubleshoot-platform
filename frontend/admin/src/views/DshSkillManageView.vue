@@ -6,15 +6,41 @@
  * - 通用技能页读写的是数据库 skill_definition，服务对象是平台自身 agent；
  * - 本页读写的是 DSH Pod 内 <DSH_HOME>/skills 目录，服务对象是 DSH 两个实例。
  *
- * 交互约束：
- * - 默认只读展示；点击「编辑」才进入可写状态，避免误触改动线上技能。
- * - 保存即生成新版本并原子替换现场文件，DSH 下一次加载技能即生效（无需重启）。
- * - 「启用」不在本页做：技能是否播种由环境仓 values 决定，本页只能改内容。
- * - 实例由父页签通过 props 指定，本页不再提供实例切换控件。
+ * 文件工作台的交互约束：
+ * - 左侧保留目录层级，支持展开/折叠与拖拽调整宽度；点击文件在新标签页打开。
+ * - 右侧标签页独立保存每个文件的预览/编辑状态；Markdown 默认预览、双击进入编辑。
+ * - 脚本按扩展名做语法高亮；大于 300KB 的文件退化为纯文本，避免卡死浏览器。
+ * - 默认只读展示；写操作要求实例在播种白名单内。保存/删除都会生成新版本，下次加载生效。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, EditPen, View, Clock, Check } from '@element-plus/icons-vue'
+import {
+  Refresh, EditPen, View, Clock, Check, Document, Folder, Plus, Delete,
+} from '@element-plus/icons-vue'
+import { marked } from 'marked'
+import DOMPurify from 'dompurify'
+import hljs from 'highlight.js/lib/core'
+import bash from 'highlight.js/lib/languages/bash'
+import python from 'highlight.js/lib/languages/python'
+import javascript from 'highlight.js/lib/languages/javascript'
+import typescript from 'highlight.js/lib/languages/typescript'
+import json from 'highlight.js/lib/languages/json'
+import yaml from 'highlight.js/lib/languages/yaml'
+import ini from 'highlight.js/lib/languages/ini'
+import sql from 'highlight.js/lib/languages/sql'
+import dockerfile from 'highlight.js/lib/languages/dockerfile'
+import makefile from 'highlight.js/lib/languages/makefile'
+import xml from 'highlight.js/lib/languages/xml'
+import 'highlight.js/styles/github.css'
+import {
+  basename,
+  buildSkillFileTree,
+  fileKind,
+  highlightLanguage,
+  stripFrontmatter,
+  type SkillFileEntry,
+  type SkillFileTreeNode,
+} from '@/utils/skillFileTree'
 
 type InstanceKey = 'dsh' | 'dsh-offline'
 
@@ -55,9 +81,14 @@ interface DshSkill {
   drift: boolean
 }
 
-interface SkillFileEntry {
+interface OpenFile {
   path: string
-  size: number
+  content: string
+  savedContent: string
+  mode: 'preview' | 'edit'
+  loading: boolean
+  error: string
+  isNew: boolean
 }
 
 interface InstanceMeta {
@@ -81,13 +112,19 @@ const INSTANCE_META: Record<InstanceKey, InstanceMeta> = {
   },
 }
 
+for (const [name, language] of Object.entries({
+  bash, python, javascript, typescript, json, yaml, ini, sql, dockerfile, makefile, xml,
+})) {
+  hljs.registerLanguage(name, language)
+}
+
 const meta = computed(() => INSTANCE_META[props.instance])
+const apiBase = computed(() => (props.instance === 'dsh' ? '/api/dsh' : '/api/dsh-offline'))
+
 const skills = ref<DshSkill[]>([])
 const seeds = ref<string[]>([])
 const loading = ref(false)
 const keyword = ref('')
-
-const apiBase = computed(() => (props.instance === 'dsh' ? '/api/dsh' : '/api/dsh-offline'))
 
 const filteredSkills = computed(() => {
   const q = keyword.value.trim().toLowerCase()
@@ -101,20 +138,15 @@ const filteredSkills = computed(() => {
 
 function statusMeta(skill: DshSkill): { type: 'success' | 'warning' | 'danger' | 'info'; text: string } {
   switch (skill.status) {
-    case 'active':
-      return { type: 'success', text: '已生效' }
-    case 'drift':
-      return { type: 'warning', text: '现场已漂移' }
-    case 'missing':
-      return { type: 'danger', text: '目录缺失' }
-    case 'disabled':
-      return { type: 'info', text: '未启用' }
-    default:
-      return { type: 'info', text: '未播种' }
+    case 'active': return { type: 'success', text: '已生效' }
+    case 'drift': return { type: 'warning', text: '现场已漂移' }
+    case 'missing': return { type: 'danger', text: '目录缺失' }
+    case 'disabled': return { type: 'info', text: '未启用' }
+    default: return { type: 'info', text: '未播种' }
   }
 }
 
-function formatBytes(bytes: number): string {
+function formatBytes(bytes?: number): string {
   if (!bytes) return '-'
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
@@ -167,31 +199,54 @@ const current = ref<DshSkill | null>(null)
 const versions = ref<SkillVersion[]>([])
 const files = ref<SkillFileEntry[]>([])
 const activeTab = ref<'files' | 'versions'>('files')
-const selectedPath = ref('')
-const fileContent = ref('')
-const fileLoading = ref(false)
-const fileError = ref(false)
-const editing = ref(false)
-const editContent = ref('')
 const saving = ref(false)
 
-const writable = computed(() => Boolean(current.value?.enabled))
-// 空文件是合法内容，不能拿 content === '' 当失败判据，否则空文件永远无法编辑。
-const canEditFile = computed(
-  () => writable.value && Boolean(selectedPath.value) && !fileLoading.value && !fileError.value,
-)
+const treeData = computed<SkillFileTreeNode[]>(() => buildSkillFileTree(files.value))
+const defaultExpanded = computed(() => treeData.value.filter((node) => node.type === 'dir').map((node) => node.path))
+const writable = computed(() => Boolean(current.value?.enabled && current.value?.present))
+
+// ===== 文件标签页 =====
+const openFiles = ref<OpenFile[]>([])
+const activeFilePath = ref('')
+const activeFile = computed(() => openFiles.value.find((file) => file.path === activeFilePath.value) || null)
+
+function closeFileTab(path: string) {
+  const index = openFiles.value.findIndex((file) => file.path === path)
+  if (index < 0) return
+  openFiles.value.splice(index, 1)
+  if (activeFilePath.value === path) {
+    activeFilePath.value = openFiles.value[Math.min(index, openFiles.value.length - 1)]?.path || ''
+  }
+}
 
 async function openSkill(skill: DshSkill, tab: 'files' | 'versions' = 'files') {
   current.value = skill
   drawerVisible.value = true
   activeTab.value = tab
-  editing.value = false
-  selectedPath.value = ''
-  fileContent.value = ''
-  fileError.value = false
+  openFiles.value = []
+  activeFilePath.value = ''
   versions.value = []
   files.value = []
   await refreshDetail()
+}
+
+async function loadFileList() {
+  if (!current.value?.present || !current.value.activeVersion) {
+    files.value = []
+    return
+  }
+  try {
+    const data = await request<{ files: SkillFileEntry[] }>(
+      `/skills/${current.value.name}/versions/${current.value.activeVersion}/files`,
+    )
+    files.value = data.files
+    // 首次打开自动打开 SKILL.md；后续刷新保留管理员已经打开的工作区。
+    if (openFiles.value.length === 0 && data.files.some((file) => file.path === 'SKILL.md')) {
+      await openFile('SKILL.md')
+    }
+  } catch (error) {
+    ElMessage.error(`加载文件列表失败：${(error as Error).message}`)
+  }
 }
 
 async function refreshDetail() {
@@ -201,71 +256,106 @@ async function refreshDetail() {
       `/skills/${current.value.name}`,
     )
     versions.value = detail.versionsDetail || []
-    // 现场目录缺失时没有可浏览的文件，直接切到版本页引导恢复。
     if (!detail.present) {
       activeTab.value = 'versions'
-      files.value = []
-      selectedPath.value = ''
-      fileContent.value = ''
+      openFiles.value = []
+      activeFilePath.value = ''
     }
     current.value = detail
-    await loadFiles()
+    await loadFileList()
   } catch (error) {
     ElMessage.error(`加载技能详情失败：${(error as Error).message}`)
   }
 }
 
-async function loadFiles() {
-  if (!current.value?.present || !current.value.activeVersion) return
-  try {
-    const data = await request<{ files: SkillFileEntry[] }>(
-      `/skills/${current.value.name}/versions/${current.value.activeVersion}/files`,
-    )
-    files.value = data.files
-    if (!selectedPath.value && data.files.length > 0) {
-      const skillMd = data.files.find((file) => file.path === 'SKILL.md')
-      await selectFile(skillMd?.path || data.files[0].path)
-    }
-  } catch (error) {
-    ElMessage.error(`加载文件列表失败：${(error as Error).message}`)
+async function openFile(path: string, isNew = false) {
+  if (openFiles.value.some((file) => file.path === path)) {
+    activeFilePath.value = path
+    return
   }
-}
-
-async function selectFile(path: string) {
-  if (!current.value) return
-  selectedPath.value = path
-  editing.value = false
-  fileLoading.value = true
-  fileError.value = false
-  fileContent.value = ''
+  const tab: OpenFile = {
+    path, content: '', savedContent: '', mode: isNew ? 'edit' : 'preview',
+    loading: !isNew, error: '', isNew,
+  }
+  openFiles.value.push(tab)
+  // ref 数组会把 push 进去的对象转成响应式代理；必须改代理对象，
+  // 直接改上面的原始 tab 不会触发渲染，标签页会永远停在「加载中…」。
+  const reactiveTab = openFiles.value[openFiles.value.length - 1]
+  activeFilePath.value = path
+  if (isNew) return
   try {
     const data = await request<{ content: string }>(
-      `/skills/${current.value.name}/versions/${current.value.activeVersion}/file?path=${encodeURIComponent(path)}`,
+      `/skills/${current.value!.name}/versions/${current.value!.activeVersion}/file?path=${encodeURIComponent(path)}`,
     )
-    fileContent.value = data.content
-    editContent.value = data.content
+    reactiveTab.content = data.content
+    reactiveTab.savedContent = data.content
   } catch (error) {
-    // 二进制或超大文件不允许在线查看；保留路径以便提示，而不是静默失败。
-    fileContent.value = ''
-    fileError.value = true
+    reactiveTab.error = (error as Error).message
     ElMessage.warning((error as Error).message)
   } finally {
-    fileLoading.value = false
+    reactiveTab.loading = false
   }
 }
 
-function startEdit() {
-  editing.value = true
-  editContent.value = fileContent.value
+function onTreeNodeClick(data: SkillFileTreeNode) {
+  if (data.type === 'file') void openFile(data.path)
 }
 
-function cancelEdit() {
-  editing.value = false
-  editContent.value = fileContent.value
+function setMode(file: OpenFile, mode: 'preview' | 'edit') {
+  if (mode === 'edit' && !writable.value) {
+    ElMessage.warning('该实例未开启技能播种白名单，本页只读')
+    return
+  }
+  file.mode = mode
 }
 
-async function saveFile() {
-  if (!current.value || !selectedPath.value) return
+function onDoubleClick(file: OpenFile) {
+  if (file.mode === 'preview') setMode(file, 'edit')
+}
+
+function cancelEdit(file: OpenFile) {
+  file.content = file.savedContent
+  if (file.isNew) {
+    closeFileTab(file.path)
+    return
+  }
+  file.mode = 'preview'
+}
+
+async function createFile() {
+  if (!current.value || !writable.value) return
+  try {
+    const result = await ElMessageBox.prompt(
+      '输入相对技能目录的文件路径，可直接写子目录（如 scripts/check.sh）',
+      '新建文件',
+      {
+        confirmButtonText: '创建并编辑',
+        cancelButtonText: '取消',
+        inputPlaceholder: 'scripts/new.sh',
+        inputValidator: (value) => {
+          const path = (value || '').trim()
+          if (!path) return '路径不能为空'
+          if (path.startsWith('/') || path.split('/').some((part) => part === '..' || part === '.' || !part)) {
+            return '路径必须在技能目录内，不能包含 /、.. 或空目录段'
+          }
+          return true
+        },
+      },
+    )
+    const path = result.value.trim()
+    if (openFiles.value.some((file) => file.path === path)) {
+      ElMessage.warning('该文件已在工作区打开')
+      activeFilePath.value = path
+      return
+    }
+    await openFile(path, true)
+  } catch {
+    // 用户取消
+  }
+}
+
+async function saveFile(file: OpenFile) {
+  if (!current.value) return
   let note = ''
   try {
     const result = await ElMessageBox.prompt('本次修改会生成一个新版本，填写变更说明（可选）', '保存技能文件', {
@@ -278,21 +368,18 @@ async function saveFile() {
   } catch {
     return
   }
-
   saving.value = true
   try {
     const detail = await request<DshSkill & { savedVersion: string }>(
       `/skills/${current.value.name}/file`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({ path: selectedPath.value, content: editContent.value, note }),
-      },
+      { method: 'PUT', body: JSON.stringify({ path: file.path, content: file.content, note }) },
     )
     current.value = detail
-    editing.value = false
+    file.savedContent = file.content
+    file.isNew = false
+    file.mode = 'preview'
     ElMessage.success(`已保存，生成版本 ${detail.savedVersion}；DSH 下次加载技能即生效`)
     await refreshDetail()
-    await selectFile(selectedPath.value)
   } catch (error) {
     ElMessage.error(`保存失败：${(error as Error).message}`)
   } finally {
@@ -300,6 +387,102 @@ async function saveFile() {
   }
 }
 
+async function deleteFile(file: OpenFile) {
+  if (!current.value || !writable.value) return
+  if (file.path === 'SKILL.md') {
+    ElMessage.warning('SKILL.md 是技能入口文件，不能删除，请编辑内容')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `删除 ${file.path} 会生成一个新版本；当前会话若已加载该脚本，下次加载才生效。`,
+      '删除文件',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const detail = await request<DshSkill & { deletedVersion: string }>(
+      `/skills/${current.value.name}/file?path=${encodeURIComponent(file.path)}`,
+      { method: 'DELETE' },
+    )
+    current.value = detail
+    closeFileTab(file.path)
+    ElMessage.success(`已删除 ${file.path}，生成版本 ${detail.deletedVersion}`)
+    await refreshDetail()
+  } catch (error) {
+    ElMessage.error(`删除失败：${(error as Error).message}`)
+  }
+}
+
+// ===== 渲染 =====
+const renderCache = new Map<string, { content: string; html: string }>()
+
+function cached(key: string, content: string, render: () => string): string {
+  const hit = renderCache.get(key)
+  if (hit && hit.content === content) return hit.html
+  const html = render()
+  if (renderCache.size > 40) renderCache.clear()
+  renderCache.set(key, { content, html })
+  return html
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[char]!)
+}
+
+function markdownHtml(file: OpenFile): string {
+  return cached(`md:${file.path}`, file.content, () => {
+    try {
+      return DOMPurify.sanitize(marked.parse(stripFrontmatter(file.content), { async: false }) as string)
+    } catch {
+      return `<pre>${escapeHtml(file.content)}</pre>`
+    }
+  })
+}
+
+function codeHtml(file: OpenFile): string {
+  const language = highlightLanguage(file.path)
+  // 超大文件不进高亮器：2MB 的正则扫描会冻结浏览器标签页。
+  if (!language || file.content.length > 300_000) return ''
+  return cached(`code:${file.path}`, file.content, () => {
+    try {
+      return hljs.highlight(file.content, { language, ignoreIllegals: true }).value
+    } catch {
+      return escapeHtml(file.content)
+    }
+  })
+}
+
+// ===== 目录树宽度拖拽 =====
+const widthKey = `dsh-skill-tree-width-${props.instance}`
+const treeWidth = ref(Number(localStorage.getItem(widthKey) || 320))
+let disposingResize = false
+
+function startResize(event: MouseEvent) {
+  const startX = event.clientX
+  const startWidth = treeWidth.value
+  const onMove = (moveEvent: MouseEvent) => {
+    treeWidth.value = Math.min(640, Math.max(220, startWidth + moveEvent.clientX - startX))
+  }
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+    localStorage.setItem(widthKey, String(treeWidth.value))
+  }
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
+  disposingResize = true
+}
+
+onBeforeUnmount(() => {
+  if (disposingResize) localStorage.setItem(widthKey, String(treeWidth.value))
+})
+
+// ===== 版本操作 =====
 async function activateVersion(version: string) {
   if (!current.value) return
   try {
@@ -317,8 +500,8 @@ async function activateVersion(version: string) {
       { method: 'POST', body: JSON.stringify({ version }) },
     )
     current.value = detail
-    selectedPath.value = ''
-    fileContent.value = ''
+    openFiles.value = []
+    activeFilePath.value = ''
     ElMessage.success(`已切换到版本 ${detail.activatedVersion}`)
     await refreshDetail()
   } catch (error) {
@@ -330,9 +513,7 @@ async function deleteVersion(version: string) {
   if (!current.value) return
   try {
     await ElMessageBox.confirm(`删除版本 ${version} 后不可恢复（不会影响当前生效版本）。`, '删除版本', {
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-      type: 'warning',
+      confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning',
     })
   } catch {
     return
@@ -380,12 +561,7 @@ watch(
 
     <div class="toolbar">
       <span class="instance-hint">{{ meta.hint }}</span>
-      <el-input
-        v-model="keyword"
-        placeholder="搜索技能名或描述"
-        clearable
-        class="search-input"
-      />
+      <el-input v-model="keyword" placeholder="搜索技能名或描述" clearable class="search-input" />
       <span class="seed-hint">播种白名单：{{ seeds.length ? seeds.join('、') : '空（只读）' }}</span>
     </div>
 
@@ -399,13 +575,13 @@ watch(
       <el-table-column label="生效版本" width="180">
         <template #default="{ row }">
           <span class="mono">{{ row.activeVersion || '-' }}</span>
-          <div class="skill-desc">{{ row.activeVersionSource === 'adopted' ? '接管现场版本' : row.activeVersionSource === 'admin' ? '管理台保存' : '' }}</div>
+          <div class="skill-desc">
+            {{ row.activeVersionSource === 'adopted' ? '接管现场版本' : row.activeVersionSource === 'admin' ? '管理台保存' : '' }}
+          </div>
         </template>
       </el-table-column>
       <el-table-column label="状态" width="130">
-        <template #default="{ row }">
-          <el-tag :type="statusMeta(row).type" effect="light">{{ statusMeta(row).text }}</el-tag>
-        </template>
+        <template #default="{ row }"><el-tag :type="statusMeta(row).type" effect="light">{{ statusMeta(row).text }}</el-tag></template>
       </el-table-column>
       <el-table-column label="版本数" width="90" align="center">
         <template #default="{ row }">{{ row.versions }}</template>
@@ -424,7 +600,7 @@ watch(
       </el-table-column>
     </el-table>
 
-    <el-drawer v-model="drawerVisible" size="78%" :with-header="false" destroy-on-close>
+    <el-drawer v-model="drawerVisible" class="skill-drawer" size="92%" :with-header="false" destroy-on-close>
       <div v-if="current" class="drawer-body">
         <div class="drawer-header">
           <div>
@@ -440,73 +616,103 @@ watch(
 
         <el-alert
           v-if="current.drift"
-          type="warning"
-          :closable="false"
-          show-icon
-          class="drift-tip"
+          type="warning" :closable="false" show-icon class="drift-tip"
           title="现场目录与当前版本不一致"
           description="技能目录可能被 DSH Agent 或人工直接修改过。保存任一文件会以现场内容生成新版本；也可以从版本页切换回历史版本覆盖现场。"
         />
         <el-alert
           v-if="!current.enabled"
-          type="info"
-          :closable="false"
-          show-icon
-          class="drift-tip"
+          type="info" :closable="false" show-icon class="drift-tip"
           title="该实例未开启此技能的播种白名单"
           description="本实例对技能只读。需要在环境仓 values 的 dsh.skills.seeds 中显式开启，并重新部署后才可编辑。"
         />
         <el-alert
           v-if="!current.present"
-          type="error"
-          :closable="false"
-          show-icon
-          class="drift-tip"
+          type="error" :closable="false" show-icon class="drift-tip"
           title="现场目录不存在"
           description="技能未落盘。可在「版本」页选择一个历史版本切换回来恢复现场。"
         />
 
         <el-tabs v-model="activeTab" class="drawer-tabs">
           <el-tab-pane label="文件" name="files" :disabled="!current.present">
-            <div class="file-layout">
-              <div class="file-list">
-                <div
-                  v-for="file in files"
-                  :key="file.path"
-                  class="file-item"
-                  :class="{ selected: file.path === selectedPath }"
-                  @click="selectFile(file.path)"
+            <div class="workbench">
+              <div class="tree-pane" :style="{ width: `${treeWidth}px` }">
+                <div class="pane-toolbar">
+                  <span class="pane-title">文件</span>
+                  <el-tooltip content="新建文件（路径可含子目录）" placement="bottom">
+                    <el-button link :icon="Plus" :disabled="!writable" @click="createFile" />
+                  </el-tooltip>
+                  <el-tooltip content="刷新文件列表" placement="bottom">
+                    <el-button link :icon="Refresh" @click="refreshDetail" />
+                  </el-tooltip>
+                  <span class="tree-count">{{ files.length }}</span>
+                </div>
+                <el-tree
+                  :data="treeData"
+                  :props="{ label: 'name', children: 'children' }"
+                  node-key="path"
+                  :default-expanded-keys="defaultExpanded"
+                  class="file-tree"
+                  @node-click="onTreeNodeClick"
                 >
-                  <span class="file-path">{{ file.path }}</span>
-                  <span class="file-size">{{ formatBytes(file.size) }}</span>
-                </div>
+                  <template #default="{ data }">
+                    <div class="tree-node" :title="data.path">
+                      <el-icon class="tree-icon"><Folder v-if="data.type === 'dir'" /><Document v-else /></el-icon>
+                      <span class="tree-label">{{ data.name }}</span>
+                      <span v-if="data.type === 'file'" class="tree-size">{{ formatBytes(data.size) }}</span>
+                    </div>
+                  </template>
+                </el-tree>
               </div>
-              <div class="file-viewer">
-                <div class="viewer-header">
-                  <span class="mono">{{ selectedPath || '选择左侧文件' }}</span>
-                  <div>
-                    <el-button v-if="!editing" size="small" :icon="EditPen" :disabled="!canEditFile" @click="startEdit">
-                      编辑
-                    </el-button>
-                    <template v-else>
-                      <el-button size="small" @click="cancelEdit">取消</el-button>
-                      <el-button size="small" type="primary" :loading="saving" :icon="Check" @click="saveFile">
-                        保存并生效
-                      </el-button>
-                    </template>
+
+              <div class="resize-handle" title="拖动调整左侧宽度" @mousedown.prevent="startResize"></div>
+
+              <div class="editor-pane">
+                <template v-if="activeFile">
+                  <div class="editor-toolbar">
+                    <span class="mono file-path">{{ activeFile.path }}</span>
+                    <div class="toolbar-actions">
+                      <el-button-group>
+                        <el-button size="small" :type="activeFile.mode === 'preview' ? 'primary' : undefined" :icon="View" @click="setMode(activeFile, 'preview')">预览</el-button>
+                        <el-button size="small" :type="activeFile.mode === 'edit' ? 'primary' : undefined" :icon="EditPen" :disabled="!writable" @click="setMode(activeFile, 'edit')">编辑</el-button>
+                      </el-button-group>
+                      <el-button size="small" :icon="Delete" :disabled="!writable || activeFile.path === 'SKILL.md'" @click="deleteFile(activeFile)">删除</el-button>
+                      <template v-if="activeFile.mode === 'edit'">
+                        <el-button size="small" @click="cancelEdit(activeFile)">取消</el-button>
+                        <el-button size="small" type="primary" :icon="Check" :loading="saving" @click="saveFile(activeFile)">保存并生效</el-button>
+                      </template>
+                    </div>
                   </div>
-                </div>
-                <div v-if="fileLoading" class="viewer-placeholder">加载中…</div>
-                <el-input
-                  v-else-if="editing"
-                  v-model="editContent"
-                  type="textarea"
-                  :rows="26"
-                  class="editor"
-                  spellcheck="false"
-                />
-                <pre v-else-if="!fileError" class="viewer">{{ fileContent }}</pre>
-                <div v-else class="viewer-placeholder">该文件不支持在线查看（二进制或超过 2MB）</div>
+
+                  <el-tabs v-model="activeFilePath" type="card" class="file-tabs" closable @tab-remove="closeFileTab">
+                    <el-tab-pane v-for="file in openFiles" :key="file.path" :name="file.path">
+                      <template #label>
+                        <span class="tab-label" :title="file.path">
+                          <el-icon><Document /></el-icon>{{ basename(file.path) }}
+                          <span v-if="file.content !== file.savedContent" class="dirty-dot">•</span>
+                        </span>
+                      </template>
+                      <div class="tab-content" @dblclick="onDoubleClick(file)">
+                        <div v-if="file.loading" class="viewer-placeholder">加载中…</div>
+                        <div v-else-if="file.error" class="viewer-placeholder error-text">{{ file.error }}</div>
+                        <textarea
+                          v-else-if="file.mode === 'edit'"
+                          v-model="file.content"
+                          class="code-editor"
+                          spellcheck="false"
+                        />
+                        <article
+                          v-else-if="fileKind(file.path) === 'markdown'"
+                          class="markdown-body"
+                          v-html="markdownHtml(file)"
+                        />
+                        <pre v-else-if="codeHtml(file)" class="code-view" v-html="codeHtml(file)"></pre>
+                        <pre v-else class="code-view plain">{{ file.content }}</pre>
+                      </div>
+                    </el-tab-pane>
+                  </el-tabs>
+                </template>
+                <div v-else class="viewer-placeholder empty">从左侧选择文件，双击内容可直接进入编辑</div>
               </div>
             </div>
           </el-tab-pane>
@@ -516,9 +722,7 @@ watch(
               <el-table-column label="版本" width="220">
                 <template #default="{ row }">
                   <span class="mono">{{ row.version }}</span>
-                  <el-tag v-if="row.version === current.activeVersion" size="small" type="success" class="active-tag">
-                    生效中
-                  </el-tag>
+                  <el-tag v-if="row.version === current.activeVersion" size="small" type="success" class="active-tag">生效中</el-tag>
                 </template>
               </el-table-column>
               <el-table-column label="来源" width="100">
@@ -535,22 +739,8 @@ watch(
               </el-table-column>
               <el-table-column label="操作" width="150" fixed="right">
                 <template #default="{ row }">
-                  <el-button
-                    link
-                    type="primary"
-                    :disabled="!writable || row.version === current.activeVersion"
-                    @click="activateVersion(row.version)"
-                  >
-                    切换到此版本
-                  </el-button>
-                  <el-button
-                    link
-                    type="danger"
-                    :disabled="!writable || row.version === current.activeVersion"
-                    @click="deleteVersion(row.version)"
-                  >
-                    删除
-                  </el-button>
+                  <el-button link type="primary" :disabled="!writable || row.version === current.activeVersion" @click="activateVersion(row.version)">切换到此版本</el-button>
+                  <el-button link type="danger" :disabled="!writable || row.version === current.activeVersion" @click="deleteVersion(row.version)">删除</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -562,188 +752,65 @@ watch(
 </template>
 
 <style scoped>
-.dsh-skill-page {
-  padding: 20px;
-}
+.dsh-skill-page { padding: 20px; }
+.page-header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 16px; }
+.page-header h2 { margin: 0 0 6px; font-size: 20px; }
+.subtitle { margin: 0; color: var(--el-text-color-secondary); font-size: 13px; }
+.scope-tip { margin-bottom: 16px; }
+.toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.instance-hint, .seed-hint { color: var(--el-text-color-secondary); font-size: 12px; }
+.search-input { width: 240px; margin-left: auto; }
+.skill-name { font-weight: 600; }
+.skill-desc { color: var(--el-text-color-secondary); font-size: 12px; margin-top: 2px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.mono { font-family: var(--el-font-family-mono, monospace); font-size: 12px; }
 
-.page-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  margin-bottom: 16px;
-}
+.drawer-body { height: 100%; display: flex; flex-direction: column; padding: 0 16px 12px; }
+.drawer-header { display: flex; align-items: flex-start; justify-content: space-between; padding: 16px 0 10px; }
+.drawer-header h3 { margin: 0 0 6px; }
+.drawer-meta { display: flex; align-items: center; gap: 12px; color: var(--el-text-color-secondary); font-size: 12px; }
+.drift-tip { margin-bottom: 10px; }
+.drawer-tabs { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.drawer-tabs :deep(.el-tabs__content) { flex: 1; min-height: 0; }
+.drawer-tabs :deep(.el-tab-pane) { height: 100%; }
 
-.page-header h2 {
-  margin: 0 0 6px;
-  font-size: 20px;
-}
+.workbench { display: flex; height: 100%; min-height: 0; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; overflow: hidden; }
+.tree-pane { flex: 0 0 auto; display: flex; flex-direction: column; min-width: 0; background: var(--el-fill-color-blank); }
+.pane-toolbar { height: 38px; flex: 0 0 38px; display: flex; align-items: center; gap: 6px; padding: 0 8px; border-bottom: 1px solid var(--el-border-color-lighter); }
+.pane-title { font-size: 13px; font-weight: 600; margin-right: auto; }
+.tree-count { color: var(--el-text-color-secondary); font-size: 12px; }
+.file-tree { flex: 1; min-height: 0; overflow: auto; padding: 4px 2px; }
+.tree-node { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; font-size: 12px; }
+.tree-icon { color: var(--el-text-color-secondary); flex: 0 0 auto; }
+.tree-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-size { margin-left: auto; color: var(--el-text-color-placeholder); font-size: 11px; flex: 0 0 auto; }
+.resize-handle { flex: 0 0 5px; cursor: col-resize; background: var(--el-border-color-lighter); transition: background .15s; }
+.resize-handle:hover { background: var(--el-color-primary-light-5); }
+.editor-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--el-fill-color-blank); }
+.editor-toolbar { height: 38px; flex: 0 0 38px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 10px; border-bottom: 1px solid var(--el-border-color-lighter); }
+.file-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); }
+.toolbar-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.file-tabs { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.file-tabs :deep(.el-tabs__header) { margin: 0; flex: 0 0 auto; }
+.file-tabs :deep(.el-tabs__content) { flex: 1; min-height: 0; }
+.file-tabs :deep(.el-tab-pane) { height: 100%; }
+.tab-label { display: inline-flex; align-items: center; gap: 4px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dirty-dot { color: var(--el-color-warning); font-size: 16px; line-height: 0; }
+.tab-content { height: 100%; min-height: 0; overflow: auto; padding: 12px 16px 24px; }
+.viewer-placeholder { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--el-text-color-secondary); border: 1px dashed var(--el-border-color); border-radius: 6px; }
+.viewer-placeholder.error-text { color: var(--el-color-danger); }
+.code-editor { width: 100%; height: 100%; min-height: 400px; border: 1px solid var(--el-border-color-lighter); border-radius: 4px; padding: 12px; resize: none; outline: none; font-family: var(--el-font-family-mono, monospace); font-size: 12px; line-height: 1.6; tab-size: 2; }
+.code-view { margin: 0; padding: 14px 16px; background: var(--el-fill-color-lighter); border-radius: 6px; font-family: var(--el-font-family-mono, monospace); font-size: 12px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.code-view.plain { color: var(--el-text-color-primary); }
+.markdown-body { max-width: 980px; font-size: 13px; line-height: 1.75; color: var(--el-text-color-primary); }
+.markdown-body :deep(h1), .markdown-body :deep(h2), .markdown-body :deep(h3) { margin: 18px 0 8px; }
+.markdown-body :deep(pre) { padding: 12px; overflow: auto; background: var(--el-fill-color-lighter); border-radius: 6px; }
+.markdown-body :deep(code) { font-family: var(--el-font-family-mono, monospace); font-size: 12px; }
+.markdown-body :deep(table) { border-collapse: collapse; margin: 10px 0; }
+.markdown-body :deep(th), .markdown-body :deep(td) { border: 1px solid var(--el-border-color); padding: 4px 10px; }
+.active-tag { margin-left: 8px; }
+</style>
 
-.subtitle {
-  margin: 0;
-  color: var(--el-text-color-secondary);
-  font-size: 13px;
-}
-
-.scope-tip {
-  margin-bottom: 16px;
-}
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 12px;
-  flex-wrap: wrap;
-}
-
-.instance-hint,
-.seed-hint {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
-
-.search-input {
-  width: 240px;
-  margin-left: auto;
-}
-
-.skill-name {
-  font-weight: 600;
-}
-
-.skill-desc {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-  margin-top: 2px;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.mono {
-  font-family: var(--el-font-family-mono, monospace);
-  font-size: 12px;
-}
-
-.drawer-body {
-  padding: 0 8px 8px;
-}
-
-.drawer-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.drawer-header h3 {
-  margin: 0 0 6px;
-}
-
-.drawer-meta {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
-
-.drift-tip {
-  margin-bottom: 12px;
-}
-
-.drawer-tabs {
-  margin-top: 8px;
-}
-
-.file-layout {
-  display: flex;
-  gap: 12px;
-  height: 62vh;
-}
-
-.file-list {
-  width: 280px;
-  overflow: auto;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
-  padding: 4px;
-}
-
-.file-item {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 12px;
-}
-
-.file-item:hover {
-  background: var(--el-fill-color-light);
-}
-
-.file-item.selected {
-  background: var(--el-color-primary-light-9);
-  color: var(--el-color-primary);
-}
-
-.file-path {
-  word-break: break-all;
-}
-
-.file-size {
-  color: var(--el-text-color-secondary);
-  white-space: nowrap;
-}
-
-.file-viewer {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.viewer-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-  gap: 12px;
-}
-
-.viewer {
-  flex: 1;
-  margin: 0;
-  padding: 12px;
-  overflow: auto;
-  background: var(--el-fill-color-lighter);
-  border-radius: 6px;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.editor :deep(textarea) {
-  font-family: var(--el-font-family-mono, monospace);
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.viewer-placeholder {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--el-text-color-secondary);
-  border: 1px dashed var(--el-border-color);
-  border-radius: 6px;
-}
-
-.active-tag {
-  margin-left: 8px;
-}
+<style>
+/* 抽屉被 teleport 到 body，作用域样式无法命中其 body 容器。 */
+.skill-drawer .el-drawer__body { padding: 0; height: 100%; overflow: hidden; }
 </style>
