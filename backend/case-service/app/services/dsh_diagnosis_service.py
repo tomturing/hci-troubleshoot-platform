@@ -618,3 +618,117 @@ class DshDiagnosisService:
     async def list_by_case(self, case_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
         rows = (await self.session.execute(_LIST_BY_CASE_SQL, {"case_id": case_id, "limit": limit})).mappings().all()
         return [dict(row) for row in rows]
+
+
+async def last_activity_by_cases(
+    session: AsyncSession,
+    case_ids: list[str],
+) -> dict[str, dict[str, Any]]:
+    """按工单批量取「最近会话活动」的轻量投影（一次查询，不带 messages）。
+
+    为什么单列一个模块级函数而不是走 ``list_by_case``：日志收集列表一屏最多 100 行，
+    每行拉完整对话（``messages`` JSONB 可达数 MB）会把一次列表请求放大到几十 MB。
+    这里只聚合两个标量，按 case_id 分组即可命中 ``idx_dsh_diagnosis_session_case``。
+
+    返回 ``{case_id: {"last_activity_at": dt, "session_count": n}}``；
+    没有会话的工单不会出现在返回值里——调用方必须把「缺失」显示为「无会话」，
+    绝不能拿任务创建时间顶替成活动时间（那是另一件事）。
+    """
+    # 去重：同一工单可能有多个日志任务；占位符一律由服务端生成，值只走 bind params。
+    unique_ids = list(dict.fromkeys(item for item in case_ids if item))
+    if not unique_ids:
+        return {}
+    placeholders = ", ".join(f":case_{index}" for index in range(len(unique_ids)))
+    rows = (
+        (
+            await session.execute(
+                text(
+                    "SELECT case_id, max(last_activity_at) AS last_activity_at, "
+                    "       count(*) AS session_count "
+                    "FROM dsh_diagnosis_session "
+                    f"WHERE case_id IN ({placeholders}) "
+                    "GROUP BY case_id"
+                ),
+                {f"case_{index}": value for index, value in enumerate(unique_ids)},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    return {
+        str(row["case_id"]): {
+            "last_activity_at": row["last_activity_at"],
+            "session_count": int(row["session_count"] or 0),
+        }
+        for row in rows
+    }
+
+
+# 后台入库的跨副本互斥键。case-service 常驻 2 副本，两边都会起循环；
+# 入库本身幂等（session_id 唯一键 + size/mtime/sha256 判重），但两个进程同时解压
+# 同一批 800 KB 会话文件属于纯浪费，且会让冷启动耗时翻倍。用 PG 会话级
+# advisory lock 让「谁先拿到谁扫」，拿不到的副本直接跳过这一轮。
+_INGEST_ADVISORY_LOCK_KEY = 0x44534853  # "DSHS"
+
+
+async def ingest_loop(
+    database_manager: Any,
+    *,
+    root: str,
+    max_files: int,
+    max_bytes: int,
+    interval: float,
+) -> None:
+    """DSH 会话归档的常驻增量入库循环（随 case-service 生命周期启停）。
+
+    为什么必须是后台循环而不是「列表请求里顺手扫一下」：
+    1. 冷启动扫描实测 15–27s，放进列表请求会把一次分页查询拖成网关超时；
+    2. 列表页每 10s 自动刷新，请求内扫描等于每 10s 重复解压同一批文件；
+    3. 列表要的是「工单 → 最近活动」这种跨工单聚合，只有后台全量扫描才能覆盖，
+       而请求内扫描只覆盖「有人刚好点开详情」的那几个工单（历史故障根因）。
+
+    失败只记日志不中断循环：会话目录暂时不可读（挂载缺失、DSH 未启动）不该让
+    case-service 的其它后台任务一起停摆。
+    """
+    import time as _time
+
+    from shared.observability.metrics import DSH_SESSIONS_INGEST_DURATION_SECONDS
+
+    while True:
+        started = _time.monotonic()
+        outcome = "ok"
+        try:
+            async for session in database_manager.get_session():
+                locked = (
+                    await session.execute(
+                        text("SELECT pg_try_advisory_lock(:key) AS locked"),
+                        {"key": _INGEST_ADVISORY_LOCK_KEY},
+                    )
+                ).scalar()
+                if not locked:
+                    outcome = "skipped"
+                    break
+                try:
+                    service = DshDiagnosisService(session, root=root, max_files=max_files, max_bytes=max_bytes)
+                    stats = await service.ingest()
+                    if stats.parsed or stats.failed or stats.root_missing:
+                        logger.info(
+                            event="dsh_sessions_background_ingested",
+                            message="DSH 会话后台增量入库",
+                            **stats.as_dict(),
+                            trace_id=get_current_trace_id(),
+                        )
+                finally:
+                    # 连接归还前必须显式解锁：会话级锁会跟着连接回到池里，
+                    # 不解锁下一个副本永远拿不到（且现象极隐蔽：日志一直 skipped）。
+                    await session.execute(
+                        text("SELECT pg_advisory_unlock(:key)"),
+                        {"key": _INGEST_ADVISORY_LOCK_KEY},
+                    )
+                break
+        except Exception:  # noqa: BLE001 - 单轮失败不终止常驻循环
+            outcome = "error"
+            logger.exception("DSH 会话后台入库异常")
+        finally:
+            DSH_SESSIONS_INGEST_DURATION_SECONDS.labels(outcome=outcome).observe(_time.monotonic() - started)
+        await asyncio.sleep(interval)

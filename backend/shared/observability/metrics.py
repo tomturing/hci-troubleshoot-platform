@@ -463,3 +463,12 @@ LOG_COLLECT_RECONCILE_STARVED_CASES = Gauge(
     "hci_log_collect_reconcile_starved_cases",
     "日志收集周期批量对账本轮尚未覆盖的积压工单数",
 )
+
+# DSH 会话归档后台入库单轮耗时。与对账直方图分开：会话扫描是「读文件 + 解压」，
+# 耗时量级（秒到十几秒）与 DB 对账（毫秒级）完全不同，混在一起会把两条 SLO 搅乱。
+DSH_SESSIONS_INGEST_DURATION_SECONDS = Histogram(
+    "hci_dsh_sessions_ingest_duration_seconds",
+    "DSH 会话归档后台增量入库单轮耗时（秒）",
+    labelnames=["outcome"],
+    buckets=[0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, float("inf")],
+)

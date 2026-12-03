@@ -82,6 +82,11 @@ class AdminLogCollectTaskItem(BaseModel):
     created_at: datetime | None = None
     finished_at: datetime | None = None
     delivery_finished_at: datetime | None = None
+    # 本工单最近一次 DSH 会话活动时刻。None 表示「该工单没有任何已归档会话」，
+    # 与「有会话但活动时间为空」不同：前者显示「无会话」，后者才允许显示「—」。
+    # 刻意不复用 created_at 兜底——采集任务的创建时间不是诊断活动，混用会误导。
+    dsh_last_activity_at: datetime | None = None
+    dsh_session_count: int = 0
     # 派生字段：列表直接用 platform 自己的结论，界面不再用 status/包大小拼。
     display: LogCollectDisplay | None = None
     artifact: LogCollectArtifactInfo | None = None

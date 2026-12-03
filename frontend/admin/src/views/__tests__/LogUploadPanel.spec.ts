@@ -882,16 +882,78 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
-  it('列顺序：创建 / 完成与错误紧随工单号，客户 / client_id 与发起节点后置', async () => {
+  it('列顺序：创建 / 完成 / 活动与错误紧随工单号，客户 / client_id 与发起节点后置', async () => {
     const wrapper = await mountPanel()
     const headers = wrapper.findAll('.el-table__header th').map((item) => item.text().trim())
     const indexOf = (label: string) => headers.findIndex((item) => item === label)
     // 第 0 列是批量删除的勾选框，工单号从第 1 列开始。
     expect(indexOf('工单号')).toBe(1)
-    expect(indexOf('创建 / 完成')).toBe(2)
+    expect(indexOf('创建 / 完成 / 活动')).toBe(2)
     expect(indexOf('错误')).toBe(3)
     expect(indexOf('客户 / client_id')).toBeGreaterThan(indexOf('最近核验'))
     expect(indexOf('发起节点')).toBeGreaterThan(indexOf('客户 / client_id'))
+    wrapper.unmount()
+  })
+
+  it('最近会话活动直接落在创建 / 完成列：无会话显示「无会话」，不拿任务时间兜底', async () => {
+    api.listAdminTasks.mockResolvedValue({
+      items: [
+        { ...doneTask, dsh_last_activity_at: '2026-12-03T02:16:14Z', dsh_session_count: 3 },
+        // 没有归档会话的工单：活动列必须是「无会话」，不能退化成创建时间。
+        { ...activeTask, task_id: 'task-nosession', case_id: 'Q2026111000246', dsh_last_activity_at: null, dsh_session_count: 0 },
+      ],
+      total: 2, page: 1, page_size: 20, summary,
+    })
+    const wrapper = await mountPanel()
+    const rows = wrapper.findAll('.el-table__body tr')
+    const activityCells = rows.map((row) => row.findAll('td')[2].text())
+    // 第一行：创建 / 完成 / 活动 三行齐全，活动来自会话表（按浏览器本地时区渲染，
+    // 故只断言日期段与「三行」结构，不断言具体小时以免绑定时区）。
+    const firstLines = rows[0].findAll('td')[2].findAll('.upload-sub')
+    expect(firstLines).toHaveLength(3)
+    expect(activityCells[0]).toContain('2026-11-10')
+    expect(activityCells[0]).toContain('2026-12-03')
+    // 第二行：第三条明确写「无会话」，且不拿任务创建时间顶替活动。
+    const secondLines = rows[1].findAll('td')[2].findAll('.upload-sub')
+    expect(secondLines).toHaveLength(3)
+    expect(secondLines[2].text()).toBe('无会话')
+    expect(secondLines[2].text()).not.toBe(secondLines[0].text())
+    wrapper.unmount()
+  })
+
+  it('同步失败在列表里展示具体原因与错误码，不再只有「可手动重试」', async () => {
+    syncApi.fetchSyncArtifacts.mockResolvedValue({
+      items: [{
+        ticketId: doneTask.case_id,
+        phase: 'failed',
+        directoryReady: false,
+        directoryUpdatedAt: null,
+        extractedBytes: null,
+        completedAt: null,
+        syncedAt: null,
+        job: {
+          ticketId: doneTask.case_id,
+          phase: 'failed',
+          receivedBytes: 0,
+          totalBytes: 0,
+          extractedBytes: 0,
+          fileCount: 0,
+          currentArchive: null,
+          errorCode: 'quota-exceeded',
+          message: '解压后文件数 107185 超过上限 50000',
+          acceptedAt: '2026-12-03T07:00:00Z',
+          startedAt: '2026-12-03T07:00:01Z',
+          updatedAt: '2026-12-03T07:00:20Z',
+        },
+      }],
+      root: '/sf/tickets',
+    })
+    const wrapper = await mountPanel()
+    const text = wrapper.text()
+    expect(text).toContain('同步失败 · 可手动重试')
+    // 具体依据与错误码都必须上屏：只留结论等于让管理员去翻服务日志。
+    expect(text).toContain('解压后文件数 107185 超过上限 50000')
+    expect(text).toContain('quota-exceeded')
     wrapper.unmount()
   })
 

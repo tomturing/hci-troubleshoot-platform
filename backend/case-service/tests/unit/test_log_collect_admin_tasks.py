@@ -724,3 +724,191 @@ async def test_host_results_reads_bridge_payload_without_fabrication(monkeypatch
     assert [item.ip for item in response.items] == ["10.0.0.1"]
     assert response.items[0].status == "成功"
     assert response.items[0].percent == "100%"
+
+
+@pytest.mark.asyncio
+async def test_list_attaches_dsh_last_activity_without_pulling_messages(monkeypatch):
+    """「最近会话活动」必须随列表批量下发，且不能为每行拉完整对话。
+
+    边界：没有会话的工单必须保持 None（前端显示「无会话」），
+    绝不能拿任务创建时间兜底——那是采集时刻，不是诊断活动。
+    """
+    task_id = uuid4()
+    other_id = uuid4()
+    queried: list[tuple[str, dict]] = []
+
+    async def fake_fetch(sql, params):
+        queried.append((sql, params))
+        if "ORDER BY t.created_at DESC" in sql:
+            return [
+                {
+                    "task_id": task_id,
+                    "case_id": "Q2026111000243",
+                    "client_id": "client-abc",
+                    "customer_name": "示例客户",
+                    "origin_node_ip": "172.28.25.1",
+                    "upload_mode": "acli_direct",
+                    "status": "completed",
+                    "progress": 100,
+                    "archive_size": 885094930,
+                    "delivery_status": "delivered",
+                    "relay_status": "none",
+                    "relay_upload_id": None,
+                    "integrity_state": "verified",
+                    "archive_check": None,
+                    "error_code": None,
+                    "error_message": None,
+                    "trace_id": "trace-1",
+                    "created_at": _now() - timedelta(minutes=10),
+                    "finished_at": _now(),
+                    "delivery_finished_at": _now(),
+                },
+                {
+                    "task_id": other_id,
+                    "case_id": "Q2026111000244",
+                    "client_id": "client-xyz",
+                    "customer_name": None,
+                    "origin_node_ip": "172.28.25.2",
+                    "upload_mode": "bridge_relay",
+                    "status": "completed",
+                    "progress": 100,
+                    "archive_size": 1024,
+                    "delivery_status": "delivered",
+                    "relay_status": "success",
+                    "relay_upload_id": "relay-1",
+                    "integrity_state": "verified",
+                    "archive_check": None,
+                    "error_code": None,
+                    "error_message": None,
+                    "trace_id": "trace-2",
+                    "created_at": _now() - timedelta(minutes=5),
+                    "finished_at": _now(),
+                    "delivery_finished_at": _now(),
+                },
+            ]
+        if "SELECT t.upload_mode" in sql:
+            return [
+                _summary_row("acli_direct", "completed", "delivered"),
+                _summary_row("bridge_relay", "completed", "delivered"),
+            ]
+        if "log_collect_transfer_metric" in sql or "log_collect_network_probe" in sql:
+            return []
+        return [{"total": 2}]
+
+    activity_sql: list[str] = []
+
+    async def fake_activity(session, case_ids):
+        assert session is not None
+        activity_sql.append("called")
+        # 只返回有会话的那个工单；另一个工单压根不出现在结果里。
+        assert sorted(case_ids) == ["Q2026111000243", "Q2026111000244"]
+        return {
+            "Q2026111000243": {
+                "last_activity_at": datetime(2026, 12, 3, 2, 16, 14, tzinfo=UTC),
+                "session_count": 3,
+            }
+        }
+
+    class _FakeSessionCtx:
+        def __init__(self):
+            self.session = object()
+
+    class _FakeDatabaseManager:
+        def get_session(self):
+            return _single_session()
+
+    monkeypatch.setattr(routes, "_fetch", fake_fetch)
+    monkeypatch.setattr(routes.dsh_diagnosis_service, "last_activity_by_cases", fake_activity)
+    monkeypatch.setattr(routes, "database_manager", _FakeDatabaseManager())
+
+    response = await routes.list_admin_tasks(
+        page=1,
+        page_size=20,
+        days=7,
+        case_id=None,
+        node_ip=None,
+        upload_mode=None,
+        status=None,
+        delivery_status=None,
+    )
+
+    assert activity_sql == ["called"], "应当只批量查一次，不能按行 N+1"
+    by_case = {item.case_id: item for item in response.items}
+    assert by_case["Q2026111000243"].dsh_last_activity_at == datetime(2026, 12, 3, 2, 16, 14, tzinfo=UTC)
+    assert by_case["Q2026111000243"].dsh_session_count == 3
+    # 无会话的工单必须是「缺失」，不能退化成任务创建时间。
+    assert by_case["Q2026111000244"].dsh_last_activity_at is None
+    assert by_case["Q2026111000244"].dsh_session_count == 0
+    # 任何 SQL 都不得把 messages 拉进列表查询。
+    assert all("messages" not in sql for sql, _ in queried)
+
+
+async def _single_session():
+    yield object()
+
+
+@pytest.mark.asyncio
+async def test_list_degrades_to_no_session_when_activity_query_fails(monkeypatch):
+    """会话表读不到时整页降级为「无会话」，绝不能让日志列表 500。
+
+    这一列是附加信息：它会随 DSH 部署/挂载情况变化，故障时最坏结果应是
+    「这一列没数据」，而不是「管理端打不开日志收集页」。
+    """
+    task_id = uuid4()
+
+    async def fake_fetch(sql, params):
+        if "ORDER BY t.created_at DESC" in sql:
+            return [
+                {
+                    "task_id": task_id,
+                    "case_id": "Q2026111000243",
+                    "client_id": None,
+                    "customer_name": None,
+                    "origin_node_ip": None,
+                    "upload_mode": "none",
+                    "status": "pending",
+                    "progress": 0,
+                    "archive_size": None,
+                    "delivery_status": "none",
+                    "relay_status": "none",
+                    "relay_upload_id": None,
+                    "integrity_state": "unverified",
+                    "archive_check": None,
+                    "error_code": None,
+                    "error_message": None,
+                    "trace_id": None,
+                    "created_at": _now(),
+                    "finished_at": None,
+                    "delivery_finished_at": None,
+                }
+            ]
+        if "SELECT t.upload_mode" in sql:
+            return [_summary_row("none", "pending", "none")]
+        if "log_collect_transfer_metric" in sql or "log_collect_network_probe" in sql:
+            return []
+        return [{"total": 1}]
+
+    async def broken_activity(session, case_ids):
+        raise RuntimeError("dsh_diagnosis_session 不可读")
+
+    class _FakeDatabaseManager:
+        def get_session(self):
+            return _single_session()
+
+    monkeypatch.setattr(routes, "_fetch", fake_fetch)
+    monkeypatch.setattr(routes.dsh_diagnosis_service, "last_activity_by_cases", broken_activity)
+    monkeypatch.setattr(routes, "database_manager", _FakeDatabaseManager())
+
+    response = await routes.list_admin_tasks(
+        page=1,
+        page_size=20,
+        days=1,
+        case_id=None,
+        node_ip=None,
+        upload_mode=None,
+        status=None,
+        delivery_status=None,
+    )
+    assert response.total == 1
+    assert response.items[0].dsh_last_activity_at is None
+    assert response.items[0].dsh_session_count == 0

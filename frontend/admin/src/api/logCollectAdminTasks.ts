@@ -214,6 +214,15 @@ export interface AdminLogCollectTask {
   created_at: string | null
   finished_at: string | null
   delivery_finished_at: string | null
+  /**
+   * 本工单最近一次 DSH 会话活动时刻。
+   *
+   * null 的含义是「该工单没有任何已归档会话」，不是「有会话但不知道时间」；
+   * 界面必须显示「无会话」，不能用任务创建时间兜底——那是采集时刻，不是诊断活动。
+   */
+  dsh_last_activity_at?: string | null
+  /** 已归档的 DSH 会话条数；0 与字段缺失同义，都按「无会话」处理。 */
+  dsh_session_count?: number
   /** 结构化原文（逐台明细、归因来源、写审计），只在详情接口返回。 */
   detail?: Record<string, unknown> | null
   /** 老后端/未升级 bridge 可能没有这些字段，界面必须能降级。 */

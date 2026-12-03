@@ -69,6 +69,7 @@ from ..schemas.log_collect_display import (
     build_display_payload,
 )
 from ..security.auth import require_admin_token
+from ..services import dsh_diagnosis_service
 from ..services.log_collect_relay_service import SangforRelayClient
 
 logger = get_logger("log-collect-admin-tasks")
@@ -407,11 +408,31 @@ async def list_admin_tasks(
     task_ids = [str(row["task_id"]) for row in rows]
     page_transfer = await _page_transfer(task_ids)
     page_probes = await _page_probes(task_ids)
+    # 本页工单的最近诊断会话活动：一次 GROUP BY 查询，不走 list_by_case 拉完整对话。
+    # 同步失败时整页降级为「无会话」而不是 500——这一列是附加信息，不能让日志列表不可用。
+    case_ids = [str(row["case_id"]) for row in rows if row.get("case_id")]
+    dsh_activity: dict[str, dict[str, Any]] = {}
+    try:
+        if database_manager is not None:
+            async for session in database_manager.get_session():
+                dsh_activity = await dsh_diagnosis_service.last_activity_by_cases(session, case_ids)
+                break
+    except Exception as exc:  # noqa: BLE001 - 会话表不可读不影响列表主功能
+        dsh_activity = {}
+        logger.warning(
+            event="admin_log_collect_dsh_activity_failed",
+            message="读取工单最近诊断会话活动失败，列表降级为无会话",
+            error=str(exc)[:300],
+            trace_id=get_current_trace_id(),
+        )
 
     items = []
     for row in rows:
         data = _normalize_row(dict(row))
         task_id = str(data["task_id"])
+        activity = dsh_activity.get(str(data["case_id"] or ""), {})
+        data["dsh_last_activity_at"] = activity.get("last_activity_at")
+        data["dsh_session_count"] = activity.get("session_count", 0)
         item = AdminLogCollectTaskItem(**data)
         payload = build_display_payload(
             data,
