@@ -1,6 +1,6 @@
 {
   "name": "session-bi",
-  "version": "0.2.3",
+  "version": "0.2.9",
   "description": "Session operations telemetry and BI panel for DeepSeek Harness",
   "type": "module",
   "main": "dist/index.js",

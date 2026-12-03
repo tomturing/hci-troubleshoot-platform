@@ -11,6 +11,8 @@
 | [当前技术架构与业务设计](current-architecture-and-business-design.md) | 当前实施基线、两类 WeKnora Agent 的职责、知识与取证边界、报告校验、双层回归和实施顺序。新设计评审从这里开始。 |
 | [业务设计](business-design.md) | 完整业务流程、BR-01～BR-17、输出规则、质量指标和 AT-01～AT-39。 |
 | [架构设计](architecture-design.md) | 业务对象、状态归属、工具契约、知识、报告、恢复、安全和需求映射。 |
+| [根因案例查重补方案业务设计](根因案例查重补方案业务设计.md) | 专项评审稿：首轮已定位根因但缺方案时，仅用当前 Harness 定位材料编写案例，明确查重、候选处置、停止及恢复的业务流程。 |
+| [根因案例查重补方案技术架构](根因案例查重补方案技术架构.md) | 专项目标架构：模块 API、案例草稿、分章节向量检索、重复性与适用性判定、有限预算、持久化和报告契约；尚未实现。 |
 
 ## 当前原则
 
@@ -28,3 +30,9 @@
 `hci-weknora-diagnosis-bundle 0.2.5` 源码已完成受控并行取证与会话级 E/K 汇总的测试；当前本地 Harness Web profile 尚未升级到该版本。案件级持久 E/K/C/S、固定报告服务、真实模型多 Agent 工单回归、真实工单盲测和独立业务验收仍是后续交付。
 
 实现与实测记录见 [HCI WeKnora Bundle](../dsh_v2_plugins/hci-weknora-diagnosis/README.md) 和 [验证记录](../dsh_v2_plugins/hci-weknora-diagnosis/VALIDATION.md)。
+
+## 变更历史
+
+| 日期 | 变更 |
+|---|---|
+| 2026-12-03 | 增加根因案例查重补方案专项业务与技术评审入口，保持与当前实现基线分开。 |
