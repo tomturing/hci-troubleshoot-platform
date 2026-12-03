@@ -3,7 +3,6 @@ import { onMounted, ref } from 'vue'
 import { FullScreen, Refresh } from '@element-plus/icons-vue'
 import { createApiClient } from '@hci/shared'
 import { getAccessToken } from '@/utils/auth'
-import DshTicketSyncPanel from '@/components/DshTicketSyncPanel.vue'
 import { useFullscreen } from '@/composables/useFullscreen'
 
 // 新版 DSH 独立实例的 launch token 仍由网关以管理员身份代持下发；浏览器不直接
@@ -45,7 +44,6 @@ onMounted(loadDshUrl)
 
 <template>
   <div ref="pageRef" class="dsh-offline-container">
-    <DshTicketSyncPanel />
     <el-card class="dsh-offline-card">
       <div v-loading="dshLoading" class="dsh-offline-content">
         <div class="dsh-actions-bar">

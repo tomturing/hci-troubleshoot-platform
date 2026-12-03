@@ -60,9 +60,12 @@ import {
   createSyncJob,
   deleteSyncArtifact,
   errorText as syncErrorText,
+  fetchCleanupEvents,
   fetchSyncArtifacts,
   mib,
   phaseText,
+  type CleanupEvent,
+  type CleanupThresholds,
   type SyncArtifact,
 } from '@/api/ticketSync'
 
@@ -102,6 +105,14 @@ const tableRef = ref<TableInstance | null>(null)
 const selectedRows = ref<AdminLogCollectTask[]>([])
 const batchDeleting = ref(false)
 const batchProgress = ref('')
+// 自动清理记录：宿主机 ticket-sync 每 30 秒按保留期与磁盘余量清理本地副本，有动作才写流水。
+// 入口放在本页而不是 DSH 页：本地副本的删除与补同步都在这里，用户问「我的日志去哪了」
+// 必须能在同一页拿到答案。弹窗只呈现流水与阈值，不给任何删除命令或清理建议。
+const cleanupDialogVisible = ref(false)
+const cleanupLoading = ref(false)
+const cleanupError = ref('')
+const cleanupEvents = ref<CleanupEvent[]>([])
+const cleanupThresholds = ref<CleanupThresholds | null>(null)
 const detailVisible = ref(false)
 const detailTask = ref<AdminLogCollectTask | null>(null)
 const detailData = ref<AdminTaskDetail | null>(null)
@@ -231,6 +242,34 @@ async function loadSyncArtifacts() {
     syncArtifacts.value = next
   } catch {
     // 不弹错误：这是附加列，同步服务故障不能盖掉任务列表本身。
+  }
+}
+
+/** 清理流水按 GiB 陈述：管理员只关心「释放了多少 / 当时还剩多少」。 */
+function gib(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '—'
+  return `${(bytes / 1024 ** 3).toFixed(1)} GiB`
+}
+
+/**
+ * 打开自动清理记录。
+ * 查询失败必须说「读不到」，不能落进「暂无清理记录」的空态：
+ * 把服务未响应伪装成「没有清理过」会让管理员误判本地副本是被谁删的。
+ */
+async function openCleanupEvents() {
+  cleanupDialogVisible.value = true
+  cleanupLoading.value = true
+  cleanupError.value = ''
+  try {
+    const data = await fetchCleanupEvents(100)
+    cleanupEvents.value = data.items
+    cleanupThresholds.value = data.thresholds ?? null
+  } catch {
+    cleanupEvents.value = []
+    cleanupThresholds.value = null
+    cleanupError.value = '无法读取清理记录：同步服务未响应，请稍后重试'
+  } finally {
+    cleanupLoading.value = false
   }
 }
 
@@ -1076,6 +1115,9 @@ const summaryCells = computed(() => [
           @click="handleToolbarSync"
         >同步</el-button>
         <div class="upload-toolbar-right">
+          <!-- 清理记录：解释「本地副本为什么不见了」。与批量删除同区，避免管理员
+               在删除后找不到任何可核对的痕迹。 -->
+          <el-button text type="primary" @click="openCleanupEvents">清理记录</el-button>
           <el-button
             type="danger"
             plain
@@ -1443,6 +1485,44 @@ const summaryCells = computed(() => [
         </el-tabs>
       </template>
     </el-drawer>
+
+    <!-- 自动清理记录：审计视角的只读流水，只讲动作、工单、释放体积与当时余量；不提供任何删除命令。 -->
+    <el-dialog v-model="cleanupDialogVisible" title="自动清理记录" width="860px">
+      <div v-loading="cleanupLoading" class="upload-cleanup-body">
+        <div v-if="cleanupThresholds" class="upload-cleanup-thresholds">
+          <span>保留期 {{ cleanupThresholds.retentionDays }} 天（判据为同步完成时刻，非工单日期）</span>
+          <span>最短保留 {{ cleanupThresholds.minKeepDays }} 天</span>
+          <span>余量软阈值 {{ gib(cleanupThresholds.evictFreeBytes) }}</span>
+          <span>余量硬阈值 {{ gib(cleanupThresholds.minFreeBytes) }}</span>
+          <span>产物总量上限 {{ gib(cleanupThresholds.maxTotalBytes) }}</span>
+        </div>
+        <div v-if="cleanupError" class="upload-error">{{ cleanupError }}</div>
+        <el-empty
+          v-else-if="!cleanupLoading && cleanupEvents.length === 0"
+          :image-size="48"
+          description="暂无清理记录（每 30 秒检查一次，无动作时不写流水）"
+        />
+        <el-table v-else :data="cleanupEvents" size="small" max-height="420">
+          <el-table-column prop="occurredAt" label="时间" width="150">
+            <template #default="{ row }">{{ formatTime(row.occurredAt) }}</template>
+          </el-table-column>
+          <el-table-column label="动作" width="140">
+            <template #default="{ row }">{{ cleanupKindText(row.kind) }}</template>
+          </el-table-column>
+          <el-table-column prop="ticketId" label="工单" width="150">
+            <template #default="{ row }">{{ row.ticketId || '—' }}</template>
+          </el-table-column>
+          <el-table-column label="释放" width="85">
+            <template #default="{ row }">{{ gib(row.bytes) }}</template>
+          </el-table-column>
+          <el-table-column label="当时余量" width="100">
+            <template #default="{ row }">{{ gib(row.freeBytes) }}</template>
+          </el-table-column>
+          <!-- 依据是服务端审计原文（可能含 root=… 的准确路径），用于定责；平台不据此给操作建议。 -->
+          <el-table-column prop="detail" label="依据" min-width="220" show-overflow-tooltip />
+        </el-table>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
@@ -1530,6 +1610,22 @@ const summaryCells = computed(() => [
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
+}
+/* 清理记录弹窗：阈值一行铺开，流水表格按时间倒序由后端给出。 */
+.upload-cleanup-body {
+  min-height: 120px;
+}
+.upload-cleanup-thresholds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  background: var(--el-fill-color-light);
+  border-radius: 4px;
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  line-height: 1.6;
 }
 .upload-code {
   font-family: Consolas, Monaco, monospace;

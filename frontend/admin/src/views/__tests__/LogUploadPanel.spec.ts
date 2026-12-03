@@ -38,6 +38,7 @@ const syncApi = vi.hoisted(() => ({
   deleteSyncArtifact: vi.fn(),
   createSyncJob: vi.fn(),
   cancelSyncJob: vi.fn(),
+  fetchCleanupEvents: vi.fn(),
 }))
 
 vi.mock('@/api/ticketSync', async (importOriginal) => {
@@ -96,6 +97,7 @@ beforeEach(() => {
   syncApi.deleteSyncArtifact.mockResolvedValue(undefined)
   syncApi.createSyncJob.mockResolvedValue(undefined)
   syncApi.cancelSyncJob.mockResolvedValue(undefined)
+  syncApi.fetchCleanupEvents.mockResolvedValue({ items: [], last24h: {}, thresholds: null })
   api.getAdminTask.mockResolvedValue({ ...doneTask, transfer: null, network: null })
   api.getHostResults.mockResolvedValue({ task_id: 'task-done', items: [], reported_at: null, source: 'bridge_execution_logs' })
   api.getTransferMetrics.mockResolvedValue({ task_id: 'task-done', items: [], latest: null })
@@ -1113,4 +1115,69 @@ it('进程日志页签显示采集轮次与真实来源主机，三轮证据不�
   expect(text).toContain('10.0.0.2')
   expect(text).toContain('10.0.0.3')
   wrapper.unmount()
+})
+
+/**
+ * 自动清理记录入口 2026-12-03 从 DSH 工单同步面板迁入本页：
+ * 「本地副本去哪了」必须能在发起删除的同一页回答。
+ */
+describe('LogUploadPanel 自动清理记录', () => {
+  const cleanupPayload = {
+    items: [
+      {
+        id: 1,
+        kind: 'retention',
+        ticketId: 'Q2026110100001',
+        bytes: 3 * 1024 ** 3,
+        freeBytes: 900 * 1024 ** 3,
+        detail: 'age_days=4.00 retention_days=3',
+        occurredAt: '2026-11-12T00:06:48+08:00',
+      },
+    ],
+    last24h: { retention: { count: 1, bytes: 3 * 1024 ** 3 } },
+    thresholds: {
+      evictFreeBytes: 400 * 1024 ** 3,
+      minFreeBytes: 250 * 1024 ** 3,
+      retentionDays: 3,
+      minKeepDays: 1,
+      maxTotalBytes: 1024 * 1024 ** 3,
+    },
+  }
+
+  it('展示保留期与磁盘水位阈值，以及最近一次清理动作', async () => {
+    syncApi.fetchCleanupEvents.mockResolvedValue(cleanupPayload)
+    const wrapper = await mountPanel()
+
+    await wrapper.findAll('button').find((item) => item.text() === '清理记录')!.trigger('click')
+    await flushPromises()
+
+    expect(syncApi.fetchCleanupEvents).toHaveBeenCalledWith(100)
+    const text = wrapper.text()
+    expect(text).toContain('自动清理记录')
+    expect(text).toContain('保留期 3 天')
+    expect(text).toContain('最短保留 1 天')
+    expect(text).toContain('400.0 GiB')
+    expect(text).toContain('250.0 GiB')
+    expect(text).toContain('1024.0 GiB')
+    expect(text).toContain('保留期到期')
+    expect(text).toContain('Q2026110100001')
+    expect(text).toContain('3.0 GiB')
+    // 依据列是服务端审计原文，原样展示用于定责；界面不提供任何删除命令
+    expect(text).toContain('age_days=4.00 retention_days=3')
+    expect(text).not.toMatch(/\brm\b|\bdel\b|Remove-Item/)
+    wrapper.unmount()
+  })
+
+  it('读取失败时说明读不到，不能用「暂无清理记录」冒充没有清理', async () => {
+    syncApi.fetchCleanupEvents.mockRejectedValue(new Error('connect refused'))
+    const wrapper = await mountPanel()
+
+    await wrapper.findAll('button').find((item) => item.text() === '清理记录')!.trigger('click')
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('无法读取清理记录')
+    expect(text).not.toContain('暂无清理记录')
+    wrapper.unmount()
+  })
 })
