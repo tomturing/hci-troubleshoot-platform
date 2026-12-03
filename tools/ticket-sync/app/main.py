@@ -70,11 +70,13 @@ from .publisher import (
     MERGE_ARCHIVES_DIR,
     cleanup_stale_workspaces,
     cleanup_workspace,
+    make_removable,
     prepare_merge_workspace,
     publish,
 )
 from .store import (
     CLEANUP_EVENT_RETENTION_DAYS,
+    CLEANUP_KIND_MANUAL,
     CLEANUP_KIND_WATERLINE,
     Store,
 )
@@ -144,6 +146,10 @@ TOMBSTONE_RETENTION_DAYS = 30
 # 而列表每 2 秒被轮询一次，全量回传会把响应体撑到几百 KB。
 CLEANED_DISPLAY_DAYS = 7
 CLEANED_DISPLAY_LIMIT = 100
+# 手动删除是人的显式决定，必须在界面上一直可见到墓碑失效为止；否则 7 天后
+# 条目凭空消失，页面把"已禁止自动同步"错显示成"未同步"，管理员会误以为可以
+# 直接重新采集，而自动巡检其实仍在墓碑窗口内挡着。
+MANUAL_DELETE_DISPLAY_DAYS = TOMBSTONE_RETENTION_DAYS
 
 # 单轮自动入队的硬上限。2026-11-01 的事故里，扫描窗口一放宽就把 57 个从未同步
 # 过的历史归档一次性入队、吃掉 766 GiB。这个上限保证同类判据错误最多只放大成
@@ -175,6 +181,10 @@ async def _unlimited():
 
 class JobConflict(Exception):
     """同一工单已有任务在执行。"""
+
+
+class ServicePaused(Exception):
+    """升级维护窗口内拒绝新任务；在跑的任务不受影响。"""
 
 
 @dataclass
@@ -251,6 +261,9 @@ class JobRegistry:
         self.cfg = cfg
         self.jobs: dict[str, Job] = {}
         self._slots = asyncio.Semaphore(cfg.concurrency)
+        # 升级维护闸门：只挡新入队，不碰在跑任务。进程内存态，重启即自动恢复，
+        # 因此升级脚本异常退出也不会把服务永久留在"拒绝同步"状态。
+        self._paused = False
         self._lock = asyncio.Lock()
         # 退避状态按工单保留，跨任务生命周期，直到该工单成功发布。
         self._retries: dict[str, RetryState] = {}
@@ -343,8 +356,18 @@ class JobRegistry:
             origin=job.origin,
         )
 
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def set_paused(self, value: bool) -> None:
+        self._paused = value
+        logger.info("入队闸门已%s：%s", "关闭" if value else "打开", "暂停接收新任务" if value else "恢复接收新任务")
+
     async def create(self, ticket_id: str, request_id: str = "-") -> Job:
         """手动触发：代表用户当下的显式判断，直接入队并立即开始。"""
+        if self._paused:
+            raise ServicePaused
         async with self._lock:
             job = self._create_locked(ticket_id, ORIGIN_MANUAL)
         self._start(job, request_id)
@@ -356,6 +379,8 @@ class JobRegistry:
         检查本地产物和注册任务与创建动作共用同一把锁，扫描轮询与手动按钮不会
         在检查与入队之间产生竞态。返回 None 表示当前无需创建任务。
         """
+        if self._paused:
+            return None
         async with self._lock:
             existing = self.jobs.get(archive.ticket_id)
             if existing is not None and existing.phase in RUNNING_PHASES:
@@ -511,6 +536,109 @@ class JobRegistry:
         self._retries.pop(ticket_id, None)
         self._history.pop(ticket_id, None)
 
+    async def delete_local_artifact(self, ticket_id: str, request_id: str = "-") -> bool:
+        """管理员显式删除该工单的本地同步副本，并写墓碑阻止自动巡检拉回。
+
+        第一性原理：用户点的是"不再要本地副本"，不是"取消一次同步"。必须同时
+        做到三件事，缺一件都会在下一轮 30s 巡检里被推翻：
+        1. 目录消失；2. artifacts 记账行删除（容量统计不再算它）；
+        3. tombstones 写入 manual 墓碑（create_auto 据此跳过）。
+        正在跑的任务先取消并等它真正结束，否则它会在删除后把目录重新发布。
+
+        目录用 rename 移进 .trash 再后台清理，不做同步 rmtree：几十 GiB 的
+        树在冷缓存下一次 rmtree 可超过网关 30s 读超时，前端会拿到 504 而
+        服务端其实还在删——用户既看不到结果也无法判断是否要重试。
+        """
+        async with self._lock:
+            job = self.jobs.get(ticket_id)
+            if job is not None and job.phase in RUNNING_PHASES:
+                await self.cancel(ticket_id)
+
+            final_dir = self.cfg.root / ticket_id
+            if not final_dir.is_dir() or final_dir.is_symlink():
+                return False
+
+            row = self._store.get_artifact(ticket_id)
+            size = int(row["bytes"]) if row and row.get("bytes") is not None else 0
+            synced_at = row.get("completed_at") if row else None
+            if not isinstance(synced_at, (int, float)):
+                synced_at = final_dir.stat().st_mtime
+
+            trash_dir = self.cfg.trash_dir()
+            await asyncio.to_thread(trash_dir.mkdir, parents=True, exist_ok=True)
+            # 同一工单可能被连续删除多次，目标带时间戳，避免覆盖回收站上一份。
+            stamp = int(_now().timestamp())
+            trashed_paths: list[Path] = []
+            try:
+                target = trash_dir / f"{ticket_id}-{stamp}"
+                await asyncio.to_thread(final_dir.rename, target)
+                trashed_paths.append(target)
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                logger.error(
+                    "request_id=%s ticket=%s 移入回收站失败 error=%s", request_id, ticket_id, exc
+                )
+                return False
+
+            # 取消的 to_thread 任务可能还在 publish 途中：它从 work_dir/build
+            # rename 出 final_dir。工作目录一并移走，才能堵住"删完又被发布回来"。
+            work_dir = self.cfg.tmp_dir() / ticket_id
+            if work_dir.is_dir() and not work_dir.is_symlink():
+                try:
+                    work_target = trash_dir / f"{ticket_id}-workspace-{stamp}"
+                    await asyncio.to_thread(work_dir.rename, work_target)
+                    trashed_paths.append(work_target)
+                except (FileNotFoundError, OSError) as exc:
+                    logger.warning(
+                        "request_id=%s ticket=%s 工作目录移入回收站失败 error=%s",
+                        request_id,
+                        ticket_id,
+                        exc,
+                    )
+
+            self._store.add_tombstone(ticket_id, float(synced_at), CLEANUP_KIND_MANUAL)
+            self._tombstones.add(ticket_id)
+            self._store.delete_artifact(ticket_id)
+            self._store.clear_retry(ticket_id)
+            self._retries.pop(ticket_id, None)
+            self._history.pop(ticket_id, None)
+            # 取消后的任务留在 jobs 里会让 /artifacts 显示 phase=cancelled，
+            # 盖过墓碑的 cleaned 状态；必须一并移除，界面才能显示"已删除"。
+            self.jobs.pop(ticket_id, None)
+            self._store.add_cleanup_event(
+                CLEANUP_KIND_MANUAL,
+                _now().timestamp(),
+                ticket_id=ticket_id,
+                bytes_=size,
+                detail=f"request_id={request_id} 管理端手动删除本地副本",
+            )
+
+        # 回收站清空只是收尾：状态与墓碑在上锁区间内已经落定。purge 失败最多
+        # 留下可回收目录，不会让"已删除"倒退成"仍同步中"。
+        for path in trashed_paths:
+            asyncio.create_task(
+                self._purge_trashed(path), name=f"ticket-sync-purge:{ticket_id}:{path.name}"
+            )
+        logger.info(
+            "request_id=%s ticket=%s 手动删除本地副本 bytes=%d，已写墓碑，自动巡检不再拉取",
+            request_id,
+            ticket_id,
+            size,
+        )
+        return True
+
+    @staticmethod
+    async def _purge_trashed(path: Path) -> None:
+        """后台清空回收站条目；阻塞 IO 放线程池，不能钉住事件循环。"""
+        try:
+            await asyncio.to_thread(make_removable, path)
+            await asyncio.to_thread(shutil.rmtree, path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.error("回收站清理失败 path=%s error=%s", path, exc)
+
     async def run_cleanup(self, now: datetime) -> CleanupReport:
         """执行一轮完整清理（保留期 + 容量/水位 + 幽灵行 + 回收站 + .tmp）。
 
@@ -582,12 +710,28 @@ class JobRegistry:
             for ticket_id in sorted(ticket_ids, reverse=True):
                 job = self.jobs.get(ticket_id) or self._history.get(ticket_id)
                 retry = self._retries.get(ticket_id)
+                # 解压占用与完成时间只认 artifacts 记账行：目录 mtime 会被读取、
+                # 权限修复等动作改动，不能冒充"同步完成时间"。任务还在跑时没有
+                # 记账行，退回 job 的当前解压字节数，完成时间留空。
+                artifact_row = self._store.get_artifact(ticket_id)
+                extracted_bytes = (
+                    int(artifact_row["bytes"])
+                    if artifact_row and artifact_row.get("bytes") is not None
+                    else (job.extracted_bytes if job else None)
+                )
+                completed_at = artifact_row.get("completed_at") if artifact_row else None
                 result.append(
                     {
                         "ticketId": ticket_id,
                         "phase": job.phase.value if job else Phase.READY.value,
                         "directoryReady": ticket_id in local,
                         "directoryUpdatedAt": local[ticket_id].isoformat() if ticket_id in local else None,
+                        "extractedBytes": extracted_bytes,
+                        "completedAt": (
+                            datetime.fromtimestamp(float(completed_at), TZ).isoformat()
+                            if isinstance(completed_at, (int, float))
+                            else None
+                        ),
                         "job": job.to_payload() if job else None,
                         "cleanedAt": None,
                         "cleanupReason": None,
@@ -633,17 +777,31 @@ class JobRegistry:
             removed_at = row.get("removed_at")
             if not isinstance(removed_at, (int, float)):
                 continue
-            if removed_at < _now().timestamp() - CLEANED_DISPLAY_DAYS * 86400:
+            reason = row.get("reason") or "cleanup"
+            display_days = (
+                MANUAL_DELETE_DISPLAY_DAYS if reason == CLEANUP_KIND_MANUAL else CLEANED_DISPLAY_DAYS
+            )
+            if removed_at < _now().timestamp() - display_days * 86400:
                 continue
+            synced_at = row.get("synced_at")
             entries.append(
                 {
                     "ticketId": ticket_id,
                     "phase": Phase.CLEANED.value,
                     "directoryReady": False,
                     "directoryUpdatedAt": None,
+                    "extractedBytes": None,
+                    "completedAt": None,
+                    # 手动删除的墓碑保留原同步时刻：界面据此回答"上次什么时候
+                    # 同步过"，不能用删除时刻顶替。
+                    "syncedAt": (
+                        datetime.fromtimestamp(float(synced_at), TZ).isoformat()
+                        if isinstance(synced_at, (int, float))
+                        else None
+                    ),
                     "job": None,
                     "cleanedAt": datetime.fromtimestamp(float(removed_at), TZ).isoformat(),
-                    "cleanupReason": row.get("reason") or "cleanup",
+                    "cleanupReason": reason,
                     "retry": None,
                 }
             )
@@ -1655,6 +1813,11 @@ async def create_job(payload: JobCreatePayload, request: Request):
             status_code=409,
             content={"error": "job-running", "message": "该工单正在同步中，请等待完成"},
         )
+    except ServicePaused:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "service-paused", "message": "服务正在升级维护，请稍后再试"},
+        )
 
     return {
         "ticketId": job.ticket_id,
@@ -1686,6 +1849,24 @@ async def list_artifacts(request: Request) -> dict[str, Any]:
     registry: JobRegistry = request.app.state.registry
     cfg: Config = request.app.state.cfg
     return {"items": await registry.list_artifacts(), "root": str(cfg.root)}
+
+
+@app.delete("/artifacts/{ticket_id}", status_code=204)
+async def delete_local_artifact(ticket_id: str, request: Request):
+    """删除某工单的本地同步解压副本，并禁止自动巡检再次拉回。
+
+    只删平台本地副本，不碰日志源服务器上的原件。墓碑约束自动扫描；
+    用户随后点一次「手动同步」会在任务成功时清掉墓碑，恢复正常自动同步。
+    """
+    registry: JobRegistry = request.app.state.registry
+    ticket_id = validate_ticket_id(ticket_id)
+    removed = await registry.delete_local_artifact(ticket_id, request.state.request_id)
+    if not removed:
+        return JSONResponse(
+            status_code=404,
+            content={"error": "not-found", "message": "该工单没有本地同步副本"},
+        )
+    return Response(status_code=204)
 
 
 @app.get("/cleanup-events")
@@ -1767,6 +1948,22 @@ async def resume_ticket(ticket_id: str, request: Request):
     return Response(status_code=204)
 
 
+@app.post("/maintenance/pause", status_code=204)
+async def pause_service(request: Request):
+    """升级脚本用：暂停新入队，已在跑的任务不受影响。重启后自动失效。"""
+    registry: JobRegistry = request.app.state.registry
+    registry.set_paused(True)
+    return Response(status_code=204)
+
+
+@app.post("/maintenance/resume", status_code=204)
+async def resume_service(request: Request):
+    """升级脚本异常退出时的兜底：恢复接收新任务。"""
+    registry: JobRegistry = request.app.state.registry
+    registry.set_paused(False)
+    return Response(status_code=204)
+
+
 @app.get("/health")
 async def health(request: Request) -> dict[str, Any]:
     cfg: Config = request.app.state.cfg
@@ -1776,6 +1973,8 @@ async def health(request: Request) -> dict[str, Any]:
         "version": VERSION,
         "diskFreeBytes": shutil.disk_usage(cfg.root).free,
         "activeJobs": registry.active_count(),
+        # 升级脚本据此确认闸门真的生效，不靠"POST 没报错"这种弱证据。
+        "paused": registry.paused,
     }
 
 

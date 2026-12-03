@@ -8,6 +8,10 @@
 #
 # 幂等：可反复执行；只覆盖代码与 unit，不碰已有的 env 文件与 .venv 里的包缓存。
 #
+# 升级保护：进程内任务无法无损迁移到新进程。重跑本脚本时先关入队闸门、等正在跑
+# 的任务自然结束，再停服换代码；超时则原样退出，绝不杀掉在跑任务。
+# 可用 TICKET_SYNC_UPGRADE_WAIT_SECONDS 调整等待上限（默认 1800 秒）。
+#
 # 前置：/sf/tickets 已由 node 创建；`uv` 可用；`loginctl enable-linger $USER` 成功
 #       （否则重启后用户单元不会自启，脚本会在末尾给出告警）。
 set -euo pipefail
@@ -21,16 +25,6 @@ env_file="$conf_dir/ticket-sync.env"
 install -d -m 755 "$data_dir" "$unit_dir"
 install -d -m 700 "$conf_dir"
 
-# 代码只同步 app 包与依赖声明；.venv 由 uv 自己维护，删掉重装代价太大。
-# 先确认变量非空再 rm -rf：这里拼的是 $HOME，写错一个字符就是灾难。
-[[ -n "$data_dir" && "$data_dir" == */hci-ticket-sync ]] || { echo "数据目录异常：$data_dir" >&2; exit 1; }
-rm -rf "$data_dir/app"
-cp -a "$src/app" "$data_dir/app"
-install -m 644 "$src/pyproject.toml" "$src/uv.lock" "$data_dir/"
-
-# --frozen 严格按 uv.lock 装，--no-dev 不带测试依赖，避免把 pytest 装进生产环境。
-(cd "$data_dir" && uv sync --frozen --no-dev --quiet)
-
 if [[ ! -f "$env_file" ]]; then
   install -m 600 "$src/deploy/ticket-sync.env.example" "$env_file"
   echo "首次安装：已生成 $env_file，请填入 TICKET_ARCHIVE_PASSWORD 等值后重新运行本脚本" >&2
@@ -42,6 +36,76 @@ if ! grep -q '^TICKET_ARCHIVE_PASSWORD=.\+' "$env_file"; then
   echo "配置缺少 TICKET_ARCHIVE_PASSWORD：$env_file" >&2
   exit 1
 fi
+
+# ---- 升级保护：等正在跑的任务结束，再停服换代码 ----
+listen_host=$(sed -n 's/^TICKET_LISTEN_HOST=//p' "$env_file" | tail -n 1 | tr -d '"')
+listen_port=$(sed -n 's/^TICKET_LISTEN_PORT=//p' "$env_file" | tail -n 1 | tr -d '"')
+# 与 service unit / Config.from_env 的默认值一致，不能默认成本机回环而漏检任务。
+listen_host=${listen_host:-192.168.0.4}
+listen_port=${listen_port:-18080}
+base_url="http://${listen_host}:${listen_port}"
+wait_seconds="${TICKET_SYNC_UPGRADE_WAIT_SECONDS:-1800}"
+
+active_jobs() {
+  curl -fsS --max-time 5 "$base_url/health" 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("activeJobs", -1))' 2>/dev/null \
+    || printf '%s' -1
+}
+
+service_running=false
+if systemctl --user is-active --quiet hci-ticket-sync.service; then
+  service_running=true
+fi
+
+cleanup() {
+  # 闸门是内存态，重启后本来就是开的；这里主要兜住"超时/失败但服务没重启"的路径。
+  curl -fsS -X POST --max-time 5 "$base_url/maintenance/resume" >/dev/null 2>&1 || true
+  # 换代码阶段失败时不能把服务丢在停止状态。
+  if [[ "$service_running" == true ]] && ! systemctl --user is-active --quiet hci-ticket-sync.service; then
+    echo "升级未完成，正在恢复已停止的服务..." >&2
+    systemctl --user start hci-ticket-sync.service >/dev/null 2>&1 || true
+  fi
+}
+
+if [[ "$service_running" == true ]]; then
+  trap cleanup EXIT
+  # 先关入队闸门，避免等待期间自动巡检又拉起新任务。
+  # 旧版本没有这个端点（404）时退化为"仅等空闲"：本次升级仍受空闲等待保护，
+  # 换上新代码后后续升级才有零竞态的闸门。
+  curl -fsS -X POST --max-time 5 "$base_url/maintenance/pause" >/dev/null 2>&1 \
+    || echo "提示：当前服务版本不支持入队闸门，使用空闲等待兜底" >&2
+
+  deadline=$((SECONDS + wait_seconds))
+  while :; do
+    active=$(active_jobs)
+    if [[ "$active" == "0" ]]; then
+      break
+    fi
+    if [[ "$active" == "-1" ]]; then
+      echo "错误：无法读取 $base_url/health，拒绝在状态未知时升级" >&2
+      exit 1
+    fi
+    if (( SECONDS >= deadline )); then
+      echo "错误：等待 ${wait_seconds}s 后仍有 $active 个同步任务；升级已中止，未改动任何代码" >&2
+      exit 1
+    fi
+    echo "等待 $active 个同步任务结束后再升级（剩余约 $((deadline - SECONDS))s）..."
+    sleep 10
+  done
+
+  # 停服后才换代码：进程已退出，不可能再有任务从旧代码里跑起来。
+  systemctl --user stop hci-ticket-sync.service
+fi
+
+# 代码只同步 app 包与依赖声明；.venv 由 uv 自己维护，删掉重装代价太大。
+# 先确认变量非空再 rm -rf：这里拼的是 $HOME，写错一个字符就是灾难。
+[[ -n "$data_dir" && "$data_dir" == */hci-ticket-sync ]] || { echo "数据目录异常：$data_dir" >&2; exit 1; }
+rm -rf "$data_dir/app"
+cp -a "$src/app" "$data_dir/app"
+install -m 644 "$src/pyproject.toml" "$src/uv.lock" "$data_dir/"
+
+# --frozen 严格按 uv.lock 装，--no-dev 不带测试依赖，避免把 pytest 装进生产环境。
+(cd "$data_dir" && uv sync --frozen --no-dev --quiet)
 
 install -m 644 "$src/deploy/hci-ticket-sync.user.service" "$unit_dir/hci-ticket-sync.service"
 
@@ -92,9 +156,10 @@ else
 fi
 
 systemctl --user daemon-reload
-# enable 只建开机链接；restart 保证重跑脚本时新代码真的生效（--now 对已在跑的服务不重启）。
+# enable 只建开机链接。此处必须 start 而不是 restart：服务已在上面确认空闲后停掉，
+# 无条件 restart 会把刚好在换代码期间入队的任务杀掉。
 systemctl --user enable hci-ticket-sync.service
-systemctl --user restart hci-ticket-sync.service
+systemctl --user start hci-ticket-sync.service
 
 # 关键前提：没有 linger，用户管理器只在登录后存在，重启后服务不会自启。
 if ! loginctl enable-linger "$USER" 2>/dev/null; then

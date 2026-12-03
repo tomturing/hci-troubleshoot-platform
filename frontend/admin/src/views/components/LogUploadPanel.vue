@@ -13,7 +13,7 @@
  * 组件卸载必须清定时器。
  */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   BUCKET_LABELS,
   CONCLUSION_TONES,
@@ -51,6 +51,16 @@ import {
   type TransferInfo,
   type TransferMetricsResponse,
 } from '@/api/logCollectAdminTasks'
+import {
+  TICKET_ID_PATTERN,
+  cleanupKindText,
+  createSyncJob,
+  deleteSyncArtifact,
+  fetchSyncArtifacts,
+  mib,
+  phaseText,
+  type SyncArtifact,
+} from '@/api/ticketSync'
 
 const LIST_REFRESH_MS = 10_000
 const PROGRESS_REFRESH_MS = 30_000
@@ -63,6 +73,10 @@ const pageSize = ref(20)
 const loading = ref(false)
 const summary = ref<AdminTaskSummary | null>(null)
 const progressMap = ref<Record<string, DestinationProgress>>({})
+// 同步解压状态来自宿主机 ticket-sync（/ticket-sync/artifacts），按 case_id
+// 关联。它与任务列表是两个系统：不能从 AdminLogCollectTask 里读这些字段。
+const syncArtifacts = ref<Record<string, SyncArtifact>>({})
+let syncSeq = 0
 const detailVisible = ref(false)
 const detailTask = ref<AdminLogCollectTask | null>(null)
 const detailData = ref<AdminTaskDetail | null>(null)
@@ -159,6 +173,7 @@ async function load(opts: { clearOnError?: boolean } = {}) {
     total.value = result.total
     summary.value = result.summary
     errorText.value = ''
+    void loadSyncArtifacts()
   } catch (error: any) {
     if (destroyed || seq !== loadSeq) return
     // 查询失败时旧表格不能冒充新条件的结果：这正是「过滤没反应」错觉的来源。
@@ -173,6 +188,23 @@ async function load(opts: { clearOnError?: boolean } = {}) {
     }
   } finally {
     if (seq === loadSeq) loading.value = false
+  }
+}
+
+/**
+ * 同步解压信息单独取一次并缓存：/artifacts 会扫宿主机目录，不能对每行发请求。
+ * 同步服务不可用时保留上一次结果，让列表继续可用；缺失项统一显示「未同步」。
+ */
+async function loadSyncArtifacts() {
+  const seq = ++syncSeq
+  try {
+    const list = await fetchSyncArtifacts()
+    if (destroyed || seq !== syncSeq) return
+    const next: Record<string, SyncArtifact> = {}
+    for (const item of list.items ?? []) next[item.ticketId] = item
+    syncArtifacts.value = next
+  } catch {
+    // 不弹错误：这是附加列，同步服务故障不能盖掉任务列表本身。
   }
 }
 
@@ -437,6 +469,100 @@ function conclusionOf(task: AdminLogCollectTask) {
 
 function artifactText(task: AdminLogCollectTask): string {
   return task.artifact?.size_text ?? formatBytes(task.archive_size)
+}
+
+/** 任务与同步副本按工单号关联；非 Q+13 位的任务不可能有同步副本。 */
+function syncOf(row: AdminLogCollectTask): SyncArtifact | null {
+  const caseId = row.case_id ?? ''
+  return TICKET_ID_PATTERN.test(caseId) ? syncArtifacts.value[caseId] ?? null : null
+}
+
+function syncStatusText(row: AdminLogCollectTask): string {
+  const item = syncOf(row)
+  if (!item) return '未同步'
+  // 手动删除必须说清"不再自动同步"，否则用户会等它自己恢复。
+  if (item.phase === 'cleaned' && item.cleanupReason === 'manual') {
+    return `${cleanupKindText(item.cleanupReason)} · 不再自动同步`
+  }
+  if (item.phase === 'cleaned') return '已清理 · 可手动同步'
+  if (item.phase === 'ready' && item.directoryReady) return '已同步解压'
+  if (item.phase === 'ready') return '已同步 · 目录已清理'
+  if (item.phase === 'failed') return '同步失败 · 可手动重试'
+  if (item.phase === 'cancelled' || item.phase === 'interrupted') return '已中断 · 可手动同步'
+  return `同步中 · ${phaseText(item.phase)}`
+}
+
+function syncSizeText(row: AdminLogCollectTask): string {
+  const value = syncOf(row)?.extractedBytes
+  return typeof value === 'number' && value > 0 ? `解压占用 ${mib(value)}` : ''
+}
+
+function syncTimeText(row: AdminLogCollectTask): string {
+  const item = syncOf(row)
+  const value = item?.completedAt ?? item?.syncedAt ?? null
+  return value ? formatTime(value) : ''
+}
+
+function canDeleteSync(row: AdminLogCollectTask): boolean {
+  const item = syncOf(row)
+  return !!item && item.phase === 'ready' && item.directoryReady
+}
+
+function canManualSync(row: AdminLogCollectTask): boolean {
+  const item = syncOf(row)
+  if (!item || canDeleteSync(row)) return false
+  return !['queued', 'fetching', 'extracting'].includes(item.phase)
+}
+
+async function handleDeleteSync(row: AdminLogCollectTask) {
+  const item = syncOf(row)
+  if (!item) return
+  try {
+    // 只描述本地副本和后续影响，不展示文件系统路径，也不出现任何删除命令：
+    // 错误路径或命令摆到界面上会直接引导用户删错数据。
+    await ElMessageBox.confirm(
+      `将删除工单 ${row.case_id} 在平台本地的同步解压副本（同一工单的其它任务也会失去本地副本）；日志源服务器上的原件不受影响。删除后不再自动同步，需要恢复请点「手动同步」。`,
+      '删除本地副本',
+      { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await deleteSyncArtifact(item.ticketId)
+    ElMessage.success('本地副本已删除，后续不再自动同步')
+    // 立即回写本地状态，避免等下一轮轮询按钮还停留在"删除副本"。
+    syncArtifacts.value = {
+      ...syncArtifacts.value,
+      [item.ticketId]: {
+        ...item,
+        phase: 'cleaned',
+        directoryReady: false,
+        extractedBytes: null,
+        completedAt: null,
+        syncedAt: item.completedAt ?? item.syncedAt ?? null,
+        cleanedAt: new Date().toISOString(),
+        cleanupReason: 'manual',
+      },
+    }
+  } catch (error: any) {
+    ElMessage.error(`删除失败：${error?.response?.data?.message ?? error?.message ?? error}`)
+  } finally {
+    void loadSyncArtifacts()
+  }
+}
+
+async function handleManualSync(row: AdminLogCollectTask) {
+  const item = syncOf(row)
+  if (!item) return
+  try {
+    await createSyncJob(item.ticketId)
+    ElMessage.success('已提交手动同步任务，成功后恢复自动同步')
+  } catch (error: any) {
+    ElMessage.error(`提交失败：${error?.response?.data?.message ?? error?.message ?? error}`)
+  } finally {
+    void loadSyncArtifacts()
+  }
 }
 
 function rateText(transfer: TransferInfo | null | undefined): string {
@@ -723,13 +849,16 @@ const summaryCells = computed(() => [
         <el-table-column label="日志服务器真实进度" min-width="240">
           <template #default="{ row }"><span class="upload-sub">{{ progressText(row) }}</span></template>
         </el-table-column>
-        <el-table-column label="包大小 / 产物" width="150">
+        <el-table-column label="包大小 / 产物" min-width="220">
           <template #default="{ row }">
             <div>{{ artifactText(row) }}</div>
             <div v-if="row.artifact" class="upload-sub">
               {{ row.artifact.quality_label }} · {{ row.artifact.reason_text }}
             </div>
             <div v-else class="upload-sub">包内容未探测</div>
+            <div class="upload-sub">同步：{{ syncStatusText(row) }}</div>
+            <div v-if="syncSizeText(row)" class="upload-sub">{{ syncSizeText(row) }}</div>
+            <div v-if="syncTimeText(row)" class="upload-sub">同步完成 {{ syncTimeText(row) }}</div>
           </template>
         </el-table-column>
         <el-table-column label="速率 / ETA" width="170">
@@ -764,9 +893,23 @@ const summaryCells = computed(() => [
         <el-table-column label="发起节点" width="130">
           <template #default="{ row }"><span class="upload-sub">{{ row.origin_node_ip || '—' }}</span></template>
         </el-table-column>
-        <el-table-column label="操作" width="80" fixed="right">
+        <el-table-column label="操作" width="200" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="openDetail(row)">详情</el-button>
+            <el-button
+              v-if="canDeleteSync(row)"
+              link
+              type="danger"
+              size="small"
+              @click="handleDeleteSync(row)"
+            >删除副本</el-button>
+            <el-button
+              v-else-if="canManualSync(row)"
+              link
+              type="primary"
+              size="small"
+              @click="handleManualSync(row)"
+            >手动同步</el-button>
           </template>
         </el-table-column>
       </el-table>

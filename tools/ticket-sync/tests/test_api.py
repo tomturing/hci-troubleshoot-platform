@@ -9,6 +9,7 @@ import asyncio
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -201,6 +202,106 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         cleaned = [item for item in body["items"] if item["ticketId"] == ticket]
         self.assertTrue(cleaned, "已清理工单必须出现在列表里")
         self.assertEqual(cleaned[0]["phase"], "cleaned")
+
+    async def test_artifacts_expose_extracted_size_and_completion_time(self) -> None:
+        """任务进展列要展示"解压占用 / 完成时间"，值必须来自记账行。
+
+        目录 mtime 会被读取和权限修复改动，拿它当完成时间会让界面显示一个
+        从未发生过的同步时刻。
+        """
+        ticket = "Q2026010100010"
+        (Path(self.root) / ticket).mkdir()
+        completed = time.time() - 3600
+        app.state.registry.store.upsert_artifact(ticket, 123456, 7, True, completed, completed)
+
+        items = (await self.client.get("/artifacts")).json()["items"]
+        item = next(row for row in items if row["ticketId"] == ticket)
+        self.assertEqual(item["extractedBytes"], 123456)
+        self.assertIsInstance(item["completedAt"], str)
+        self.assertNotEqual(item["completedAt"], item["directoryUpdatedAt"])
+
+    async def test_manual_delete_writes_tombstone_and_stops_auto_sync(self) -> None:
+        ticket = "Q2026010100011"
+        ticket_dir = Path(self.root) / ticket
+        ticket_dir.mkdir()
+        (ticket_dir / "log_list.json").write_text("{}", encoding="utf-8")
+        store = app.state.registry.store
+        now = time.time()
+        store.upsert_artifact(ticket, 2048, 1, True, now - 60, now - 60)
+
+        response = await self.client.delete(f"/artifacts/{ticket}")
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(ticket_dir.exists(), "本地副本必须真的消失")
+        self.assertIsNone(store.get_artifact(ticket), "记账行必须删除，否则容量统计算少")
+        tombstone = store.tombstone_map()[ticket]
+        self.assertEqual(tombstone["reason"], "manual")
+
+        events = store.list_cleanup_events(20)
+        manual_events = [event for event in events if event["kind"] == "manual"]
+        self.assertTrue(manual_events, "删除是唯一会无声丢数据的动作，必须留痕")
+        self.assertEqual(manual_events[0]["ticket_id"], ticket)
+
+        # 墓碑必须真的挡住自动巡检，否则"删除后不再自动同步"只是界面文案。
+        archive = RemoteArchive(ticket, f"/sf/log/{ticket}/{ticket}.zip", 10, now)
+        self.assertIsNone(await app.state.registry.create_auto(archive))
+
+    async def test_manual_delete_404_and_invalid_id(self) -> None:
+        missing = await self.client.delete("/artifacts/Q2026010100012")
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.json()["error"], "not-found")
+
+        invalid = await self.client.delete("/artifacts/not-a-ticket")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json()["error"], "invalid-ticket-id")
+
+    async def test_pause_gate_blocks_new_jobs_but_not_running_ones(self) -> None:
+        """升级闸门的硬约束：只挡新入队，在跑任务必须原样继续。"""
+        ticket = "Q2026010100020"
+        with (
+            patch("app.main.list_ticket_archives", _list_archives),
+            patch("app.main.fetch", side_effect=_hang),
+        ):
+            first = await self.client.post("/jobs", json={"ticketId": ticket})
+            self.assertEqual(first.status_code, 202)
+            await asyncio.sleep(0)
+
+            paused = await self.client.post("/maintenance/pause")
+            self.assertEqual(paused.status_code, 204)
+            health = (await self.client.get("/health")).json()
+            self.assertTrue(health["paused"])
+            self.assertEqual(health["activeJobs"], 1, "闸门不得取消在跑任务")
+
+            # 在跑任务仍然可查、可取消
+            state = await self.client.get(f"/jobs/{ticket}")
+            self.assertEqual(state.status_code, 200)
+            self.assertNotEqual(state.json()["phase"], "cancelled")
+
+            rejected = await self.client.post("/jobs", json={"ticketId": "Q2026010100021"})
+            self.assertEqual(rejected.status_code, 503)
+            self.assertEqual(rejected.json()["error"], "service-paused")
+
+            archive = RemoteArchive(ticket, f"/sf/log/{ticket}/{ticket}.zip", 1, time.time())
+            self.assertIsNone(await app.state.registry.create_auto(archive))
+
+            resumed = await self.client.post("/maintenance/resume")
+            self.assertEqual(resumed.status_code, 204)
+            self.assertFalse((await self.client.get("/health")).json()["paused"])
+            await self.client.delete(f"/jobs/{ticket}")
+
+    async def test_manual_sync_still_allowed_after_manual_delete(self) -> None:
+        """墓碑只挡自动巡检；"除非手动同步"这条路必须仍然通。"""
+        ticket = "Q2026010100013"
+        (Path(self.root) / ticket).mkdir()
+        app.state.registry.store.add_tombstone(ticket, time.time(), "manual")
+
+        with (
+            patch("app.main.list_ticket_archives", _list_archives),
+            patch("app.main.fetch", side_effect=_hang),
+        ):
+            accepted = await self.client.post("/jobs", json={"ticketId": ticket})
+            self.assertEqual(accepted.status_code, 202)
+            await asyncio.sleep(0)
+            await self.client.delete(f"/jobs/{ticket}")
 
 
 if __name__ == "__main__":

@@ -49,10 +49,16 @@ export interface SyncArtifact {
   phase: SyncPhase
   directoryReady: boolean
   directoryUpdatedAt: string | null
+  /** 解压后占用的空间（artifacts.bytes）。任务进行中时取 job 的实时值。 */
+  extractedBytes?: number | null
+  /** 同步完成时刻（artifacts.completed_at），不是目录 mtime。 */
+  completedAt?: string | null
+  /** 墓碑里的原同步时刻，仅已清理条目有值。 */
+  syncedAt?: string | null
   job: SyncJob | null
   /** 产物被清理的时刻（仅 phase === 'cleaned' 时有值）。 */
   cleanedAt?: string | null
-  /** 清理原因标识。具体规则见 GET /cleanup-events 的 kind。 */
+  /** 清理原因标识。manual 表示管理员显式删除，自动巡检不会再拉回。 */
   cleanupReason?: string | null
 }
 
@@ -115,6 +121,9 @@ export const CLEANUP_KIND_TEXT: Record<string, string> = {
   'stale-tmp': '半成品临时目录回收',
   trash: '回收站清空',
   waterline: '磁盘水位熔断',
+  // 手动删除不是"被系统清掉了"：文案必须说清后续不会自动同步，
+  // 否则管理员会以为等一会儿就自己恢复。
+  manual: '手动删除',
 }
 
 export function cleanupKindText(kind: string): string {
@@ -236,4 +245,9 @@ export async function fetchCleanupEvents(limit = 100): Promise<CleanupEventList>
 /** 取消任务。已结束的任务服务端幂等返回 204。 */
 export async function cancelSyncJob(ticketId: string): Promise<void> {
   await client.delete(`/jobs/${ticketId}`)
+}
+
+/** 删除工单的本地同步解压副本并写墓碑；服务端 404 表示该工单没有本地副本。 */
+export async function deleteSyncArtifact(ticketId: string): Promise<void> {
+  await client.delete(`/artifacts/${encodeURIComponent(ticketId)}`)
 }
