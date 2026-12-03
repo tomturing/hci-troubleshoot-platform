@@ -550,6 +550,10 @@ export class WeComHarnessBridge {
         },
         textDelta => responseStream?.push(textDelta),
         () => responseStream?.defer() ?? Promise.resolve(),
+        undefined,
+        async plan => {
+          await this.sendMarkdown(chatTarget(message), plan, 'WeCom initial diagnosis plan', feedbackId)
+        },
       )
       if (reply !== undefined) {
         await responseStream.finish(reply)

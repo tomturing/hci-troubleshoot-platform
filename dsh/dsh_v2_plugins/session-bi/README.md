@@ -2,6 +2,10 @@
 
 DeepSeek Harness 会话运营数据插件。
 
+0.2.3 在新会话只指定工单目录、未填写责任人时，通过配置的 iCare 开放接口查询
+`personLiable`，再写入 BI 台账的 `responsiblePerson`。接口凭据只从 DSH 环境变量读取；查询失败时
+保留无责任人的台账并记录告警，不会猜测或伪造责任人。
+
 0.2.2 收紧 Web 首任务目录校验：不存在或越界的 Q 目录在模型调用前失败，不再把 `ENOENT`
 当作规则物化的可降级写入错误。只有分析副本落盘遇到 `EACCES`、`EROFS` 或 `EPERM` 时继续使用
 会话级规则提示。
@@ -70,6 +74,32 @@ HCI Web 新会话请选择 `hci-weknora` 预设，首条消息可直接使用与
 ```
 
 `规则包` 省略时采用当前默认版本。WeKnora 检索开关只影响本轮；后续轮次需要覆盖默认值时再次写入 `weknora排查思路是否检索：是/否`。
+
+责任人回查配置（可选；六个凭据字段必须同时配置才会启用）：
+
+```text
+DSH_SESSION_BI_TICKET_OWNER_APP_STORE_URL=https://it-gw.sangfor.com
+DSH_SESSION_BI_TICKET_OWNER_CLIENT_ID=...
+DSH_SESSION_BI_TICKET_OWNER_CLIENT_SECRET=...
+DSH_SESSION_BI_TICKET_OWNER_IV=...
+DSH_SESSION_BI_TICKET_OWNER_ICARE_APP=...
+DSH_SESSION_BI_TICKET_OWNER_ICARE_SECRET=...
+DSH_SESSION_BI_TICKET_OWNER_TIMEOUT_MS=10000
+```
+
+查询使用工单目录名作为 `code`，例如目录 `/data/tickets/Q2026091200031` 会查询
+`Q2026091200031`；接口返回的 `rows.rows[*].personLiable` 写入台账。
+
+## 会话台账运营复盘
+
+点击台账记录，在详情的“知识关联与首轮评价”填写并保存：KB案例ID、KB案例关联原因、
+云小服首轮根因是否准确、根因判断准确原因、云小服首轮解决方案是否准确、解决方案判断准确原因。
+两项准确性独立选择“未评价 / 准确 / 不准确”，默认未评价；原因支持多行文本（最多 4000 字），
+KB案例ID为最多 200 字的文本。列表展示全部六项，关键词搜索支持 KB案例ID。
+
+字段随既有 `POST /api/session-bi/ticket` 保存到 `records.json`，旧记录无需迁移。
+省略字段保留原值，空文本清空文本，准确性传 `null` 清回未评价；非法类型和超长文本返回 400。
+会话恢复及事件重放保留人工复盘；企微回答反馈与首轮人工评价独立保存。
 
 ## 当前边界
 
