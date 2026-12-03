@@ -7,3 +7,10 @@
         rulePackageRoot: !!js process.env.DSH_SESSION_BI_RULE_PACKAGE_ROOT ?? dshHomePath('session-bi/rule-packages')
         ruleSourceRoot: !!js process.env.DSH_SESSION_BI_RULE_SOURCE_ROOT ?? process.env.WECOM_WORKSPACE_ROOT ?? process.cwd()
         analysisRoot: !!js process.env.DSH_SESSION_BI_ANALYSIS_ROOT ?? process.env.WECOM_RULE_WORKSPACE_ROOT ?? dshHomePath('session-bi/work-ticket-rules')
+        ticketOwnerAppStoreUrl: !!js process.env.DSH_SESSION_BI_TICKET_OWNER_APP_STORE_URL ?? ''
+        ticketOwnerClientId: !!js process.env.DSH_SESSION_BI_TICKET_OWNER_CLIENT_ID ?? ''
+        ticketOwnerClientSecret: !!js process.env.DSH_SESSION_BI_TICKET_OWNER_CLIENT_SECRET ?? ''
+        ticketOwnerIv: !!js process.env.DSH_SESSION_BI_TICKET_OWNER_IV ?? ''
+        ticketOwnerIcareApp: !!js process.env.DSH_SESSION_BI_TICKET_OWNER_ICARE_APP ?? ''
+        ticketOwnerIcareSecret: !!js process.env.DSH_SESSION_BI_TICKET_OWNER_ICARE_SECRET ?? ''
+        ticketOwnerTimeoutMs: !!js Number(process.env.DSH_SESSION_BI_TICKET_OWNER_TIMEOUT_MS ?? 10000)

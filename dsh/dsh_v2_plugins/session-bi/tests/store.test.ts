@@ -48,3 +48,55 @@ describe('SessionOpsStore persistence', () => {
     }
   })
 })
+
+describe('会话运营复盘持久化', () => {
+  it('保存全部字段，重启和事件重放后仍保留，并支持按 KB案例ID 查询', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-review-'))
+    try {
+      const file = join(root, 'records.json')
+      const store = new SessionOpsStore(file, 1000)
+      await store.onCreated('review', header('review'))
+      const review = {
+        kbCaseId: 'KB123', kbCaseAssociationReason: '错误码一致\n版本一致',
+        firstRootCauseAccurate: false, rootCauseAccuracyReason: '遗漏网络故障',
+        firstSolutionAccurate: true, solutionAccuracyReason: '验证后恢复',
+      }
+      expect(await store.updateTicket('review', review)).toMatchObject(review)
+      const restored = new SessionOpsStore(file, 1000)
+      await restored.initialize()
+      await restored.hydrate('review', header('review'), [])
+      expect(restored.get('review')).toMatchObject(review)
+      expect(restored.query({ query: 'kb123', limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['review'])
+      await restored.updateTicket('review', { nextAction: '继续跟踪' })
+      expect(restored.get('review')).toMatchObject(review)
+      await restored.recordFeedback('review', { rating: 'inaccurate', reasons: ['补充证据'], createdAt: 5 })
+      expect(restored.get('review')).toMatchObject(review)
+      await restored.updateTicket('review', { kbCaseId: '', firstRootCauseAccurate: null, firstSolutionAccurate: false })
+      await restored.hydrate('review', header('review'), [])
+      const again = new SessionOpsStore(file, 1000)
+      await again.initialize()
+      expect(again.get('review')).toMatchObject({ ...review, kbCaseId: '', firstRootCauseAccurate: null, firstSolutionAccurate: false })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('兼容无复盘字段的旧记录，拒绝非法更新时不改写既有内容', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-review-'))
+    try {
+      const file = join(root, 'records.json')
+      const store = new SessionOpsStore(file, 1000)
+      await store.onCreated('legacy', header('legacy'))
+      const restored = new SessionOpsStore(file, 1000)
+      await restored.initialize()
+      expect(restored.get('legacy')?.firstRootCauseAccurate).toBeUndefined()
+      await restored.updateTicket('legacy', { kbCaseId: 'KB123', firstRootCauseAccurate: true })
+      const before = await readFile(file, 'utf8')
+      await expect(restored.updateTicket('legacy', { kbCaseId: 'KB456', firstRootCauseAccurate: 'false' as unknown as boolean })).rejects.toThrow()
+      expect(restored.get('legacy')).toMatchObject({ kbCaseId: 'KB123', firstRootCauseAccurate: true })
+      expect(await readFile(file, 'utf8')).toBe(before)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})

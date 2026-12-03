@@ -101,6 +101,8 @@ declare module '@deepseek-ai/cordis' {
 export interface ConversationReply {
   text: string
   images: Array<{ data: Uint8Array; mediaType: string; name?: string }>
+  /** 计划在企微中作为独立 Markdown 消息发送，不与最终报告混在同一条流里。 */
+  plan?: string
 }
 
 /** Direct command outcome plus any model reply triggered by that command. */
@@ -123,6 +125,9 @@ export type ConversationDeferredSender = (reply: ConversationReply) => Promise<v
 
 /** Publish one model-visible assistant text delta to the channel stream. */
 export type ConversationProgressSender = (textDelta: string) => void
+
+/** Deliver the visible initial plan as a durable WeCom message. */
+export type ConversationPlanSender = (plan: string) => Promise<void>
 
 /** Close the foreground stream before analysis continues in the background. */
 export type ConversationDeferredNotifier = () => Promise<void>
@@ -207,6 +212,7 @@ export class ConversationManager {
     sendProgress?: ConversationProgressSender,
     notifyDeferred?: ConversationDeferredNotifier,
     sendCard?: ConversationCardSender,
+    sendPlan?: ConversationPlanSender,
   ): Promise<ConversationReply | undefined> {
     const baseId = sessionIdFor(this.config.accountId, message)
     return this.enqueue(baseId, async () => {
@@ -221,7 +227,7 @@ export class ConversationManager {
       }
       await sendStarted?.()
       return this.processNow(
-        route.id, message, client, sendApprovalPrompt, sendDeferred, sendProgress, notifyDeferred, sendCard,
+        route.id, message, client, sendApprovalPrompt, sendDeferred, sendProgress, notifyDeferred, sendCard, sendPlan,
       )
     })
   }
@@ -490,6 +496,7 @@ export class ConversationManager {
     sendProgress: ConversationProgressSender | undefined,
     notifyDeferred: ConversationDeferredNotifier | undefined,
     sendCard: ConversationCardSender | undefined,
+    sendPlan: ConversationPlanSender | undefined,
   ): Promise<ConversationReply | undefined> {
     const binding = await this.getOrCreate(id)
     await this.attachWorkspace(id)
@@ -508,16 +515,32 @@ export class ConversationManager {
       request => this.askQuestion(id, request as CompatibleQuestionRequest, sendApprovalPrompt, sendCard),
       { prepend: true },
     )
-    const stopProgress = sendProgress === undefined
-      ? () => undefined
-      : this.ctx.on('session/event', (session, event) => {
-          if (session !== agent.session || event.type !== 'assistant/chunk') return
-          const chunk = event.data.chunk
-          if (chunk.type === 'text-delta' && chunk.text) sendProgress(chunk.text)
+    let planSent = false
+    let planDelivery: Promise<void> = Promise.resolve()
+    const deliverPlan = (plan: string | undefined): void => {
+      if (planSent || !sendPlan || plan === undefined || !plan.trim()) return
+      planSent = true
+      planDelivery = planDelivery.then(async () => {
+        try { await sendPlan(plan) }
+        catch (error) {
+          planSent = false
+          throw error
+        }
+      }).catch(() => undefined)
+    }
+    const stopSessionEvents = typeof this.ctx.on === 'function'
+      ? this.ctx.on('session/event', (session, event) => {
+          if (session !== agent.session) return
+          if (event.type === 'assistant/chunk' && sendProgress !== undefined) {
+            const chunk = event.data.chunk
+            if (chunk.type === 'text-delta' && chunk.text) sendProgress(chunk.text)
+          }
+          if (event.type === 'assistant/message') deliverPlan(extractPlan(event))
         }, { global: true })
+      : () => undefined
     let deferred = false
     const cleanup = () => {
-      stopProgress()
+      stopSessionEvents()
       stopQuestionAnswerer()
       stopApprovalAnswerer()
       this.activeTurns.delete(id)
@@ -528,7 +551,7 @@ export class ConversationManager {
       if (!(await settlesWithin(completion, this.config.responseTimeoutMs))) {
         deferred = true
         await notifyDeferred?.()
-        const delivery = this.completeDeferred(agent, start, completion, sendDeferred)
+        const delivery = this.completeDeferred(agent, start, completion, sendDeferred, planDelivery, deliverPlan)
           .finally(() => {
             cleanup()
             this.deferred.delete(delivery)
@@ -536,7 +559,10 @@ export class ConversationManager {
         this.deferred.add(delivery)
         return undefined
       }
-      return await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
+      const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
+      deliverPlan(reply.plan)
+      await planDelivery
+      return stripPlan(reply)
     } finally {
       if (!deferred) cleanup()
     }
@@ -547,6 +573,8 @@ export class ConversationManager {
     start: number,
     completion: Promise<void>,
     sendDeferred: ConversationDeferredSender | undefined,
+    planDelivery: Promise<void>,
+    deliverPlan: (plan: string | undefined) => void,
   ): Promise<void> {
     if (sendDeferred === undefined) {
       await completion
@@ -554,7 +582,10 @@ export class ConversationManager {
     }
     try {
       await completion
-      await sendDeferred(await this.collectReply(agent, readSessionEvents(agent.session).slice(start)))
+      const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
+      deliverPlan(reply.plan)
+      await planDelivery
+      await sendDeferred(stripPlan(reply))
     } catch {
       await sendDeferred({ text: '处理消息时发生错误，请稍后重试。', images: [] })
     }
@@ -764,11 +795,12 @@ export class ConversationManager {
       event.data.message.content.some(block =>
         (block.type === 'text' && block.text.trim()) || block.type === 'image',
       )
-    // 工具调用前的计划、进度和待门禁草稿都属于中间态；优先发送最后一条不再调用工具的正文。
-    // 若旧版 Agent 没有生成独立收尾消息，才回退到最后一条含可交付内容的助手消息。
+    // 计划单独交付；最终回复优先选择最后一条不再调用工具的正文。
+    // 若旧版 Agent 没有生成独立收尾消息，才回退到最后一条非计划可交付消息。
+    const plan = assistantMessages.map(extractPlan).find(value => value !== undefined)
     const selected = [...assistantMessages].reverse().find(event =>
-      hasDeliverableContent(event) && !event.data.message.content.some(block => block.type === 'tool-call'),
-    ) ?? [...assistantMessages].reverse().find(hasDeliverableContent)
+      hasDeliverableContent(event) && !isPlanMessage(event) && !event.data.message.content.some(block => block.type === 'tool-call'),
+    ) ?? [...assistantMessages].reverse().find(event => hasDeliverableContent(event) && !isPlanMessage(event))
 
     const texts: string[] = []
     const images: ConversationReply['images'] = []
@@ -788,13 +820,35 @@ export class ConversationManager {
 
     const finalTurn = [...events].reverse().find(event => event.type === 'turn/end')
     if (texts.length === 0 && finalTurn?.type === 'turn/end' && finalTurn.data.reason.kind === 'error') {
-      return { text: `处理失败（${finalTurn.data.reason.error.code}），请稍后重试。`, images }
+      return { text: `处理失败（${finalTurn.data.reason.error.code}），请稍后重试。`, images, ...(plan === undefined ? {} : { plan }) }
     }
     if (texts.length === 0 && images.length === 0) {
-      return { text: '处理完成，但没有生成可发送的内容。', images }
+      return { text: '处理完成，但没有生成可发送的内容。', images, ...(plan === undefined ? {} : { plan }) }
     }
-    return { text: texts.join('\n\n'), images }
+    return { text: texts.join('\n\n'), images, ...(plan === undefined ? {} : { plan }) }
   }
+}
+
+function assistantText(event: SessionEvent): string {
+  if (event.type !== 'assistant/message') return ''
+  return event.data.message.content
+    .flatMap(block => block.type === 'text' && block.text.trim() ? [block.text.trim()] : [])
+    .join('\n\n')
+}
+
+function isPlanMessage(event: SessionEvent): boolean {
+  return /^\s*##\s*初始排查计划(?:\s|$)/mu.test(assistantText(event))
+}
+
+function extractPlan(event: SessionEvent): string | undefined {
+  if (!isPlanMessage(event)) return undefined
+  const text = assistantText(event)
+  return text.trim() || undefined
+}
+
+function stripPlan(reply: ConversationReply): ConversationReply {
+  const { plan: _plan, ...rest } = reply
+  return rest
 }
 
 async function settlesWithin(completion: Promise<void>, timeoutMs: number): Promise<boolean> {

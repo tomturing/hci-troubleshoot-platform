@@ -97,7 +97,7 @@ describe('ConversationManager', () => {
     expect(dispose).toHaveBeenCalledOnce()
   })
 
-  it('sends only the final deliverable message after intermediate tool drafts', async () => {
+  it('keeps the initial plan separately and sends the final deliverable after intermediate tool drafts', async () => {
     const config = testConfig()
     const events: unknown[] = []
     const agent = {
@@ -109,7 +109,7 @@ describe('ConversationManager', () => {
         events.push({
           type: 'assistant/message',
           data: { message: { content: [
-            { type: 'text', text: '正在建立排查计划。' },
+            { type: 'text', text: '## 初始排查计划\n\n### 诊断起点\n- 故障现象：存储告警\n\n### Harness 初步推测\n- 可能原因：路径超时\n- 验证目标：读取 multipath 日志' },
             { type: 'tool-call', name: 'support_inventory', arguments: '{}' },
           ] } },
         })
@@ -152,10 +152,13 @@ describe('ConversationManager', () => {
     const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
     await manager.initialize()
 
-    await expect(manager.process(textMessage('u-final', 'm-final'), downloadPort)).resolves.toEqual({
+    const sendPlan = vi.fn(async (_plan: string) => undefined)
+    await expect(manager.process(textMessage('u-final', 'm-final'), downloadPort, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, sendPlan)).resolves.toEqual({
       text: '这是通过门禁后的最终报告。',
       images: [],
     })
+    expect(sendPlan).toHaveBeenCalledOnce()
+    expect(sendPlan.mock.calls[0]?.[0]).toContain('## 初始排查计划')
     await manager.dispose()
   })
 

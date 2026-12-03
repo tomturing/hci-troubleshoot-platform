@@ -164,6 +164,82 @@ mappings:
     dynamic_values: true
     comparison: identity
 
+  # 工单责任人自动补录：URL 与超时属于非敏感参数，凭据只走 Secret。
+  - id: offline.session_bi_ticket_owner_app_store_url
+    compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_APP_STORE_URL
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.DSH_SESSION_BI_TICKET_OWNER_APP_STORE_URL]
+    rendered_env: [DSH_SESSION_BI_TICKET_OWNER_APP_STORE_URL]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
+  - id: offline.session_bi_ticket_owner_timeout_ms
+    compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_TIMEOUT_MS
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.DSH_SESSION_BI_TICKET_OWNER_TIMEOUT_MS]
+    rendered_env: [DSH_SESSION_BI_TICKET_OWNER_TIMEOUT_MS]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
+  - id: offline.session_bi_ticket_owner_client_id
+    compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_CLIENT_ID
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.DSH_SESSION_BI_TICKET_OWNER_CLIENT_ID]
+    rendered_env: [DSH_SESSION_BI_TICKET_OWNER_CLIENT_ID]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
+  - id: offline.session_bi_ticket_owner_client_secret
+    compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_CLIENT_SECRET
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.DSH_SESSION_BI_TICKET_OWNER_CLIENT_SECRET]
+    rendered_env: [DSH_SESSION_BI_TICKET_OWNER_CLIENT_SECRET]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
+  - id: offline.session_bi_ticket_owner_iv
+    compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_IV
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.DSH_SESSION_BI_TICKET_OWNER_IV]
+    rendered_env: [DSH_SESSION_BI_TICKET_OWNER_IV]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
+  - id: offline.session_bi_ticket_owner_icare_app
+    compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_ICARE_APP
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.DSH_SESSION_BI_TICKET_OWNER_ICARE_APP]
+    rendered_env: [DSH_SESSION_BI_TICKET_OWNER_ICARE_APP]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
+  - id: offline.session_bi_ticket_owner_icare_secret
+    compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_ICARE_SECRET
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.DSH_SESSION_BI_TICKET_OWNER_ICARE_SECRET]
+    rendered_env: [DSH_SESSION_BI_TICKET_OWNER_ICARE_SECRET]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
   - id: offline.allow_fallback_support_root
     compose_env: DSH_OFFLINE_ALLOW_FALLBACK_SUPPORT_ROOT
     compose_service: dsh-offline

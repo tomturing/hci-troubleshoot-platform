@@ -1,3 +1,4 @@
+import { parseSessionReview, REVIEW_TEXT_FIELDS, REVIEW_ACCURACY_FIELDS, type SessionReview } from './operations.js'
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
@@ -190,10 +191,12 @@ export class SessionOpsStore {
 
   async updateTicket(
     sessionId: string,
-    patch: { status?: TicketStatus; labels?: readonly string[]; nextAction?: string; quality?: OperationalQuality; responsiblePerson?: string; responsibleGroup?: string },
+    patch: SessionReview & { status?: TicketStatus; labels?: readonly string[]; nextAction?: string; quality?: OperationalQuality; responsiblePerson?: string; responsibleGroup?: string },
   ): Promise<SessionOpsRecord> {
     const record = this.records.get(sessionId)
     if (record === undefined) throw new Error(`Session not found: ${sessionId}`)
+    const review = parseSessionReview(patch)
+    Object.assign(record, review)
     if (patch.status !== undefined) record.ticketStatus = patch.status
     if (patch.labels !== undefined) {
       record.issueLabels = validIssueLabels(patch.labels)
@@ -275,13 +278,13 @@ function preserveOperationalBindings(record: MutableSessionOpsRecord, previous: 
     'responsiblePerson', 'responsibleGroup', 'directory', 'problemDescription',
     'rulePackage', 'ruleMaterializedPath', 'ruleMaterializationMode',
     'nextAction', 'operationalQuality',
+    ...REVIEW_TEXT_FIELDS.map(([key]) => key), ...REVIEW_ACCURACY_FIELDS.map(([key]) => key),
   ] as const) {
     const value = previous[key]
     if (value !== undefined) (record as unknown as Record<string, unknown>)[key] = value
   }
   record.feedbacks = previous.feedbacks.map(feedback => ({ ...feedback, reasons: [...feedback.reasons] }))
-  if (previous.registrationStatus === 'registered'
-    && previous.responsiblePerson && previous.responsibleGroup && previous.problemDescription) {
+  if (previous.registrationStatus === 'registered' && previous.directory && previous.problemDescription) {
     record.registrationStatus = 'registered'
     if (record.ticketStatus === 'waiting-material') record.ticketStatus = previous.ticketStatus
     if (record.labelSource === 'system') {
@@ -395,6 +398,7 @@ function matches(record: SessionOpsRecord, options: QueryOptions, q: string | un
       record.responsibleGroup,
       record.directory,
       record.problemDescription,
+      record.kbCaseId,
     ].filter(Boolean).join(' ').toLocaleLowerCase()
     if (!haystack.includes(q)) return false
   }

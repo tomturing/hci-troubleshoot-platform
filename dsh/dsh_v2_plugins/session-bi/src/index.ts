@@ -1,3 +1,4 @@
+import { parseSessionReview, type SessionReview } from './operations.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
@@ -14,6 +15,7 @@ import { RulePackageStore, type PreparedRulePackage, type SessionOpsRuntime } fr
 import { SessionOpsStore, type QueryOptions } from './store.js'
 import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
 import { shouldPrepareWebTask } from './parser.js'
+import { TicketOwnerClient } from './ticket-owner.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -49,7 +51,23 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
   process.stderr.write('dsh: Session BI: plugin apply invoked\n')
   const store = new SessionOpsStore(config.dataFile, config.maxRecords, LEGACY_DATA_FILE)
   await store.initialize()
-  const rules = new RulePackageStore(config.rulePackageRoot, config.ruleSourceRoot, config.analysisRoot, store)
+  const ticketOwner = new TicketOwnerClient({
+    appStoreUrl: config.ticketOwnerAppStoreUrl,
+    clientId: config.ticketOwnerClientId,
+    clientSecret: config.ticketOwnerClientSecret,
+    iv: config.ticketOwnerIv,
+    icareApp: config.ticketOwnerIcareApp,
+    icareSecret: config.ticketOwnerIcareSecret,
+    timeoutMs: config.ticketOwnerTimeoutMs,
+  })
+  const rules = new RulePackageStore(
+    config.rulePackageRoot,
+    config.ruleSourceRoot,
+    config.analysisRoot,
+    store,
+    ticketOwner.enabled ? ticketOwner : undefined,
+    message => ctx.logger(name).warn('%s', message),
+  )
   await rules.initialize()
   ctx.provide('sessionOps', rules)
   const webRuleSections = new WeakMap<object, { text: string }>()
@@ -159,23 +177,7 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
     fetch: async () => new Response(JSON.stringify(ISSUE_LABELS), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } }),
   })
   ctx.effect(() => labelsDisposer, `${name}: labels API`)
-  const ticketDisposer = ctx.connection.fetch.register({
-    path: '/api/session-bi/ticket',
-    methods: ['POST'],
-    requestBody: 'buffered',
-    fetch: async request => {
-      const body = await request.json() as { sessionId?: unknown; status?: unknown; labels?: unknown; nextAction?: unknown; quality?: unknown; responsiblePerson?: unknown; responsibleGroup?: unknown }
-      if (typeof body.sessionId !== 'string') return new Response('sessionId is required', { status: 400 })
-      const status = body.status === undefined ? undefined : String(body.status) as TicketStatus
-      const labels = body.labels === undefined ? undefined : Array.isArray(body.labels) ? validIssueLabels(body.labels.filter((item): item is string => typeof item === 'string')) : []
-      if (status !== undefined && !['new', 'analyzing', 'waiting-material', 'waiting-validation', 'resolved', 'closed-unresolved'].includes(status)) return new Response('invalid status', { status: 400 })
-      const quality = body.quality === undefined ? undefined : String(body.quality) as 'usable' | 'partial' | 'unusable'
-      if (quality !== undefined && !['usable', 'partial', 'unusable'].includes(quality)) return new Response('invalid quality', { status: 400 })
-      try {
-        return new Response(JSON.stringify(await store.updateTicket(body.sessionId, { status, labels, nextAction: typeof body.nextAction === 'string' ? body.nextAction : undefined, quality, responsiblePerson: typeof body.responsiblePerson === 'string' ? body.responsiblePerson : undefined, responsibleGroup: typeof body.responsibleGroup === 'string' ? body.responsibleGroup : undefined })), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
-      } catch (error) { return new Response(String(error), { status: 404 }) }
-    },
-  })
+  const ticketDisposer = ctx.connection.fetch.register(createTicketRoute(store))
   ctx.effect(() => ticketDisposer, `${name}: ticket API`)
   const importDisposer = ctx.connection.fetch.register({
     path: '/api/session-bi/rules/upload',
@@ -198,6 +200,28 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
     },
   })
   ctx.effect(() => importDisposer, `${name}: rules import API`)
+}
+
+export function createTicketRoute(store: SessionOpsStore) {
+  return {
+    path: '/api/session-bi/ticket',
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    fetch: async (request: Request): Promise<Response> => {
+      const body = await request.json() as SessionReview & { sessionId?: unknown; status?: unknown; labels?: unknown; nextAction?: unknown; quality?: unknown; responsiblePerson?: unknown; responsibleGroup?: unknown }
+      if (typeof body.sessionId !== 'string') return new Response('sessionId is required', { status: 400 })
+      const status = body.status === undefined ? undefined : String(body.status) as TicketStatus
+      const labels = body.labels === undefined ? undefined : Array.isArray(body.labels) ? validIssueLabels(body.labels.filter((item): item is string => typeof item === 'string')) : []
+      if (status !== undefined && !['new', 'analyzing', 'waiting-material', 'waiting-validation', 'resolved', 'closed-unresolved'].includes(status)) return new Response('invalid status', { status: 400 })
+      const quality = body.quality === undefined ? undefined : String(body.quality) as 'usable' | 'partial' | 'unusable'
+      if (quality !== undefined && !['usable', 'partial', 'unusable'].includes(quality)) return new Response('invalid quality', { status: 400 })
+      let review: SessionReview
+      try { review = parseSessionReview(body) } catch (error) { return new Response(String(error), { status: 400 }) }
+      try {
+        return new Response(JSON.stringify(await store.updateTicket(body.sessionId, { ...review, status, labels, nextAction: typeof body.nextAction === 'string' ? body.nextAction : undefined, quality, responsiblePerson: typeof body.responsiblePerson === 'string' ? body.responsiblePerson : undefined, responsibleGroup: typeof body.responsibleGroup === 'string' ? body.responsibleGroup : undefined })), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
+      } catch (error) { return new Response(String(error), { status: 404 }) }
+    },
+  }
 }
 
 function createRecordsRoute(store: SessionOpsStore, path: string) {
