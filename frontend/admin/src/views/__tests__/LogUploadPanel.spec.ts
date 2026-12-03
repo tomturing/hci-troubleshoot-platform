@@ -313,6 +313,13 @@ describe('LogUploadPanel', () => {
     expect(wrapper.text()).toContain('同步：已同步解压')
     expect(wrapper.text()).toContain('解压占用 2.0 MiB')
     expect(wrapper.text()).toContain('同步完成')
+    // 解压占用必须与压缩包大小同级：同属 .upload-size，不能被压进 11.5px 的 .upload-sub 次要样式，
+    // 否则用户要凑近才能看清两个体积的数量级差异。
+    const sizeLines = wrapper.findAll('.upload-size').map((item) => item.text())
+    expect(sizeLines.some((text) => text.startsWith('压缩包 '))).toBe(true)
+    expect(sizeLines).toContain('解压占用 2.0 MiB')
+    const subLines = wrapper.findAll('.upload-sub').map((item) => item.text())
+    expect(subLines.some((text) => text.includes('解压占用'))).toBe(false)
     const buttons = wrapper.findAll('button').map((item) => item.text())
     expect(buttons).toContain('删除副本')
     wrapper.unmount()
