@@ -168,12 +168,15 @@ ready ──(保留期到期 / 磁盘水位淘汰)──► cleaned
 |---|---|---|
 | `POST` | `/jobs` | 创建手动同步任务（立即开始，不受并发上限/退避/墓碑限制，仅受同工单串行约束），body `{"ticketId":"Q2026102100147"}`，返回 202 / 400 / 409 |
 | `GET` | `/jobs/{ticketId}` | 查询阶段与进度（字节、文件数、当前归档、错误码） |
-| `GET` | `/artifacts` | 本地工单目录 + 自动/手动任务 + 已清理工单；响应含 `root`（真实产物根目录） |
-| `GET` | `/cleanup-events?limit=100` | 最近清理动作流水（保留期删除 / 水位淘汰 / 幽灵行对账 / 熔断拒绝）+ 近 24h 汇总 + 当前阈值。条目字段**统一为 camelCase**（`ticketId` / `freeBytes` / `occurredAt`），与本服务其它端点一致；`store` 返回的 snake_case 行在端点内完成转换 |
+| `GET` | `/artifacts` | 本地工单目录 + 自动/手动任务 + 已清理工单；响应含 `root`（真实产物根目录）与每单 `extractedBytes`（解压后占用）/ `completedAt`（同步完成时刻，来自记账行而非目录 mtime） |
+| `GET` | `/cleanup-events?limit=100` | 最近清理动作流水（保留期删除 / 水位淘汰 / 幽灵行对账 / 熔断拒绝 / 手动删除 `manual`）+ 近 24h 汇总 + 当前阈值。条目字段**统一为 camelCase**（`ticketId` / `freeBytes` / `occurredAt`），与本服务其它端点一致；`store` 返回的 snake_case 行在端点内完成转换 |
 | `DELETE` | `/jobs/{ticketId}` | 取消任务（已下载归档保留，供下次续传） |
+| `DELETE` | `/artifacts/{ticketId}` | **手动删除本地同步副本**：取消在跑的任务、把产物与工作目录移入 `.trash` 后台清理、删记账行并写 `manual` 墓碑（自动巡检不再拉回）。返回 204 / 400 / 404；日志源服务器原件不受影响。后续 `POST /jobs` 手动同步成功即清墓碑、恢复正常自动同步 |
 | `POST` | `/jobs/{ticketId}/abandon` | **放弃该工单的自动重试**（置终态）：保留产物与历史，手动同步不受影响 |
 | `DELETE` | `/jobs/{ticketId}/abandon` | 恢复自动重试（清掉终态与退避记录） |
-| `GET` | `/health` | 健康、磁盘余量、活跃任务数 |
+| `POST` | `/maintenance/pause` | 升级用闸门：拒绝新入队（手动/自动），**不影响在跑任务**；内存态，重启即失效 |
+| `POST` | `/maintenance/resume` | 升级脚本异常退出时恢复入队 |
+| `GET` | `/health` | 健康、磁盘余量、活跃任务数、入队闸门状态 `paused` |
 | `GET` | `/metrics` | Prometheus 文本指标：磁盘余量与**双阈值**、水位熔断次数、幽灵行清理数、近 24h 分类型清理量与释放字节、活跃任务、维护耗时 |
 
 工单号唯一合法形态：`^Q\d{13}$`（`Q` + `YYYYMMDD` + 5 位当天序号）。服务端强制校验，
@@ -554,14 +557,28 @@ bash tools/ticket-sync/deploy/install-user.sh
 
 ### 3.3 升级（同步新代码）
 
-仓库更新后（例如合并 PR1364），**重跑同一个脚本即可完成升级**：
+仓库更新后，**重跑同一个脚本即可完成升级**：
 
 ```bash
 git -C <repo> pull --ff-only
-bash tools/ticket-sync/deploy/install-user.sh   # 拷贝新 app + 重启服务
+bash tools/ticket-sync/deploy/install-user.sh
 ```
 
-脚本用 `restart` 而非 `--now`，确保已在运行的服务也加载新代码。
+**升级不会影响正在跑的同步任务**，流程是：
+
+1. `POST /maintenance/pause` 关闭入队闸门（自动巡检与手动同步都暂时拒绝，在跑任务不动）；
+2. 轮询 `/health` 等 `activeJobs` 归零，默认最多等 30 分钟，可用 `TICKET_SYNC_UPGRADE_WAIT_SECONDS` 调整；
+3. 仍不空闲则**中止升级、不改动任何代码**，并自动恢复入队，任务继续跑；
+4. 确认空闲后先 `systemctl --user stop`，再替换 `app` 与依赖，最后 `start`；
+5. 任何一步失败都会由 EXIT trap 恢复入队与已停止的服务；闸门是内存态，重启后天然为开。
+
+旧版本服务没有 `/maintenance/pause` 端点（404），此时退化为"仅等空闲"：本次升级仍不会杀掉在跑任务，但检查到空闲与停服之间可能存在自动巡检入队的极小竞态；升级到本次代码后，后续升级由闸门消除该竞态。
+
+如需人工确认现场状态：
+
+```bash
+curl -s http://192.168.0.4:18080/health    # activeJobs / paused
+```
 
 ### 3.4 常用运维命令
 

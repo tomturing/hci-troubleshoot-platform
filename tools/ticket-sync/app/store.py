@@ -93,6 +93,9 @@ CLEANUP_KIND_STALE_TMP = "stale-tmp"
 CLEANUP_KIND_TRASH = "trash"
 CLEANUP_KIND_WATERLINE = "waterline"
 CLEANUP_KIND_RECONCILE = "reconcile"
+# 管理员在「任务进展」里显式删除本地副本。与自动清理区分：它同时写墓碑，
+# 使自动巡检不再把该工单拉回来，直到用户手动点一次同步。
+CLEANUP_KIND_MANUAL = "manual"
 
 # 清理流水的保留天数。与墓碑同量级：够覆盖一次事故回溯，又不至于无限增长。
 CLEANUP_EVENT_RETENTION_DAYS = 30

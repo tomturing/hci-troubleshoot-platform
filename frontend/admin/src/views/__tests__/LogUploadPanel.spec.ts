@@ -6,12 +6,12 @@
  * 2. 30s 真实进度轮询只查「进行中」的行；首次加载对已交付/失败行一次性补查并缓存，
  *    既让终态归档结果可见，又不把 N 个终态任务塞进轮询；
  * 3. 「查不到 ≠ 失败」：no_record/unsupported 只陈述观测，不出现失败结论；
- * 4. 页面全只读：没有重新核验/终止/重传/导出入口，也不出现删除命令；
- *    定时器在卸载时必须清理，切走页签后不能继续轮询。
+ * 4. 页面只对工单的**本地同步副本**开放删除/手动同步；不得出现重新核验/终止/
+ *    重传/导出入口，也不得出现任何删除命令。定时器在卸载时必须清理。
  */
 
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const api = vi.hoisted(() => ({
@@ -30,6 +30,18 @@ const api = vi.hoisted(() => ({
 vi.mock('@/api/logCollectAdminTasks', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/logCollectAdminTasks')>()
   return { ...actual, ...api }
+})
+
+// 同步解压列来自另一个服务：必须单独 mock，否则测试会打到真实 /ticket-sync/。
+const syncApi = vi.hoisted(() => ({
+  fetchSyncArtifacts: vi.fn(),
+  deleteSyncArtifact: vi.fn(),
+  createSyncJob: vi.fn(),
+}))
+
+vi.mock('@/api/ticketSync', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/ticketSync')>()
+  return { ...actual, ...syncApi }
 })
 
 const LogUploadPanel = (await import('../components/LogUploadPanel.vue')).default
@@ -78,6 +90,10 @@ const summary = {
 
 beforeEach(() => {
   for (const mock of Object.values(api)) mock.mockReset()
+  for (const mock of Object.values(syncApi)) mock.mockReset()
+  syncApi.fetchSyncArtifacts.mockResolvedValue({ items: [], root: null })
+  syncApi.deleteSyncArtifact.mockResolvedValue(undefined)
+  syncApi.createSyncJob.mockResolvedValue(undefined)
   api.getAdminTask.mockResolvedValue({ ...doneTask, transfer: null, network: null })
   api.getHostResults.mockResolvedValue({ task_id: 'task-done', items: [], reported_at: null, source: 'bridge_execution_logs' })
   api.getTransferMetrics.mockResolvedValue({ task_id: 'task-done', items: [], latest: null })
@@ -258,7 +274,7 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
-  it('页面全只读：无写操作入口，也不出现删除命令', async () => {
+  it('无归档时不出现删除/同步入口，也不出现任何删除命令', async () => {
     const wrapper = await mountPanel()
     const text = wrapper.text()
     for (const forbidden of ['重新核验', '终止', '重传', '导出 CSV', 'rm -', 'del ']) {
@@ -266,6 +282,77 @@ describe('LogUploadPanel', () => {
     }
     const buttons = wrapper.findAll('button').map((item) => item.text())
     expect(buttons).not.toContain('删除')
+    expect(buttons).not.toContain('删除副本')
+    expect(buttons).not.toContain('手动同步')
+    wrapper.unmount()
+  })
+
+  const readyArtifact = {
+    ticketId: 'Q2026111000244',
+    phase: 'ready',
+    directoryReady: true,
+    directoryUpdatedAt: '2026-11-10T11:05:00+08:00',
+    extractedBytes: 2 * 1024 * 1024,
+    completedAt: '2026-11-10T11:04:00+08:00',
+    job: null,
+  }
+  const cleanedArtifact = {
+    ...readyArtifact,
+    phase: 'cleaned',
+    directoryReady: false,
+    extractedBytes: null,
+    completedAt: null,
+    syncedAt: '2026-11-10T11:04:00+08:00',
+    cleanedAt: '2026-11-10T12:00:00+08:00',
+    cleanupReason: 'manual',
+  }
+
+  it('包大小列展示同步解压状态、解压占用与同步完成时间', async () => {
+    syncApi.fetchSyncArtifacts.mockResolvedValue({ items: [readyArtifact], root: '/sf/tickets' })
+    const wrapper = await mountPanel()
+    expect(wrapper.text()).toContain('同步：已同步解压')
+    expect(wrapper.text()).toContain('解压占用 2.0 MiB')
+    expect(wrapper.text()).toContain('同步完成')
+    const buttons = wrapper.findAll('button').map((item) => item.text())
+    expect(buttons).toContain('删除副本')
+    wrapper.unmount()
+  })
+
+  it('删除副本需二次确认，取消确认不调用接口', async () => {
+    syncApi.fetchSyncArtifacts.mockResolvedValue({ items: [readyArtifact], root: '/sf/tickets' })
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue(new Error('取消'))
+    const wrapper = await mountPanel()
+    const button = wrapper.findAll('button').find((item) => item.text() === '删除副本')!
+    expect(button.exists()).toBe(true)
+    await button.trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(syncApi.deleteSyncArtifact).not.toHaveBeenCalled()
+    // 确认框不得展示路径或命令：错误路径会直接引导用户删错数据。
+    expect(String(confirm.mock.calls[0][0])).not.toContain('/sf/')
+    expect(String(confirm.mock.calls[0][0])).not.toContain('rm ')
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('确认删除后显示不再自动同步，并可手动同步恢复', async () => {
+    syncApi.fetchSyncArtifacts
+      .mockResolvedValueOnce({ items: [readyArtifact], root: '/sf/tickets' })
+      .mockResolvedValue({ items: [cleanedArtifact], root: '/sf/tickets' })
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await mountPanel()
+    const button = wrapper.findAll('button').find((item) => item.text() === '删除副本')!
+    await button.trigger('click')
+    await flushPromises()
+    expect(syncApi.deleteSyncArtifact).toHaveBeenCalledWith('Q2026111000244')
+    expect(wrapper.text()).toContain('不再自动同步')
+
+    const syncButton = wrapper.findAll('button').find((item) => item.text() === '手动同步')!
+    expect(syncButton.exists()).toBe(true)
+    await syncButton.trigger('click')
+    await flushPromises()
+    expect(syncApi.createSyncJob).toHaveBeenCalledWith('Q2026111000244')
+    confirm.mockRestore()
     wrapper.unmount()
   })
 
