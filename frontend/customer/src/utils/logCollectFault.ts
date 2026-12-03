@@ -18,7 +18,9 @@ import { FAULT_CATALOG, FAULT_DEFAULT_CODE, UI_TEXT, classifyFault, formatFaultT
  * 异常链里天然会丢；调用点只能拿到 message，于是退回关键词猜测——而 message
  * 往往是**平台自己写的解释文案**，里面提到"磁盘空间不足""超时"这类词，猜出来
  * 的码与真实原因无关（Q2026120301306：文案里一句"常见原因可能是磁盘满"，被归类成
- * LC-HCI-002，页面顶部弹出「HCI磁盘空间不足」，而节点 df 可用 24G、全程无 ENOSPC）。
+ * LC-HCI-002，页面顶部弹出「HCI环境：HCI磁盘空间不足；请联系管理员确认/sf可用空间」
+ * （该横幅原文，现行文案已改为指引检查 /sf/data/local 并精简专项），而节点 df 可用
+ * 24G、全程无 ENOSPC）。
  * 码跟着异常走，任何 catch 都能拿到权威归因。
  */
 export type FaultCodedError = Error & { errorCode?: string }

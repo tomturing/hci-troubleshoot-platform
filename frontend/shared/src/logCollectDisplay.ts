@@ -1085,7 +1085,7 @@ export const FAULT_CATALOG = {
     "tone": "error"
   },
   "LC-HCI-002": {
-    "action": "请联系管理员确认节点可用空间；可先精简所选专项后再收集，不要自行删除文件",
+    "action": "清理不必要的文件或者减少收集专项",
     "admin_detail": "用 probe.available_mb 与 archive_size 比对；磁盘压力会触发 Pod 驱逐并造成全栈中断，禁止在界面给出删除命令。注意 probe 是探测时刻的快照，采集/打包失败后插件会清理中间文件，事后 df 会恢复——不得用事后 df 否定事发时刻的满盘（2026-12-03 Q2026120301306：/sf/data 8.0M 挂载点 100% 满，/sf/log 20G 用 16G，zip 两次以 ZE_WRITE 失败，仅采「其他」单模块 1.25GiB 即成功）。",
     "check": [],
     "component": "hci",
@@ -1096,11 +1096,11 @@ export const FAULT_CATALOG = {
     "layer": "ATTRIBUTION",
     "match_keywords": [],
     "owner": "platform",
-    "problem": "HCI磁盘空间不足",
+    "problem": "磁盘空间不足，请检查/sf/data/local可用空间",
     "retryable": "manual",
     "scope": "intranet",
     "stage": "S4",
-    "title_zh": "HCI磁盘空间不足",
+    "title_zh": "磁盘空间不足",
     "tone": "error"
   },
   "LC-HCI-003": {

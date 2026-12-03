@@ -658,7 +658,8 @@ describe('interpretArchiveProbe：探测回包的三态判据', () => {
 
   // Q2026120301306：文案自匹配事故。缺包提示曾写「常见原因为节点打包时磁盘空间不足」，
   // 这句平台自己写的猜测经 classifyFault 又被归类成 LC-HCI-002，弹出
-  // 「HCI环境：HCI磁盘空间不足；请联系管理员确认/sf可用空间」的顶部横幅。
+  // 磁盘空间不足的顶部横幅（当时原文「HCI环境：HCI磁盘空间不足；请联系管理员确认
+  // /sf可用空间」，现行文案已改为指引检查 /sf/data/local 并精简专项）。
   // 现场 df 可用 24G、探测器 available_mb=24588、全程无 ENOSPC，属凭空定罪。
   it('缺包文案不得包含磁盘故障关键词，否则会被归类成 LC-HCI-002 误报（Q2026120301306）', async () => {
     const { classifyFault, FAULT_CATALOG } = await import('@hci/shared')
