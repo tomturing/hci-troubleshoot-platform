@@ -76,6 +76,15 @@ const (
 	// 但也不能一次都不重试：VPN/代理切换存在秒级空窗，给 2 次机会足够区分
 	// 「抖动」与「配错」。
 	maxDeliveryDNSAttempts = 3
+	// 节点暂时连不上（凭据仍有效，只是网络或 sshd 暂时不可达）的尝试次数（含首次）。
+	//
+	// 按累计退避算：2+4+8+16+32+60×40 ≈ 41 分钟。为什么是"四十多分钟"而不是
+	// 通用预算的 5 次（累计 31 秒）：现场客户机走 WiFi，SSH 会话约每 38 分钟
+	// 断一次，一次重连失败往往只意味着"整条链路还没恢复"，而不是"节点坏了"。
+	// 5 次预算原本是为平台发版空窗（30~90 秒）设计的，盖不住一次链路重建。
+	// 它仍是有界的：48 小时绝对上限与 30 分钟停摆看门狗之外，这一层负责
+	// "不再无意义地等下去"，落到 failed 时给的是网络归因，不是"请重连 SSH"。
+	maxDeliveryNodeReconnectAttempts = 45
 )
 
 // NodeSession 是 delivery 需要的节点能力：remote 执行原语 + 会话生命周期保护。
@@ -100,12 +109,19 @@ type NodeSession interface {
 
 // Reconnector 是 delivery 需要的装配层能力：
 //   - Wrap：把注册表里的会话适配成节点端口（只有装配层知道具体类型）；
-//   - ReconnectDeliveryNode：会话掉线后用已保存的认证在后台重建。
+//   - ReconnectDeliveryNode：会话掉线后用已保存的认证在后台重建；
+//   - HasNodeCredential：桥是否仍持有该工单的 SSH 凭据。
+//
+// HasNodeCredential 是"要不要请人介入"的唯一硬事实。凭据在，重连失败就只是
+// "此刻连不上"（可等）；凭据不在，重试一万次也不会成功（必须请人重新连接）。
+// 少了这个判据，两种失败在 sessionFor 里都只是 nil，只能一律按"需重新认证"落终态
+// ——2026-12-04 Q2026120101993 现场 WiFi 抖一下就把 11.4 GB 已拉字节停成了终态。
 //
 // 为什么用端口而不是直接收 *app.Bridge：域反向依赖装配层是阶段 2 要清的债。
 type Reconnector interface {
 	Wrap(key string) NodeSession
 	ReconnectDeliveryNode(caseID, nodeIP, connID string) (NodeSession, error)
+	HasNodeCredential(caseID string) bool
 }
 
 // deliveryRunner 是进程级单例。
@@ -605,6 +621,17 @@ func (r *deliveryRunner) runJob(job *deliveryJob) {
 			// 重提沿用同一代际会话，已传分片不会丢。
 			job.Phase = phaseRetrying
 			job.TokenStale = true
+		} else if isDeliveryNodeUnreachableError(err) {
+			// 凭据还在、这一轮没连上节点：该等而不是该请人。
+			// 必须排在 auth 之前判定并不置 NeedsReauth：一旦置了，界面会提示
+			// "请重新连接 SSH"，而用户照做也救不回这条作业（前端不发送 resume）。
+			// 预算按节点重连单独计（分钟级，见 maxDeliveryNodeReconnectAttempts），
+			// 走尽后才是 failed——那时给的是网络归因，处置动作是检查链路/节点，不是重连。
+			if job.Attempt < budget {
+				job.Phase = phaseRetrying
+			} else {
+				job.Phase = phaseFailed
+			}
 		} else if isDeliveryAuthError(err) {
 			// 凭据类失败单独标记：它不是"重试能好"的错误，必须等人。
 			job.NeedsReauth = true
@@ -732,13 +759,17 @@ func (r *deliveryRunner) advance(ctx context.Context, job *deliveryJob) error {
 		return phaseErr
 	}
 
-	session := r.sessionFor(job)
+	session, resolveErr := r.sessionFor(job)
+	if resolveErr != nil {
+		// 只有"凭据被节点明确拒绝"会走到这里：重连也没意义，直接请人。
+		return resolveErr
+	}
 	if session != nil {
 		// 交付的每个需要节点的步骤都是"业务使用"：与日志采集一样没有显式包裹，
 		// 靠时间窗保护会话不被空闲租约回收（见 sshx.SSHSession 的 MarkBusy 语义）。
 		session.MarkBusy()
 	}
-	if err := requireSessionForPhase(job.Phase, session); err != nil {
+	if err := requireSessionForPhase(job.Phase, session, r.hasNodeCredential(job)); err != nil {
 		return err
 	}
 
@@ -806,12 +837,30 @@ func (r *deliveryRunner) advance(ctx context.Context, job *deliveryJob) error {
 	return nil
 }
 
+// NewNodeCredentialRejected 把"节点明确拒绝了已存凭据"转成交付域的 needs_reauth 错误。
+//
+// 装配层能在建连失败时分辨"密码/私钥被拒"与"网络不可达"，交付域不认识 ssh 错误文案，
+// 所以这个翻译放在端口边界上，用构造器而不是让装配层拼字符串：
+// 前者保证错误类型仍是 isDeliveryAuthError 认识的类型，后者会随文案漂移静默失效。
+func NewNodeCredentialRejected(cause error) error {
+	detail := ""
+	if cause != nil {
+		detail = cause.Error()
+	}
+	return &deliveryAuthError{reason: "节点拒绝了已保存的 SSH 凭据（用户名/密码/私钥已失效）：" +
+		"请重新连接该节点并输入新凭据，已拉字节与已传分片均保留: " + detail}
+}
+
 // sessionFor 按 case+node 解析会话；会话掉线但桥持有该工单的认证信息时，
 // 后台自动重连并续传，把"需要人工回面板重连"变成自愈（见 ReconnectDeliveryNode）。
 // 仅当本阶段确实需要节点时才尝试重连：上传/收尾只读本地副本与平台，不该为它们
 // 去敲一条 SSH 连接（否则会在不需要时开连接、甚至因节点不可达而误报 needs_reauth）。
-// 两个分支都落空才返回 nil（由调用方转成 needs_reauth）。
-func (r *deliveryRunner) sessionFor(job *deliveryJob) NodeSession {
+//
+// 返回的 error 只承载一件事：**凭据被节点明确拒绝**（重连也用不上）。其余重连失败
+// 一律返回 (nil, nil) —— 那只是"此刻连不上"，由 requireSessionForPhase 按凭据事实
+// 分流成退避重试。把这两类混在一个返回值里，正是 2026-12-04 那次 WiFi 抖动被判成
+// 需要人工重连的来源。
+func (r *deliveryRunner) sessionFor(job *deliveryJob) (NodeSession, error) {
 	sess, key, reason := r.hub.ResolveForNode(models.InMessage{CaseID: job.CaseID, NodeIP: job.NodeIP})
 	// 交付必须落到作业指定的那台节点。only_session_for_case 是"本工单唯一会话"
 	// 的兜底，多节点场景下它可能是另一台机器的会话，拿它执行 acli 命令会落错机器：
@@ -827,16 +876,33 @@ func (r *deliveryRunner) sessionFor(job *deliveryJob) NodeSession {
 			// 钉住会话：交付拉取十几分钟且期间常常零键盘输入，不能让 reaper 按空闲收走。
 			// 必须在确认存活之后再 Pin，避免把僵尸会话的租约也钉住。
 			r.hub.Pin(key, session.SessionPinTTL())
-			return wrapped
+			return wrapped, nil
 		}
 	}
 	if !deliveryPhaseNeedsNode(job.Phase) {
-		return nil
+		return nil, nil
 	}
-	if reconnected, err := r.reconnect.ReconnectDeliveryNode(job.CaseID, job.NodeIP, "delivery-auto"); err == nil && reconnected != nil && reconnected.Alive() {
-		return reconnected
+	reconnected, err := r.reconnect.ReconnectDeliveryNode(job.CaseID, job.NodeIP, "delivery-auto")
+	if err == nil && reconnected != nil && reconnected.Alive() {
+		evidence.Emit("INFO", "delivery.session_reconnected", "交付会话已自动重建，续传原进度", "", job.CaseID, job.NodeIP, "", map[string]any{
+			"job_id": job.JobID, "task_id": job.TaskID, "phase": string(job.Phase),
+			"pulled_bytes": job.PulledBytes, "uploaded_parts": len(job.UploadedParts),
+		})
+		return reconnected, nil
 	}
-	return nil
+	if err != nil && isDeliveryAuthError(err) {
+		// 凭据被拒：这是唯一"重连也救不回来"的重连失败，必须请人。
+		return nil, err
+	}
+	// 其余失败（超时/不可达/握手失败）不在这里下结论：下一行只是"本轮没会话"。
+	if err != nil {
+		evidence.Emit("WARN", "delivery.session_reconnect_failed", "交付会话自动重连失败，将退避重试", "", job.CaseID, job.NodeIP, "", map[string]any{
+			"job_id": job.JobID, "task_id": job.TaskID, "attempt": job.Attempt,
+			"pulled_bytes": job.PulledBytes, "uploaded_parts": len(job.UploadedParts),
+			"error": err.Error(),
+		})
+	}
+	return nil, nil
 }
 
 // deliverySessionResolvable 判断 ResolveForNode 的命中原因能否安全用于交付。
@@ -864,12 +930,57 @@ func deliveryPhaseNeedsNode(phase deliveryPhase) bool {
 	}
 }
 
-// requireSessionForPhase 只在真的需要节点时，把"没有会话"判定为需要重新认证。
-func requireSessionForPhase(phase deliveryPhase, session NodeSession) error {
-	if session == nil && deliveryPhaseNeedsNode(phase) {
-		return &deliveryAuthError{reason: "SSH 会话不存在（需重新连接节点）"}
+// requireSessionForPhase 只在真的需要节点时，把"没有会话"分成两种完全不同的处置。
+//
+// 第一性原理：请人介入的唯一正当理由是"再等也不会好"，而它的可判定形式只有一条——
+// **桥是否仍持有该工单的 SSH 凭据**。
+//   - 凭据不在（用户从未通过面板连接过该工单）：重试一万次也不会成功，必须请人；
+//   - 凭据在、本轮却没连上：这只说明"此刻连不上"（WiFi 抖、节点 sshd 忙、链路还在恢复），
+//     属于等一会儿就可能好的事，交给退避重排，绝不能把十几 GB 的已拉字节停成终态。
+//
+// 旧实现把两者都当成 needs_reauth，于是 2026-12-04 Q2026120101993 现场
+// （WiFi，会话约每 38 分钟断一次）在重连失败的一次尝试上就把作业判死，
+// 界面提示"请重新连接 SSH"——而用户照做重连后，前端并不会发送 delivery_resume，
+// 只能重新点"上传到平台"，走一遍新的提交。
+func requireSessionForPhase(phase deliveryPhase, session NodeSession, hasCredential bool) error {
+	if session != nil || !deliveryPhaseNeedsNode(phase) {
+		return nil
 	}
-	return nil
+	if hasCredential {
+		return &deliveryNodeUnreachableError{
+			reason: "节点暂时连不上（凭据仍有效，桥正在自动重连）：已拉字节与已传分片均保留，将退避重试",
+		}
+	}
+	return &deliveryAuthError{reason: "缺少该工单的 SSH 认证信息（请先在面板重新连接节点）"}
+}
+
+// hasNodeCredential 报告桥是否仍持有该工单的 SSH 凭据。
+//
+// 未装配重连端口的场景（单测、裁剪构建）一律按"有凭据"处理：此时 nil 会话的
+// 真实含义是"没有会话表可查"，报成"请重新连接"是凭空指控用户。
+func (r *deliveryRunner) hasNodeCredential(job *deliveryJob) bool {
+	if r.reconnect == nil {
+		return true
+	}
+	return r.reconnect.HasNodeCredential(job.CaseID)
+}
+
+// deliveryNodeUnreachableError 表示"凭据仍在，只是这一轮没能连上节点"。
+//
+// 与 deliveryAuthError 的差别不是严重程度，而是处置方向相反：
+// 前者该等（退避后重连），后者该请人（重新连接节点）。
+// 归到 LC-TRANSFER-015（交付会话失效，retryable=true）：节点侧统计与前端分支
+// 都已有这个锚点，不需要为"重连失败"再造一个码。
+type deliveryNodeUnreachableError struct{ reason string }
+
+func (e *deliveryNodeUnreachableError) Error() string { return e.reason }
+
+func (e *deliveryNodeUnreachableError) ErrorCode() string { return logcontract.ErrDeliverySessionLost }
+
+// isDeliveryNodeUnreachableError 用 errors.As 穿透包装。
+func isDeliveryNodeUnreachableError(err error) bool {
+	var target *deliveryNodeUnreachableError
+	return errors.As(err, &target)
 }
 
 // deliveryAuthError 表示"重试无用，必须人工/前端介入"的失败。
@@ -1039,6 +1150,7 @@ func isDNENotFound(err error) bool {
 //   - 磁盘满 / 准入不足：重试只会再失败一次，1 次即终态（清盘要人做）；
 //   - DNS 域名不存在：本机配置问题，只给 VPN/代理切换留 2 次窗口；
 //   - 平台 5xx / 连接失败：发版空窗可达数十秒，给足 8 次；
+//   - 节点暂时连不上（凭据有效）：链路恢复是分钟级，给足 45 次；
 //   - 其余（业务性失败）：默认 5 次。
 func deliveryAttemptBudget(err error) int {
 	switch {
@@ -1046,6 +1158,8 @@ func deliveryAttemptBudget(err error) int {
 		return 1
 	case isDeliveryDNSError(err):
 		return maxDeliveryDNSAttempts
+	case isDeliveryNodeUnreachableError(err):
+		return maxDeliveryNodeReconnectAttempts
 	case isDeliveryTransientError(err):
 		return maxDeliveryTransientAttempts
 	default:
