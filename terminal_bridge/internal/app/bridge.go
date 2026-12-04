@@ -8,7 +8,6 @@ package app
 // 业务域 → sshx/session → sshx，装配层只在 cmd/bridge 做注入。
 
 import (
-	"errors"
 	"fmt"
 	"golang.org/x/net/websocket"
 	"sync"
@@ -20,13 +19,6 @@ import (
 	"terminal_bridge/internal/sshx/session"
 	"terminal_bridge/internal/terminal"
 )
-
-// ErrMissingSSHAuth 表示桥从未为该工单保存过 SSH 凭据。
-//
-// 这是唯一可判定的"自动重连再多次也不会成功"：凭据不在内存里，且不能明文落盘，
-// 必须让用户在面板重新建立节点连接。用哨兵而不是中文文案匹配，装配层到交付域的
-// 语义才不会随文案漂移。
-var ErrMissingSSHAuth = errors.New("缺少 SSH 认证信息（请先在面板建立 SSH 连接）")
 
 type Bridge struct {
 	// *session.Hub 提供 Get/Set/Remove/ResolveSession 等会话能力（方法提升）。
@@ -164,7 +156,7 @@ func (b *Bridge) reconnectNode(caseID, nodeIP, connID, role, source string) (*ss
 	if !ok {
 		// 连认证都没存过：说明用户从未通过面板建立过该工单的 SSH 连接，
 		// 这种"裸"交付本就该要求人工重连，不能假装能自动恢复。
-		return nil, ErrMissingSSHAuth
+		return nil, fmt.Errorf("缺少 SSH 认证信息（请先在面板建立 SSH 连接）")
 	}
 	connectMsg := auth
 	connectMsg.Type = "ssh_connect"

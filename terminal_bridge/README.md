@@ -351,10 +351,8 @@ readiness 只表示 Bridge 服务可接受请求，不代表任意 HCI 目标一
 | `delivery.recovered` | INFO | 进程重启后恢复未完成作业（含阶段与已拉/已传量） |
 | `delivery.token_adopted` | INFO | 同代际续签令牌被既有作业接管（`woken` 表示是否补了执行者；已传分片保留） |
 | `delivery.resume` | INFO | 收到 `delivery_resume`，唤醒 `needs_reauth` 的作业（`job_id`/`ok`） |
-| `delivery.session_resolve_started` | INFO | 需要节点的阶段开始解析会话（含 `wait_ms`） |
-| `delivery.session_ready` / `delivery.session_reconnected` | INFO | 会话已就绪 / 已自动重建（`waited_ms`/`pulled_bytes`/`uploaded_parts`） |
-| `delivery.session_auth_required` | WARN | 已存凭据从未保存或被节点明确拒绝，交人工重连（这是唯一置 `needs_reauth` 的会话结论） |
-| `delivery.session_wait_timeout` | WARN | 15s 就绪窗口耗尽，交回退避重排（**不**置 `needs_reauth`） |
+| `delivery.session_reconnected` | INFO | 自动重连成功，续传原进度（`job_id`/`task_id`/`pulled_bytes`/`uploaded_parts`） |
+| `delivery.session_reconnect_failed` | WARN | 自动重连本轮失败，交回退避重排（含 `attempt`/`error`；**不**置 `needs_reauth`） |
 | `delivery.collect_finished` | INFO | 节点采集完成，开始交付（`total`/`archive_path`） |
 | `delivery.digest_probed` | INFO | 已取得节点源包摘要（`algorithm`/`digest`/`source_size`），作为端到端基线 |
 | `delivery.digest_unavailable` | WARN | 节点无可用摘要命令，完整性降级为 `unverified`（不阻断交付） |
@@ -415,10 +413,11 @@ readiness 只表示 Bridge 服务可接受请求，不代表任意 HCI 目标一
 |---|---|---|
 | 凭据从未保存 / 被节点明确拒绝 / complete 阶段 401 | `deliveryAuthError` → `needs_reauth` | 人工重新建立节点连接后 `delivery_resume` |
 | 分片上传 401/403 | `token_stale` | 平台同代际续签令牌并重提作业，已传分片全保留；**优先于**残留的 `needs_reauth` |
-| 需要节点的阶段暂时拿不到会话 | `sessionLostError` → `LC-TRANSFER-015` | 15s 就绪窗口内轮询/自动重连，耗尽后交回退避重排，不置 `needs_reauth` |
+| 桥仍持有凭据、这一轮没连上节点 | `deliveryNodeUnreachableError` → `LC-TRANSFER-015` | 按节点重连预算（45 次、累计约 41 分钟）退避重排，不置 `needs_reauth` |
 
-凭据判定走 `sshx.IsCredentialRejected` 的文本判据与 `app.ErrMissingSSHAuth` 哨兵；
-网络超时、reset、MAC 错误一律不算凭据被拒。错误码用 `errors.As` 判定，包装后不失真。
+凭据判定走 `sshx.IsCredentialRejected` 的信号表与装配层的 `HasNodeCredential`：
+前者认「凭据被节点拒绝」，后者认「桥是否存过该工单凭据」，两者共同决定 nil 会话该等人
+还是该等人重连。错误码用 `errors.As` 判定，包装后不失真。
 
 ### Bridge → 浏览器
 
