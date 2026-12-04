@@ -36,6 +36,14 @@ export interface DeliverySubmitPayload {
   part_count: number
   total_size: number
   uploaded_parts: number[]
+  /**
+   * 会话代际（fencing token）。
+   *
+   * bridge 靠它区分「同一代的续签」与「新一代会话」：续签只换了令牌串，
+   * 分片目录没动，已传分片继续有效；新一代则必须从第 1 片重传。
+   * 仅凭大小/片数无法区分——同名包重采后可能大小完全一样但字节不同。
+   */
+  delivery_epoch?: number
   delivery_mode: 'collect' | 'direct'
   tls_insecure: boolean
 }
@@ -63,6 +71,9 @@ export function buildDeliverySubmitPayload(
     part_count: args.session.part_count,
     total_size: args.totalSize,
     uploaded_parts: args.session.uploaded_parts ?? [],
+    // 代际必须随作业下发：bridge 用它判断"这次是续签还是新一代会话"。
+    // 缺失（老服务端）时传 0，bridge 退化为按几何判定，不会误判成新代。
+    delivery_epoch: args.session.delivery_epoch ?? 0,
     delivery_mode: args.mode,
     tls_insecure: tlsInsecure,
   }

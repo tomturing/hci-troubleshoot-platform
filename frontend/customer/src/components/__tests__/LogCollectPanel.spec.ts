@@ -4306,6 +4306,169 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
    })
 
   /**
+   * 现场回归（工单 Q2026120400084，2026-12-04）：
+   * 02:54 分片 286 收到 HTTP 401，桥回 `token_stale`，旧前端按 `needs_reauth`
+   * 判死并提示"请重新连接 SSH"——而作业其实传到 444/444，真正失效的只是被
+   * 新一代会话作废的令牌。用户照做重连又触发新 /deliver，把刚续上的令牌再作废一次。
+   *
+   * 契约：`token_stale` 只需续签一次并继续，绝不提示重连、绝不按失败落库。
+   */
+  it('交付令牌失效时自动续签并继续，不提示重连 SSH、不按失败落库', async () => {
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '192.168.141.211', port: 22, username: 'root' }
+    const archivePath = '/sf/data/local/acli/tmp/data/log_collect/Q2026120400084.zip'
+    const done = taskFixture({
+      task_id: 'task-token-stale',
+      status: 'completed',
+      progress: 100,
+      archive_path: archivePath,
+      upload_mode: 'bridge_relay',
+      relay_status: 'none',
+      delivery_status: 'none',
+      ips: ['192.168.141.211'],
+      detail: {},
+    })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 1, items: [done] })
+    vi.mocked(logCollectApi.getTask).mockResolvedValue(done)
+    vi.mocked(logCollectApi.patchTask).mockImplementation(async (_id, body: any) => applyPatch(done, body))
+
+    const sessionOf = (token: string) => ({
+      upload_id: 'up-token',
+      upload_token: token,
+      chunk_size: 8388608,
+      part_count: 444,
+      total_size: 3720849416,
+      uploaded_parts: [1, 2, 285],
+      missing_parts: [286],
+      delivery_epoch: 3,
+    })
+    vi.mocked(logCollectApi.deliverTask)
+      .mockReset()
+      .mockResolvedValueOnce({
+        already_delivered: false,
+        delivery_status: 'queued',
+        delivery_attempts: 1,
+        source_path: archivePath,
+        upload: sessionOf('token-first'),
+      } as any)
+      // 续签：同一代际、令牌串不同、已传分片原样带回
+      .mockResolvedValueOnce({
+        already_delivered: false,
+        delivery_status: 'queued',
+        delivery_attempts: 1,
+        source_path: archivePath,
+        upload: sessionOf('token-renewed'),
+      } as any)
+    vi.mocked(logCollectApi.getRelay).mockResolvedValue({ relay_status: 'success' } as any)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    await flushPromises()
+
+    fakeSocket.onmessage?.({
+
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'progress',
+        status: 'ok',
+        log_data: {
+          status: '收集任务已完成！',
+          percent: 100,
+          done: 1,
+          total: 1,
+          node_state: 'completed',
+          archive_path: archivePath,
+          archive_exists: true,
+          upload_state: '',
+          hosts: [{ ip: '192.168.141.211', status: '收集完成', percent: 100 }],
+          raw: '状态：收集任务已完成！\n总进度：100% - 1/1',
+        },
+      }),
+    })
+    await flushPromises()
+
+    const upload = wrapper.findAll('button').find((item) => item.text() === '上传到平台')
+    expect(upload).toBeTruthy()
+    vi.mocked(logCollectApi.patchTask).mockClear()
+    sentMessages.length = 0
+    await upload!.trigger('click')
+    await flushPromises()
+
+    fakeSocket.onmessage?.({
+
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'stat',
+        status: 'ok',
+        log_data: { size: 3720849416, exists: true },
+      }),
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(logCollectApi.deliverTask).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() =>
+      expect(sentMessages.some((m) => m.includes('"type":"delivery_submit"'))).toBe(true),
+    )
+    // 代际必须随作业下发：bridge 靠它区分"续签"与"新一代会话"
+    const firstSubmit = sentMessages.find((m) => m.includes('"type":"delivery_submit"')) || ''
+    expect(firstSubmit).toContain('"delivery_epoch":3')
+
+    fakeSocket.onmessage?.({
+
+      data: JSON.stringify({
+        type: 'delivery_result',
+        log_action: 'submit',
+        status: 'ok',
+        log_data: { job_id: 'dj-task-token-stale' },
+      }),
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"log_action":"status"'))).toBe(true))
+
+    // 分片 286 拿到 401：只有令牌失效，节点连接完好
+    fakeSocket.onmessage?.({
+
+      data: JSON.stringify({
+        type: 'delivery_result',
+        log_action: 'status',
+        status: 'ok',
+        log_data: {
+          job_id: 'dj-task-token-stale',
+          phase: 'retrying',
+          token_stale: true,
+          uploaded_parts: 285,
+          part_count: 444,
+          error_code: 'LC-TRANSFER-004',
+          last_error: '上传令牌失效（HTTP 401），将重新签发会话后继续',
+        },
+      }),
+    })
+    await flushPromises()
+
+    // 1) 自动续签：再调一次 /deliver，且**不带 force**（force 会推进代际、作废已传分片）
+    await vi.waitFor(() => expect(logCollectApi.deliverTask).toHaveBeenCalledTimes(2))
+    expect((vi.mocked(logCollectApi.deliverTask).mock.calls[1][1] as any)?.force).toBeUndefined()
+
+    // 2) 续签后重提作业，令牌换成新的，已传分片仍按会话带回
+    await vi.waitFor(() => {
+      const submits = sentMessages.filter((m) => m.includes('"type":"delivery_submit"'))
+      expect(submits.length).toBeGreaterThanOrEqual(2)
+      expect(submits[submits.length - 1]).toContain('"upload_token":"token-renewed"')
+    })
+
+    // 负向契约（缺了这几条，退化也测不出来）：
+    //   a. 不得提示"重新连接 SSH"——这正是用户被引向错误动作的入口；
+    //   b. 不得把这次令牌失效当失败落库（否则平台记录与真实交付状态打脸）。
+    expect(wrapper.text()).not.toContain('重新连接 SSH')
+    expect(wrapper.text()).not.toContain('重新认证')
+    const wroteFailure = vi
+      .mocked(logCollectApi.patchTask)
+      .mock.calls.some(([, body]: any) => body?.error_code || body?.status === 'failed')
+    expect(wroteFailure).toBe(false)
+    wrapper.unmount()
+  })
+
+  /**
    * 现场回归（工单 Q2026102701193，2026-10-27）：
    * 节点 acli 报「日志收集单发送状态：发送成功」，插件随即自删 zip；平台因漏记
    * delivery_status 被判成"未交付 + 包仍在节点"，于是结果页一直挂「上传到平台」，

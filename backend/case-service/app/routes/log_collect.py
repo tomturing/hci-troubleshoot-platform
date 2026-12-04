@@ -2164,10 +2164,49 @@ async def deliver_task(
             f"该任务正在交付中（{task.delivery_status}），请等待当前进度结束",
         )
 
+    # ── 几何与内容未变：**原代际复用**，绝不推进 epoch ──────────────────────
+    #
+    # 第一性原理：代际是 fencing token，它要隔离的是"不同的字节序列"，
+    # 不是"用户点了几次按钮"。旧实现对每次 /deliver 都 epoch+1，从而把
+    # 正在上传的那个作业的令牌当场作废：
+    # 2026-12-04 Q2026120400084 02:54，分片 286 收到 401，桥报
+    # "上传令牌失效"，前端立刻按 needs_reauth 判死并提示"请重新连接 SSH"。
+    # 而 bridge 侧作业其实一直在跑（285→444 片），作废的只是令牌——
+    # 同一动作重复三次，白传 285 片（≈2.28 GiB）。
+    #
+    # 复用条件必须同时满足：同一份包（大小 + 内容指纹）+ 尚未交付完成。
+    # force=True 表示用户明确要求"换一份重传"，此时才允许推进代际。
+    if not payload.force:
+        reusable = upload_service.reusable_session(
+            task_id,
+            total_size=payload.total_size,
+            archive_fingerprint=payload.archive_fingerprint,
+        )
+        if reusable is not None:
+            logger.info(
+                "delivery.session_reused_no_epoch_bump task_id=%s trace_id=%s epoch=%s uploaded=%s/%s",
+                task_id,
+                task.trace_id,
+                reusable.get("delivery_epoch"),
+                len(reusable.get("uploaded_parts") or []),
+                reusable.get("part_count"),
+            )
+            # 不能调 begin_delivery：那会把 delivery_attempts 再 +1，
+            # 让下一次的 epoch 计算继续漂移。这里只登记"仍在交付中"这一事实。
+            return DeliverResponse(
+                already_delivered=False,
+                delivery_status=task.delivery_status,
+                delivery_attempts=task.delivery_attempts or 0,
+                upload=UploadInitResponse(**reusable),
+                source_path=payload.source_path or task.archive_path,
+            )
+
     # 会话代际：服务端单调递增，作为 fencing token 编入上传令牌。
     # 用户每次明确表达交付意图（含重新采集后重签）都会推进代际，旧作业的
     # 令牌与分片在新会话里一律失效，不会混进新包的字节序列。
-    epoch = int(task.delivery_attempts or 0) + 1
+    # 下界取「既有会话代际」与「尝试次数」的较大值：复用路径会让代际停留不动，
+    # 只按 attempts 计算可能算出与既有会话相同的值，使 fencing 静默失效。
+    epoch = max(upload_service.session_epoch(task_id), int(task.delivery_attempts or 0)) + 1
     init_kwargs = dict(
         total_size=payload.total_size,
         expected_sha256=payload.expected_sha256,

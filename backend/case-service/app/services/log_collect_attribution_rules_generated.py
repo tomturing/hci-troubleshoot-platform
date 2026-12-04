@@ -82,6 +82,8 @@ ATTRIBUTION_RULES: tuple[tuple[str, str], ...] = (
     ("本地副本不存在", "LC-TRANSFER-001"),
     ("未找到采集产物", "LC-TRANSFER-001"),
     ("校验和不一致", "LC-TRANSFER-002"),
+    ("上传令牌失效", "LC-TRANSFER-004"),
+    ("缺少上传令牌", "LC-TRANSFER-004"),
     ("上传中断", "LC-TRANSFER-003"),
     ("分块上传失败", "LC-TRANSFER-003"),
     ("片）", "LC-TRANSFER-003"),
