@@ -85,7 +85,11 @@ from ..services.log_collect_storage import (
     LocalLogCollectStorage,
     LogCollectStorageUnavailableError,
 )
-from ..services.log_collect_upload_service import LogCollectUploadError, LogCollectUploadService
+from ..services.log_collect_upload_service import (
+    LogCollectUploadError,
+    LogCollectUploadService,
+    UploadSessionNotFoundError,
+)
 from ..services.operation_audit import write_operation_audit
 from ..services.p1_ticket import P1TicketError, P1TicketService, archive_filename_for
 
@@ -2146,7 +2150,25 @@ async def deliver_task(
     task = await _owned_task(task_id, client_id, service)
 
     if task.delivery_status == "delivered" and not payload.force:
-        upload = await upload_service.status(task_id)
+        # 交付成功时 ``complete()`` 已把分片会话清掉（delete_multipart），
+        # 因此这里查会话**失败是正常终态**，不是错误：
+        # 2026-12-04 实测已交付任务走本分支会抛 UploadSessionNotFoundError，
+        # 被兜底成 500 INTERNAL_ERROR，前端续签与用户重试都会看到"服务内部错误"。
+        # 幂等短路的语义只有一条——"已经交付了"——没有会话时给空上传信息即可。
+        try:
+            upload = await upload_service.status(task_id)
+        except UploadSessionNotFoundError:
+            # 字段必须齐全才能构造 UploadInitResponse：这里表达的是"没有可续传的
+            # 会话"，因此分片计数一律为 0，而不是留空让 Pydantic 校验失败。
+            upload = {
+                "upload_id": str(task_id),
+                "chunk_size": upload_service.chunk_size,
+                "part_count": 0,
+                "total_size": int(task.archive_size or 0),
+                "uploaded_parts": [],
+                "missing_parts": [],
+                "delivery_epoch": 0,
+            }
         return DeliverResponse(
             already_delivered=True,
             delivery_status=task.delivery_status,
