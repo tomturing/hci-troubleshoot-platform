@@ -43,6 +43,7 @@ export const CONDITION_LABELS = {
   "case_archive_verified": "本工单已有权威归档",
   "collect_alert_observed": "采集时有部分日志未收全",
   "delivered_unverified": "已交付未核验",
+  "delivery_stalled": "交付长时间零字节",
   "handoff_pending": "采集完成但未交付",
   "integrity_mismatch": "完整性不一致",
   "network_degraded": "网络质量不佳",
@@ -126,6 +127,7 @@ export const SIZE_DIGITS_GTE_100 = 0
 
 export const THRESHOLDS = {
   "archive_verify_wait_minutes": 10,
+  "delivery_zero_byte_minutes": 30,
   "max_process_log_file_bytes": 2097152,
   "max_process_log_task_bytes": 20971520,
   "min_archive_bytes": 1048576,

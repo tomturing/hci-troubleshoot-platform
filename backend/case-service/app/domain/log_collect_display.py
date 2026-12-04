@@ -63,6 +63,9 @@ from .log_collect_display_generated import (
 )
 
 SETTLED_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+# 交付已登记但尚无字节落盘的状态。只包含「等待/进行中」三种：
+# delivered 已完成、failed/cancelled 已终结，都不属于「仍在等字节」。
+_ZERO_BYTE_WAITING_DELIVERY: frozenset[str] = frozenset({"queued", "pulling", "uploading"})
 _ARTIFACT_QUALITIES = frozenset({"ok", "suspect", "incomplete", "invalid", "unknown"})
 # 「最差档」排序：unknown 排在最低，避免一个未探测目标把已知的 poor 盖掉。
 _GRADE_RANK = {"unknown": 0, "good": 1, "fair": 2, "poor": 3}
@@ -93,6 +96,7 @@ _CONDITION_ORDER: tuple[str, ...] = (
     "archive_unconfirmed",
     "network_degraded",
     "stalled",
+    "delivery_stalled",
     "progress_stalled",
     "task_stalled",
     "synthetic_test",
@@ -181,6 +185,55 @@ def is_progress_stalled(task: Any, *, now: datetime | None = None) -> bool:
     if updated_at.tzinfo is None:
         updated_at = updated_at.replace(tzinfo=UTC)
     return (now - updated_at).total_seconds() >= THRESHOLDS["progress_stall_minutes"] * 60
+
+
+def is_delivery_zero_byte_stalled(task: Any, *, now: datetime | None = None) -> bool:
+    """交付已登记但平台长时间零分片：这是交付侧的活锁，不是「还在传」。
+
+    第一性原理：``delivery_status=queued`` 只说明「交付已登记」，它本身不含时间信息，
+    于是任何长时间零字节的活锁都会永远渲染成「未完成 · 待补交付」——用户无法区分
+    「刚点了上传」与「已经空转一小时」，前者该等、后者该处理。因此必须引入一个
+    确定性的时间事实来收敛这个中间态。
+
+    判据只认三个可观测事实的合取，缺一不成立：
+      1. 采集已结束（``status=completed``）——采集没完时零分片是正常的；
+      2. 交付已登记且未完成（``delivery_status`` 属于 queued/pulling/uploading）；
+      3. 平台侧一个分片都没收到（``detail.upload_progress.uploaded`` 缺失或为 0），
+         且距 ``delivery_started_at`` 已超过契约阈值。
+
+    为什么必须要求「零分片」：只要有分片落盘，就证明链路在推进，再慢也属于
+    「进度型重试」，收敛应由停摆看门狗负责，而不是在这里判停滞。
+    2026-12-04 Q2026120400033 的形态正是：6 次提交、每次拉到 1.3~1.5 GB、
+    ``uploaded`` 恒为 0，每一轮都「有新增进度」所以重试预算被反复复位，永不收敛。
+
+    措辞边界：只断言「平台零分片」这个观测，不断言「交付失败」——包仍在节点上，
+    补交付即可续用，结论仍是 unfinished（可补交付），不是 failed。
+    """
+    if _get(task, "status") != "completed":
+        return False
+    delivery_status = str(_get(task, "delivery_status") or "")
+    if delivery_status not in _ZERO_BYTE_WAITING_DELIVERY:
+        return False
+
+    detail = _detail(task)
+    progress = detail.get("upload_progress")
+    uploaded = _as_int(progress.get("uploaded")) if isinstance(progress, Mapping) else None
+    if uploaded:
+        # 有分片落盘即证明在推进，交给停摆看门狗，不在派生层判停滞。
+        return False
+
+    started = _get(task, "delivery_started_at")
+    if isinstance(started, str):
+        try:
+            started = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+    if not isinstance(started, datetime):
+        return False
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    reference = now or datetime.now(UTC)
+    return (reference - started).total_seconds() >= THRESHOLDS["delivery_zero_byte_minutes"] * 60
 
 
 def _as_int(value: Any) -> int | None:
@@ -1015,6 +1068,10 @@ def _build_conditions(
         present.add("network_degraded")
     if isinstance(transfer, Mapping) and transfer.get("stalled"):
         present.add("stalled")
+    if is_delivery_zero_byte_stalled(task, now=now):
+        # 交付活锁：已登记、平台零分片、超阈值。与 handoff_pending 同屏是刻意的——
+        # 前者说明「卡住了」，后者说明「还能补交付」，用户需要同时看到这两件事。
+        present.add("delivery_stalled")
     if is_progress_stalled(task, now=now):
         # 进度停滞比任务级停滞更具体，两者同时成立时只说前者，避免同屏两条「停滞」。
         present.add("progress_stalled")

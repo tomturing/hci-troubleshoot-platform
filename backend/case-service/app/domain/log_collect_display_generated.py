@@ -40,6 +40,7 @@ CONDITION_LABELS = {   'artifact_verified': '产物已校验',
     'archive_unconfirmed': '归档链尾未确认',
     'network_degraded': '网络质量不佳',
     'stalled': '传输已停滞',
+    'delivery_stalled': '交付长时间零字节',
     'task_stalled': '任务长时间无进展',
     'progress_stalled': '进度长时间未变化',
     'synthetic_test': '验证 / 压测任务',
@@ -91,7 +92,8 @@ THRESHOLDS = {   'min_archive_bytes': 1048576,
     'stall_seconds': 60,
     'task_stall_hours': 24,
     'progress_stall_minutes': 20,
-    'archive_verify_wait_minutes': 10}
+    'archive_verify_wait_minutes': 10,
+    'delivery_zero_byte_minutes': 30}
 
 PROGRESS_BANDS = {'collect_end': 60, 'delivery_end': 90}
 
