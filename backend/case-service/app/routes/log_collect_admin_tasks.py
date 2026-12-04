@@ -200,7 +200,11 @@ _EVIDENCE_DETAIL = """jsonb_strip_nulls(jsonb_build_object(
                'probe', t.detail -> 'probe',
                'create_ack', t.detail -> 'create_ack',
                'evidence_enabled', t.detail -> 'evidence_enabled',
-               'capabilities', t.detail -> 'capabilities'
+               'capabilities', t.detail -> 'capabilities',
+               -- 交付停滞判定必须看到分片计数：白名单若裁掉它，派生层会把
+               -- 「已传 640/1023 片」误读成「零分片」，把正在推进的弱网交付
+               -- 报成活锁。宁可多取这一个键，也不能让判据朝误报方向失效。
+               'upload_progress', t.detail -> 'upload_progress'
            ))"""
 
 _SELECT = f"""
@@ -213,7 +217,10 @@ _SELECT = f"""
            t.archive_path, t.archive_sha256, t.acli_version, t.arch,
            {_EVIDENCE_DETAIL} AS detail,
            t.error_code, t.error_message, t.trace_id,
-           t.created_at, t.finished_at, t.delivery_finished_at
+           -- delivery_started_at 是「零字节存活了多久」的唯一时间基准。管理端
+           -- 原先没选它，导致 is_delivery_zero_byte_stalled 恒为 False，
+           -- 同一工单在客户侧显示「交付长时间零字节」、在管理端却毫无提示。
+           t.created_at, t.finished_at, t.delivery_started_at, t.delivery_finished_at
 """
 
 # 汇总不再用 SQL 条件各算一遍：SQL 里写五处判定，界面里再写一处，出现分歧时
@@ -222,6 +229,7 @@ _SELECT = f"""
 _SUMMARY_SELECT = f"""
     SELECT t.upload_mode, t.status, t.progress, t.archive_size, t.object_size,
            t.delivery_status, t.relay_status, t.archive_path,
+           t.delivery_started_at,
            {_EVIDENCE_DETAIL} AS detail
 """
 

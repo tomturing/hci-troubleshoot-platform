@@ -464,7 +464,9 @@ async def _sync_collect_alerts(
     )
     raw_detail = row.scalar()
     detail = dict(raw_detail) if isinstance(raw_detail, dict) else {}
-    merged = merge_collect_alerts(detail.get("collect_alerts"), fresh, source=path)
+    merged = merge_collect_alerts(
+        detail.get("collect_alerts"), fresh, source=path, node_ip=str(payload.host or "")
+    )
     previous = detail.get("collect_alerts")
     if previous == merged or (not previous and not merged):
         return

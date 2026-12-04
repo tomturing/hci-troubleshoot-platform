@@ -79,6 +79,71 @@ def test_merge_keeps_other_sources_and_is_bounded():
     assert len(merged) <= 20
 
 
+def test_merge_keeps_package_failed_from_other_node():
+    """跨节点不得互相覆盖（Q2026120301306 / 20a94352 丢 003 的真实机制）。
+
+    采集日志在每台节点上的**路径完全相同**。早先只用 source 圈定替换范围，
+    后上报的节点会把先上报节点的告警整体抹掉：
+    节点 .230 打包失败（003）先到 → 节点 .238 只有 002 后到 → 003 消失，
+    「一个包都没有」被降级成「包能用但缺几个文件」，客户因此不去重采。
+    """
+    first = merge_collect_alerts(
+        None,
+        [{"code": CODE_PACKAGE_FAILED, "source": PATH, "node_ip": "192.168.10.230", "file": "/x.zip"}],
+        source=PATH,
+        node_ip="192.168.10.230",
+    )
+    merged = merge_collect_alerts(
+        first,
+        [{"code": CODE_PARTIAL, "source": PATH, "node_ip": "192.168.10.238", "file": "/y"}],
+        source=PATH,
+        node_ip="192.168.10.238",
+    )
+
+    codes = {item["code"] for item in merged}
+    assert CODE_PACKAGE_FAILED in codes
+    assert CODE_PARTIAL in codes
+    assert {item["node_ip"] for item in merged} == {"192.168.10.230", "192.168.10.238"}
+    # 跨节点保留后，最严重的那条仍必须被选为客户侧首因。
+    assert primary_collect_alert({"collect_alerts": merged})["code"] == CODE_PACKAGE_FAILED
+
+
+def test_merge_replaces_only_same_node_on_recollect():
+    """同一节点重采仍要被替换，否则干净重采后旧告警永久残留。"""
+    old = [
+        {"code": CODE_PACKAGE_FAILED, "source": PATH, "node_ip": "10.0.0.1", "file": "/x.zip"},
+        {"code": CODE_PARTIAL, "source": PATH, "node_ip": "10.0.0.2", "file": "/y"},
+    ]
+    merged = merge_collect_alerts(old, [], source=PATH, node_ip="10.0.0.1")
+
+    assert [item["node_ip"] for item in merged] == ["10.0.0.2"]
+
+
+def test_bound_never_drops_package_failed_behind_noise():
+    """有界截断必须先保严重告警，不能按到达顺序丢头部。
+
+    合并修对之后，截断仍可能把 003 挤掉：003 先到、随后多台节点各报一批
+    002，``alerts[-20:]`` 只留尾部，003 消失、首因退回 002，严重性降级
+    又从截断处漏回来。这里用 5 节点 × 7 条 002 复现该形态。
+    """
+    merged = merge_collect_alerts(
+        None,
+        [{"code": CODE_PACKAGE_FAILED, "source": PATH, "node_ip": "10.0.0.1", "file": "/x.zip"}],
+        source=PATH,
+        node_ip="10.0.0.1",
+    )
+    for node in range(5):
+        fresh = [
+            {"code": CODE_PARTIAL, "source": PATH, "node_ip": f"10.0.0.{node + 2}", "file": f"/f{node}_{i}"}
+            for i in range(7)
+        ]
+        merged = merge_collect_alerts(merged, fresh, source=PATH, node_ip=f"10.0.0.{node + 2}")
+
+    assert len(merged) == 20
+    assert {item["code"] for item in merged} == {CODE_PACKAGE_FAILED, CODE_PARTIAL}
+    assert primary_collect_alert({"collect_alerts": merged})["code"] == CODE_PACKAGE_FAILED
+
+
 def test_primary_is_none_without_alerts():
     assert primary_collect_alert({}) is None
     assert primary_collect_alert({"collect_alerts": "not-a-list"}) is None

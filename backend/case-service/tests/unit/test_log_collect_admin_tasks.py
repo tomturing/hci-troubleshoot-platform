@@ -245,6 +245,78 @@ def test_summary_select_does_not_duplicate_status_rules():
     assert routes._SUMMARY_SELECT.count("(") == routes._SUMMARY_SELECT.count(")")
 
 
+class TestDeliveryStalledFieldsAreSelected:
+    """交付停滞判据依赖的两个事实必须真的被查询选出来。
+
+    事故形态（2026-12-04 Q2026120400033）：客户侧已能显示「交付长时间零字节」，
+    管理端同一工单却毫无提示——因为 ``_SELECT`` 没选 ``delivery_started_at``，
+    派生层拿不到时间基准只能返回 False。另一侧更危险：``_EVIDENCE_DETAIL``
+    白名单裁掉了 ``upload_progress``，派生层把「已传 640/1023 片」误读成
+    「零分片」，正在推进的弱网交付会被报成活锁。
+
+    这两个键都是判据的必要输入，属于「SQL 少取一列 ⇒ 判定静默失效」，
+    函数级单测发现不了，只能在 SQL 常量层锁死。
+    """
+
+    @pytest.mark.parametrize("sql", [routes._SELECT, routes._SUMMARY_SELECT])
+    def test_delivery_started_at_is_selected(self, sql):
+        assert "t.delivery_started_at" in sql
+
+    @pytest.mark.parametrize("sql", [routes._SELECT, routes._SUMMARY_SELECT])
+    def test_upload_progress_is_in_detail_whitelist(self, sql):
+        assert "'upload_progress'" in sql
+
+
+class TestDeliveryStalledReachesAdminPayload:
+    """端到端：管理端瘦行 → derive() 必须能判出交付活锁。"""
+
+    def test_stalled_row_produces_condition(self):
+        started = _now() - timedelta(minutes=90)
+        slim_row = {
+            "upload_mode": "bridge_relay",
+            "status": "completed",
+            "progress": 100,
+            "archive_size": 8578762102,
+            "object_size": None,
+            "delivery_status": "queued",
+            "relay_status": "none",
+            "archive_path": "/sf/data/local/acli/tmp/data/log_collect/Q2026120400033.zip",
+            # 白名单里必须带着 upload_progress：这里给 0 表示平台零分片。
+            "detail": {"artifact_quality": "ok", "upload_progress": {"uploaded": 0, "total": 1023}},
+            "archive_check": None,
+            "delivery_started_at": started,
+            "created_at": started - timedelta(minutes=30),
+            "finished_at": None,
+        }
+        payload = derive(routes._normalize_row(slim_row), now=_now())
+        keys = [c["key"] for c in payload["display"]["conditions"]]
+        assert "delivery_stalled" in keys
+        # 结论仍是「可补交付」，不能因为交付卡住就判失败——包还在节点上。
+        assert payload["display"]["conclusion"] == "unfinished"
+
+    def test_row_with_uploaded_parts_is_not_stalled(self):
+        """有分片落盘即证明在推进：管理端不得报活锁（误报会让用户重提，作废已传分片）。"""
+        started = _now() - timedelta(minutes=90)
+        slim_row = {
+            "upload_mode": "bridge_relay",
+            "status": "completed",
+            "progress": 100,
+            "archive_size": 8578762102,
+            "object_size": None,
+            "delivery_status": "uploading",
+            "relay_status": "none",
+            "archive_path": "/sf/data/local/acli/tmp/data/log_collect/Q2026120400033.zip",
+            "detail": {"artifact_quality": "ok", "upload_progress": {"uploaded": 640, "total": 1023}},
+            "archive_check": None,
+            "delivery_started_at": started,
+            "created_at": started - timedelta(minutes=30),
+            "finished_at": None,
+        }
+        payload = derive(routes._normalize_row(slim_row), now=_now())
+        keys = [c["key"] for c in payload["display"]["conditions"]]
+        assert "delivery_stalled" not in keys
+
+
 @pytest.mark.asyncio
 async def test_list_returns_both_customer_name_and_client_id_without_querying_5888(monkeypatch):
     task_id = uuid4()

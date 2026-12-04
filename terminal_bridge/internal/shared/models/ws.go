@@ -160,6 +160,14 @@ type InMessage struct {
 	// 为什么必须由调用方显式声明：acli progress 是节点全局态、不带任务身份，
 	// 单看它能拿到的是"上一次采集的完成态"（2026-10-27 现场：新任务 4 秒即被判完成）。
 	TransferDeliveryMode string `json:"delivery_mode,omitempty"`
+	// TransferDeliveryEpoch 是平台上传会话的代际（fencing token）。
+	//
+	// 为什么必须传：bridge 要区分两种"令牌变了"——**同一代的续签**（分片目录没动，
+	// 已传分片继续有效）与**新一代会话**（分片目录作废，必须从第 1 片重传）。
+	// 只看 total_size/chunk_size/part_count 无法区分这两者：同名包被重新采集后
+	// 大小可能完全一样，但字节不同。唯一的稳定事实是代际（见 issue_token）。
+	// 缺省 0 表示老前端未上报，此时退化为按几何判定（保持向后兼容）。
+	TransferDeliveryEpoch int `json:"delivery_epoch,omitempty"`
 	// TransferTLSInsecure 由前端在用户确认"该平台使用自签证书"后置位；bridge 只对本次交付放宽校验，不写全局状态。
 	TransferTLSInsecure bool `json:"tls_insecure,omitempty"`
 	// JobID 供 delivery_status / resume / cancel 定位作业（作业化后前端不再等待长任务）。

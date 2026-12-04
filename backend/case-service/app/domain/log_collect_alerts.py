@@ -184,19 +184,56 @@ def merge_collect_alerts(
     fresh: list[dict[str, Any]],
     *,
     source: str,
+    node_ip: str = "",
 ) -> list[dict[str, Any]]:
-    """合并告警快照：同 source 由本次重算替换，跨 source 保留，去重且有界。"""
+    """合并告警快照：同一（节点, source）由本次重算替换，其余保留，去重且有界。
+
+    **必须带节点维度**：采集日志在每台节点上的路径完全相同
+    （``/sf/log/today/acli/plugins/log_collect/collection_log.log``），
+    早先只用 ``source`` 当替换范围，后上报的节点会把先上报节点的告警整体覆盖：
+
+        节点 A 打包失败（LC-COLLECT-003）先到
+        节点 B 只有几个文件 not exists（LC-COLLECT-002）后到
+        → 快照里只剩 002，「一个包都没有」被降级成「包能用但缺几个文件」
+
+    现场 Q2026120301306 / 20a94352 就是这样丢的 003：全库 159 个有告警的
+    任务**全部只剩 1 个节点**，跨节点覆盖是系统性缺口，不是单点。
+    重采时同一节点的旧告警仍需被本次重算替换（重采干净后告警自然消失）。
+    """
     old = [item for item in (existing if isinstance(existing, list) else []) if isinstance(item, dict)]
-    kept = [item for item in old if item.get("source") != source]
-    seen: set[tuple[object, object, object]] = set()
+    kept = [
+        item
+        for item in old
+        if not (item.get("source") == source and str(item.get("node_ip") or "") == str(node_ip or ""))
+    ]
+    seen: set[tuple[object, object, object, object]] = set()
     merged: list[dict[str, Any]] = []
     for item in kept + fresh:
-        key = (item.get("code"), item.get("source"), item.get("file"))
+        key = (item.get("code"), item.get("source"), item.get("file"), str(item.get("node_ip") or ""))
         if key in seen:
             continue
         seen.add(key)
         merged.append(item)
-    return merged[-MAX_ALERTS:]
+    return _bound_alerts(merged)
+
+
+# 严重度档次：越小越严重。与 primary_collect_alert 的排序必须一致，
+# 否则「截断后留下的」与「首因选中的」会是两套口径。
+_ALERT_SEVERITY: dict[str, int] = {CODE_PACKAGE_FAILED: 0, CODE_IO: 1}
+
+
+def _bound_alerts(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """有界截断，但**先保严重告警**。
+
+    只做 ``alerts[-MAX_ALERTS:]`` 会按「到达顺序」丢头部：003（包没生成）
+    先到时会被随后到达的大量 002 挤出窗口，严重性降级又回来了——
+    合并对了、截断又丢，等于没修（实测 5 节点 × 7 条 002 即可挤掉 003）。
+    这里按严重度稳定排序后再截断，同级保持到达顺序。
+    """
+    if len(alerts) <= MAX_ALERTS:
+        return alerts
+    ranked = sorted(alerts, key=lambda item: _ALERT_SEVERITY.get(str(item.get("code") or ""), 2))
+    return ranked[:MAX_ALERTS]
 
 
 def primary_collect_alert(detail: object) -> dict[str, Any] | None:

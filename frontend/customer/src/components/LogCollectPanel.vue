@@ -103,6 +103,7 @@ import {
 import {
   blocksCreate as blocksCreateAction,
   buildSyncNotice,
+  decideArchiveSettle,
   decideNodeSync,
   classifyUploadState,
   DELIVERY_EVIDENCE_WAIT_MS,
@@ -5735,16 +5736,23 @@ async function markCompleted(taskId: string, extra: Partial<LogCollectTask> = {}
  * - null：无法确认（命令不可用 / 通道异常 / 旧版 bridge 不下发该字段）。
  * 只有 false 才允许说「已不在」；null 必须如实说「无法确认」。
  */
+async function inspectArchiveOnNode(
+  ws: WebSocket,
+  archivePath: string,
+): Promise<{ size: number; exists: boolean | null; failure: { message: string; errorCode: string } | null }> {
+  const uploadMode =
+    currentTask.value?.upload_mode ?? (pathMode.value === 'P1' ? 'acli_direct' : 'bridge_relay')
+  return interpretArchiveProbe(
+    await sendAndWait(ws, 'stat', { sourcePath: archivePath }, 30000),
+    { uploadMode },
+  )
+}
+
 async function probeArchiveOnNode(
   ws: WebSocket,
   archivePath: string,
 ): Promise<{ size: number; exists: boolean | null }> {
-  const uploadMode =
-    currentTask.value?.upload_mode ?? (pathMode.value === 'P1' ? 'acli_direct' : 'bridge_relay')
-  const outcome = interpretArchiveProbe(
-    await sendAndWait(ws, 'stat', { sourcePath: archivePath }, 30000),
-    { uploadMode },
-  )
+  const outcome = await inspectArchiveOnNode(ws, archivePath)
   if (outcome.failure) {
     // 探测失败绝不能翻译成「包已删除」：把桥的原话（含 stat:exit=127 这类诊断）抛出去，
     // 让用户知道该等一等、还是该去节点确认，而不是白重采一遍。
@@ -5789,6 +5797,62 @@ async function advanceToUploading(taskId: string) {
 }
 
 /**
+ * 「采集刚完成」时等压缩包真正落盘；「补交付」时立即给结论。
+ *
+ * 第一性原理：`progress` 报 100% 只说明 acli 的采集动作结束，节点侧才开始
+ * `zip -r` 把目录压成包（现场 Q2026120101993：11:44:09 采集完成，同时 zip 因
+ * 1000s 超时被 SIGTERM，包要到几十秒后才落盘）。这两件事之间必然存在一段
+ * 包「不存在」的时间窗，此刻探测得到的 `missing` 描述的是**过去**，不是结论。
+ *
+ * 于是两种前提必须分开判：
+ * - `collect`：包本来就在生成中，第一次探测不到只代表还没写完，必须在预算内
+ *   继续等（同一进程同一次交付，等的是自己刚刚触发的那件事）；
+ * - `direct`：用户点「上传到平台」时包早已存在，探测不到就是真的没有，
+ *   立即失败才对——在这里等 5 分钟只会让一次注定失败的点击白占用户 5 分钟。
+ *
+ * 等待上限与 bridge 的 `deliveryArchiveSettleTimeout`（5 分钟）对齐：前端先于
+ * bridge 判死会绕开 bridge 里更严谨的 EOCD 判据，也会把「包正在写」讲成
+ * 「包不存在」，让用户去重新采集一份本来完好、只是还在压缩的日志。
+ *
+ * 探测失败（stat 不可用等）不进入等待：那不是"还没写完"，而是"看不见"，
+ * 继续等只会把一条本该立刻暴露的环境问题埋进 5 分钟的空转里。
+ */
+const ARCHIVE_SETTLE_INTERVAL_MS = 5000
+const ARCHIVE_SETTLE_BUDGET_MS = 5 * 60 * 1000
+
+async function settleArchiveOnNode(
+  ws: WebSocket,
+  archivePath: string,
+  token: number,
+  mode: 'collect' | 'direct',
+): Promise<number> {
+  const deadline = Date.now() + ARCHIVE_SETTLE_BUDGET_MS
+  let waited = false
+  for (;;) {
+    const probe = await inspectArchiveOnNode(ws, archivePath)
+    // 「等还是判死」全部交给纯函数：两件事必须分开判——
+    // 「探测失败」（命令不可用/通道异常）是**看不见**，不是包没了，任何模式都立即抛出；
+    // 「确认不存在」在 collect 模式下只是还没写完，要等；在 direct 模式下才是结论。
+    // 顺序颠倒就会把 collect 的第一次 missing 当失败抛掉，正是本次要修的误判。
+    const decision = decideArchiveSettle(probe, mode, Date.now() >= deadline)
+    if (decision.action === 'proceed') return decision.size
+    if (decision.action === 'fail') {
+      lastNodeErrorCode = decision.errorCode
+      throw withFaultCode(decision.message, decision.errorCode)
+    }
+
+    // 包还在写：给用户一条可见的理由，再等下一轮；取消/换任务立刻退出，不占用通道。
+    if (!waited) {
+      waited = true
+      nodeSyncHint.value = '采集已完成，正在等待节点把日志打包落盘'
+    }
+    if (token !== runToken) throw new Error('本次采集已被取消')
+    await sleep(ARCHIVE_SETTLE_INTERVAL_MS)
+    if (token !== runToken) throw new Error('本次采集已被取消')
+  }
+}
+
+/**
  * P2 中转交付。
  *
  * `mode` 决定 bridge 侧怎么起作业：
@@ -5811,7 +5875,7 @@ async function runP2(
   //    调用方已经量过时（补交付入口先探存在性）直接复用，省一次 30s 预算的往返。
   let totalSize = options.totalSize ?? 0
   if (totalSize <= 0) {
-    totalSize = (await probeArchiveOnNode(ws, archivePath)).size
+    totalSize = await settleArchiveOnNode(ws, archivePath, token, options.mode)
   }
   if (totalSize <= 0) throw new Error('压缩包大小异常（节点报告 0 字节），无法中转')
 
@@ -5937,6 +6001,14 @@ interface DeliveryJobView {
   uploaded_parts?: number
   part_count?: number
   needs_reauth?: boolean
+  /**
+   * 只有平台上传令牌失效（节点连接完好）。
+   *
+   * 与 `needs_reauth` 处置方向相反：这里只需向平台续签一次令牌再重提作业，
+   * 已传分片全部保留；提示用户"重新连接 SSH"是错误动作——重连会触发新的
+   * /deliver 推进代际，把刚续上的令牌再次作废（Q2026120400084 越修越坏）。
+   */
+  token_stale?: boolean
   /** 已重试次数：界面据此显示"第 N 次重试"，避免把"会话重建中"看成卡死。 */
   attempt?: number
   last_error?: string
@@ -5966,6 +6038,20 @@ const DELIVERY_POLL_SLOW_MS = 10000
 /** 前 2 分钟用短间隔拿快速反馈，之后降频，避免长作业把请求量放大 6 倍。 */
 const DELIVERY_POLL_FAST_ROUNDS = 60
 const DELIVERY_POLL_BUDGET_MS = 6 * 60 * 60 * 1000
+
+/**
+ * 平台上传令牌失效（`token_stale`）：作业还在，只是需要续签一份令牌。
+ *
+ * 为什么必须是独立类型而不是普通 Error：调用方要靠它决定"续签后重提"，
+ * 而不是把它当失败落库。用文案匹配（"上传令牌失效"）会在文案改一个字后
+ * 静默退化成"直接判失败"，而这正是本次要消除的行为。
+ */
+class DeliveryTokenStaleError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'DeliveryTokenStaleError'
+  }
+}
 
 async function waitDeliveryJob(ws: WebSocket, jobId: string, token: number) {
   const deadline = Date.now() + DELIVERY_POLL_BUDGET_MS
@@ -5998,6 +6084,14 @@ async function waitDeliveryJob(ws: WebSocket, jobId: string, token: number) {
     if (view.phase === 'done') return view
     if (view.needs_reauth) {
       throw new Error('交付需要重新认证：请重新连接 SSH 后继续（作业进度已保留）')
+    }
+    if (view.token_stale) {
+      // 平台侧令牌失效（分片 401/403），节点连接完好：续签后原作业重提即可，
+      // 绝不能提示"重新连接 SSH"——那会让用户重连并触发新的 /deliver 推进代际，
+      // 把已传分片整批作废（2026-12-04 Q2026120400084 白传 285 片 ≈ 2.28 GiB）。
+      throw new DeliveryTokenStaleError(
+        view.last_error || '平台上传令牌已失效，正在续签会话并继续（已传分片保留）',
+      )
     }
     if (view.phase === 'retrying') {
       // retrying 是 bridge 的**中间态**（后台正在退避重排），不是结论。
@@ -6099,14 +6193,39 @@ async function runDeliveryJob(
 
   let certRetries = 0
   let sessionRebuilds = 0
-  // 上限同时覆盖：证书授权重试 1 次 + 会话重建 2 次 + 常规裕量。
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+  let tokenRenewals = 0
+  // 上限同时覆盖：证书授权重试 1 次 + 令牌续签 3 次 + 会话重建 2 次 + 常规裕量。
+  for (let attempt = 0; attempt < 10; attempt += 1) {
     const jobId = await submitDeliveryJob(ws, args, tlsInsecure, mode)
     try {
       await waitDeliveryJob(ws, jobId, token)
       return
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
+
+      // 平台令牌失效：作业仍在 bridge 里（分片全保留），只需要一份同代际的新令牌。
+      //
+      // 为什么走 /deliver 而不是 /uploads：/deliver 会先判「几何 + 指纹 + 代际未变」
+      // 并原代际复用会话（不推进 epoch），桥侧 submit 按同代际接管令牌、保留已传分片；
+      // /uploads 只会签发令牌却不登记"仍在交付中"，桥侧拿不到几何基线。
+      // 为什么必须有次数上限：续签若仍然换不回可用令牌，说明问题不在令牌本身
+      // （例如服务端会话已被 abort），继续重试只会空转。
+      if (err instanceof DeliveryTokenStaleError && tokenRenewals < 3) {
+        tokenRenewals += 1
+        const renewed = await logCollectApi.deliverTask(args.task.task_id, {
+          total_size: args.totalSize,
+          source_path: args.sourcePath,
+        })
+        if (renewed.already_delivered) return // 期间已交付完成，无需再传
+        if (!renewed.upload?.upload_token) {
+          throw new Error('续签上传令牌失败：服务端未签发上传令牌')
+        }
+        args.session = renewed.upload
+        // 阶段回到上传：续签只换令牌，不重拉包，也不归零已传分片。
+        stage.value = 'uploading'
+        ElMessage.warning('平台上传令牌已失效，已自动续签并继续上传（已传分片保留）')
+        continue
+      }
 
       // 源包在提交后被重新采集覆盖：旧会话的分片几何已作废，继续传只会每片失败。
       // 第一性原理给出的不是"让用户手动重点上传"，而是系统自己重新量包、

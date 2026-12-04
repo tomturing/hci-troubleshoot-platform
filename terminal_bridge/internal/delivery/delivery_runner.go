@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"terminal_bridge/internal/shared/evidence"
+	"terminal_bridge/internal/shared/logcontract"
 	"terminal_bridge/internal/shared/models"
 	"terminal_bridge/internal/shared/remote"
 	"terminal_bridge/internal/shared/uplink"
@@ -289,22 +290,71 @@ func (r *deliveryRunner) submit(job *deliveryJob) *deliveryJob {
 	job.Phase = phaseWaitingCollect
 	var stale *deliveryJob
 	var staleCancel context.CancelFunc
+	// adopted 标记本次提交只是「续签令牌」：沿用既有作业，不入队新作业。
+	var adopted *deliveryJob
+	// requeue 标记续签后是否要立刻唤醒作业（见下）。
+	var requeue bool
 	r.mu.Lock()
 	if existing, ok := r.jobs[job.JobID]; ok && !existing.Phase.terminal() {
-		// 同一个平台会话的重放（前端刷新/重复点击）直接复用，避免重复占位。
-		if sameDeliverySession(existing, job) {
+		switch {
+		case sameDeliverySession(existing, job):
+			// 同一个平台会话的重放（前端刷新/重复点击）直接复用，避免重复占位。
+			//
+			// 但**必须唤醒**：作业可能正停在 retrying 等下一轮退避（甚至已被停机
+			// 看门狗掐断），此刻前端主动带同一会话重提，意味着"现在就继续"。
+			// 只返回不复用会让用户点了重试却看不到任何进展。
+			requeue = existing.Phase == phaseRetrying
 			r.mu.Unlock()
+			if requeue {
+				r.enqueue(existing)
+			}
 			return existing
+		case sameDeliveryEpoch(existing, job):
+			// 代数相同、只有令牌串不同 = 平台**续签**了同一会话。
+			//
+			// 服务端在「大小 + 内容指纹 + 代际未变」时复用会话（reusable_session），
+			// 令牌串却因 expires_at 变化而不同。此刻分片目录没变，已传分片对新令牌
+			// 依然有效；若按"会话参数变了"顶替，UploadedParts 会归零、从第 1 片重传——
+			// 2026-12-04 Q2026120400084 的 285 片就是这样被反复作废的（≈2.28 GiB）。
+			//
+			// 判据必须是**代际**而不是几何：同名包被重新采集后大小/片数可能完全一致，
+			// 但字节不同，代际一定递增。用几何当判据会把新一代误当续签，两代字节
+			// 混进同一个成品——比白传更危险。
+			existing.UploadToken = job.UploadToken
+			existing.PlatformURL = job.PlatformURL
+			existing.TLSInsecure = existing.TLSInsecure || job.TLSInsecure
+			// 续签就是要继续传：清掉令牌失效标记，让它能重新入队。
+			existing.TokenStale = false
+			existing.LastError = ""
+			existing.LastErrorCode = ""
+			_ = r.saveJobLocked(existing)
+			adopted = existing
+		default:
+			// 会话参数变了：平台已签发新令牌 / 新 total_size / 新分片方案，
+			// 旧作业的 SubmittedSize 与 PartCount 已经作废。若继续复用，
+			// 新会话会按上一轮的基线校验，每一片都必然失败且重试不会自愈。
+			existing.Phase = phaseFailed
+			existing.LastError = "superseded_by_new_session"
+			existing.Superseded = true
+			stale, staleCancel = existing, r.cancels[job.JobID]
+			delete(r.cancels, job.JobID)
+			delete(r.jobs, job.JobID)
 		}
-		// 会话参数变了：平台已签发新令牌 / 新 total_size / 新分片方案，
-		// 旧作业的 SubmittedSize 与 PartCount 已经作废。若继续复用，
-		// 新会话会按上一轮的基线校验，每一片都必然失败且重试不会自愈。
-		existing.Phase = phaseFailed
-		existing.LastError = "superseded_by_new_session"
-		existing.Superseded = true
-		stale, staleCancel = existing, r.cancels[job.JobID]
-		delete(r.cancels, job.JobID)
-		delete(r.jobs, job.JobID)
+	}
+	if adopted != nil {
+		r.mu.Unlock()
+		evidence.Emit("INFO", "delivery.token_adopted", "平台续签上传令牌，沿用既有作业与已传分片", "", job.CaseID, job.NodeIP, "", map[string]any{
+			"job_id": adopted.JobID, "task_id": adopted.TaskID, "delivery_epoch": adopted.DeliveryEpoch,
+			"uploaded_parts": len(adopted.UploadedParts), "part_count": adopted.PartCount,
+			"phase": string(adopted.Phase),
+		})
+		// 续签本身不推进阶段：作业可能正在 running（旧令牌下还在重试），
+		// 也可能已落到 retrying 等退避。只有后者需要立刻唤醒，前者再入队会让
+		// 同一个 job 被两条 goroutine 同时推进（runJob 之间没有互斥）。
+		if adopted.Phase == phaseRetrying {
+			r.enqueue(adopted)
+		}
+		return adopted
 	}
 	r.jobs[job.JobID] = job
 	r.mu.Unlock()
@@ -350,12 +400,41 @@ func (r *deliveryRunner) submit(job *deliveryJob) *deliveryJob {
 // 和新分片方案，而 bridge 里的旧作业可能仍处于 retrying（非终态）。
 // 复用旧作业会让 SubmittedSize/PartCount 停在上一轮，新会话每片都校验不过。
 func sameDeliverySession(a, b *deliveryJob) bool {
-	return a.UploadToken == b.UploadToken &&
-		a.SubmittedSize == b.SubmittedSize &&
+	return a.UploadToken == b.UploadToken && sameDeliveryGeometry(a, b)
+}
+
+// sameDeliveryEpoch 判断两个作业是否属于**同一代**上传会话（只是令牌被续签）。
+//
+// 为什么判据是代际而不是几何：
+//   - 续签：平台按「大小 + 内容指纹 + 代际」复用会话，只换了令牌串
+//     （expires_at 不同）。分片目录没动，已传分片对新令牌依然有效。
+//   - 新代：同名包被重新采集后大小可能一模一样（日志包大小由业务量决定，
+//     重复采集同一天数据完全可能同尺寸），但字节不同、代际必然递增。
+//     此时旧分片必须作废，否则两代字节会混进同一个成品——比白传更危险。
+//
+// 几何相同只说明"可以续用同一个分片方案"，不能说明"是同一份字节"。
+// 老前端不上报代际（两者都是 0）时退化为按几何判定：那是唯一的兼容选择，
+// 且服务端在几何与指纹一致时本来就不会推进代际，判成续签是正确的。
+func sameDeliveryEpoch(a, b *deliveryJob) bool {
+	if a.DeliveryEpoch != 0 && b.DeliveryEpoch != 0 {
+		return a.DeliveryEpoch == b.DeliveryEpoch && sameDeliveryGeometry(a, b)
+	}
+	return sameDeliveryGeometry(a, b)
+}
+
+// sameDeliveryGeometry 判断两个作业是否是「同一份包大小、同一套切片方案」。
+//
+// 它只是 sameDeliveryEpoch 的必要条件：几何一致，已传分片才可能对新令牌有效；
+// 几何一变（包被重采成不同大小 / 分片方案调整），旧分片全部作废，必须重建会话。
+func sameDeliveryGeometry(a, b *deliveryJob) bool {
+	return a.SubmittedSize == b.SubmittedSize &&
 		a.PartCount == b.PartCount &&
 		a.ChunkSize == b.ChunkSize &&
 		a.Direct == b.Direct
 }
+
+// adoptToken 已并入 submit 的锁内分支：令牌续签必须与"是否顶替"在同一次
+// 加锁里判定，否则解锁后再判会与并发的终态/顶替形成竞态。
 
 // status 返回 job 快照（深拷贝，避免调用方读到并发修改中的结构）。
 func (r *deliveryRunner) status(jobID string) *deliveryJob {
@@ -438,6 +517,20 @@ func (r *deliveryRunner) runJob(job *deliveryJob) {
 		})
 		return
 	}
+	// 已有 goroutine 在推进同一个作业：本次入队作废。
+	//
+	// enqueue 不去重，而唤醒作业有三个入口——退避重排、前端续签重提、用户点「继续」。
+	// 两个 goroutine 同时推进同一 job 时，两轮的 Phase/LastError 会互相覆盖，
+	// UploadedParts 也会被两边各自累加，最终落盘状态取决于调度顺序，无法复现。
+	// 让正在跑的那一轮做决策即可：它在收尾时按 phaseRetrying 自行重排。
+	if _, busy := r.cancels[job.JobID]; busy {
+		r.mu.Unlock()
+		cancel()
+		evidence.Emit("INFO", "delivery.duplicate_run_skipped", "同一作业已有执行中实例，本次入队忽略", "", job.CaseID, job.NodeIP, "", map[string]any{
+			"job_id": job.JobID, "task_id": job.TaskID, "phase": string(job.Phase),
+		})
+		return
+	}
 	r.cancels[job.JobID] = cancel
 	partsBefore := len(job.UploadedParts)
 	pulledBefore := job.PulledBytes
@@ -505,6 +598,13 @@ func (r *deliveryRunner) runJob(job *deliveryJob) {
 			// cancel() 已经把 LastError 写成 cancelled_by_user，这里覆盖成
 			// superseded_by_new_session 会让现场误以为"又被新会话顶掉了"。
 			job.Phase = phaseFailed
+		} else if isDeliveryTokenStaleError(err) {
+			// 平台侧令牌失效（分片 401/403）：节点连接完好，只需要一份新令牌。
+			// 不置 NeedsReauth —— 那会让前端提示"请重新连接 SSH"，方向完全错误。
+			// 阶段落到 retrying，由前端看到 token_stale 后续签并重提作业；
+			// 重提沿用同一代际会话，已传分片不会丢。
+			job.Phase = phaseRetrying
+			job.TokenStale = true
 		} else if isDeliveryAuthError(err) {
 			// 凭据类失败单独标记：它不是"重试能好"的错误，必须等人。
 			job.NeedsReauth = true
@@ -540,6 +640,10 @@ func (r *deliveryRunner) runJob(job *deliveryJob) {
 	})
 
 	// 可恢复的失败按退避重排，避免弱网下一抖就判死。
+	// TokenStale 是「平台令牌需续签」而非「节点凭据失效」：它也必须重排，
+	// 但重排前无法自行签发令牌（令牌只能由客户身份向平台申请），
+	// 因此这里只把状态摆成 retrying 并让前端据 token_stale 续签重提；
+	// 若前端缺席，已传分片仍留在平台，续传不会白费。
 	if err != nil && !needsReauth && finalAttempt < budget {
 		delay := deliveryBackoff(finalAttempt)
 		go func() {
@@ -821,6 +925,45 @@ func sourceSizeGuard(submitted, current int64) error {
 			"请重新点击「上传到平台」；若要交付最新内容，请先重新采集",
 		submitted, current,
 	)}
+}
+
+// deliveryTokenStaleError 表示「上传令牌对本任务已失效」，需要重新签发会话后才能继续。
+//
+// 第一性原理：令牌失效有两类完全不同的成因，处置方向相反——
+//  1. 平台签发了新一代会话（重复提交交付、源包被重采后重建）：**不需要人**，
+//     重新向平台要一份会话即可，节点连接毫发无损；
+//  2. 节点 SSH 凭据失效（会话被 TMOUT/网络老化收走）：需要人重新连接节点。
+//
+// 旧实现把两者都塞进 deliveryAuthError，于是第 1 类也会被报成
+// 「请重新连接 SSH」——2026-12-04 Q2026120400084：02:54 分片 286 收到 HTTP 401，
+// 前端按 needs_reauth 判死并提示"请重新连接 SSH 后继续"，而 bridge 侧作业
+// 其实一直在跑（285→444 片），真正失效的只是被新代际作废的令牌。
+// 更糟的是用户照做重连，重连又触发新的 /deliver，形成"越修越坏"的正反馈。
+//
+// 因此这类错误必须与 deliveryAuthError 分开：它可自愈，不置 needs_reauth，
+// 由 runJob 落 retrying，前端看到 token_stale 后向平台续签并原作业重提
+// （服务端 reusable_session 复用同代际会话，不推进 epoch，已传分片全部保留）。
+type deliveryTokenStaleError struct {
+	reason string
+	err    error
+}
+
+func (e *deliveryTokenStaleError) Error() string { return e.reason }
+
+func (e *deliveryTokenStaleError) Unwrap() error { return e.err }
+
+// ErrorCode 把这类失败归到「断点续传失败」，而不是让平台记录里永远没有可统计的码。
+//
+// 归因必须指向上传会话（TRANSFER/upload），不能落到 LC-ENV-006（SSH 会话）：
+// 上传阶段全程不碰节点，把一条平台令牌问题记成节点连接问题，会污染节点侧统计
+// 并把用户引向"重连 SSH"这个错误动作。
+func (e *deliveryTokenStaleError) ErrorCode() string { return logcontract.ErrTransferResumeFailed }
+
+// isDeliveryTokenStaleError 用 errors.As 穿透 upload() 的
+// 「上传中断（已传 N/M 片）: ...」包装。
+func isDeliveryTokenStaleError(err error) bool {
+	var target *deliveryTokenStaleError
+	return errors.As(err, &target)
 }
 
 // deliveryTransientError 表示"平台暂时不可用，等一会儿重试就能成"。

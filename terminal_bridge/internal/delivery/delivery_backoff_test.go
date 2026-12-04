@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"terminal_bridge/internal/shared/logcontract"
 	"testing"
 	"time"
 )
@@ -86,6 +87,40 @@ func TestErrorClassificationSurvivesWrapping(t *testing.T) {
 	}
 	if isDeliveryAuthError(transientErr) {
 		t.Fatal("transient 不应被误判成需要人工介入")
+	}
+}
+
+// 分片 401/403 必须归成「令牌失效（可续签自愈）」，而不是「需要重新认证」。
+//
+// 现场回归（Q2026120400084，2026-12-04）：02:54 分片 286 拿到 401，桥把
+// needs_reauth 置 true，前端提示"请重新连接 SSH"，而作业其实传到 444/444。
+// 上传阶段全程只读本地副本、只访问平台 HTTP，根本不碰节点——把平台令牌问题
+// 报成节点连接问题，用户照着重连还会触发新的 /deliver 推进代际，越修越坏。
+func TestPartPutUnauthorizedIsTokenStaleNotReauth(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		err := fmt.Errorf("上传中断（已传 285/444 片）: %w", classifyPartPut(status, nil))
+		if !isDeliveryTokenStaleError(err) {
+			t.Fatalf("HTTP %d 必须归为令牌失效（可续签自愈），实际 %T", status, err)
+		}
+		if isDeliveryAuthError(err) {
+			t.Fatalf("HTTP %d 不得归为需要人工重新认证：节点连接毫发无损", status)
+		}
+		// 必须有可统计的码，且必须指向上传会话而不是 SSH。
+		if got := deliveryErrorCode(err); got != logcontract.ErrTransferResumeFailed {
+			t.Fatalf("HTTP %d 的错误码应为 %s，实际 %q", status, logcontract.ErrTransferResumeFailed, got)
+		}
+	}
+}
+
+// 收尾（complete）的 401 仍必须是「需人工确认」：整包字节已在平台，
+// 自动重传的代价远高于让人看一眼。
+func TestCompleteUnauthorizedStaysAuthError(t *testing.T) {
+	completeErr := fmt.Errorf("平台收尾失败: %w", &deliveryAuthError{reason: "上传令牌失效（HTTP 401）"})
+	if !isDeliveryAuthError(completeErr) {
+		t.Fatal("收尾阶段的 401 必须仍走 auth 语义")
+	}
+	if isDeliveryTokenStaleError(completeErr) {
+		t.Fatal("收尾阶段不得被判成可自动续签：整包已在平台，重传代价极高")
 	}
 }
 

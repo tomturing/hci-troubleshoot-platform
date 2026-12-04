@@ -149,6 +149,19 @@ type deliveryJob struct {
 	// NeedsReauth 表示 SSH 凭据或上传令牌已失效，需要前端重新下发后才能继续。
 	// 这是明确承认的边界：凭据不能明文落盘，进程重启后必然要重新认证。
 	NeedsReauth bool `json:"needs_reauth"`
+	// TokenStale 表示**只有平台上传令牌**失效（分片/收尾拿到 401/403），节点连接完好。
+	//
+	// 为什么必须与 NeedsReauth 分开：两者的处置方向相反。
+	// NeedsReauth 要人重新连接 SSH；TokenStale 只需前端向平台续签一次令牌再重提作业，
+	// 已传分片全部保留（服务端复用同代际会话）。混在一起时，一次平台侧的令牌失效
+	// 会被渲染成"节点连接坏了"，用户重连又触发新的 /deliver 推进代际，越修越坏
+	// （2026-12-04 Q2026120400084：02:54 分片 286 401，作业其实传到 444/444）。
+	TokenStale bool `json:"token_stale,omitempty"`
+	// DeliveryEpoch 是本作业所属的平台会话代际（fencing token 的可读副本）。
+	//
+	// 它回答的是「这份字节序列属于哪一代会话」：同代续签时不变，平台重建会话时递增。
+	// 0 表示平台未上报（老前端），此时不得用它做判据，否则会把续签误判成新会话。
+	DeliveryEpoch int `json:"delivery_epoch,omitempty"`
 	// Direct 表示"补交付已有包"：源包已由上一次采集产出，不必也不该再等 progress。
 	// 交付的充分必要条件只有两条——节点上存在完整包、平台有上传会话；
 	// 采集是否仍在跑与"能不能传这个包"没有因果关系。

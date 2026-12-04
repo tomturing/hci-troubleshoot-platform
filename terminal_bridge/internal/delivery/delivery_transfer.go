@@ -1033,16 +1033,26 @@ func (r *deliveryRunner) adjustPace(job *deliveryJob, prev uplink.Pace, sample u
 	})
 }
 
-// classifyPartPut 把分片 PUT 的 (状态码, 传输错误) 映射成交付语义：
-// 分片级 401/403 同样是"必须重新认证"，不能当成普通失败盲重试：
-// 旧实现把它混在"平台返回 HTTP 401"里，5 次退避后判终态，
-// 用户看到的是"分片 3 上传失败"而不是"令牌失效，请重新认证"。
+// classifyPartPut 把分片 PUT 的 (状态码, 传输错误) 映射成交付语义。
+//
+// 401/403 的归因是本函数的核心判断，必须与「节点连接失效」严格分开：
+// 物理事实是 uploading 阶段只读**本地副本**、只访问平台 HTTP，全程不碰 HCI
+// （见 deliveryPhaseNeedsNode）。因此分片 401 只可能是**平台侧令牌失效**，
+// 处置是重新签发会话，而不是让用户去重连 SSH。
+//
+// 2026-12-04 Q2026120400084 就是这条错误归因的现场：02:54 分片 286 收到 401，
+// 桥把 needs_reauth 置 true，前端随即判死并提示"请重新连接 SSH 后继续"，
+// 而作业其实传到了 444/444。用户照做重连，重连又触发新的 /deliver 推进代际，
+// 让刚续上的令牌再次作废——越修越坏。
+//
+// 收尾（complete）的 401 仍走 deliveryAuthError：那一步失败意味着整包字节
+// 已经在平台，再重传代价极高，交由人确认更稳妥。
 func classifyPartPut(status int, transportErr error) error {
 	if transportErr != nil {
 		return wrapTransientTransport(transportErr)
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return &deliveryAuthError{reason: fmt.Sprintf("上传令牌失效（HTTP %d）", status)}
+		return &deliveryTokenStaleError{reason: fmt.Sprintf("上传令牌失效（HTTP %d），将重新签发会话后继续", status)}
 	}
 	if status < 200 || status >= 300 {
 		return platformStatusError("平台返回", status)

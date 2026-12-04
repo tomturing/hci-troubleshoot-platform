@@ -986,6 +986,60 @@ export function interpretArchiveProbe(
   return { size, exists, failure: null }
 }
 
+/**
+ * 「压缩包还没落盘」时该等还是该判死。
+ *
+ * 第一性原理：`progress` 报完成只说明节点上的采集动作结束，打包是紧随其后的
+ * 另一件事（现场 Q2026120101993：11:44:09 采集报完成，同一秒 zip 因 1000s 超时
+ * 被 SIGTERM，包要到几十秒后才出现）。这段窗口里探测得到的 `missing` 描述的是
+ * 过去，不是结论；据此判死会让用户去重采一份本来完好的日志。
+ *
+ * 两种前提必须分开：
+ * - `collect`（采集刚完成、主流程自动衔接）：包本就在生成中，等；
+ * - `direct`（用户点「上传到平台」补交付）：包早该在盘上，探测不到就是结论。
+ *
+ * 「探测失败」（命令不可用 / 通道异常）不属于本函数，任何模式都该立刻暴露。
+ */
+export type ArchiveSettleDecision =
+  | { action: 'proceed'; size: number }
+  | { action: 'wait' }
+  | { action: 'fail'; message: string; errorCode: string }
+
+/**
+ * @param probe 一次 stat 探测的三态结论
+ * @param mode 交付前提（collect 表示采集刚完成，direct 表示补交付）
+ * @param timedOut 是否已耗尽等待预算
+ */
+export function decideArchiveSettle(
+  probe: ArchiveProbeOutcome,
+  mode: 'collect' | 'direct',
+  timedOut = false,
+): ArchiveSettleDecision {
+  // 看不见 ≠ 包没了：探测失败必须原样上报，等下去只会把环境问题埋进预算里。
+  // LC-TRANSFER-001 是「确认不存在」专用码，属于正常等待路径，不能在这里拦。
+  if (probe.failure && probe.failure.errorCode !== 'LC-TRANSFER-001') {
+    return { action: 'fail', message: probe.failure.message, errorCode: probe.failure.errorCode }
+  }
+  if (probe.exists !== false && probe.size > 0) {
+    return { action: 'proceed', size: probe.size }
+  }
+  if (mode === 'direct') {
+    return {
+      action: 'fail',
+      message: probe.failure?.message || '节点上未找到压缩包，无法交付；如需产物请重新采集',
+      errorCode: probe.failure?.errorCode || 'LC-TRANSFER-001',
+    }
+  }
+  if (timedOut) {
+    return {
+      action: 'fail',
+      message: '节点上仍未出现压缩包：打包可能仍在进行，也可能已失败；请查看详情页的采集过程日志后决定是否重新采集',
+      errorCode: 'LC-TRANSFER-001',
+    }
+  }
+  return { action: 'wait' }
+}
+
 /** 对账结论 → 用户可读提示（含下一步动作） */
 export function buildSyncNotice(action: SyncAction): string {
   switch (action.action) {
