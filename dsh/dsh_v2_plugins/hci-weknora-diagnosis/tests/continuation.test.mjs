@@ -12,7 +12,7 @@ import { read } from '../integration/evidence-tools.mjs'
 
 const user = (text, id) => ({ type: 'user/message', data: { id, source: { kind: 'user' }, content: [{ type: 'text', text }] } })
 const plan = cases => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text:
-  '## 初始排查计划\n### 诊断起点\n### Harness 初步推测\n可能原因和验证目标\n' + (cases ? '### 案例候选' : '') }] } } })
+  '## 初始排查计划\n### 诊断起点\n### 云小服 初步推测\n可能原因和验证目标\n' + (cases ? '### 案例候选' : '') }] } } })
 const agent = events => ({ session: { header: {}, events } })
 
 test('review, new material, continuation and per-turn switches reuse the accepted issue plan', () => {

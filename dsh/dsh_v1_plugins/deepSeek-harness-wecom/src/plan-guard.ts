@@ -50,7 +50,7 @@ export function ordinaryVisiblePlanReady(agent: PlanAgent): { required: boolean;
   const assistant = current.filter(event => event.type === 'assistant/message').map(text).join('\n')
   const ready = !required || (/##\s*初始排查计划/u.test(assistant)
     && /诊断起点/u.test(assistant)
-    && /Harness\s*(?:初步)?推测/iu.test(assistant)
+    && /云小服\s*(?:初步)?推测/iu.test(assistant)
     && /可能原因/u.test(assistant)
     && /验证目标/u.test(assistant))
   return { required, ready }
@@ -61,7 +61,7 @@ export function ordinaryPlanGuardReason(exec: { name: string; agent?: PlanAgent 
   if (header?.origin === 'subagent' || (header?.delegationDepth ?? 0) > 0) return undefined
   const state = ordinaryVisiblePlanReady(exec.agent ?? {})
   if (!state.required || state.ready || !PROTECTED_TOOLS.has(exec.name)) return undefined
-  return '普通 DSH 诊断必须在任何日志/文件/Workflow 工具调用前，先向用户展示“## 初始排查计划”，其中包含“### 诊断起点”与“### Harness 初步推测”、可能原因、验证目标与区分判据。普通实例不生成或伪造案例候选。计划可与下一次工具调用放在同一条 Assistant 消息中。'
+  return '普通 DSH 诊断必须在任何日志/文件/Workflow 工具调用前，先向用户展示“## 初始排查计划”，其中包含“### 诊断起点”与“### 云小服 初步推测”、可能原因、验证目标与区分判据。普通实例不生成或伪造案例候选。计划可与下一次工具调用放在同一条 Assistant 消息中。'
 }
 
 export function installOrdinaryPlanGuard(ctx: Context): void {
