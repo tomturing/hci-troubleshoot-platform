@@ -32,8 +32,8 @@ type deliveryJobView struct {
 	NeedsReauth   bool   `json:"needs_reauth"`
 	// TokenStale 只表示平台上传令牌需要续签：节点连接完好，已传分片保留。
 	// 前端据此走「刷新令牌 + 重提作业」而不是「请重新连接 SSH」。
-	TokenStale    bool   `json:"token_stale,omitempty"`
-	LastError     string `json:"last_error"`
+	TokenStale bool   `json:"token_stale,omitempty"`
+	LastError  string `json:"last_error"`
 	// ErrorCode 让前端不必解析 LastError 文本就能分支（如 LC-TRANSFER-008 → 磁盘清理指引）。
 	ErrorCode    string `json:"error_code,omitempty"`
 	LocalDeleted bool   `json:"local_deleted,omitempty"`

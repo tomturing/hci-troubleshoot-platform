@@ -21,9 +21,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"testing"
 	"terminal_bridge/internal/shared/remote"
 	"terminal_bridge/internal/shared/uplink"
+	"testing"
 )
 
 // fakeRotatingPlatform 先接受旧令牌，随后把旧令牌判 401，只认续签后的新令牌。
