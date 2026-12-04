@@ -4037,6 +4037,158 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
   })
 
   /**
+   * 现场回归（工单 Q2026120101993，2026-12-04）：
+   *
+   * 11:44:09 采集报完成，同一秒 zip 因超时被 SIGTERM；主流程 11:44:13 探测到
+   * missing 就把任务写成 failed + LC-TRANSFER-001，界面提示「请重新采集」。
+   * 而包在 11:45:45 出现，EOCD 与 6 条目全部可读——一次误判让用户白丢了一份
+   * 17.9 GB 的产物。
+   *
+   * 契约：采集衔接的 collect 模式下，包还没落盘必须继续等；探测到包出现后
+   * 照常建会话，且全程不得写 failed。
+   */
+  it('采集刚完成、包还没落盘时继续等待，出现后照常交付（Q2026120101993）', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '10.9.30.3', port: 22, username: 'admin' }
+    const archivePath = '/sf/data/local/acli/tmp/data/log_collect/Q2026120101993.zip'
+    const created = taskFixture({
+      task_id: 'task-settle',
+      status: 'pending',
+      progress: 0,
+      finished_at: null,
+      archive_path: null,
+      upload_mode: 'bridge_relay',
+      delivery_status: 'none',
+      relay_status: 'none',
+      ips: ['10.9.30.3'],
+      detail: {},
+    })
+    vi.mocked(logCollectApi.createTask).mockResolvedValue(created)
+    vi.mocked(logCollectApi.patchTask).mockImplementation(async (_id, body: any) => applyPatch(created, body))
+    // 逐例清零：beforeEach 没管这个 mock，别的用例点过「上传到平台」会留下调用历史
+    vi.mocked(logCollectApi.deliverTask).mockClear()
+    vi.mocked(logCollectApi.deliverTask).mockResolvedValue({
+      already_delivered: false,
+      delivery_status: 'queued',
+      delivery_attempts: 1,
+      source_path: archivePath,
+      upload: {
+        upload_id: 'up-settle',
+        upload_token: 'token-settle',
+        chunk_size: 33554432,
+        part_count: 1,
+        total_size: 1024,
+        uploaded_parts: [],
+        missing_parts: [1],
+      },
+    } as any)
+
+    const wrapper = mountPanel()
+    try {
+      await vi.advanceTimersByTimeAsync(5)
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result',
+          log_action: 'probe',
+          status: 'ok',
+          log_data: {
+            architecture: 'x86_64',
+            acli_installed: true,
+            acli_version: '1.0.4',
+            available_mb: 20480,
+            log_server_reachable: false,
+            http_code: 0,
+            catalog_source: 'acli_help',
+            modules: [{ value: 'vm_suspend', label: '虚拟机挂起' }],
+            hosts: [{ ip: '10.9.30.3', name: 'node-1', master: true }],
+          },
+        }),
+      })
+      await flushPromises()
+
+      const start = wrapper.findAll('button').find((item) => item.text() === '开始收集')
+      expect(start).toBeTruthy()
+      await start!.trigger('click')
+      await flushPromises()
+
+      // 下发前基线：节点空闲
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result',
+          log_action: 'progress',
+          status: 'ok',
+          log_data: {
+            status: '空闲', percent: 0, done: 0, total: 0, node_state: 'none',
+            archive_path: '', hosts: [], raw: '状态：节点上没有采集任务',
+          },
+        }),
+      })
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({ type: 'log_collect_result', log_action: 'create', status: 'ok', log_data: {} }),
+      })
+      await flushPromises()
+
+      // 完成报告：acli 已报 100%，但 zip 还在写，包此刻不存在
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result',
+          log_action: 'progress',
+          status: 'ok',
+          log_data: {
+            status: '收集任务已完成！', percent: 100, done: 1, total: 1,
+            node_state: 'completed',
+            archive_path: archivePath,
+            archive_exists: false,
+            upload_state: '',
+            hosts: [{ ip: '10.9.30.3', status: '收集完成', percent: 100 }],
+            raw: '状态：收集任务已完成！\n总进度：100% - 1/1',
+          },
+        }),
+      })
+      await flushPromises()
+
+      // 第一次 stat：确认不存在（这正是旧实现判死的输入）
+      await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"log_action":"stat"'))).toBe(true))
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result', log_action: 'stat', status: 'ok',
+          error_code: 'LC-TRANSFER-001',
+          log_data: { exists: false, size: 0, probe_level: 'missing' },
+        }),
+      })
+      await flushPromises()
+
+      // 关键：此刻绝不能判失败，也不能立刻建会话（包还没写完，会话几何会错）
+      const failedPatch = () =>
+        vi.mocked(logCollectApi.patchTask).mock.calls.filter(([, body]: any) => patchStatus(body) === 'failed')
+      expect(failedPatch()).toHaveLength(0)
+      expect(logCollectApi.deliverTask).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('等待节点把日志打包落盘')
+
+      // 一个探测间隔后包落盘：这次必须放行并建会话
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result', log_action: 'stat', status: 'ok',
+          log_data: { exists: true, size: 1024, probe_level: 'stat' },
+        }),
+      })
+      await flushPromises()
+
+      await vi.waitFor(() => expect(logCollectApi.deliverTask).toHaveBeenCalledTimes(1))
+      expect((vi.mocked(logCollectApi.deliverTask).mock.calls[0][1] as any)?.total_size).toBe(1024)
+      expect(failedPatch()).toHaveLength(0)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  /**
    * 现场回归（工单 Q2026110300988，2026-11-03）：
    * 交付作业失败时 bridge 已带回规范码（LC-TRANSFER-008 客户机磁盘满），
    * 但前端只把整句中文写库、码丢失，平台侧无法统计与分支展示。
