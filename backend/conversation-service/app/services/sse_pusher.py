@@ -91,7 +91,16 @@ class SSEPusher:
         sse_message = f"event: {event_type}\ndata: {event_data}\n\n"
 
         # 推送到队列
-        await queue.put(sse_message)
+        try:
+            await asyncio.wait_for(queue.put(sse_message), timeout=5.0)
+        except TimeoutError:
+            logger.warning(
+                event="sse_push_backpressure_timeout",
+                conversation_id=conversation_id,
+                event_type=event_type,
+                queue_size=queue.qsize(),
+            )
+            return False
 
         logger.info(
             event="sse_event_pushed",

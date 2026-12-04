@@ -89,3 +89,57 @@ async def test_keepalive_cancellation_is_clean():
 async def _drain(gen):
     async for _ in gen:
         pass
+
+
+@pytest.mark.asyncio
+async def test_slow_consumer_applies_backpressure_and_full_queue_cancels_cleanly():
+    """慢客户端限制生产速度，满队列关闭时不能等待哨兵导致死锁。"""
+    produced = 0
+    closed = asyncio.Event()
+
+    async def source():
+        nonlocal produced
+        try:
+            for _ in range(10000):
+                produced += 1
+                yield "data: chunk\n\n"
+        finally:
+            closed.set()
+
+    gen = _wrap(source(), interval=60)
+    await anext(gen)
+    await asyncio.sleep(0.02)
+    assert produced < 200
+    await asyncio.wait_for(gen.aclose(), timeout=1)
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_upstream_error_is_propagated_after_buffered_events():
+    """上游错误不能变成无穷心跳或正常结束。"""
+
+    async def source():
+        yield "data: chunk\n\n"
+        raise ValueError("upstream failed")
+
+    gen = _wrap(source(), interval=60)
+    assert await anext(gen) == "data: chunk\n\n"
+    with pytest.raises(ValueError, match="upstream failed"):
+        await anext(gen)
+
+
+@pytest.mark.asyncio
+async def test_disabled_keepalive_still_closes_source_on_disconnect():
+    """禁用心跳不应禁用源流的生命周期清理。"""
+    closed = asyncio.Event()
+
+    async def source():
+        try:
+            yield "data: chunk\n\n"
+        finally:
+            closed.set()
+
+    gen = _wrap(source(), enabled=False)
+    await anext(gen)
+    await gen.aclose()
+    assert closed.is_set()

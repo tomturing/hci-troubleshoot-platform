@@ -136,6 +136,8 @@ jobs:
             # node --test，否则"测试写了但从不跑"，与 tools/ 的历史漏测同型。
             dsh_skill_admin:
               - 'dsh/skills/admin/**'
+              - 'dsh/heap-diagnostics.cjs'
+              - 'dsh/tests/**'
               - 'dsh/Dockerfile'
               - 'dsh/docker-entrypoint.sh'
             # Go 运行时验证的输入：hci_sim/** 与 offline-collector/** 同样不在
@@ -1479,6 +1481,8 @@ jobs:
         run: |
           node --version
           node --test dsh/skills/admin/server.test.mjs
+          node --test dsh/tests/*.test.cjs
+          sh -n dsh/docker-entrypoint.sh
 
       - name: 运行 PR 受影响单元测试
         if: github.event_name == 'pull_request' && needs.changes.outputs.unit_test_mode == 'targeted'

@@ -41,6 +41,7 @@ logger = get_logger("conversation-routes")
 # ─────────────────────────────────────────────────────────────────────────────
 
 _SSE_KEEPALIVE_SENTINEL = object()
+_SSE_QUEUE_CAPACITY = 128
 
 
 async def _sse_keepalive_feed(source, queue: asyncio.Queue) -> None:
@@ -48,8 +49,18 @@ async def _sse_keepalive_feed(source, queue: asyncio.Queue) -> None:
     try:
         async for chunk in source:
             await queue.put(chunk)
-    finally:
+    except asyncio.CancelledError:
+        # 取消时队列可能已满，不能在 finally 中继续等待写入哨兵。
+        raise
+    except Exception as exc:
+        await queue.put(exc)
+    else:
         await queue.put(_SSE_KEEPALIVE_SENTINEL)
+    finally:
+        # 取消可能发生在 queue.put，源生成器仍停在 yield，需显式关闭。
+        close = getattr(source, "aclose", None)
+        if close is not None:
+            await close()
 
 
 async def _sse_keepalive_beat(queue: asyncio.Queue, interval: float, stream: str) -> None:
@@ -80,11 +91,16 @@ async def sse_keepalive(source, interval: float, enabled: bool = True, stream: s
         interval_sec=interval,
     )
     if not enabled or interval <= 0:
-        async for chunk in source:
-            yield chunk
+        try:
+            async for chunk in source:
+                yield chunk
+        finally:
+            close = getattr(source, "aclose", None)
+            if close is not None:
+                await close()
         return
 
-    queue: asyncio.Queue = asyncio.Queue()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=_SSE_QUEUE_CAPACITY)
     producer = asyncio.create_task(_sse_keepalive_feed(source, queue))
     heartbeat = asyncio.create_task(_sse_keepalive_beat(queue, interval, stream))
     try:
@@ -92,6 +108,8 @@ async def sse_keepalive(source, interval: float, enabled: bool = True, stream: s
             item = await queue.get()
             if item is _SSE_KEEPALIVE_SENTINEL:
                 break
+            if isinstance(item, Exception):
+                raise item
             yield item
     finally:
         if not producer.done():
@@ -273,11 +291,11 @@ async def send_message(
 
     if sse_pusher:
         # 创建队列用于接收外部事件（agent_exec_command 等）
-        external_event_queue = asyncio.Queue()
+        external_event_queue = asyncio.Queue(maxsize=_SSE_QUEUE_CAPACITY)
         sse_pusher.register_queue(str(conversation_id), external_event_queue)
 
     async def event_generator():
-        merge_queue = asyncio.Queue()
+        merge_queue = asyncio.Queue(maxsize=_SSE_QUEUE_CAPACITY)
         ai_task = None
         external_task = None
         # 上游（agent-service）换副本导致流中断：已向客户端发过 server_restart，

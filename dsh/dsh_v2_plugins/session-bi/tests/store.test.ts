@@ -10,6 +10,27 @@ function header(id: string): SessionHeader {
 }
 
 describe('SessionOpsStore persistence', () => {
+  it('淘汰热缓存后仍能查询并更新持久历史，重启不会丢失记录', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-memory-'))
+    const file = join(root, 'records.json')
+    const store = new SessionOpsStore(file, 2)
+    let restored: SessionOpsStore | undefined
+    try {
+      await Promise.all(Array.from({ length: 10 }, (_, index) => store.onCreated(`session-${index}`, header(`session-${index}`))))
+      expect((store as unknown as { records: Map<string, unknown> }).records.size).toBeLessThanOrEqual(2)
+      expect(store.query({ limit: 3, offset: 0 }).total).toBe(10)
+      expect(store.query({ limit: 3, offset: 0 }).records).toHaveLength(3)
+      expect(store.get('session-9')?.sessionId).toBe('session-9')
+      await store.bindRegistration('session-9', { directory: 'Q1234', problemDescription: '保留历史' })
+      await store.close()
+      restored = new SessionOpsStore(file, 2)
+      await restored.initialize()
+      expect(restored.query({ limit: 20, offset: 0 }).total).toBe(10)
+      expect(restored.get('session-9')?.problemDescription).toBe('保留历史')
+      expect(JSON.parse(await readFile(file, 'utf8')).records).toHaveLength(2)
+    } finally { await restored?.close(); await store.close(); await rm(root, { recursive: true, force: true }) }
+  })
+
   it('lets two processes share one records file without colliding on the temp file', async () => {
     // Reproduces the rolling-update window where the old and the new DSH pod
     // both mount the same home volume and write the same records.json.

@@ -52,6 +52,7 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
   process.stderr.write('dsh: Session BI: plugin apply invoked\n')
   const store = new SessionOpsStore(config.dataFile, config.maxRecords, LEGACY_DATA_FILE)
   await store.initialize()
+  ctx.effect(() => () => store.close(), `${name}: persistence`)
   const ticketOwner = new TicketOwnerClient({
     appStoreUrl: config.ticketOwnerAppStoreUrl,
     clientId: config.ticketOwnerClientId,

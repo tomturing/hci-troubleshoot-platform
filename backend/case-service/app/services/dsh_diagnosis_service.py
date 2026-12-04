@@ -116,20 +116,24 @@ def decode_zstd_frames(raw: bytes, *, max_bytes: int) -> bytes:
     这里用 ``read_across_frames=True`` 跨帧读取；最后一帧可能正在写（不完整），
     解到哪算哪，剩余部分等下一次扫描。
     """
+    return _decode_zstd_stream(io.BytesIO(raw), max_bytes=max_bytes)
+
+
+def _decode_zstd_stream(source, *, max_bytes: int) -> bytes:
+    """直接消费文件流，输入与解压缓冲都不随会话文件大小增长。"""
     import zstandard
 
     out = bytearray()
-    dctx = zstandard.ZstdDecompressor()
-    with dctx.stream_reader(io.BytesIO(raw), read_across_frames=True) as reader:
+    with zstandard.ZstdDecompressor().stream_reader(source, read_across_frames=True) as reader:
         try:
             while len(out) < max_bytes:
-                chunk = reader.read(1 << 20)
+                chunk = reader.read(min(1 << 20, max_bytes - len(out)))
                 if not chunk:
                     break
                 out.extend(chunk)
         except zstandard.ZstdError as exc:  # 尾部不完整帧属预期，不当作解析失败
             logger.debug(event="dsh_session_partial_frame", message=str(exc), decoded=len(out))
-    return bytes(out[:max_bytes])
+    return bytes(out)
 
 
 def _ms_to_dt(value: Any) -> datetime | None:
@@ -258,7 +262,7 @@ def parse_session_text(raw_text: str) -> ParsedSession | None:
     truncated = False
     first_user_text: str | None = None
 
-    for line in raw_text.splitlines():
+    for line in io.StringIO(raw_text):
         line = line.strip()
         if not line:
             continue
@@ -404,9 +408,11 @@ def parse_session_file(path: Path, *, max_bytes: int) -> tuple[ParsedSession | N
     正文一并返回是为了让调用方算 ``content_sha256``：文件名不变但内容被追加时，
     只有哈希能判断「要不要重写这一行」。
     """
-    raw = path.read_bytes()
     # .zstd 是多帧拼接流；未压缩的 .jsonl（旧版本/调试产物）直接截断读取
-    decoded = decode_zstd_frames(raw, max_bytes=max_bytes) if path.name.endswith(".zstd") else raw[:max_bytes]
+    with path.open("rb") as source:
+        decoded = (
+            _decode_zstd_stream(source, max_bytes=max_bytes) if path.name.endswith(".zstd") else source.read(max_bytes)
+        )
     try:
         text_body = decoded.decode("utf-8")
     except UnicodeDecodeError:

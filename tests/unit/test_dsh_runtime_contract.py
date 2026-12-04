@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = ROOT / "dsh" / "Dockerfile"
 ENTRYPOINT = ROOT / "dsh" / "docker-entrypoint.sh"
 MANIFEST = ROOT / "dsh" / "plugin-manifest.json"
+
+
+def test_heap_diagnostics_admission_and_retention() -> None:
+    """执行真实 Node 流，验证快照拒绝、原子发布和容量清理。"""
+    subprocess.run(["node", "--test", str(ROOT / "dsh/tests/heap-diagnostics.test.cjs")], check=True, timeout=30)
 
 
 def _manifest() -> dict:
@@ -224,7 +230,7 @@ def test_ai_troubleshoot_scripts_keep_the_verified_fixes() -> None:
     stage2 = files["scripts/bin/stage2_parallel_search.sh"]
     assert 'local reader="cat"' in stage2
     assert "| head -10)" not in stage2
-    assert 'sort | head -200)' in stage2
+    assert "sort | head -200)" in stage2
     orchestrator = files["scripts/bin/parallel_orchestrator.sh"]
     assert 'BRANCH_SWITCHED" != "true" ] &&' not in orchestrator
     assert '"repos_ready":false' in orchestrator
@@ -242,7 +248,9 @@ def test_ai_troubleshoot_is_generated_by_the_build_script() -> None:
     """技能目录是机械改写的产物：必须有组装脚本与模板，且 README 明确禁止手改产物。"""
     build = ROOT / "dsh" / "skills" / "build"
     assert (build / "build_ai_troubleshoot.py").is_file()
-    assert (build / "templates" / "SKILL.md").read_text(encoding="utf-8") == (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert (build / "templates" / "SKILL.md").read_text(encoding="utf-8") == (SKILL / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
     assert (build / "templates" / "configuration.md").read_text(encoding="utf-8") == (
         SKILL / "references" / "configuration.md"
     ).read_text(encoding="utf-8")
@@ -263,7 +271,11 @@ def test_ai_troubleshoot_skill_carries_no_customer_site_identifiers() -> None:
     )
     for rel, text in _skill_files():
         for pat in patterns:
-            assert not pat.search(text), (rel, pat.pattern, text[max(0, pat.search(text).start()-30):pat.search(text).end()+30])
+            assert not pat.search(text), (
+                rel,
+                pat.pattern,
+                text[max(0, pat.search(text).start() - 30) : pat.search(text).end() + 30],
+            )
     for path in SKILL.rglob("*"):
         if path.is_file():
             assert not re.search(r"Q\d{13}", path.name), path.name

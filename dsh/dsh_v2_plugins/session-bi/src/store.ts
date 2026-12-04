@@ -2,6 +2,7 @@ import { parseSessionReview, REVIEW_TEXT_FIELDS, REVIEW_ACCURACY_FIELDS, type Se
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
 import {
@@ -83,8 +84,13 @@ export interface QueryResult {
 
 export class SessionOpsStore {
   private readonly records = new Map<string, MutableSessionOpsRecord>()
-  private writeChain: Promise<void> = Promise.resolve()
   private writeSequence = 0
+  private archive?: DatabaseSync
+  private readonly dirty = new Set<string>()
+  private pendingWrite?: Promise<void>
+  private revision = 0
+  private migrating = false
+  private lastJsonWrite = -Infinity
   /**
    * Two DSH processes can briefly share one home volume (rolling update with
    * `maxSurge`, hostPath/PVC mounted twice). A fixed `${file}.tmp` name made
@@ -99,64 +105,107 @@ export class SessionOpsStore {
   }
 
   async initialize(): Promise<void> {
+    this.migrating = true
     try {
       const parsed = JSON.parse(await readFile(this.filePath, 'utf8')) as Partial<FileShape>
       if (parsed.version !== 1 || !Array.isArray(parsed.records)) return
       for (const record of parsed.records) {
-        if (isRecord(record)) this.records.set(record.sessionId, normalizeRecord(record))
+        if (isRecord(record)) this.setRecord(record.sessionId, normalizeRecord(record))
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      if (this.legacyFilePath === undefined || resolve(this.legacyFilePath) === this.filePath) return
+      if (this.legacyFilePath === undefined || resolve(this.legacyFilePath) === this.filePath) {
+        await this.persist()
+        this.migrating = false
+        return
+      }
       try {
         const parsed = JSON.parse(await readFile(this.legacyFilePath, 'utf8')) as Partial<FileShape>
         if (parsed.version !== 1 || !Array.isArray(parsed.records)) return
         for (const record of parsed.records) {
-          if (isRecord(record)) this.records.set(record.sessionId, normalizeRecord(record))
+          if (isRecord(record)) this.setRecord(record.sessionId, normalizeRecord(record))
         }
-        if (this.records.size > 0) await this.persist()
       } catch (legacyError) {
         if ((legacyError as NodeJS.ErrnoException).code !== 'ENOENT') throw legacyError
       }
     }
+    await this.persist()
+    this.migrating = false
+  }
+
+  private getRecord(sessionId: string): MutableSessionOpsRecord | undefined {
+    const cached = this.records.get(sessionId)
+    if (cached) return cached
+    const row = this.archive?.prepare('SELECT record_json FROM session_ops WHERE session_id=?').get(sessionId)
+    return row ? normalizeRecord(JSON.parse(String(row.record_json))) : undefined
+  }
+
+  private *allRecords(): IterableIterator<MutableSessionOpsRecord> {
+    if (this.archive) {
+      for (const row of this.archive.prepare('SELECT session_id,record_json FROM session_ops').iterate()) {
+        const id = String(row.session_id)
+        yield this.records.get(id) ?? normalizeRecord(JSON.parse(String(row.record_json)))
+      }
+    }
+    for (const id of this.dirty) {
+      const record = this.records.get(id)
+      if (record && !this.archive?.prepare('SELECT 1 FROM session_ops WHERE session_id=?').get(id)) yield record
+    }
+  }
+
+  private setRecord(sessionId: string, record: MutableSessionOpsRecord): void {
+    this.records.set(sessionId, record)
+    this.dirty.add(sessionId)
+  }
+
+  async close(): Promise<void> {
+    await this.pendingWrite
+    if (!this.archive) return
+    this.lastJsonWrite = -Infinity
+    await this.persist()
+    this.archive?.close()
+    this.archive = undefined
   }
 
   async hydrate(sessionId: string, header: SessionHeader, events: readonly SessionEvent[]): Promise<void> {
-    const previous = this.records.get(sessionId)
+    const previous = this.getRecord(sessionId)
     const record = baseRecord(sessionId, header)
     for (const event of events) applyEvent(record, event)
     if (previous !== undefined) preserveOperationalBindings(record, previous)
-    this.records.set(sessionId, record)
+    this.setRecord(sessionId, record)
     await this.persist()
   }
 
   async onCreated(sessionId: string, header: SessionHeader): Promise<void> {
-    if (this.records.has(sessionId)) return
-    this.records.set(sessionId, baseRecord(sessionId, header))
+    if (this.getRecord(sessionId)) return
+    this.setRecord(sessionId, baseRecord(sessionId, header))
     await this.persist()
   }
 
   async onEvent(sessionId: string, event: SessionEvent): Promise<void> {
-    const record = this.records.get(sessionId) ?? baseRecord(sessionId)
+    const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     applyEvent(record, event)
-    this.records.set(sessionId, record)
+    this.setRecord(sessionId, record)
     await this.persist()
   }
 
   async onDisposed(sessionId: string): Promise<void> {
-    const record = this.records.get(sessionId)
+    const record = this.getRecord(sessionId)
     if (record === undefined) return
     record.updatedAt = Date.now()
+    this.setRecord(sessionId, record)
     await this.persist()
   }
 
   get(sessionId: string): SessionOpsRecord | undefined {
-    const record = this.records.get(sessionId)
+    const record = this.getRecord(sessionId)
     return record === undefined ? undefined : cloneRecord(record)
   }
 
   countRulePackage(rulePackage: string): number {
-    return [...this.records.values()].filter(record => record.rulePackage === rulePackage).length
+    let count = 0
+    for (const record of this.allRecords()) if (record.rulePackage === rulePackage) count += 1
+    return count
   }
 
   async bindRulePackage(sessionId: string, rulePackage: string): Promise<void> {
@@ -164,14 +213,14 @@ export class SessionOpsStore {
   }
 
   async bindRegistration(sessionId: string, registration: { responsiblePerson?: string; responsibleGroup?: string; directory?: string; problemDescription?: string }): Promise<void> {
-    const record = this.records.get(sessionId) ?? baseRecord(sessionId)
+    const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.responsiblePerson = registration.responsiblePerson
     record.responsibleGroup = registration.responsibleGroup
     record.directory = registration.directory
     record.problemDescription = registration.problemDescription
     record.registrationStatus = registration.directory && registration.problemDescription ? 'registered' : 'invalid'
     record.ticketStatus = record.registrationStatus === 'registered' ? 'analyzing' : 'waiting-material'
-    this.records.set(sessionId, record)
+    this.setRecord(sessionId, record)
     await this.persist()
   }
 
@@ -181,11 +230,11 @@ export class SessionOpsStore {
     materializedPath?: string,
     materializationMode?: string,
   ): Promise<void> {
-    const record = this.records.get(sessionId) ?? baseRecord(sessionId)
+    const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.rulePackage = rulePackage
     if (materializedPath !== undefined) (record as MutableSessionOpsRecord & { ruleMaterializedPath?: string }).ruleMaterializedPath = materializedPath
     if (materializationMode !== undefined) (record as MutableSessionOpsRecord & { ruleMaterializationMode?: string }).ruleMaterializationMode = materializationMode
-    this.records.set(sessionId, record)
+    this.setRecord(sessionId, record)
     await this.persist()
   }
 
@@ -193,7 +242,7 @@ export class SessionOpsStore {
     sessionId: string,
     patch: SessionReview & { status?: TicketStatus; labels?: readonly string[]; nextAction?: string; quality?: OperationalQuality; responsiblePerson?: string; responsibleGroup?: string },
   ): Promise<SessionOpsRecord> {
-    const record = this.records.get(sessionId)
+    const record = this.getRecord(sessionId)
     if (record === undefined) throw new Error(`Session not found: ${sessionId}`)
     const review = parseSessionReview(patch)
     Object.assign(record, review)
@@ -209,66 +258,123 @@ export class SessionOpsStore {
     const registrationComplete = Boolean(record.directory && record.problemDescription)
     record.registrationStatus = registrationComplete ? 'registered' : 'invalid'
     if (registrationComplete && record.ticketStatus === 'waiting-material') record.ticketStatus = 'analyzing'
-    this.records.set(sessionId, record)
+    this.setRecord(sessionId, record)
     await this.persist()
     return cloneRecord(record)
   }
 
   async recordFeedback(sessionId: string, feedback: WeComFeedbackRecord): Promise<SessionOpsRecord> {
-    const record = this.records.get(sessionId) ?? baseRecord(sessionId)
+    const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.feedbacks = [...record.feedbacks, {
       ...feedback,
       reasons: [...feedback.reasons],
     }].slice(-100)
     record.updatedAt = Math.max(record.updatedAt, feedback.createdAt)
-    this.records.set(sessionId, record)
+    this.setRecord(sessionId, record)
     await this.persist()
     return cloneRecord(record)
   }
 
   query(options: QueryOptions): QueryResult {
     const q = options.query?.trim().toLocaleLowerCase()
-    const filtered = [...this.records.values()]
-      .filter(record => matches(record, options, q))
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-    const records = filtered.slice(options.offset, options.offset + options.limit).map(cloneRecord)
-    const durations = filtered.flatMap(record => record.totalDurationMs === undefined ? [] : [record.totalDurationMs])
+    const self = this
+    function *filtered() {
+      for (const record of self.allRecords()) if (matches(record, options, q)) yield record
+    }
+    // 深分页只保留 ID 和排序键，不能把前 offset 条完整记录驻留在堆中。
+    const page: { sessionId: string; updatedAt: number; order: number }[] = []
+    const keep = options.offset + options.limit
+    const rank = (a: (typeof page)[number], b: (typeof page)[number]) => a.updatedAt - b.updatedAt || b.order - a.order
+    const summary = { total: 0, active: 0, completed: 0, cancelled: 0, errors: 0, invalidRegistration: 0, averageDurationMs: 0 }
+    let durationSum = 0
+    let durationCount = 0
+    for (const record of filtered()) {
+      summary.total += 1
+      if (record.status === 'error') summary.errors += 1
+      else summary[record.status] += 1
+      if (record.registrationStatus === 'invalid') summary.invalidRegistration += 1
+      if (record.totalDurationMs !== undefined) { durationSum += record.totalDurationMs; durationCount += 1 }
+      const item = { sessionId: record.sessionId, updatedAt: record.updatedAt, order: summary.total }
+      if (page.length < keep) {
+        page.push(item)
+        for (let index = page.length - 1; index > 0;) {
+          const parent = Math.floor((index - 1) / 2)
+          if (rank(page[parent], page[index]) <= 0) break
+          ;[page[parent], page[index]] = [page[index], page[parent]]
+          index = parent
+        }
+      } else if (keep > 0 && rank(item, page[0]) > 0) {
+        page[0] = item
+        for (let index = 0;;) {
+          let child = index * 2 + 1
+          if (child >= page.length) break
+          if (child + 1 < page.length && rank(page[child + 1], page[child]) < 0) child += 1
+          if (rank(page[index], page[child]) <= 0) break
+          ;[page[index], page[child]] = [page[child], page[index]]
+          index = child
+        }
+      }
+    }
+    summary.averageDurationMs = durationCount ? Math.round(durationSum / durationCount) : 0
     return {
       generatedAt: Date.now(),
-      total: filtered.length,
-      records,
-      summary: {
-        total: filtered.length,
-        active: filtered.filter(record => record.status === 'active').length,
-        completed: filtered.filter(record => record.status === 'completed').length,
-        cancelled: filtered.filter(record => record.status === 'cancelled').length,
-        errors: filtered.filter(record => record.status === 'error').length,
-        invalidRegistration: filtered.filter(record => record.registrationStatus === 'invalid').length,
-        averageDurationMs: durations.length === 0 ? 0 : Math.round(durations.reduce((sum, value) => sum + value, 0) / durations.length),
-      },
-      analytics: buildAnalytics(filtered),
+      total: summary.total,
+      records: page.sort((a, b) => -rank(a, b)).slice(options.offset).map(item => cloneRecord(this.getRecord(item.sessionId)!)),
+      summary,
+      analytics: buildAnalytics(filtered()),
     }
   }
 
   private persist(): Promise<void> {
-    // The returned promise still rejects so callers can log/report the failure,
-    // but the chain itself is kept healthy: otherwise one failed write makes
-    // every later persist() short-circuit with the same stale error forever.
-    const write = this.writeChain.then(async () => {
-      const records = [...this.records.values()]
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, this.maxRecords)
-      await mkdir(dirname(this.filePath), { recursive: true })
-      const tempPath = `${this.filePath}.${this.tempSuffix}.${++this.writeSequence}.tmp`
-      try {
-        await writeFile(tempPath, JSON.stringify({ version: 1, records: records.map(cloneRecord) }), 'utf8')
-        await rename(tempPath, this.filePath)
-      } catch (error) {
-        await rm(tempPath, { force: true }).catch(() => undefined)
-        throw error
+    this.revision += 1
+    if (this.pendingWrite) return this.pendingWrite
+    // 同一批事件共享一次落盘承诺；写入中到达的新事件由下一轮收敛。
+    const write = Promise.resolve().then(async () => {
+      let written = -1
+      while (written !== this.revision) {
+        written = this.revision
+        await mkdir(dirname(this.filePath), { recursive: true })
+        if (!this.archive) {
+          this.archive = new DatabaseSync(this.filePath + '.sqlite')
+          this.archive.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+            CREATE TABLE IF NOT EXISTS session_ops(session_id TEXT PRIMARY KEY,record_json TEXT NOT NULL,trace_id TEXT NOT NULL DEFAULT '');`)
+        }
+        this.archive.exec('BEGIN IMMEDIATE')
+        try {
+          const save = this.archive.prepare(this.migrating
+            ? 'INSERT OR IGNORE INTO session_ops(session_id,record_json) VALUES(?,?)'
+            : 'INSERT INTO session_ops(session_id,record_json) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record_json=excluded.record_json')
+          for (const id of this.dirty) {
+            const record = this.records.get(id)
+            if (record) save.run(id, JSON.stringify(record))
+          }
+          this.archive.exec('COMMIT')
+          this.dirty.clear()
+          if (this.migrating) {
+            for (const id of this.records.keys()) {
+              const row = this.archive.prepare('SELECT record_json FROM session_ops WHERE session_id=?').get(id)
+              if (row) this.records.set(id, normalizeRecord(JSON.parse(String(row.record_json))))
+            }
+          }
+        } catch (error) { this.archive.exec('ROLLBACK'); throw error }
+        if (this.records.size > this.maxRecords) {
+          const retained = new Set([...this.records.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, this.maxRecords).map(record => record.sessionId))
+          const evicted = this.records.size - retained.size
+          for (const id of this.records.keys()) if (!retained.has(id)) this.records.delete(id)
+          console.info(JSON.stringify({ event: 'session_bi_cache_evicted', cached_records: this.records.size, evicted }))
+        }
+        // SQLite 已提交全部变更；兼容 JSON 最多每秒刷新一次，退出时强制刷新。
+        if (Date.now() - this.lastJsonWrite < 1000) continue
+        const records = [...this.records.values()].sort((a, b) => b.updatedAt - a.updatedAt)
+        const tempPath = `${this.filePath}.${this.tempSuffix}.${++this.writeSequence}.tmp`
+        try {
+          await writeFile(tempPath, JSON.stringify({ version: 1, records: records.map(cloneRecord) }), 'utf8')
+          await rename(tempPath, this.filePath)
+          this.lastJsonWrite = Date.now()
+        } catch (error) { await rm(tempPath, { force: true }).catch(() => undefined); throw error }
       }
-    })
-    this.writeChain = write.catch(() => undefined)
+    }).finally(() => { this.pendingWrite = undefined })
+    this.pendingWrite = write
     return write
   }
 }
@@ -300,93 +406,80 @@ function preserveOperationalBindings(record: MutableSessionOpsRecord, previous: 
   }
 }
 
-function buildAnalytics(records: readonly MutableSessionOpsRecord[]): QueryResult['analytics'] {
-  const teamMap = new Map<string, MutableSessionOpsRecord[]>()
-  for (const record of records) {
-    const team = record.responsibleGroup ?? '未登记'
-    const bucket = teamMap.get(team) ?? []
-    bucket.push(record)
-    teamMap.set(team, bucket)
+function buildAnalytics(records: Iterable<MutableSessionOpsRecord>): QueryResult['analytics'] {
+  // 只累加统计值，不保留全部会话、反馈或耗时样本。
+  const teams = new Map<string, { name: string; sessions: number; active: number; completed: number; errors: number; durationSum: number; durationCount: number }>()
+  const days = new Map<string, { created: number; completed: number }>()
+  const efficiencyDays = new Map<string, { sessions: number; completed: number; firstSum: number; firstCount: number; durationSum: number; durationCount: number }>()
+  const labels = new Map<string, number>(ISSUE_LABELS.map(label => [label.key, 0]))
+  const feedback = { total: 0, accurate: 0, inaccurate: 0, cancelled: 0 }
+  let total = 0, completed = 0, registered = 0, firstSum = 0, firstCount = 0, durationSum = 0, durationCount = 0
+  const trimDays = <T>(map: Map<string, T>) => {
+    if (map.size > 30) map.delete([...map.keys()].sort()[0])
   }
-  const teams = [...teamMap.entries()].map(([name, items]) => {
-    const durations = items.flatMap(item => item.totalDurationMs === undefined ? [] : [item.totalDurationMs])
-    return {
-      name,
-      sessions: items.length,
-      active: items.filter(item => item.status === 'active').length,
-      completed: items.filter(item => item.status === 'completed').length,
-      errors: items.filter(item => item.status === 'error').length,
-      completionRate: items.length === 0 ? 0 : Math.round(items.filter(item => item.status === 'completed').length / items.length * 1000) / 10,
-      averageDurationMs: durations.length === 0 ? 0 : Math.round(durations.reduce((sum, value) => sum + value, 0) / durations.length),
-    }
-  }).sort((a, b) => b.sessions - a.sessions)
-
-  const dayMap = new Map<string, { created: number; completed: number }>()
   for (const record of records) {
-    const created = new Date(record.createdAt).toISOString().slice(0, 10)
-    const createdBucket = dayMap.get(created) ?? { created: 0, completed: 0 }
-    createdBucket.created += 1
-    dayMap.set(created, createdBucket)
-    if (record.completedAt !== undefined) {
-      const completed = new Date(record.completedAt).toISOString().slice(0, 10)
-      const completedBucket = dayMap.get(completed) ?? { created: 0, completed: 0 }
-      completedBucket.completed += 1
-      dayMap.set(completed, completedBucket)
-    }
-  }
-  const trend = [...dayMap.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(-30).map(([date, value]) => ({ date, ...value }))
-  const efficiencyDayMap = new Map<string, { sessions: number; completed: number; firstResponses: number[]; durations: number[] }>()
-  for (const record of records) {
+    total += 1
+    if (record.status === 'completed') completed += 1
+    if (record.registrationStatus === 'registered') registered += 1
+    const name = record.responsibleGroup ?? '未登记'
+    const team = teams.get(name) ?? { name, sessions: 0, active: 0, completed: 0, errors: 0, durationSum: 0, durationCount: 0 }
+    team.sessions += 1
+    if (record.status === 'active') team.active += 1
+    if (record.status === 'completed') team.completed += 1
+    if (record.status === 'error') team.errors += 1
     const date = new Date(record.createdAt).toISOString().slice(0, 10)
-    const bucket = efficiencyDayMap.get(date) ?? { sessions: 0, completed: 0, firstResponses: [], durations: [] }
-    bucket.sessions += 1
-    if (record.status === 'completed') bucket.completed += 1
-    if (record.firstResponseAt !== undefined) bucket.firstResponses.push(Math.max(0, record.firstResponseAt - record.createdAt))
-    if (record.totalDurationMs !== undefined) bucket.durations.push(record.totalDurationMs)
-    efficiencyDayMap.set(date, bucket)
+    const day = days.get(date) ?? { created: 0, completed: 0 }
+    day.created += 1
+    days.set(date, day)
+    if (record.completedAt !== undefined) {
+      const completedDate = new Date(record.completedAt).toISOString().slice(0, 10)
+      const finished = days.get(completedDate) ?? { created: 0, completed: 0 }
+      finished.completed += 1
+      days.set(completedDate, finished)
+    }
+    const efficiency = efficiencyDays.get(date) ?? { sessions: 0, completed: 0, firstSum: 0, firstCount: 0, durationSum: 0, durationCount: 0 }
+    efficiency.sessions += 1
+    if (record.status === 'completed') efficiency.completed += 1
+    if (record.firstResponseAt !== undefined) {
+      const duration = Math.max(0, record.firstResponseAt - record.createdAt)
+      firstSum += duration; firstCount += 1
+      efficiency.firstSum += duration; efficiency.firstCount += 1
+    }
+    if (record.totalDurationMs !== undefined) {
+      durationSum += record.totalDurationMs; durationCount += 1
+      efficiency.durationSum += record.totalDurationMs; efficiency.durationCount += 1
+      team.durationSum += record.totalDurationMs; team.durationCount += 1
+    }
+    teams.set(name, team)
+    efficiencyDays.set(date, efficiency)
+    trimDays(days); trimDays(efficiencyDays)
+    for (const key of new Set(record.issueLabels)) labels.set(key, (labels.get(key) ?? 0) + 1)
+    for (const item of record.feedbacks) {
+      feedback.total += 1
+      if (item.rating === 'accurate') feedback.accurate += 1
+      if (item.rating === 'inaccurate') feedback.inaccurate += 1
+      if (item.rating === 'cancelled') feedback.cancelled += 1
+    }
   }
-  const efficiencyTrend = [...efficiencyDayMap.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(-30).map(([date, value]) => ({
-    date,
-    sessions: value.sessions,
-    completed: value.completed,
-    averageFirstResponseMs: average(value.firstResponses),
-    averageDurationMs: average(value.durations),
-    completionRate: value.sessions === 0 ? 0 : Math.round(value.completed / value.sessions * 1000) / 10,
-  }))
-  const firstResponses = records.flatMap(record => record.firstResponseAt === undefined ? [] : [Math.max(0, record.firstResponseAt - record.createdAt)])
-  const durations = records.flatMap(record => record.totalDurationMs === undefined ? [] : [record.totalDurationMs])
+  const average = (sum: number, count: number) => count ? Math.round(sum / count) : 0
+  const rate = (count: number, size: number) => size ? Math.round(count / size * 1000) / 10 : 0
   return {
-    teams,
-    trend,
-    efficiencyTrend,
-    labelCounts: [...new Set([...ISSUE_LABELS.map(label => label.key), ...records.flatMap(record => record.issueLabels)])].map(key => ({
-      key,
-      count: records.filter(record => record.issueLabels.includes(key)).length,
-    })).filter(item => item.count > 0).sort((a, b) => b.count - a.count),
+    teams: [...teams.values()].map(({ durationSum, durationCount, ...team }) => ({
+      ...team, completionRate: rate(team.completed, team.sessions), averageDurationMs: average(durationSum, durationCount),
+    })).sort((a, b) => b.sessions - a.sessions),
+    trend: [...days].sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, ...value })),
+    efficiencyTrend: [...efficiencyDays].sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({
+      date, sessions: value.sessions, completed: value.completed,
+      averageFirstResponseMs: average(value.firstSum, value.firstCount),
+      averageDurationMs: average(value.durationSum, value.durationCount),
+      completionRate: rate(value.completed, value.sessions),
+    })),
+    labelCounts: [...labels].filter(([, count]) => count > 0).map(([key, count]) => ({ key, count })).sort((a, b) => b.count - a.count),
     efficiency: {
-      averageFirstResponseMs: firstResponses.length === 0 ? 0 : Math.round(firstResponses.reduce((sum, value) => sum + value, 0) / firstResponses.length),
-      averageDurationMs: durations.length === 0 ? 0 : Math.round(durations.reduce((sum, value) => sum + value, 0) / durations.length),
-      completionRate: records.length === 0 ? 0 : Math.round(records.filter(record => record.status === 'completed').length / records.length * 1000) / 10,
-      registeredRate: records.length === 0 ? 0 : Math.round(records.filter(record => record.registrationStatus === 'registered').length / records.length * 1000) / 10,
+      averageFirstResponseMs: average(firstSum, firstCount), averageDurationMs: average(durationSum, durationCount),
+      completionRate: rate(completed, total), registeredRate: rate(registered, total),
     },
-    feedback: summarizeFeedback(records),
-  }
-}
-
-function average(values: readonly number[]): number {
-  return values.length === 0 ? 0 : Math.round(values.reduce((sum, value) => sum + value, 0) / values.length)
-}
-
-function summarizeFeedback(records: readonly MutableSessionOpsRecord[]): QueryResult['analytics']['feedback'] {
-  const feedbacks = records.flatMap(record => record.feedbacks)
-  const accurate = feedbacks.filter(item => item.rating === 'accurate').length
-  const inaccurate = feedbacks.filter(item => item.rating === 'inaccurate').length
-  return {
-    total: feedbacks.length,
-    accurate,
-    inaccurate,
-    cancelled: feedbacks.filter(item => item.rating === 'cancelled').length,
-    accuracyRate: accurate + inaccurate === 0 ? 0 : Math.round(accurate / (accurate + inaccurate) * 1000) / 10,
+    feedback: { ...feedback, accuracyRate: rate(feedback.accurate, feedback.accurate + feedback.inaccurate) },
   }
 }
 

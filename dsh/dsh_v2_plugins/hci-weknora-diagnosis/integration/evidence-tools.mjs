@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { opendir, readFile, realpath, stat } from 'node:fs/promises'
+import { opendir, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createGunzip, createZstdDecompress } from 'node:zlib'
@@ -21,6 +21,12 @@ const inventoryCache = new Map()
 
 function hash(value) {
   return createHash('sha256').update(value).digest('hex')
+}
+
+// 长期账本只保存片段；复制字符串可断开 V8 sliced string 对整份原文的 parent 引用。
+function detachText(value) {
+  // 按 UTF-16 复制，不能让列分页切开的代理对被 UTF-8 编码替换为 U+FFFD。
+  return Buffer.from(value, 'utf16le').toString('utf16le')
 }
 
 function bounded(value, fallback, low, high, name) {
@@ -249,24 +255,6 @@ async function resolveSourceFile(roots, inputPath) {
   return { path, target, info }
 }
 
-async function readSource(roots, inputPath, byteLimit = MAX_SOURCE_BYTES) {
-  const { path, target, info: before } = await resolveSourceFile(roots, inputPath)
-  if (before.size > byteLimit) throw new Error('Source exceeds per-file or remaining search byte budget')
-  const raw = await readFile(target)
-  const after = await stat(target)
-  if (raw.length > byteLimit || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
-    throw new Error('Source changed during read or exceeds limit')
-  }
-  if (raw.includes(0)) throw new Error('Binary source unsupported; compressed archives/SQLite require a source adapter')
-  let text
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw) } catch {
-    throw new Error('Source is not valid UTF-8 text')
-  }
-  const lines = text === '' ? [] : text.split(/\r?\n/)
-  if (lines.at(-1) === '' && /\r?\n$/.test(text)) lines.pop()
-  return { path, raw, lines, info: before }
-}
-
 function tarText(header, offset, length) {
   return header.subarray(offset, offset + length).toString('utf8').replace(/\0.*$/su, '').trim()
 }
@@ -419,41 +407,90 @@ export async function archiveInventory(roots, args = {}) {
 
 function lineCollector({ startLine = 1, lineCount = 120, maxChars = 32000, columnStart = 0, queries, matchMode = 'any', matchLimit = 30 }) {
   const decoder = new TextDecoder('utf-8', { fatal: true })
-  let remainder = ''
   let line = 0
   let chars = 0
   let binary = false
   const lines = []
   const matches = []
-  const accept = value => {
-    line += 1
-    if (queries) {
-      const matched = queries.filter(query => value.includes(query))
-      if ((matchMode === 'all' && matched.length === queries.length) || (matchMode === 'any' && matched.length > 0)) {
-        if (matches.length < matchLimit) matches.push({ line, text: value.slice(0, 1200), matched_queries: matched, excerpt_truncated: value.length > 1200 })
+  let length = 0
+  let parts = []
+  let selectedLength = 0
+  let queryTail = ''
+  let matched = new Set()
+  let pendingCR = ''
+  let selectingStopped = false
+  let consumedBytes = 0
+  let lineEndBytes = 0
+  const queryWindow = Math.max(0, ...(queries ?? []).map(query => query.length - 1))
+  const append = value => {
+    consumedBytes += Buffer.byteLength(value)
+    const from = queries ? 0 : columnStart
+    const capacity = queries ? 1200 : Math.max(0, maxChars - chars)
+    if (queries || (!selectingStopped && line + 1 >= startLine && lines.length < lineCount)) {
+      const start = Math.max(0, from - length)
+      const end = Math.min(value.length, from + capacity - length)
+      if (end > start) {
+        parts.push(detachText(value.slice(start, end)))
+        selectedLength += end - start
       }
-      return
     }
-    if (line < startLine || lines.length >= lineCount || chars >= maxChars) return
-    const available = maxChars - chars
-    const sliced = value.slice(columnStart, columnStart + available)
-    lines.push({ line, text: sliced, ...(columnStart > 0 ? { column_start: columnStart } : {}),
-      ...(columnStart > 0 || sliced.length < value.length ? { line_truncated: true, total_chars: value.length, next_column: columnStart + sliced.length < value.length ? columnStart + sliced.length : null } : {}) })
-    chars += sliced.length + 1
+    if (queries) {
+      const window = queryTail + value
+      for (const query of queries) if (window.includes(query)) matched.add(query)
+      queryTail = queryWindow ? detachText(window.slice(-queryWindow)) : ''
+    }
+    length += value.length
+  }
+  const complete = () => {
+    line += 1
+    lineEndBytes = consumedBytes
+    const text = parts.join('')
+    if (queries) {
+      if ((matchMode === 'all' ? matched.size === queries.length : matched.size > 0) && matches.length < matchLimit) {
+        matches.push({ line, text, matched_queries: queries.filter(query => matched.has(query)), excerpt_truncated: length > 1200 })
+      }
+    } else if (!selectingStopped && line >= startLine && lines.length < lineCount && chars < maxChars) {
+      lines.push({ line, text, ...(columnStart > 0 ? { column_start: columnStart } : {}),
+        ...(columnStart > 0 || selectedLength < length ? { line_truncated: true, total_chars: length, next_column: columnStart + selectedLength < length ? columnStart + selectedLength : null } : {}) })
+      chars += selectedLength + 1
+      selectingStopped = selectedLength < length - columnStart
+    }
+    length = 0
+    parts = []
+    selectedLength = 0
+    matched = new Set()
+    queryTail = ''
+  }
+  const consumeText = text => {
+    let value = pendingCR + text
+    pendingCR = value.endsWith('\r') ? '\r' : ''
+    if (pendingCR) value = value.slice(0, -1)
+    let start = 0
+    let end
+    while ((end = value.indexOf('\n', start)) !== -1) {
+      const cr = end > start && value[end - 1] === '\r'
+      append(value.slice(start, cr ? end - 1 : end))
+      consumedBytes += cr ? 2 : 1
+      complete()
+      start = end + 1
+      if (queries && matches.length >= matchLimit) return
+    }
+    append(value.slice(start))
   }
   return {
-    get done() { return lines.length >= lineCount || chars >= maxChars },
+    get done() { return queries ? matches.length >= matchLimit : selectingStopped || lines.length >= lineCount || chars >= maxChars },
+    get cursorBytes() { return lineEndBytes },
+    get result() { return { lines, matches, total_lines: line, binary } },
     consume(chunk) {
       if (chunk.includes(0)) { binary = true; return }
-      const value = decoder.decode(chunk, { stream: true })
-      const parts = (remainder + value).split(/\r?\n/u)
-      remainder = parts.pop() ?? ''
-      if (remainder.length > MAX_SOURCE_BYTES) throw new Error('Single source line exceeds 64 MiB adapter limit')
-      for (const part of parts) accept(part)
+      consumeText(decoder.decode(chunk, { stream: true }))
     },
-    finish() {
-      const tail = decoder.decode()
-      if (remainder || tail) accept(remainder + tail)
+    finish(exhausted = true) {
+      if (exhausted && (!queries || matches.length < matchLimit)) {
+        consumeText(decoder.decode())
+        if (pendingCR) { append(pendingCR); pendingCR = '' }
+        if (length) complete()
+      }
       return { lines, matches, total_lines: line, binary }
     },
   }
@@ -621,7 +658,7 @@ export async function read(roots, args = {}) {
         if (bytes >= MAX_ARCHIVE_STREAM_BYTES || Date.now() - started > DEFAULT_ARCHIVE_TIME_MS) throw new Error('Large source read budget exhausted; narrow the line range')
       }
     } finally { stream.destroy() }
-    const result = collector.finish()
+    const result = collector.finish(exhausted)
     const after = await stat(resolved.target)
     if (after.size !== resolved.info.size || after.mtimeMs !== resolved.info.mtimeMs) throw new Error('Source changed during read')
     if (result.binary) throw new Error('Binary source unsupported; use a source adapter')
@@ -636,85 +673,69 @@ export async function read(roots, args = {}) {
       truncated: !exhausted || endLine < result.total_lines, next_line: !exhausted || endLine < result.total_lines ? endLine + 1 : null,
       file_mtime_ms: after.mtimeMs, mtime_is_event_time: false }
   }
-  const source = await readSource(roots, args.path)
-  if (startLine > Math.max(1, source.lines.length)) throw new Error('start_line exceeds source length')
-  const lines = []
-  let chars = 0
-  for (let index = startLine - 1; index < Math.min(source.lines.length, startLine - 1 + lineCount); index += 1) {
-    const value = source.lines[index]
-    const available = maxChars - chars
-    if (available <= 0) break
-    const sliced = value.slice(columnStart, columnStart + available)
-    lines.push({
-      line: index + 1,
-      text: sliced,
-      ...(columnStart > 0 ? { column_start: columnStart } : {}),
-      ...(columnStart > 0 || sliced.length < value.length
-        ? { line_truncated: true, total_chars: value.length, next_column: columnStart + sliced.length < value.length ? columnStart + sliced.length : null }
-        : {}),
-    })
-    chars += sliced.length
-    if (chars < maxChars) chars += 1
-    if (sliced.length < value.length - columnStart) break
+  const collector = lineCollector({ startLine, lineCount, maxChars, columnStart })
+  const digest = createHash('sha256')
+  const stream = createReadStream(resolved.target)
+  let bytes = 0
+  try {
+    for await (const chunk of stream) {
+      bytes += chunk.length
+      if (bytes > MAX_SOURCE_BYTES) throw new Error('Source exceeds per-file or remaining search byte budget')
+      digest.update(chunk)
+      collector.consume(chunk)
+    }
+  } finally { stream.destroy() }
+  const after = await stat(resolved.target)
+  if (bytes !== resolved.info.size || resolved.info.size !== after.size || resolved.info.mtimeMs !== after.mtimeMs) {
+    throw new Error('Source changed during read')
   }
-  const endLine = lines.at(-1)?.line ?? 0
-  const sha = hash(source.raw)
+  const result = collector.finish()
+  if (result.binary) throw new Error('Binary source unsupported; use a source adapter')
+  if (!result.lines.length) throw new Error('start_line exceeds source length')
+  const endLine = result.lines.at(-1).line
+  const sha = digest.digest('hex')
   const currentScope = scope(roots)
   return {
     ...currentScope,
-    path: source.path,
+    path: resolved.path,
     source_sha256: sha,
-    citation_id: `E:${currentScope.scope_id}:${hash(source.path).slice(0, 12)}:${sha.slice(0, 16)}:L${startLine}-${endLine}`,
+    citation_id: `E:${currentScope.scope_id}:${hash(resolved.path).slice(0, 12)}:${sha.slice(0, 16)}:L${startLine}-${endLine}`,
     start_line: startLine,
     end_line: endLine,
-    total_lines: source.lines.length,
-    lines,
-    file_mtime_ms: source.info.mtimeMs,
+    total_lines: result.total_lines,
+    lines: result.lines,
+    file_mtime_ms: resolved.info.mtimeMs,
     mtime_is_event_time: false,
-    truncated: endLine < source.lines.length,
-    next_line: endLine < source.lines.length ? endLine + 1 : null,
+    truncated: endLine < result.total_lines,
+    next_line: endLine < result.total_lines ? endLine + 1 : null,
   }
 }
 
 // 从行边界按字节接续，避免大文件超过 64 MiB 后整文件跳过或每次从头扫描。
 async function searchFile(roots, path, queries, matchMode, limit, byteBudget, startByte = 0, startLine = 0) {
   const source = await resolveSourceFile(roots, path)
-  const matches = []
+  const collector = lineCollector({ queries, matchMode, matchLimit: limit })
   let bytesRead = 0
-  let cursorByte = startByte
-  let line = startLine
-  let pending = Buffer.alloc(0)
   let limited = false
-  const decoder = new TextDecoder('utf-8', { fatal: true })
-  const consume = (raw, bytes) => {
-    if (raw.includes(0)) throw new Error('Binary source unsupported; use a source adapter')
-    const text = decoder.decode(raw).replace(/\r$/u, '')
-    line += 1
-    cursorByte += bytes
-    const matchedQueries = queries.filter(item => text.includes(item))
-    if (matchMode === 'all' ? matchedQueries.length === queries.length : matchedQueries.length > 0) {
-      matches.push({ path, line, text: text.slice(0, 1200), matched_queries: matchedQueries, excerpt_truncated: text.length > 1200, needs_read: true })
-    }
-    return matches.length >= limit
-  }
+  let result
   if (startByte < source.info.size) {
     const stream = createReadStream(source.target, { start: startByte, end: startByte + byteBudget - 1 })
     try {
       for await (const chunk of stream) {
         bytesRead += chunk.length
-        pending = Buffer.concat([pending, chunk])
-        let newline
-        while ((newline = pending.indexOf(10)) >= 0) {
-          const reached = consume(pending.subarray(0, newline), newline + 1)
-          pending = pending.subarray(newline + 1)
-          if (reached) { limited = true; break }
-        }
-        if (limited) break
+        collector.consume(chunk)
+        if (collector.done) { limited = true; break }
       }
     } finally { stream.destroy() }
     const eof = startByte + bytesRead >= source.info.size
-    if (!limited && eof && pending.length) consume(pending, pending.length)
+    // 扫描预算结束时不能把半行冒充完整命中；游标停留在最后完整行。
+    if (limited || eof) result = collector.finish()
   }
+  result ??= collector.result
+  if (result.binary) throw new Error('Binary source unsupported; use a source adapter')
+  const cursorByte = startByte + collector.cursorBytes
+  const line = startLine + result.total_lines
+  const matches = result.matches.map(match => ({ ...match, path, line: startLine + match.line, needs_read: true }))
   const after = await stat(source.target)
   if (source.info.size !== after.size || source.info.mtimeMs !== after.mtimeMs) throw new Error('Source changed during search')
   return { matches, bytesRead, cursorByte, line, complete: cursorByte >= source.info.size, limited }

@@ -34,6 +34,42 @@ function groupMessage(chatid: string, msgid: string, content = 'hello'): never {
 }
 
 describe('ConversationManager', () => {
+  it('恢复历史只记住路径，不预先创建工作区', async () => {
+    const create = vi.fn()
+    const manager = new ConversationManager({
+      sessionPersistence: { list: async () => Array.from({ length: 100 }, (_, index) => ({ id: `wecom-${index}`, cwd: `/work/${index}` })) },
+      workspaceRegistry: { create },
+    } as never, testConfig(), vi.fn())
+    try {
+      await manager.initialize()
+      expect(create).not.toHaveBeenCalled()
+    } finally { await manager.dispose() }
+  })
+
+  it('仅回收闲置 Agent，活动轮次和排队会话保持有效', async () => {
+    const manager = new ConversationManager({} as never, testConfig({ idleSessionMs: 1000 }), vi.fn())
+    const internals = manager as unknown as {
+      bindings: Map<string, unknown>; lastUsed: Map<string, number>; activeTurns: Map<string, string>; queues: Map<string, Promise<void>>;
+      sweepIdle(): Promise<void>
+    }
+    const idle = vi.fn(async () => undefined)
+    const active = vi.fn(async () => undefined)
+    const queued = vi.fn(async () => undefined)
+    internals.bindings.set('idle', { agent: { status: 'idle' }, release: idle })
+    internals.bindings.set('active', { agent: { status: 'idle' }, release: active })
+    internals.bindings.set('queued-n1', { agent: { status: 'idle' }, release: queued })
+    for (const id of internals.bindings.keys()) internals.lastUsed.set(id, 0)
+    internals.activeTurns.set('active', 'chat')
+    internals.queues.set('queued', Promise.resolve())
+    try {
+      await internals.sweepIdle()
+      expect(idle).toHaveBeenCalledOnce()
+      expect(active).not.toHaveBeenCalled()
+      expect(queued).not.toHaveBeenCalled()
+      expect(internals.bindings.size).toBe(2)
+    } finally { await manager.dispose() }
+  })
+
   it('creates a preset-composed Harness agent with WeCom-scoped instructions', async () => {
     const config = testConfig()
     const events: unknown[] = []

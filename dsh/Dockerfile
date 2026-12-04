@@ -71,6 +71,7 @@ RUN mkdir -p /work /home/dsh /run/dsh \
 # 注意：CI 的构建上下文是仓库根目录（matrix.context = "."），
 # 不是本文件所在目录，因此路径必须带 dsh/ 前缀。
 COPY dsh/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY dsh/heap-diagnostics.cjs /opt/dsh-heap-diagnostics.cjs
 COPY dsh/docker-compose-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
 # 插件以固定目录进入镜像。版本由镜像 tag 和目录内 package.json/.plugin-digest
 # 共同标识，Helm/环境仓无需再随每个插件版本改 tgz 文件名。

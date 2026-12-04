@@ -22,6 +22,7 @@ from app.routes import case_insights
 from app.services.dsh_diagnosis_service import (
     _scrub,
     decode_zstd_frames,
+    parse_session_file,
     parse_session_text,
     resolve_binding,
 )
@@ -100,6 +101,20 @@ def test_decode_reads_all_frames_not_just_first():
     assert "user/message" in decoded
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+def test_file_ingest_streams_input_and_bounds_decoded_bytes(tmp_path, monkeypatch, compressed):
+    """不允许先读全文件，正文必须严格受字节上限约束。"""
+    from pathlib import Path
+
+    content = _session_lines(assistant_texts=["x" * 10000]).encode()
+    path = tmp_path / ("session.jsonl.zstd" if compressed else "session.jsonl")
+    path.write_bytes(zstandard.ZstdCompressor().compress(content) if compressed else content)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("must stream input"))
+    _, decoded = parse_session_file(path, max_bytes=1024)
+    assert len(decoded) == 1024
+    assert decoded == content[:1024]
+
+
 def test_decode_tolerates_truncated_tail_frame():
     """会话正在写入时最后一帧可能不完整：必须返回已解出的部分而不是抛错。"""
     raw = _frame({"type": "session", "id": "s2"}) + _frame({"type": "user/message"})[:20]
@@ -111,7 +126,7 @@ def test_decode_tolerates_truncated_tail_frame():
 def test_parse_builds_transcript_and_uses_last_assistant_as_conclusion():
     text = _session_lines(
         title="虚拟机快照删除失败排查",
-        user_texts=["[WeCom log task directory: \"Q2026103000409\"; 看看快照"],
+        user_texts=['[WeCom log task directory: "Q2026103000409"; 看看快照'],
         assistant_texts=["先列目录。", "## 一、根本原因\n\n存储池空间不足。"],
     )
     parsed = parse_session_text(text)
@@ -277,6 +292,7 @@ async def test_get_session_prefers_app_state_manager():
     两个管理端点恒返 500「Database not initialized」，而启动日志与健康检查全绿。
     这条用例锁住 app.state 兜底，避免同类漏接再次静默。
     """
+
     class _Manager:
         def __init__(self) -> None:
             self.called = False
@@ -349,9 +365,7 @@ def test_scrub_keeps_json_valid_when_text_contains_literal_escape_sequences():
 def test_scrub_handles_nested_structures():
     """messages 里的 name / tool_calls 等非文本字段也要清洗。"""
     payload = _scrub(
-        [
-            {"role": "assistant", "text": "a\x00b", "tool_calls": [{"name": "bash\x00", "arguments": "x\x00y"}]}
-        ]
+        [{"role": "assistant", "text": "a\x00b", "tool_calls": [{"name": "bash\x00", "arguments": "x\x00y"}]}]
     )
 
     assert payload[0]["text"] == "ab"

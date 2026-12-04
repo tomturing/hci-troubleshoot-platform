@@ -237,6 +237,7 @@ def test_dsh_common_and_shared_plugin_paths_update_both_deploy_keys():
     both = {"dsh", "dshOffline"}
     for path in (
         "dsh/Dockerfile",
+        "dsh/heap-diagnostics.cjs",
         "dsh/plugin-manifest.json",
         "scripts/dsh/manage-plugins.mjs",
         "dsh/dsh_v2_plugins/ip-redactor/src/index.ts",

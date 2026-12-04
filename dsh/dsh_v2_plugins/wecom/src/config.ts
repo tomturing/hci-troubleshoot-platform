@@ -55,6 +55,8 @@ export interface Config {
   maxInboundFileBytes: number
   maxOutboundFileBytes: number
   systemPrompt: string
+  idleSessionMs?: number
+  maxLiveSessions?: number
 }
 
 /** Runtime-validated plugin configuration. */
@@ -88,6 +90,8 @@ export const Config: z<Config> = z.object({
   sendRetries: z.number().step(1).min(0).max(5).default(2),
   maxReplyBytes: z.number().step(1).min(100).max(20_480).default(20_000),
   maxSeenMessageIds: z.number().step(1).min(100).max(100_000).default(5_000),
+  idleSessionMs: z.number().step(1).min(1_000).default(900_000),
+  maxLiveSessions: z.number().step(1).min(1).max(1_000).default(64),
   maxInboundFileBytes: z.number().step(1).min(1).max(WECOM_FILE_MAX_BYTES).default(WECOM_FILE_MAX_BYTES),
   maxOutboundFileBytes: z.number().step(1).min(1).max(WECOM_FILE_MAX_BYTES).default(WECOM_FILE_MAX_BYTES),
   systemPrompt: z.string().default(

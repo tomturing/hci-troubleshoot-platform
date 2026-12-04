@@ -22,6 +22,9 @@
 #                     <DSH_HOME>/skills/<name>（目标已存在则保留现场版本）
 #   DSH_SEED_GLOBAL_INSTRUCTIONS
 #                     true 时把镜像内的全局指令覆盖写入 <DSH_HOME>/AGENTS.md
+#   DSH_HEAP_SNAPSHOT_ON_TERM
+#                     true（默认）时，收到 SIGTERM/SIGINT 前让 Node 写入一次堆快照；
+#                     快照保存在 DSH_HOME/heap-snapshots，最多保留 3 份。
 #
 # 说明：token 只在抓取成功的那一刻写入一次。它每次进程启动都会变化，
 # 因此消费方（api-gateway）每次请求都实时拉取，不缓存、不落盘到集群外。
@@ -39,8 +42,24 @@ TOKEN_DIR="${TOKEN_DIR:-/run/dsh}"
 LOG_FILE="${TOKEN_DIR}/dsh.log"
 TOKEN_FILE="${TOKEN_DIR}/token"
 PROFILE_DIR="${DSH_HOME}/profiles/${DSH_PROFILE}"
+HEAP_SNAPSHOT_ENABLED="${DSH_HEAP_SNAPSHOT_ON_TERM:-true}"
+HEAP_SNAPSHOT_DIR="${DSH_HEAP_SNAPSHOT_DIR:-${DSH_HOME}/heap-snapshots}"
+HEAP_SNAPSHOT_MAX_FILES="${DSH_HEAP_SNAPSHOT_MAX_FILES:-3}"
+HEAP_SNAPSHOT_TIMEOUT_SECONDS="${DSH_HEAP_SNAPSHOT_TIMEOUT_SECONDS:-20}"
+case "$HEAP_SNAPSHOT_TIMEOUT_SECONDS" in
+    ''|*[!0-9]*) HEAP_SNAPSHOT_TIMEOUT_SECONDS=20 ;;
+esac
+if [ "${#HEAP_SNAPSHOT_TIMEOUT_SECONDS}" -gt 2 ]; then HEAP_SNAPSHOT_TIMEOUT_SECONDS=20; fi
+if [ "$HEAP_SNAPSHOT_TIMEOUT_SECONDS" -gt 20 ] || [ "$HEAP_SNAPSHOT_TIMEOUT_SECONDS" -lt 1 ]; then
+    HEAP_SNAPSHOT_TIMEOUT_SECONDS=20
+fi
+HEAP_DIAGNOSTICS_MODULE="${DSH_HEAP_DIAGNOSTICS_MODULE:-/opt/dsh-heap-diagnostics.cjs}"
+TERMINATION_HANDLED=0
 
 mkdir -p "$PROFILE_DIR"
+if [ "$HEAP_SNAPSHOT_ENABLED" = "true" ] || [ "$HEAP_SNAPSHOT_ENABLED" = "1" ]; then
+    mkdir -p "$HEAP_SNAPSHOT_DIR"
+fi
 
 # 持久化 home 会保留上一次部署的 profile 依赖。镜像升级移除旧制品后，pnpm 解析
 # 已不存在的 file: 目标会在插件安装阶段直接失败并触发 CrashLoop，因此启动前
@@ -235,7 +254,7 @@ fi
 mkdir -p "$TOKEN_DIR"
 # token 卷会跨容器重建保留；必须先清掉上一进程的凭据，避免新进程尚未就绪时
 # api-gateway 继续下发旧 token，浏览器随后收到 DSH 的 404（一次性 token 已失效）。
-rm -f "$TOKEN_FILE" "${TOKEN_FILE}.tmp"
+rm -f "$TOKEN_FILE" "${TOKEN_FILE}.tmp" "${TOKEN_DIR}/heap-snapshot-ready"
 : > "$LOG_FILE"
 
 # ---- 技能管理服务 ----
@@ -266,8 +285,51 @@ set -- "$@" \
     --public-url "$DSH_PUBLIC_URL" \
     --trusted-host "$DSH_TRUSTED_HOST" \
     --no-open
+if { [ "$HEAP_SNAPSHOT_ENABLED" = "true" ] || [ "$HEAP_SNAPSHOT_ENABLED" = "1" ]; } && [ -f "$HEAP_DIAGNOSTICS_MODULE" ]; then
+    export DSH_HEAP_SNAPSHOT_DIR="$HEAP_SNAPSHOT_DIR" DSH_HEAP_SNAPSHOT_MAX_FILES="$HEAP_SNAPSHOT_MAX_FILES" TOKEN_DIR
+    node "$HEAP_DIAGNOSTICS_MODULE" || true
+    # 仅给主 DSH 进程加载诊断器，不能让插件安装、技能服务也触发自动快照。
+    shift
+    set -- node --require "$HEAP_DIAGNOSTICS_MODULE" "$(command -v dsh)" "$@"
+fi
 "$@" > "$LOG_FILE" 2>&1 &
 DSH_PID=$!
+
+capture_heap_snapshot() {
+    [ "$HEAP_SNAPSHOT_ENABLED" = "true" ] || [ "$HEAP_SNAPSHOT_ENABLED" = "1" ] || return 0
+    kill -0 "$DSH_PID" 2>/dev/null || return 0
+    # 只有诊断器明确写入同一 PID 的就绪文件后，SIGUSR2 才是安全的采集信号。
+    [ "$(cat "${TOKEN_DIR}/heap-snapshot-ready" 2>/dev/null || true)" = "$DSH_PID" ] || return 0
+    rm -f "${TOKEN_DIR}/heap-snapshot-done.${DSH_PID}"
+    if kill -USR2 "$DSH_PID" 2>/dev/null; then
+        ELAPSED=0
+        while [ "$ELAPSED" -lt "$HEAP_SNAPSHOT_TIMEOUT_SECONDS" ]; do
+            [ ! -f "${TOKEN_DIR}/heap-snapshot-done.${DSH_PID}" ] || return 0
+            kill -0 "$DSH_PID" 2>/dev/null || return 0
+            sleep 1
+            ELAPSED=$((ELAPSED + 1))
+        done
+        echo "[dsh-entrypoint] WARN: 堆快照采集等待超时，继续有界退出" >&2
+    fi
+}
+
+handle_termination() {
+    [ "$TERMINATION_HANDLED" -eq 0 ] || return 0
+    TERMINATION_HANDLED=1
+    capture_heap_snapshot
+    kill -TERM "$DSH_PID" 2>/dev/null || true
+    # 采集最多 20 秒，再给主进程 5 秒收尾，整体小于默认 30 秒优雅期。
+    SHUTDOWN_WAIT=0
+    while kill -0 "$DSH_PID" 2>/dev/null && [ "$SHUTDOWN_WAIT" -lt 5 ]; do
+        sleep 1
+        SHUTDOWN_WAIT=$((SHUTDOWN_WAIT + 1))
+    done
+    kill "${TAIL_PID:-}" 2>/dev/null || true
+    exit 143
+}
+
+set +e
+trap handle_termination TERM INT
 
 # 把日志持续转发到容器 stdout，避免重定向到文件后 kubectl logs 看不到内容
 tail -f "$LOG_FILE" &
