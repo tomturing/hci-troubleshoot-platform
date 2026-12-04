@@ -8,6 +8,8 @@ export const inject = ['tools']
 
 const ledgers = new WeakMap()
 const DEFAULT_TOP_N = 3
+const MAX_EVIDENCE_RECORDS = 256
+const MAX_EVIDENCE_TEXT_BYTES = 8 * 1024 * 1024
 const INVESTIGATION_TOOLS = new Set(['hci_quick_ask', 'hci_reasoning_ask'])
 export function investigationKbSearchEnabled(agent, configuredDefault = true) {
   return investigationSetting(caseAgent(agent), configuredDefault)
@@ -50,6 +52,15 @@ function ledger(agent) {
     value = { issueKey, required: new Set(stored?.required), read: new Set(stored?.read), evidence: new Set(stored?.evidence), searches: stored?.searches ?? [] }
     for (const key of ['evidenceRecords', 'documents', 'originalIds', 'originalTitles', 'originalUrls']) value[key] = new Map(stored?.[key])
     value.judgments = stored?.judgments ?? []
+    value.evidenceBudgetError = stored?.evidenceBudgetError
+    // 恢复也必须经过同一预算边界，保留既有持久化记录供人工复核。
+    const restored = value.evidenceRecords
+    value.evidenceRecords = new Map()
+    value.evidence = new Set()
+    for (const [id, record] of restored) rememberEvidence(value, {
+      citation_id: id, path: record.path, lines: record.lines.map(text => ({ text })), support_root: record.sourceRoot,
+    }, record.tool, record.arguments)
+    value.restoreBudgetError = restored.size > value.evidenceRecords.size
     value.mandatory = new Set(stored?.mandatory)
     value.decisions = new Map(stored?.decisions)
     if (!stored) restoreEvents(value, issueContext(owner).events)
@@ -63,7 +74,9 @@ function saveLedger(agent) {
   const { core, sessionId } = caseStateContext(owner)
   if (!sessionId || !core) return
   const state = ledger(owner)
-  const saved = { searches: state.searches, judgments: state.judgments }
+  // 旧账本超预算时保留持久化原件，不能用部分恢复结果覆盖完整证据。
+  if (state.restoreBudgetError) return
+  const saved = { searches: state.searches, judgments: state.judgments, evidenceBudgetError: state.evidenceBudgetError }
   for (const key of ['required', 'mandatory', 'decisions', 'read', 'evidence', 'evidenceRecords', 'documents', 'originalIds', 'originalTitles', 'originalUrls']) saved[key] = [...state[key]]
   core.saveDiagnosisState(sessionId, state.issueKey, 'ledger', saved)
 }
@@ -86,11 +99,21 @@ function resultJson(result) {
 
 function rememberEvidence(state, payload, tool, args) {
   if (typeof payload?.citation_id !== 'string' || typeof payload.path !== 'string' || !Array.isArray(payload.lines)) return
+  const lines = payload.lines.map(line => line?.text).filter(line => typeof line === 'string')
+  const previous = state.evidenceRecords.get(payload.citation_id)
+  const textBytes = record => record.lines.reduce((size, line) => size + Buffer.byteLength(line, 'utf8'), 0)
+  const currentBytes = [...state.evidenceRecords.values()].reduce((sum, record) => sum + textBytes(record), 0)
+  const nextBytes = currentBytes - (previous ? textBytes(previous) : 0) + textBytes({ lines })
+  if ((!previous && state.evidenceRecords.size >= MAX_EVIDENCE_RECORDS) || nextBytes > MAX_EVIDENCE_TEXT_BYTES) {
+    state.evidenceBudgetError = `证据账本已达到内存预算（最多 ${MAX_EVIDENCE_RECORDS} 条或 ${MAX_EVIDENCE_TEXT_BYTES} UTF-8 字节），请先收敛当前问题或开始新的诊断问题后再读取更多证据`
+    return false
+  }
   state.evidence.add(payload.citation_id)
   state.evidenceRecords.set(payload.citation_id, {
-    path: payload.path, lines: payload.lines.map(line => line?.text).filter(line => typeof line === 'string'),
+    path: payload.path, lines,
     tool, arguments: args, sourceRoot: payload.support_root,
   })
+  return true
 }
 
 function restoreEvents(state, events) {
@@ -263,6 +286,7 @@ export function validateSummary(agent, summary, rootCauseStatus = 'undetermined'
     && item.title && !summary.includes(item.title))
   const exposedKnowledgeIds = citations.filter(item => summary.includes(item.knowledge_id))
   const errors = []
+  if (state.evidenceBudgetError) errors.push(state.evidenceBudgetError)
   if (missing.length) errors.push(`必须通过 hci_kb_read_document 回读这些候选后才能收尾: ${missing.join(', ')}`)
   if (unlinkedCaseReferences.length) errors.push(`报告中的案例 ID 必须使用正文原文链接: ${[...new Set(unlinkedCaseReferences.map(match => match[1]))].join(', ')}`)
   if (unverifiedCaseLinks.length) errors.push(`报告中的案例链接必须先通过 hci_kb_read_document 回读核验: ${[...new Set(unverifiedCaseLinks.map(match => match[1]))].join(', ')}`)
@@ -352,7 +376,10 @@ export function apply(ctx, config = {}) {
       const payload = resultJson(result)
       const state = ledger(exec.agent)
       if (typeof payload?.citation_id === 'string') {
-        rememberEvidence(state, payload, exec.name, exec.arguments)
+        if (rememberEvidence(state, payload, exec.name, exec.arguments) === false) {
+          saveLedger(exec.agent)
+          return { ...result, isError: true, value: { error: 'EVIDENCE_BUDGET_EXCEEDED', message: state.evidenceBudgetError } }
+        }
         try { caseCore?.recordEvidence?.(durable.sessionId, payload, durable.ticketDirectory) } catch { /* best effort */ }
       }
     }
@@ -397,7 +424,7 @@ export function apply(ctx, config = {}) {
       const missing = required.filter(id => !state.read.has(id))
       const citationMissing = documents.filter(item => required.includes(item.knowledge_id) && (!item.title || !item.original_id || !item.original_url))
       return {
-        ready: missing.length === 0 && citationMissing.length === 0,
+        ready: !state.evidenceBudgetError && missing.length === 0 && citationMissing.length === 0,
         required,
         read: [...state.read],
         missing,
@@ -407,6 +434,7 @@ export function apply(ctx, config = {}) {
         instruction: '先补齐 missing/citation_missing，再使用 citation_templates 原样引用；只列入与判断有关的案例，重复提及案例 ID 时也使用同一链接。报告先完成一次检查，再提交 hci_finalize。',
         evidence: [...state.evidence],
         evidence_records: [...state.evidenceRecords].map(([id, record]) => ({ citation_id: id, path: record.path })),
+        evidence_budget_error: state.evidenceBudgetError,
         judgments: state.judgments,
         candidate_decisions: [...state.decisions.values()],
         issue: issueContext(caseAgent(exec.agent)).issueKey,

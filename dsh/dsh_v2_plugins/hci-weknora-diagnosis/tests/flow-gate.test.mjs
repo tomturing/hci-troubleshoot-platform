@@ -22,8 +22,55 @@ function fixture() {
     caseTopN: 3,
     playbookTopN: 2,
   })
-  return { guards, middleware, registered }
+  return { guards, middleware, registered, ctx }
 }
+
+test('restoring an over-budget legacy ledger blocks finalization without overwriting its durable original', async () => {
+  const { ctx, registered } = fixture()
+  const stored = { evidenceRecords: Array.from({ length: 257 }, (_, index) => [`E:${index}`, {
+    path: 'a.log', lines: ['legacy evidence'], tool: 'mcp__hci_weknora__support_read', arguments: {},
+  }]) }
+  let saved = 0
+  const core = {
+    getDiagnosisState: (_session, _issue, key) => key === 'ledger' ? stored : undefined,
+    saveDiagnosisState: () => { saved += 1 },
+  }
+  ctx.get = name => name === 'hciCaseCore' ? core : undefined
+  const agent = { id: 'legacy-budget', ctx }
+  const status = await registered.get('hci_evidence_status').execute({}, { agent })
+  assert.equal(status.ready, false)
+  assert.equal(status.evidence_records.length, 256)
+  assert.equal(saved, 0)
+  assert.equal(stored.evidenceRecords.length, 257)
+  assert.equal(validateSummary(agent, '资料不足', 'undetermined', 'answer').valid, false)
+})
+
+test('evidence budget rejects the tool and both conclusion gates without deleting accepted evidence', async () => {
+  const { middleware, registered } = fixture()
+  const agent = {}
+  let result
+  for (let index = 0; index <= 256; index += 1) {
+    result = await middleware[0]({ agent, name: 'mcp__hci_weknora__support_read', arguments: {} }, async () => ({
+      isError: false, value: { citation_id: `E:${index}`, path: 'a.log', lines: [{ text: 'accepted evidence' }] },
+    }))
+  }
+  assert.equal(result.isError, true)
+  assert.equal(result.value.error, 'EVIDENCE_BUDGET_EXCEEDED')
+  const status = await registered.get('hci_evidence_status').execute({}, { agent })
+  assert.equal(status.evidence_records.length, 256)
+  assert.equal(status.ready, false)
+  assert.equal(validateSummary(agent, '资料不足', 'undetermined', 'answer').valid, false)
+})
+
+test('replacing an existing citation is checked against UTF-8 bytes', async () => {
+  const { middleware } = fixture()
+  const agent = {}
+  const execute = text => middleware[0]({ agent, name: 'mcp__hci_weknora__support_read', arguments: {} }, async () => ({
+    isError: false, value: { citation_id: 'E:same', path: 'a.log', lines: [{ text }] },
+  }))
+  assert.equal((await execute('old evidence')).isError, false)
+  assert.equal((await execute('中'.repeat(3 * 1024 * 1024))).isError, true)
+})
 
 test('search scope is explicit and topN is document-deduplicated', async () => {
   const { guards, middleware } = fixture()

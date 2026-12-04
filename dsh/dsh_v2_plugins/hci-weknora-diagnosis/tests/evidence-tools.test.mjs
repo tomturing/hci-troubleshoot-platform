@@ -107,9 +107,12 @@ test('inventory traversal can resume past an entry limit without losing sibling 
 test('streaming search and read support a source beyond the former 64 MiB ceiling', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'hci-large-source-'))
   try {
-    const text = 'x'.repeat(1023) + '\n'
+    // 1027 字节一行，保证 64 KiB 块边界会切进 UTF-8 字符。
+    const text = '中'.repeat(342) + '\n'
     await writeFile(resolve(root, 'large.log'), text.repeat(65537) + 'node-a needle\n')
     const roots = { root: await realpath(root) }
+    const firstLine = await read(roots, { path: 'large.log', start_line: 1, line_count: 1 })
+    assert.equal(firstLine.lines[0].text, text.trimEnd())
     const first = await search(roots, { query: 'needle' })
     assert.equal(first.coverage, 'partial_byte_budget')
     const second = await search(roots, { query: 'needle', after_path: first.next_after_path, after_byte: first.next_after_byte, after_line: first.next_after_line })
@@ -384,4 +387,33 @@ test('long source lines are returned in resumable character slices', async () =>
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('streamed long lines preserve column pages, cross-chunk queries and CRLF byte cursors', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-memory-lines-'))
+  try {
+    const text = 'x'.repeat(65534) + '中文needle' + 'y'.repeat(1024 * 1024) + '\r\nnext needle\r\n'
+    await writeFile(resolve(root, 'long.log'), text)
+    const roots = { root: await realpath(root) }
+    const first = await search(roots, { query: '中文needle', limit: 1 })
+    assert.equal(first.matches[0].line, 1)
+    assert.equal(first.matches[0].text.length, 1200)
+    const second = await search(roots, { query: 'needle', after_path: first.next_after_path, after_byte: first.next_after_byte, after_line: first.next_after_line })
+    assert.equal(second.matches[0].line, 2)
+    assert.equal(second.matches[0].text, 'next needle')
+    const readBack = await read(roots, { path: 'long.log', start_line: 1, line_count: 1, column_start: 65534, max_chars: 8 })
+    assert.equal(readBack.lines[0].text, '中文needle')
+    assert.equal(readBack.total_lines, 2)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('column pagination does not replace a split UTF-16 surrogate pair', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-utf16-page-'))
+  try {
+    await writeFile(resolve(root, 'unicode.log'), '😀tail\n')
+    const roots = { root: await realpath(root) }
+    const first = await read(roots, { path: 'unicode.log', max_chars: 1 })
+    const second = await read(roots, { path: 'unicode.log', column_start: 1, max_chars: 1 })
+    assert.equal(first.lines[0].text + second.lines[0].text, '😀')
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

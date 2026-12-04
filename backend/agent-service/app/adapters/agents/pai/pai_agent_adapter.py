@@ -107,7 +107,9 @@ class PydanticAIDeps:
     env_context: dict[str, Any]
     category_id: str | None = None  # S0 确认的故障分类编码
     # 工具调用事件队列（用于 T-AGT-14 可观测性）
-    tool_event_queue: asyncio.Queue[AgentStageUpdate] = dataclasses.field(default_factory=lambda: asyncio.Queue())
+    tool_event_queue: asyncio.Queue[AgentStageUpdate] = dataclasses.field(
+        default_factory=lambda: asyncio.Queue(maxsize=128)
+    )
 
 
 def _build_agent() -> Agent[PydanticAIDeps]:
@@ -530,7 +532,7 @@ class PaiAgentAdapter:
             return
 
         # 创建事件队列（用于收集工具调用事件）
-        tool_event_queue: asyncio.Queue[AgentStageUpdate] = asyncio.Queue()
+        tool_event_queue: asyncio.Queue[AgentStageUpdate] = asyncio.Queue(maxsize=128)
 
         deps = PydanticAIDeps(
             kb_client=self._kb,
@@ -563,13 +565,17 @@ class PaiAgentAdapter:
                 ) as streamed:
                     # 同时迭代文本流和事件队列
                     # 使用一个合并队列来统一处理两种事件源
-                    merged_queue: asyncio.Queue[AgentEvent] = asyncio.Queue()
+                    merged_queue: asyncio.Queue[AgentEvent | Exception | None] = asyncio.Queue(maxsize=128)
 
                     async def text_stream_task():
                         """消费文本流，写入合并队列"""
-                        async for text in streamed.stream_text(delta=True):
-                            if text:
-                                await merged_queue.put(AgentTextChunk(content=text))
+                        try:
+                            async for text in streamed.stream_text(delta=True):
+                                if text:
+                                    await merged_queue.put(AgentTextChunk(content=text))
+                        except Exception as exc:
+                            await merged_queue.put(exc)
+                            return
                         # 文本流结束，写入结束标记
                         await merged_queue.put(None)
 
@@ -587,14 +593,23 @@ class PaiAgentAdapter:
                     drain_task = asyncio.create_task(tool_event_drain_task())
 
                     # 主循环：从合并队列阻塞读取（无超时，不空转）
+                    stream_finished = False
                     try:
                         while True:
                             item = await merged_queue.get()
+                            if isinstance(item, Exception):
+                                raise item
                             if item is None:
                                 # 文本流结束，退出主循环
+                                stream_finished = True
                                 break
                             yield item
                     finally:
+                        # 消费者断开时，生产者可能正阻塞在有界队列写入。
+                        if not stream_finished and not text_task.done():
+                            text_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await text_task
                         # 停止 drain 任务
                         drain_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):

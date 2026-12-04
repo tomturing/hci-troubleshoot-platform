@@ -31,6 +31,7 @@ const chatStore = useChatStore()
 
 // ─── qkv_vm_console 结果卡辅助 ─────────────────────────────────────────
 const vmConsoleThumbnails = ref<Record<string, string>>({})
+const thumbnailController = new AbortController()
 
 /** 授权加载截图缩略图（会话鉴权 + 服务端审计），不暴露公网固定 URL。 */
 function loadVmConsoleThumbnail(artifactId: string) {
@@ -42,10 +43,12 @@ function loadVmConsoleThumbnail(artifactId: string) {
   // 下游 conversation-service 做工单归属校验；不再使用 MVP 阶段的占位符 token。
   fetch(`/api/conversations/${convId}/vm-console-artifacts/${artifactId}`, {
     credentials: 'same-origin',
+    signal: thumbnailController.signal,
   })
     .then(async (resp) => {
       if (!resp.ok) return
       const blob = await resp.blob()
+      if (thumbnailController.signal.aborted) return
       vmConsoleThumbnails.value[artifactId] = URL.createObjectURL(blob)
     })
     .catch(() => { /* 缩略图加载失败不影响结果卡元数据展示 */ })
@@ -1112,6 +1115,10 @@ watch(execConfirmEvent, (ev) => {
 /** 组件卸载时清理定时器 */
 onBeforeUnmount(() => {
   stopExecConfirmTimer()
+  thumbnailController.abort()
+  for (const url of Object.values(vmConsoleThumbnails.value)) {
+    if (url) URL.revokeObjectURL(url)
+  }
 })
 
 // ============================================================

@@ -178,6 +178,10 @@ export class ConversationManager {
   private persistedIds = new Set<string>()
   private readonly workspaces = new Map<string, Workspace>()
   private readonly sessionWorkspaces = new Map<string, string>()
+  private readonly lastUsed = new Map<string, number>()
+  private readonly releases = new Map<string, Promise<void>>()
+  private readonly idleTimer: ReturnType<typeof setInterval>
+  private sweepPending: Promise<void> | undefined
 
   constructor(
     private readonly ctx: Context,
@@ -185,6 +189,8 @@ export class ConversationManager {
     private readonly sendFile: ConversationFileSender,
   ) {
     this.approvals = new WeComApprovalRegistry(config.approvalTimeoutMs)
+    this.idleTimer = setInterval(() => { void this.sweepIdle().catch(error => console.warn('WeCom 空闲会话回收失败：%s', String(error))) }, 60000)
+    this.idleTimer.unref()
   }
 
   /** Snapshot persisted identities once before accepting traffic. */
@@ -198,9 +204,7 @@ export class ConversationManager {
       if (!String(header.id).startsWith('wecom-')) continue
       if (typeof header.cwd !== 'string' || !header.cwd) continue
       this.sessionWorkspaces.set(String(header.id), header.cwd)
-      const workspace = await registry.create(header.cwd)
-      this.workspaces.set(header.cwd, workspace)
-      await workspace.attachSession(header.id)
+      // 历史会话只恢复路径索引，首次访问时再创建工作区与加载 Agent。
     }
   }
 
@@ -361,6 +365,9 @@ export class ConversationManager {
 
   /** Dispose every bridge-owned Agent after queued message work settles. */
   async dispose(): Promise<void> {
+    clearInterval(this.idleTimer)
+    await Promise.allSettled([this.sweepPending])
+    await Promise.allSettled(this.releases.values())
     this.approvals.cancelAll()
     this.questions.cancelAll()
     await Promise.allSettled(this.queues.values())
@@ -369,6 +376,34 @@ export class ConversationManager {
     this.bindings.clear()
     this.activeTurns.clear()
     this.groupTasks.clear()
+    this.workspaces.clear()
+    this.sessionWorkspaces.clear()
+    this.ruleBindings.clear()
+    this.lastUsed.clear()
+  }
+
+  private sweepIdle(force = false): Promise<void> {
+    if (this.sweepPending) return this.sweepPending
+    const sweep = (async () => {
+      const entries = [...this.bindings].sort(([a], [b]) => (this.lastUsed.get(a) ?? 0) - (this.lastUsed.get(b) ?? 0))
+      for (const [id, binding] of entries) {
+        const queued = [...this.queues.keys()].some(base => id === base || id.startsWith(base + '-n'))
+        if (queued || this.activeTurns.has(id) || this.creations.has(id) || binding.agent.status !== 'idle') continue
+        if (!force && Date.now() - (this.lastUsed.get(id) ?? 0) < (this.config.idleSessionMs ?? 900000)) continue
+        this.bindings.delete(id)
+        const release = binding.release()
+        this.releases.set(id, release)
+        try { await release } catch (error) { this.bindings.set(id, binding); throw error } finally { this.releases.delete(id) }
+        this.lastUsed.delete(id)
+        this.ruleBindings.delete(id)
+        const workspacePath = this.sessionWorkspaces.get(id)
+        if (workspacePath) this.workspaces.delete(workspacePath)
+        console.info(JSON.stringify({ event: 'wecom_idle_session_released', live_sessions: this.bindings.size }))
+        if (force && this.bindings.size + this.creations.size < (this.config.maxLiveSessions ?? 64)) break
+      }
+    })().finally(() => { this.sweepPending = undefined })
+    this.sweepPending = sweep
+    return sweep
   }
 
   private enqueue<T>(baseId: string, operation: () => Promise<T>): Promise<T> {
@@ -632,6 +667,8 @@ export class ConversationManager {
   }
 
   private async getOrCreate(id: string): Promise<ConversationAgentBinding> {
+    await this.releases.get(id)
+    this.lastUsed.set(id, Date.now())
     const sessionId = SessionId(id)
     const existing = this.bindings.get(id)
     if (existing !== undefined && this.ctx.agents.get(sessionId) === existing.agent) return existing
@@ -641,6 +678,11 @@ export class ConversationManager {
     }
     const pending = this.creations.get(id)
     if (pending !== undefined) return pending
+
+    if (this.bindings.size + this.creations.size >= (this.config.maxLiveSessions ?? 64)) {
+      await this.sweepIdle(true)
+      if (this.bindings.size + this.creations.size >= (this.config.maxLiveSessions ?? 64)) throw new Error('WeCom 活动会话已达到容量，请稍后重试')
+    }
 
     const creation = this.createOrResume(id).finally(() => this.creations.delete(id))
     this.creations.set(id, creation)

@@ -68,6 +68,7 @@ DB_MIGRATE_PATHS = (
 
 DSH_IMAGE_PATHS = (
     "dsh/Dockerfile",
+    "dsh/heap-diagnostics.cjs",
     "dsh/docker-entrypoint.sh",
     "dsh/docker-compose-entrypoint.sh",
     "dsh/patch-inflight-fork.mjs",
@@ -86,6 +87,7 @@ DSH_DEPLOY_TARGETS = ("dsh", "dshOffline")
 # 公共层：两个实例的镜像内容都来自这些文件，必须双推。
 DSH_COMMON_PATHS = (
     "dsh/Dockerfile",
+    "dsh/heap-diagnostics.cjs",
     "dsh/docker-entrypoint.sh",
     "dsh/docker-compose-entrypoint.sh",
     "dsh/patch-inflight-fork.mjs",

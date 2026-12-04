@@ -31,11 +31,13 @@ DeepSeek Harness 会话运营数据插件。
 - 监听 Session 创建、事件和销毁生命周期；
 - 解析首条用户消息中的“责任人 / 责任人小组 / 目录 / 问题描述”；
 - 记录状态、轮次、消息数、工具调用、错误、模型和处理时长；
-- 使用本地 JSON 文件做崩溃安全的原子持久化；
+- 使用本地 SQLite 持久化完整历史，JSON 文件作为热记录的兼容快照；
 - 通过受 Harness Connection 认证保护的 `/api/session-bi/records` 查询；
 - 提供 Web Client 主面板与左侧导航入口。
 
 默认数据文件为 Harness Home 下的 `session-bi/records.json`，在 Docker Compose 中对应 `dsh_home` 持久卷，不依赖 `/tmp`。也可以用 `DSH_SESSION_BI_DATA_FILE` 指定绝对路径。
+
+内存优化后，完整台账位于数据文件同目录的 `records.json.sqlite`（含 WAL）；已有 JSON 首次加载时自动导入，历史查询、规则引用计数和单条更新仍覆盖冷记录。`maxRecords` 仅限制热缓存和兼容 JSON 的条数，不删除 SQLite 历史。高频事件共享落盘任务，统计逐条累加，分页只保留排序键。备份应使用 SQLite 一致性备份，不能仅复制 JSON。
 
 当前 Compose 将 `WECOM_WORKSPACE_ROOT` 指向 `/data/tickets`，且案件目录是只读挂载，因此 BI 台账不默认写入该目录。若将来把 `/data/tickets` 的管理子目录单独以 `rw` 挂载，也可以把 `DSH_SESSION_BI_DATA_FILE` 指向 `/data/tickets/.harness-ops/session-bi/records.json`。
 
@@ -115,7 +117,7 @@ KB案例ID为最多 200 字的文本。列表展示全部六项，关键词搜�
 
 详情编辑区的原因文本带字数统计、滚动输入和“展开全部内容”全文编辑层，最长 4000 字的内容不会撑高台账列表。
 
-字段随既有 `POST /api/session-bi/ticket` 保存到 `records.json`，旧记录无需迁移。
+字段随既有 `POST /api/session-bi/ticket` 保存到 SQLite 并刷新热记录快照；旧 JSON 由启动流程自动导入。
 省略字段保留原值，空文本清空文本，准确性传 `null` 清回未评价；非法类型和超长文本返回 400。
 会话恢复及事件重放保留人工复盘；企微回答反馈与首轮人工评价独立保存。
 
