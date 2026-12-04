@@ -109,7 +109,7 @@ describe('ConversationManager', () => {
         events.push({
           type: 'assistant/message',
           data: { message: { content: [
-            { type: 'text', text: '## 初始排查计划\n\n### 诊断起点\n- 故障现象：存储告警\n\n### Harness 初步推测\n- 可能原因：路径超时\n- 验证目标：读取 multipath 日志' },
+            { type: 'text', text: '## 初始排查计划\n\n### 诊断起点\n- 故障现象：存储告警\n\n### 云小服 初步推测\n- 可能原因：路径超时\n- 验证目标：读取 multipath 日志' },
             { type: 'tool-call', name: 'support_inventory', arguments: '{}' },
           ] } },
         })

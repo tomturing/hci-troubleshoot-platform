@@ -35,7 +35,7 @@ test('root can orchestrate while direct children only use HCI read tools', () =>
   assert.equal(guards.length, 2)
 })
 
-test('root must publish a Harness and default WeKnora plan before formal evidence', () => {
+test('root must publish a 云小服 and default WeKnora plan before formal evidence', () => {
   const guards = []
   const ctx = { on: () => undefined, tools: {
     presentAs: () => undefined,
@@ -56,18 +56,18 @@ test('root must publish a Harness and default WeKnora plan before formal evidenc
   assert.equal(gate({ name: 'hci_quick_ask', agent: agent() }), undefined)
   assert.match(gate({ name: 'mcp__hci_weknora__support_search', agent: agent() }), /案例候选/)
 
-  const visible = '## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |\n### 案例候选\n| 案例候选 | 验证目标 |\n|---|---|\n| 历史案例 A | 核对适用条件 |'
+  const visible = '## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### 云小服 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |\n### 案例候选\n| 案例候选 | 验证目标 |\n|---|---|\n| 历史案例 A | 核对适用条件 |'
   assert.equal(gate({ name: 'mcp__hci_weknora__support_search', agent: agent(visible) }), undefined)
 })
 
-test('explicitly disabled WeKnora search requires only the visible Harness plan', () => {
+test('explicitly disabled WeKnora search requires only the visible 云小服 plan', () => {
   const guards = []
   const ctx = { on: () => undefined, tools: {
     presentAs: () => undefined,
     schemas: () => [], restrict: () => undefined, guard: value => guards.push(value),
   } }
   apply(ctx)
-  const visible = '## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 配置 | 验证目标：核对配置 |\nWeKnora 排查思路检索：已关闭'
+  const visible = '## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### 云小服 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 配置 | 验证目标：核对配置 |\nWeKnora 排查思路检索：已关闭'
   const agent = { session: { header: {}, snapshotEvents: () => [
     { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'weknora排查思路是否检索：否\n迁移失败，查原因' }] } },
     { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: visible }] } } },

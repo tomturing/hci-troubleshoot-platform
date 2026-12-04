@@ -6,7 +6,7 @@
 
 0.1.38 为绑定日志目录的诊断任务增加可见计划门禁：任何日志、文件或 Workflow 工具调用前，
 Assistant 必须先展示包含「### 诊断起点」（故障现象、诊断对象、主故障事件、时间窗口、关键线索）
-与 Harness 候选、验证目标和区分判据的初始计划。普通实例没有 WeKnora
+与云小服候选、验证目标和区分判据的初始计划。普通实例没有 WeKnora
 案例能力，不生成案例候选；信息查询任务不经过该门禁。
 
 The ordinary dsh instance uses this plugin for WeCom group tasks and Web first-task messages. Both entries accept the same first-message syntax:

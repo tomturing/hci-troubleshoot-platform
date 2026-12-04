@@ -21,13 +21,13 @@ describe('ordinary visible diagnosis plan gate', () => {
     expect(sections[0]?.text).toContain('核实终态')
   })
 
-  it('blocks evidence tools before a visible Harness plan', () => {
+  it('blocks evidence tools before a visible 云小服 plan', () => {
     expect(ordinaryVisiblePlanReady(agent())).toEqual({ required: true, ready: false })
     expect(ordinaryPlanGuardReason({ name: 'bash', agent: agent() })).toContain('初始排查计划')
   })
 
-  it('accepts a visible diagnosis-start plus Harness plan in the current turn', () => {
-    const current = agent('## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### Harness 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |')
+  it('accepts a visible diagnosis-start plus 云小服 plan in the current turn', () => {
+    const current = agent('## 初始排查计划\n### 诊断起点\n- 故障现象：迁移失败\n- 诊断对象：主机 A\n### 云小服 初步推测\n| 可能原因 | 验证目标与区分判据 |\n|---|---|\n| 网络 | 验证目标：读取连接错误 |')
     expect(ordinaryVisiblePlanReady(current)).toEqual({ required: true, ready: true })
     expect(ordinaryPlanGuardReason({ name: 'bash', agent: current })).toBeUndefined()
   })
@@ -40,7 +40,7 @@ describe('ordinary visible diagnosis plan gate', () => {
   })
 
   it('reuses a prior plan for a diagnostic follow-up but resets an explicit new issue', () => {
-    const events = [...agent('## 初始排查计划\n诊断起点\nHarness 初步推测\n可能原因和验证目标').session.snapshotEvents()]
+    const events = [...agent('## 初始排查计划\n诊断起点\n云小服 初步推测\n可能原因和验证目标').session.snapshotEvents()]
     events.push({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '那两台是否更早离线，继续查原因' }] } })
     const resumed = { session: { header: {}, snapshotEvents: () => events } }
     expect(ordinaryPlanGuardReason({ name: 'read', agent: resumed })).toBeUndefined()

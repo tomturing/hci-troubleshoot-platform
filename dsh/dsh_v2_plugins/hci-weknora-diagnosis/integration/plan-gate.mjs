@@ -41,7 +41,7 @@ export function visiblePlanState(agent, configuredDefault = true) {
     const text = messageText(event)
     // 计划按单条可见消息确认，不把多轮不相关标题拼成一份计划。
     if (/##\s*(?:初始排查计划|排查计划)/u.test(text) && /诊断起点/u.test(text)
-      && /Harness\s*(?:初步)?推测/iu.test(text) && /可能原因/u.test(text) && /验证目标/u.test(text)
+      && /云小服\s*(?:初步)?推测/iu.test(text) && /可能原因/u.test(text) && /验证目标/u.test(text)
       && (!enabled || /案例候选|案例检索.*(?:失败|不可用|无命中)/u.test(text))) ready = true
   }
   if (ready && sessionId) core?.saveDiagnosisState?.(sessionId, context.issueKey, 'plan', { ready: true })
@@ -78,7 +78,7 @@ export function createPlanGate(configuredDefault = true) {
     const caseRequirement = state.weknora
       ? '新问题默认先做一次 hci_quick_ask，再展示“### 案例候选”；已调用或检索失败时复用结果或注明限制，不要重试已耗尽的预检额度。'
       : '本轮已关闭 WeKnora 排查思路检索，计划中注明该状态即可。'
-    return `正式取证前必须先向用户展示“## 初始排查计划”，包含“### 诊断起点”与“### Harness 初步推测”、可能原因、验证目标与区分判据。${caseRequirement}计划可与下一次工具调用放在同一条 Assistant 消息中。`
+    return `正式取证前必须先向用户展示“## 初始排查计划”，包含“### 诊断起点”与“### 云小服 初步推测”、可能原因、验证目标与区分判据。${caseRequirement}计划可与下一次工具调用放在同一条 Assistant 消息中。`
   }
 }
 
