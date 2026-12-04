@@ -29,7 +29,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .log_collect_alerts import primary_collect_alert
+from .log_collect_alerts import CODE_PACKAGE_FAILED, primary_collect_alert
 from .log_collect_display_generated import (
     ARCHIVE_VERIFY_WAIT_MINUTES,
     ARTIFACT_QUALITY_LABELS,
@@ -84,6 +84,7 @@ _CONDITION_ORDER: tuple[str, ...] = (
     "case_archive_verified",
     "artifact_suspect",
     "artifact_missing",
+    "package_failed",
     "artifact_uninspected",
     "integrity_mismatch",
     "handoff_pending",
@@ -1020,8 +1021,15 @@ def _build_conditions(
         present.add("archive_unconfirmed")
     if detail.get("bridge_outdated"):
         present.add("bridge_outdated")
-    if primary_collect_alert(detail) is not None:
-        present.add("collect_alert_observed")
+    observed_alert = primary_collect_alert(detail)
+    if observed_alert is not None:
+        # 打包阶段写盘失败是「一个包都没有」，与「包能用但漏了几个文件」是两件事：
+        # 前者必须重采，后者本次产物仍可用。混用同一句「部分日志未收全」会让客户
+        # 以为包还在、只是不全，从而不重采（2026-12-03 Q2026120301306）。
+        if str(observed_alert.get("code") or "") == CODE_PACKAGE_FAILED:
+            present.add("package_failed")
+        else:
+            present.add("collect_alert_observed")
 
     return [{"key": key, "label": CONDITION_LABELS[key]} for key in _CONDITION_ORDER if key in present]
 
