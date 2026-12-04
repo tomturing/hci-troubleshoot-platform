@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   blocksCreate,
   buildSyncNotice,
+  decideArchiveSettle,
   decideNodeSync,
   classifyUploadState,
   CREATE_ACK_GRACE_MS,
@@ -592,6 +593,70 @@ describe('blocksCreate：新建任务守卫的边界', () => {
     expect(blocksCreate(null)).toBe(false)
     expect(blocksCreate({ action: 'none', reason: '' })).toBe(false)
     expect(blocksCreate({ action: 'patch_delivered', reason: '' })).toBe(false)
+  })
+})
+
+/**
+ * 现场回归（Q2026120101993，2026-12-04）：
+ *
+ * 11:44:09 节点采集报完成，同一秒 zip 因 1000s 超时被 SIGTERM，包要到 11:45:45
+ * 才出现。主流程在 11:44:13 做了一次 stat 拿到 missing，立刻把任务写成 failed
+ * + LC-TRANSFER-001，界面对用户说「节点上未找到压缩包…请重新采集」——而包其实
+ * 一百多秒后就在盘上、内容完整（EOCD 与 6 条目均可读）。
+ *
+ * 判据契约：missing 在「采集刚完成」的衔接里描述的是过去，必须等；
+ * 只有在「补交付」里它才是结论。
+ */
+describe('decideArchiveSettle：包未落盘时该等还是该判死', () => {
+  const missing = interpretArchiveProbe(
+    { status: 'ok', error_code: 'LC-TRANSFER-001', log_data: { exists: false, size: 0 } },
+    { uploadMode: 'bridge_relay' },
+  )
+  const present = interpretArchiveProbe({ status: 'ok', log_data: { exists: true, size: 1024 } })
+  const unverifiable = interpretArchiveProbe({
+    status: 'error',
+    error_code: 'LC-TRANSFER-006',
+    log_data: { exists: null, size: 0, probe_diag: 'stat:exit=127' },
+  })
+
+  it('collect：首次探测不到不是结论，必须继续等（本次误判的根因）', () => {
+    expect(decideArchiveSettle(missing, 'collect')).toEqual({ action: 'wait' })
+  })
+
+  it('collect：预算耗尽后才允许判失败，且不等同于"包已删"', () => {
+    const decision = decideArchiveSettle(missing, 'collect', true)
+    expect(decision.action).toBe('fail')
+    if (decision.action !== 'fail') throw new Error('unreachable')
+    // 必须是"还没出现"，不能说成"已不在"——后者会直接把用户推向重采。
+    expect(decision.message).toContain('仍未出现')
+    expect(decision.message).not.toContain('已不在')
+  })
+
+  it('direct：补交付时探测不到就是结论，立即失败不白等预算', () => {
+    const decision = decideArchiveSettle(missing, 'direct')
+    expect(decision.action).toBe('fail')
+    if (decision.action !== 'fail') throw new Error('unreachable')
+    expect(decision.errorCode).toBe('LC-TRANSFER-001')
+  })
+
+  it('包已在盘上：两种模式都直接放行，并带上真实大小', () => {
+    for (const mode of ['collect', 'direct'] as const) {
+      expect(decideArchiveSettle(present, mode)).toEqual({ action: 'proceed', size: 1024 })
+    }
+  })
+
+  it('探测失败（看不见）不得进入等待：任何模式都立刻暴露真因', () => {
+    for (const mode of ['collect', 'direct'] as const) {
+      const decision = decideArchiveSettle(unverifiable, mode)
+      expect(decision.action).toBe('fail')
+      if (decision.action !== 'fail') throw new Error('unreachable')
+      expect(decision.errorCode).toBe('LC-TRANSFER-006')
+    }
+  })
+
+  it('旧桥只回 size 不回 exists 时按"在盘上"处理，不因缺字段空等', () => {
+    const legacy = interpretArchiveProbe({ status: 'ok', log_data: { size: 4096 } })
+    expect(decideArchiveSettle(legacy, 'collect')).toEqual({ action: 'proceed', size: 4096 })
   })
 })
 
