@@ -532,7 +532,13 @@ func TestVMConsoleCommandQuoting(t *testing.T) {
 }
 
 // startFakeSSHServer 启动进程内最小 SSH 服务端，按 handler 决定每条 exec 命令的输出。
-func startFakeSSHServer(t *testing.T, handler func(command string) (stdout string, exitCode int)) (host string, port int) {
+// globalRequestHandler 可替换默认的 DiscardRequests：传入"故意不回包"的处理函数，
+// 就能在进程内复现节点对 keepalive@openssh.com 全局请求长期不应答的形态。
+func startFakeSSHServer(
+	t *testing.T,
+	handler func(command string) (stdout string, exitCode int),
+	globalRequestHandler ...func(<-chan *ssh.Request),
+) (host string, port int) {
 	t.Helper()
 	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -565,7 +571,11 @@ func startFakeSSHServer(t *testing.T, handler func(command string) (stdout strin
 					return
 				}
 				defer serverConn.Close()
-				go ssh.DiscardRequests(requests)
+				requestHandler := ssh.DiscardRequests
+				if len(globalRequestHandler) > 0 && globalRequestHandler[0] != nil {
+					requestHandler = globalRequestHandler[0]
+				}
+				go requestHandler(requests)
 				for newChannel := range channels {
 					if newChannel.ChannelType() != "session" {
 						_ = newChannel.Reject(ssh.UnknownChannelType, "仅支持 session")

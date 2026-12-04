@@ -210,6 +210,23 @@ func (r *deliveryRunner) requeueEligible(job *deliveryJob) bool {
 		!job.Superseded && r.jobs[job.JobID] == job
 }
 
+// shouldWakeAdoptedJob 判断重提/续签时是否要唤醒既有作业。调用方必须持有 r.mu。
+//
+// 旧实现只认 phaseRetrying：进程恢复出来的 pulling 作业可能既没有 goroutine 在跑、
+// 又不在退避队列里，续签后便永久静默。反过来，cancels 里有执行中实例时绝不能入队，
+// 否则两条 goroutine 会同时改 Phase / UploadedParts。runJob 仍保留 duplicate_run_skipped
+// 作为最后一道重入闸，覆盖"刚入队但尚未注册 cancels"的极窄窗口。
+func (r *deliveryRunner) shouldWakeAdoptedJob(job *deliveryJob) bool {
+	if job == nil || job.Phase.terminal() || job.NeedsReauth || job.Superseded {
+		return false
+	}
+	if owner := r.jobs[job.JobID]; owner != nil && owner != job {
+		return false
+	}
+	_, running := r.cancels[job.JobID]
+	return !running
+}
+
 // errDeliverySuperseded 表示"本作业已不是该任务的合法交付执行者"。
 //
 // 它必须是独立哨兵而不是 context.Canceled：取消是**通知**（可能没送到、可能
@@ -319,7 +336,7 @@ func (r *deliveryRunner) submit(job *deliveryJob) *deliveryJob {
 			// 但**必须唤醒**：作业可能正停在 retrying 等下一轮退避（甚至已被停机
 			// 看门狗掐断），此刻前端主动带同一会话重提，意味着"现在就继续"。
 			// 只返回不复用会让用户点了重试却看不到任何进展。
-			requeue = existing.Phase == phaseRetrying
+			requeue = r.shouldWakeAdoptedJob(existing)
 			r.mu.Unlock()
 			if requeue {
 				r.enqueue(existing)
@@ -345,6 +362,7 @@ func (r *deliveryRunner) submit(job *deliveryJob) *deliveryJob {
 			existing.LastErrorCode = ""
 			_ = r.saveJobLocked(existing)
 			adopted = existing
+			requeue = r.shouldWakeAdoptedJob(existing)
 		default:
 			// 会话参数变了：平台已签发新令牌 / 新 total_size / 新分片方案，
 			// 旧作业的 SubmittedSize 与 PartCount 已经作废。若继续复用，
@@ -359,15 +377,15 @@ func (r *deliveryRunner) submit(job *deliveryJob) *deliveryJob {
 	}
 	if adopted != nil {
 		r.mu.Unlock()
-		evidence.Emit("INFO", "delivery.token_adopted", "平台续签上传令牌，沿用既有作业与已传分片", "", job.CaseID, job.NodeIP, "", map[string]any{
+		traceID := fmt.Sprintf("delivery-token-%s-%d", adopted.JobID, time.Now().UnixNano())
+		evidence.Emit("INFO", "delivery.token_adopted", "平台续签上传令牌，沿用既有作业与已传分片", traceID, job.CaseID, job.NodeIP, "", map[string]any{
 			"job_id": adopted.JobID, "task_id": adopted.TaskID, "delivery_epoch": adopted.DeliveryEpoch,
 			"uploaded_parts": len(adopted.UploadedParts), "part_count": adopted.PartCount,
-			"phase": string(adopted.Phase),
+			"phase": string(adopted.Phase), "woken": requeue,
 		})
-		// 续签本身不推进阶段：作业可能正在 running（旧令牌下还在重试），
-		// 也可能已落到 retrying 等退避。只有后者需要立刻唤醒，前者再入队会让
-		// 同一个 job 被两条 goroutine 同时推进（runJob 之间没有互斥）。
-		if adopted.Phase == phaseRetrying {
+		// 续签不推进阶段，只补齐"没有执行者"的缺口：正在跑的作业由它自己继续，
+		// 恢复后停在 pulling / 等待阶段的作业则必须重新入队，否则用户点了重试也看不到进展。
+		if requeue {
 			r.enqueue(adopted)
 		}
 		return adopted
@@ -479,6 +497,8 @@ func (r *deliveryRunner) resume(jobID string) bool {
 	}
 	job.NeedsReauth = false
 	job.LastError = ""
+	// 上一轮失败码会随作业视图继续回给前端，被读成"这次恢复也失败了"。
+	job.LastErrorCode = ""
 	// 唤醒时必须把阶段从终态里拉出来：needs_reauth 时 phase 是 failed（终态），
 	// 只清标志位会让 advance 立刻以"终态拒绝推进"再次失败——用户点"继续"等于没点。
 	// 归一化成 retrying，由 advance 按已拉字节/已传分片决定从哪续。

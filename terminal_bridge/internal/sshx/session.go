@@ -150,6 +150,14 @@ type SSHSession struct {
 	// 结束，SSH 连接与 exec 通道其实都还活着——历史实现把它当成整条连接失效并
 	// destroySession，于是 24 次交付中断全部停在 duration_seconds=600 上。
 	LongTasks atomic.Int32
+	// keepAliveProbeInFlight 保证同一会话最多有一个未完成的全局保活请求。
+	//
+	// x/crypto/ssh 的 SendRequest 没有 context：半开链路上它会一直等应答。
+	// 若每个 tick 都另起一个 goroutine，长任务期间会按 30 秒一次持续泄漏。
+	keepAliveProbeInFlight atomic.Bool
+	// keepAliveProbeTimedOut 标记"探测超时但当时有长任务，结论尚未定"。
+	// 长任务结束后由 StartKeepAlive 收口：关闭会话以解除阻塞的请求 goroutine。
+	keepAliveProbeTimedOut atomic.Bool
 	// lastBusyAt 记录最近一次业务动作（日志采集/进度/交付/stat/transfer）的时刻（Unix 毫秒）。
 	//
 	// 为什么需要：长任务只能覆盖"显式包裹"的拉取，而日志采集是一连串短命令
@@ -1047,15 +1055,35 @@ func SshKeepAliveInterval() time.Duration {
 	return time.Duration(bruntime.EnvIntOrDefault("HCI_BRIDGE_SSH_KEEPALIVE_SECONDS", sshKeepAliveIntervalDefault)) * time.Second
 }
 
-// startKeepAlive 启动 SSH 应用层保活探测。
+// SshKeepAliveProbeTimeout 返回单次全局保活请求的应答预算。
 //
-// 为什么必须自己做：Bridge 与 HCI 节点之间通常隔着防火墙/NAT/负载均衡，
-// 终端空闲时这条 SSH 连接上一个字节都不流，映射老化后连接会被静默丢弃；
-// 而 x/crypto/ssh 自身不做任何探测，半开连接要等到下一次业务写入才暴露，
-// 现场表现为「终端看着还在、一敲命令就卡住、日志收集报会话不存在」。
+// 默认 10 秒；HCI_BRIDGE_SSH_KEEPALIVE_PROBE_TIMEOUT_MS 只用于现场调优与回归测试。
+// <=0 或非法值一律退回默认值：把探测预算设成 0 会把每次正常请求都误判成断链。
+func SshKeepAliveProbeTimeout() time.Duration {
+	millis := bruntime.EnvIntOrDefault("HCI_BRIDGE_SSH_KEEPALIVE_PROBE_TIMEOUT_MS", int(sshKeepAliveProbeTimeout/time.Millisecond))
+	if millis <= 0 {
+		return sshKeepAliveProbeTimeout
+	}
+	return time.Duration(millis) * time.Millisecond
+}
+
+// errKeepAliveProbeTimeout 只表示"全局请求没有在预算内应答"，不表示链路已死。
 //
-// 探测失败即 close()：关闭会让 pty 读循环立刻 EOF，走既有的 onExit 清理链路
-// （移除会话 + 通知前端），不新增第二条清理路径，避免状态双写。
+// x/crypto/ssh 的全局请求走 SSH mux；节点正在处理 GB 级拉取时，应答可能显著晚于
+// 业务数据本身。把这种"结果未知"当成传输层错误，会在交付刚开始时主动 Close()，
+// 现场表现为 local_close + delivery.recovered + needs_reauth 的零字节活锁
+// （Q2026120400033，2026-12-04 07:54:20）。
+var errKeepAliveProbeTimeout = errors.New("SSH 保活探测超时")
+
+// StartKeepAlive 启动 SSH 应用层保活探测。
+//
+// 第一性原理：保活只在连接空闲时才提供新信息。长任务本身持续产生业务 I/O，
+// 一次全局请求超时既不能证明链路已死，也不能否定正在进行的传输；此时主动关连接
+// 只会把一个可恢复的慢应答变成确定的数据损失。因此：
+//   - 长任务期间不发起新探测；
+//   - 探测在长任务开始后才超时：只记录延期，不关会话；
+//   - 长任务结束后仍未应答：才关闭会话，顺带解除被阻塞的请求 goroutine；
+//   - 传输层错误（client 已关闭、SendRequest 报错）仍按确定断链立即关闭。
 func (s *SSHSession) StartKeepAlive(interval time.Duration) {
 	// done 为空的是测试里手工构造的会话：没有退出信号，就不启动 goroutine，避免泄漏。
 	if interval <= 0 || s.Done == nil {
@@ -1069,8 +1097,30 @@ func (s *SSHSession) StartKeepAlive(interval time.Duration) {
 			case <-s.Done:
 				return
 			case <-ticker.C:
+				if s.HasLongTask() {
+					continue
+				}
+				// 长任务已经结束，但此前的探测始终没有应答：这时再等也不会得到新信息，
+				// 关闭 SSH client 才能让唯一的 SendRequest goroutine 退出。
+				if s.keepAliveProbeTimedOut.Load() {
+					traceID := fmt.Sprintf("ssh-keepalive-%s-%d", s.CaseID, time.Now().UnixNano())
+					evidence.Emit("WARN", "ssh.keepalive_failed", "长任务结束后保活探测仍无应答，关闭会话", traceID, s.CaseID, "", "", map[string]any{
+						"address": s.Address, "reason": "probe_timeout_after_long_task",
+					})
+					s.Close()
+					return
+				}
 				if err := s.ProbeKeepAlive(); err != nil {
-					evidence.Emit("WARN", "ssh.keepalive_failed", "SSH 保活探测失败，会话判定失效", "", s.CaseID, "", "", map[string]any{
+					if errors.Is(err, errKeepAliveProbeTimeout) && s.HasLongTask() {
+						// 探测发起时连接还空闲，长任务在等待应答期间开始：不能据此杀掉它。
+						traceID := fmt.Sprintf("ssh-keepalive-%s-%d", s.CaseID, time.Now().UnixNano())
+						evidence.Emit("INFO", "ssh.keepalive_deferred", "长任务期间保活探测超时，保留会话", traceID, s.CaseID, "", "", map[string]any{
+							"address": s.Address, "error": err.Error(), "long_tasks": s.LongTasks.Load(),
+						})
+						continue
+					}
+					traceID := fmt.Sprintf("ssh-keepalive-%s-%d", s.CaseID, time.Now().UnixNano())
+					evidence.Emit("WARN", "ssh.keepalive_failed", "SSH 保活探测失败，会话判定失效", traceID, s.CaseID, "", "", map[string]any{
 						"address": s.Address, "error": err.Error(),
 					})
 					s.Close()
@@ -1081,10 +1131,11 @@ func (s *SSHSession) StartKeepAlive(interval time.Duration) {
 	}()
 }
 
-// probeKeepAlive 发送 keepalive@openssh.com 全局请求。
+// ProbeKeepAlive 发送 keepalive@openssh.com 全局请求。
 //
 // 判定口径：只有传输层错误才算连接失效。服务端不认识该请求会回 REQUEST_FAILURE，
 // SendRequest 返回 wantReply=false 与 nil error，属于正常「链路活着」的证据。
+// 未应答的请求保持单飞：重复 tick 共享同一个结论，绝不叠加第二个不可取消的 goroutine。
 func (s *SSHSession) ProbeKeepAlive() error {
 	s.Mu.Lock()
 	client := s.Client
@@ -1092,19 +1143,30 @@ func (s *SSHSession) ProbeKeepAlive() error {
 	if client == nil {
 		return errors.New("ssh client 已关闭")
 	}
+	if !s.keepAliveProbeInFlight.CompareAndSwap(false, true) {
+		return nil
+	}
+	timeout := SshKeepAliveProbeTimeout()
 	result := make(chan error, 1)
 	go func() {
+		defer s.keepAliveProbeInFlight.Store(false)
 		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+		// 迟到但成功的应答是链路仍活着的强证据，清掉此前"结果未知"的标记。
+		if err == nil {
+			s.keepAliveProbeTimedOut.Store(false)
+		}
 		result <- err
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case err := <-result:
 		return err
 	case <-s.Done:
 		return errors.New("会话已关闭")
-	case <-time.After(sshKeepAliveProbeTimeout):
-		// 半开连接上写操作可能永久阻塞：超时即判定链路失效，不能让保活自身卡死。
-		return fmt.Errorf("保活探测 %.0fs 无响应", sshKeepAliveProbeTimeout.Seconds())
+	case <-timer.C:
+		s.keepAliveProbeTimedOut.Store(true)
+		return fmt.Errorf("保活探测 %.0fs 无响应: %w", timeout.Seconds(), errKeepAliveProbeTimeout)
 	}
 }
 
