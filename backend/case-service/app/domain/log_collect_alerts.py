@@ -214,7 +214,26 @@ def merge_collect_alerts(
             continue
         seen.add(key)
         merged.append(item)
-    return merged[-MAX_ALERTS:]
+    return _bound_alerts(merged)
+
+
+# 严重度档次：越小越严重。与 primary_collect_alert 的排序必须一致，
+# 否则「截断后留下的」与「首因选中的」会是两套口径。
+_ALERT_SEVERITY: dict[str, int] = {CODE_PACKAGE_FAILED: 0, CODE_IO: 1}
+
+
+def _bound_alerts(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """有界截断，但**先保严重告警**。
+
+    只做 ``alerts[-MAX_ALERTS:]`` 会按「到达顺序」丢头部：003（包没生成）
+    先到时会被随后到达的大量 002 挤出窗口，严重性降级又回来了——
+    合并对了、截断又丢，等于没修（实测 5 节点 × 7 条 002 即可挤掉 003）。
+    这里按严重度稳定排序后再截断，同级保持到达顺序。
+    """
+    if len(alerts) <= MAX_ALERTS:
+        return alerts
+    ranked = sorted(alerts, key=lambda item: _ALERT_SEVERITY.get(str(item.get("code") or ""), 2))
+    return ranked[:MAX_ALERTS]
 
 
 def primary_collect_alert(detail: object) -> dict[str, Any] | None:

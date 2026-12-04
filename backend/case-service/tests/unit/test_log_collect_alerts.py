@@ -119,6 +119,31 @@ def test_merge_replaces_only_same_node_on_recollect():
     assert [item["node_ip"] for item in merged] == ["10.0.0.2"]
 
 
+def test_bound_never_drops_package_failed_behind_noise():
+    """有界截断必须先保严重告警，不能按到达顺序丢头部。
+
+    合并修对之后，截断仍可能把 003 挤掉：003 先到、随后多台节点各报一批
+    002，``alerts[-20:]`` 只留尾部，003 消失、首因退回 002，严重性降级
+    又从截断处漏回来。这里用 5 节点 × 7 条 002 复现该形态。
+    """
+    merged = merge_collect_alerts(
+        None,
+        [{"code": CODE_PACKAGE_FAILED, "source": PATH, "node_ip": "10.0.0.1", "file": "/x.zip"}],
+        source=PATH,
+        node_ip="10.0.0.1",
+    )
+    for node in range(5):
+        fresh = [
+            {"code": CODE_PARTIAL, "source": PATH, "node_ip": f"10.0.0.{node + 2}", "file": f"/f{node}_{i}"}
+            for i in range(7)
+        ]
+        merged = merge_collect_alerts(merged, fresh, source=PATH, node_ip=f"10.0.0.{node + 2}")
+
+    assert len(merged) == 20
+    assert {item["code"] for item in merged} == {CODE_PACKAGE_FAILED, CODE_PARTIAL}
+    assert primary_collect_alert({"collect_alerts": merged})["code"] == CODE_PACKAGE_FAILED
+
+
 def test_primary_is_none_without_alerts():
     assert primary_collect_alert({}) is None
     assert primary_collect_alert({"collect_alerts": "not-a-list"}) is None
