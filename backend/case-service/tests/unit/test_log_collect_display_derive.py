@@ -596,6 +596,43 @@ class TestOperationalSignals:
         assert "无需处理" in display["fault_attribution"]["customer_text"]
 
 
+class TestCollectAlertConditions:
+    """打包失败与"漏收几个文件"必须分开表达（Q2026120301306）。
+
+    同用一句「采集时有部分日志未收全」，会让客户以为包还在、只是不全，
+    从而不去重采；而 003 的事实是**一个包都没有**。
+    """
+
+    def test_package_failed_alert_says_package_not_generated(self):
+        task = make_task(detail={"collect_alerts": [{"code": "LC-COLLECT-003", "node_ip": "1.1.1.1"}]})
+        payload = derive(task, now=NOW)
+        keys = key_list(payload)
+        assert "package_failed" in keys
+        assert "collect_alert_observed" not in keys
+        labels = {item["key"]: item["label"] for item in payload["display"]["conditions"]}
+        assert labels["package_failed"] == "压缩包未能生成"
+
+    def test_partial_missing_files_still_uses_original_wording(self):
+        task = make_task(detail={"collect_alerts": [{"code": "LC-COLLECT-002", "node_ip": "1.1.1.1"}]})
+        keys = key_list(derive(task, now=NOW))
+        assert "collect_alert_observed" in keys
+        assert "package_failed" not in keys
+
+    def test_package_failed_outranks_partial_alert(self):
+        """两种告警同时存在时，说「包没生成」，不并列描述。"""
+        task = make_task(
+            detail={
+                "collect_alerts": [
+                    {"code": "LC-COLLECT-002", "node_ip": "1.1.1.1"},
+                    {"code": "LC-COLLECT-003", "node_ip": "1.1.1.1"},
+                ]
+            }
+        )
+        keys = key_list(derive(task, now=NOW))
+        assert "package_failed" in keys
+        assert "collect_alert_observed" not in keys
+
+
 class TestArchiveTailDisplay:
     """链尾确认只约束新任务；历史任务不因旧包被清理而批量翻转。"""
 

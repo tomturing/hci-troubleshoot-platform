@@ -46,6 +46,7 @@ export const CONDITION_LABELS = {
   "handoff_pending": "采集完成但未交付",
   "integrity_mismatch": "完整性不一致",
   "network_degraded": "网络质量不佳",
+  "package_failed": "压缩包未能生成",
   "progress_stalled": "进度长时间未变化",
   "stalled": "传输已停滞",
   "synthetic_test": "验证 / 压测任务",

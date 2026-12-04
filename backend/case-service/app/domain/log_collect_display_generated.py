@@ -44,7 +44,8 @@ CONDITION_LABELS = {   'artifact_verified': '产物已校验',
     'progress_stalled': '进度长时间未变化',
     'synthetic_test': '验证 / 压测任务',
     'bridge_outdated': '桥接端版本较旧',
-    'collect_alert_observed': '采集时有部分日志未收全'}
+    'collect_alert_observed': '采集时有部分日志未收全',
+    'package_failed': '压缩包未能生成'}
 
 ARTIFACT_QUALITY_LABELS = {'ok': '有效', 'suspect': '可疑', 'incomplete': '不完整', 'invalid': '无效', 'unknown': '未知'}
 

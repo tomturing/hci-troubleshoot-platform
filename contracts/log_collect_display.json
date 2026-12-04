@@ -42,7 +42,8 @@
     "progress_stalled": "进度长时间未变化",
     "synthetic_test": "验证 / 压测任务",
     "bridge_outdated": "桥接端版本较旧",
-    "collect_alert_observed": "采集时有部分日志未收全"
+    "collect_alert_observed": "采集时有部分日志未收全",
+    "package_failed": "压缩包未能生成"
   },
   "artifact_quality": {
     "ok": "有效",
