@@ -81,6 +81,9 @@ class AdminLogCollectTaskItem(BaseModel):
     trace_id: str | None = None
     created_at: datetime | None = None
     finished_at: datetime | None = None
+    # 交付开始时刻：`is_delivery_zero_byte_stalled` 的唯一时间基准。必须随行透出，
+    # 否则派生层拿不到基准就只能返回 False，管理端会漏掉交付活锁。
+    delivery_started_at: datetime | None = None
     delivery_finished_at: datetime | None = None
     # 本工单最近一次 DSH 会话活动时刻。None 表示「该工单没有任何已归档会话」，
     # 与「有会话但活动时间为空」不同：前者显示「无会话」，后者才允许显示「—」。
