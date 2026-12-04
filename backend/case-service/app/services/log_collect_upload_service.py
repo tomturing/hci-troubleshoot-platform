@@ -301,6 +301,73 @@ class LogCollectUploadService:
             "delivery_epoch": epoch,
         }
 
+    def session_epoch(self, task_id: UUID) -> int:
+        """读既有会话的代际（无会话/老会话按 0）。
+
+        推进代际时必须以它为下界：代际一旦被复用路径"沿用"，只按
+        ``delivery_attempts + 1`` 计算就可能算出与既有会话相同的值，
+        让本该失效的旧作业继续有效——fencing 会静默失效。
+        """
+
+        meta = self.storage.read_meta(str(task_id))
+        return int((meta or {}).get("delivery_epoch") or 0)
+
+    def reusable_session(
+        self,
+        task_id: UUID,
+        *,
+        total_size: int,
+        archive_fingerprint: str | None = None,
+    ) -> dict[str, Any] | None:
+        """判断既有会话能否**原代际复用**；能复用就返回与 status() 同形的结果。
+
+        第一性原理：代际（fencing token）存在的唯一目的是"把不同字节序列的会话分开"。
+        它必须绑定**内容身份**，而不是绑定"用户点了几次交付按钮"。
+        旧实现让每次 /deliver 都推进一代，于是同一个包、同一份已传分片，
+        只因为用户在页面上又点了一次「上传到平台」，就整批作废：
+
+        - 2026-12-04 Q2026120400084：02:54 分片 286 拿到 HTTP 401，
+          桥判「上传令牌失效」，前端随即判死并提示"请重新连接 SSH"；
+          实际上传一直在跑（285→444 片），只是令牌被后一代会话作废。
+          同一动作重复三次共作废 285 片 ≈ 2.28 GiB 已传字节。
+
+        因此复用判据只看"是不是同一份包"：
+          - total_size 一致（分片几何不变）；
+          - 指纹一致（同名包未被重新采集覆盖）；
+          - 既有代际已知（老会话无代际字段时按 0 处理，与 verify_token 同口径）。
+
+        返回 None 表示不可复用，调用方应照旧推进代际并（必要时）重建会话。
+        """
+
+        upload_id = str(task_id)
+        meta = self.storage.read_meta(upload_id)
+        if meta is None:
+            return None
+        if int(meta.get("total_size", 0)) != int(total_size):
+            return None
+        old_fp = meta.get("archive_fingerprint") or None
+        if archive_fingerprint is not None and old_fp is not None and old_fp != archive_fingerprint:
+            return None
+        chunk_size = int(meta.get("chunk_size", self.chunk_size))
+        parts = self.storage.existing_parts(upload_id)
+        part_count = self.part_count_for(total_size, chunk_size)
+        epoch = int(meta.get("delivery_epoch") or 0)
+        logger.info(
+            "delivery.session_reused task=%s trace_id=%s epoch=%s uploaded=%s/%s",
+            upload_id, getattr(meta, "trace_id", "") or meta.get("trace_id", ""),
+            epoch, len(parts), part_count,
+        )
+        return {
+            "upload_id": upload_id,
+            "upload_token": self.issue_token(upload_id, epoch),
+            "chunk_size": chunk_size,
+            "part_count": part_count,
+            "total_size": total_size,
+            "uploaded_parts": parts,
+            "missing_parts": self._missing(parts, part_count),
+            "delivery_epoch": epoch,
+        }
+
     async def status(self, task_id: UUID) -> dict[str, Any]:
         upload_id = str(task_id)
         meta = self.storage.read_meta(upload_id)
@@ -530,6 +597,17 @@ class LogCollectUploadService:
         task.delivery_status = "delivered"
         task.delivery_finished_at = datetime.now(UTC)
         task.delivery_error = None
+        # 交付成功必须把**上一次失败留下的归因**一并清掉。
+        #
+        # 第一性原理：error_code/error_message 表达的是「这个任务为什么没成功」。
+        # 交付已经落地（delivered + archive_* 完整 + 对象存储有包）时，任何残留码
+        # 都是过期事实，而展示层会先读 error_code 再派生阶段——于是出现
+        # 「已交付」与「INTERNAL_ERROR / S3 failed」并存的自相矛盾结论
+        # （2026-12-04 Q2026120400084：complete 落了 delivered，error_code 仍停在
+        # 上一次 /deliver 500 的 INTERNAL_ERROR，页面把 S3 标成失败）。
+        # 只清 delivery_error 是不够的：那条路径历史上就漏掉了这两个字段。
+        task.error_code = None
+        task.error_message = None
         # 这里必须 commit 而不能只 flush，原因有二：
         # 1) 路由在 complete 返回后会立刻 relay_service.trigger() —— 那是**另一个
         #    session** 对同一行的 UPDATE。本事务若仍持有行锁，trigger 会与它互等
