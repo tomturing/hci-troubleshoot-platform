@@ -114,6 +114,8 @@ interface WeComSlashCommand {
 interface WeComResponseStream {
   isStarted(): boolean
   start(): Promise<void>
+  /** 计划发送完成后放行正文；成功发送计划时丢弃此前缓存的计划/草稿。 */
+  allowProgress(discardBuffered: boolean): void
   push(textDelta: string): void
   defer(): Promise<void>
   finish(reply: ConversationReply): Promise<void>
@@ -554,6 +556,7 @@ export class WeComHarnessBridge {
         async plan => {
           await this.sendMarkdown(chatTarget(message), plan, 'WeCom initial diagnosis plan', feedbackId)
         },
+        discardBuffered => responseStream?.allowProgress(discardBuffered),
       )
       if (reply !== undefined) {
         await responseStream.finish(reply)
@@ -635,6 +638,7 @@ export class WeComHarnessBridge {
     const streamId = generateReqId('dsh')
     const thinking = '当前正在思考分析中，分析完成以后会回复您结果，请稍候...'
     let started = false
+    let progressAllowed = false
     let closed = false
     let streamed = ''
     let queue: Promise<void> = Promise.resolve()
@@ -679,9 +683,23 @@ export class WeComHarnessBridge {
         ))
         started = true
       },
+      allowProgress: (discardBuffered) => {
+        if (closed || progressAllowed) return
+        if (discardBuffered) streamed = ''
+        progressAllowed = true
+        if (!started || !streamed.trim()) return
+        const content = truncateUtf8(streamed, this.config.maxReplyBytes)
+        queue = queue.then(async () => {
+          if (closed) return
+          await client.replyStreamNonBlocking(frame, streamId, content, false)
+        }).catch((error: unknown) => {
+          this.log.warn('WeCom 缓存正文放行失败：%s', String(error))
+        })
+      },
       push: (textDelta) => {
         if (!started || closed || !textDelta) return
         streamed += textDelta
+        if (!progressAllowed) return
         const content = truncateUtf8(streamed, this.config.maxReplyBytes)
         queue = queue.then(async () => {
           if (closed) return
@@ -692,6 +710,10 @@ export class WeComHarnessBridge {
       },
       defer: async () => {
         if (closed) return
+        if (!progressAllowed) {
+          await final({ text: '分析仍在进行，完成后会自动发送最终结果。', images: [] })
+          return
+        }
         const content = streamed.trim()
           ? `${truncateUtf8(streamed, this.config.maxReplyBytes - 80)}\n\n分析仍在进行，完成后会自动发送最终结果。`
           : '分析仍在进行，完成后会自动发送最终结果。'
