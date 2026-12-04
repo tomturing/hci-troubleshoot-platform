@@ -895,6 +895,40 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
+  it('列宽按「内容自然宽 + 18px 边框内边距」定死，不靠 min-width 拉伸留白', async () => {
+    const wrapper = await mountPanel()
+    // 表格宽度分配规则：min-width 列会按比例瓜分剩余空间，内容宽小于列宽时
+    // 富余全部堆在右侧（这正是「左边贴边、右边一大片空白」的成因）。
+    // 因此这些列必须是固定 width，且宽度能被「内容宽 + 18」解释。
+    const cols = wrapper.findAll('.el-table__header colgroup col')
+    const headers = wrapper.findAll('.el-table__header th').map((item) => item.text().trim())
+    const indexOf = (label: string) => headers.findIndex((item) => item === label)
+    const widthOf = (label: string) => Number(cols[indexOf(label)].attributes('width'))
+
+    // 勾选框只需要容纳 14px 复选框：30 起左右各 8px 留白相等，比原来的 34 更紧。
+    expect(Number(cols[0].attributes('width'))).toBe(30)
+    // 正文「Q + 13 位」自然宽 97px，97 + 18 = 115，取 116。
+    expect(widthOf('工单号')).toBe(116)
+    // 表头「创建 / 完成 / 活动」92px 是该列下限，正文时间 90.3px 同宽。
+    expect(widthOf('创建 / 完成 / 活动')).toBe(112)
+    // 表头本身就是最长内容（108px）。
+    expect(widthOf('日志服务器真实进度')).toBe(128)
+    // 「预计完成 99 小时 59 分」116.3px 是这一列的最长行。
+    expect(widthOf('速率 / ETA')).toBe(138)
+    // 「99 小时 59 分」67.8px。
+    expect(widthOf('耗时')).toBe(88)
+    // 最近核验只有一行时间，实测 90.3px。
+    expect(widthOf('最近核验')).toBe(108)
+    // 包大小 / 产物反向加宽：同步失败原因单行需 319.4px，留余量给客户机字体。
+    expect(widthOf('包大小 / 产物')).toBe(360)
+
+    // 收窄不得以「表头折行」为代价：这几列表头必须能单行放下。
+    for (const label of ['创建 / 完成 / 活动', '日志服务器真实进度', '速率 / ETA']) {
+      expect(widthOf(label)).toBeGreaterThan(0)
+    }
+    wrapper.unmount()
+  })
+
   it('最近会话活动直接落在创建 / 完成列：无会话显示「无会话」，不拿任务时间兜底', async () => {
     api.listAdminTasks.mockResolvedValue({
       items: [

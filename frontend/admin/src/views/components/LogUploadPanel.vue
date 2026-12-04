@@ -1204,15 +1204,19 @@ const summaryCells = computed(() => [
         @selection-change="handleSelectionChange"
       >
         <!-- 只有「已有本地副本可删」的行才能勾选：否则用户会选中一堆删不掉的工单。
-             reserve-selection 让 10s 自动刷新不会清掉勾选（换查询/翻页时显式清）。 -->
-        <el-table-column type="selection" width="34" :selectable="canDeleteSync" reserve-selection />
-        <!-- 列宽一律按「内容最长能有多长」给：工单号固定 14 字符 + code 内边距，
-             时间固定「YYYY-MM-DD HH:mm」16 字符，结论标签最长 5 个汉字。
-             旧值（165/140/240）明显过宽，每列右侧都留着一大片空白。 -->
-        <el-table-column label="工单号" width="132">
+             reserve-selection 让 10s 自动刷新不会清掉勾选（换查询/翻页时显式清）。
+             勾选列只放一个 14px 复选框：实测 30 起复选框左右留白各 8px 且不被裁，
+             再宽只是把空白加到右侧，故取 30（原 34）。 -->
+        <el-table-column type="selection" width="30" :selectable="canDeleteSync" reserve-selection />
+        <!-- 固定列宽公式：列宽 = 最长内容自然宽 + 18px（cell 左右内边距各 8px + 两侧 1px 边框）。
+             少给这 18px 就会折行，多给则全部变成右侧空白——这正是原来每列右边空一截的成因。
+             实测（1440 视口 / 11.5px 等宽字体）：工单号自然宽 97px → 97+18=115，取 116。 -->
+        <el-table-column label="工单号" width="116">
           <template #default="{ row }"><code class="upload-code">{{ row.case_id }}</code></template>
         </el-table-column>
-        <el-table-column label="创建 / 完成 / 活动" width="126">
+        <!-- 下限由表头自己决定：表头「创建 / 完成 / 活动」粗体实测 92px，
+             正文三行都是「YYYY-MM-DD HH:mm」，实测 90.3px，取 112 两行都单行且左右各留 8~10px。 -->
+        <el-table-column label="创建 / 完成 / 活动" width="112">
           <template #default="{ row }">
             <!-- 三行同一格式、同一字号，纵向对比才成立：创建 → 完成 → 最近诊断活动。 -->
             <div class="upload-sub" title="任务创建时间">{{ formatTime(row.created_at) }}</div>
@@ -1256,10 +1260,18 @@ const summaryCells = computed(() => [
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="日志服务器真实进度" min-width="180">
+        <!-- 下限由表头「日志服务器真实进度」决定：粗体实测 108px + 18 = 126，取 128 留 2px 抗字体差异。
+             正文最长是「日志服务器已收妥（服务端 sha256: …）」，本身就要折行；
+             与其为它留 180 再让别的行大片留白，不如按表头定宽、让长句自然折行。 -->
+        <el-table-column label="日志服务器真实进度" width="128">
           <template #default="{ row }"><span class="upload-sub">{{ progressText(row) }}</span></template>
         </el-table-column>
-        <el-table-column label="包大小 / 产物" min-width="190">
+        <!-- 「包大小 / 产物」是本次唯一要加宽的列：同步失败行要同时放下
+             「原因：…」与「错误码 xxx · 时间 失败」两行，窄列会把原因折成两行、
+             整格堆到 6~7 行。实测原因句最长 319.4px，340 才刚好单行；客户机字体
+             （非本机的 Times New Roman 回退）普遍略宽，故取 360 留出余量，
+             保证「原因」不被折行，其余行的排版不受影响。 -->
+        <el-table-column label="包大小 / 产物" width="360">
           <template #default="{ row }">
             <!-- 两个体积数字（压缩包、解压占用）共用 .upload-size，数量级对比要一眼可见，
                  状态与时间才是次要信息。 -->
@@ -1283,13 +1295,16 @@ const summaryCells = computed(() => [
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="速率 / ETA" width="150">
+        <!-- 两行：「该环节尚无上报记录」103.5px、「预计完成 99 小时 59 分」116.3px，
+             取 138 = 116.3 + 18 + 余量，两行都单行；旧值 150 右空 34px。 -->
+        <el-table-column label="速率 / ETA" width="138">
           <template #default="{ row }">
             <div class="upload-sub">{{ rateText(row.transfer) }}</div>
             <div class="upload-sub">预计完成 {{ etaText(row.transfer) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="耗时" width="100">
+        <!-- 耗时最长是「99 小时 59 分」67.8px + 18 = 86；旧值 100 右侧空 34px。 -->
+        <el-table-column label="耗时" width="88">
           <template #default="{ row }"><span class="upload-sub">{{ elapsedText(row) }}</span></template>
         </el-table-column>
         <el-table-column label="交付事实" width="90">
@@ -1299,7 +1314,9 @@ const summaryCells = computed(() => [
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="最近核验" width="126">
+        <!-- 最近核验只有一行「YYYY-MM-DD HH:mm」，真实渲染宽 90px（不是字面推算的 82.7），
+             故 90 + 18 = 108；旧值 126 右侧空 31px 且日期被折成两行。 -->
+        <el-table-column label="最近核验" width="108">
           <template #default="{ row }">
             <span class="upload-sub">
               {{ formatTime((row.archive_check?.checked_at as string) ?? row.delivery_finished_at) }}
