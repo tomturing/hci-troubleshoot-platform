@@ -224,6 +224,53 @@ class TestArtifactEvidence:
         assert payload["display"]["conclusion"] == "partial"
         assert key_list(payload) == ["artifact_uninspected"]
 
+    def test_package_failed_never_claims_not_inspected(self):
+        """节点自证打包失败时，体积缺失是「没有产物」，不是「尚未探测」。
+
+        Q2026120301306 / 20a94352：zip 返回 14 且 chmod 报 cannot access，
+        平台已两次查空（5888 归档核验 + 节点读包尾），却在页面上显示
+        「尚未探测包内容」，source 还写成 deleted_after_delivery（正常自删）。
+        这条断言把「事实已知为空」与「尚未探测」彻底分开。
+        """
+        payload = derive(
+            make_task(
+                upload_mode="acli_direct",
+                delivery_status="none",
+                detail={
+                    "p1_archive_check": {"verified": False, "reason": "archive_missing"},
+                    "collect_alerts": [{"code": "LC-COLLECT-003", "node_ip": "192.168.10.230"}],
+                },
+            ),
+            now=NOW,
+        )
+
+        assert payload["artifact"]["quality"] == "invalid"
+        assert payload["artifact"]["reason"] == "missing"
+        assert payload["artifact"]["source"] == "size_inference"
+        assert "artifact_uninspected" not in key_list(payload)
+        assert "package_failed" in key_list(payload)
+
+    def test_package_failed_does_not_override_delivered_bytes(self):
+        """已交付仍按「自删」处理：字节到了证明包存在过，不能被 003 改写。
+
+        sfd_main.py 先打印完成、再打包上传；上传成功后节点同样自删压缩包。
+        delivered 时体积缺失是正常现象，此时 003 也不能把它写成「未取到压缩包」。
+        """
+        payload = derive(
+            make_task(
+                upload_mode="acli_direct",
+                delivery_status="delivered",
+                detail={
+                    "p1_archive_check": {"verified": True},
+                    "collect_alerts": [{"code": "LC-COLLECT-003", "node_ip": "192.168.10.230"}],
+                },
+            ),
+            now=NOW,
+        )
+
+        assert payload["artifact"]["source"] == "deleted_after_delivery"
+        assert payload["artifact"]["reason"] == "not_inspected"
+
     def test_manifest_beats_recorded_snapshot(self):
         quality, reason, source = assess_artifact(
             make_task(detail={"artifact_quality": "invalid", "artifact_reason": "missing"}),

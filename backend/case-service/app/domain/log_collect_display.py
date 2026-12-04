@@ -266,6 +266,14 @@ def assess_artifact(
     delivered = str(_get(task, "delivery_status") or "") == "delivered"
 
     if size is None:
+        # 节点自己已证明打包失败（LC-COLLECT-003 / zip 非零退出）：包从未生成，
+        # 体积缺失就是「没有产物」的直接证据，不是「上传成功后自删」。
+        # 不先拦这一条，零产物任务会同时显示「压缩包未能生成」与「尚未探测包内容」，
+        # 后者是事实错误——平台并没有「还没探测」，而是已经查清没有包
+        # （2026-12-03 Q2026120301306 / 20a94352，source 还被写成 deleted_after_delivery）。
+        # 已交付的任务不走这条：字节到了说明包存在过，自报交付优先。
+        if not delivered and _package_failed_on_node(detail):
+            return "invalid", "missing", "size_inference"
         # P1 直传：平台不留副本，节点插件成功后自删压缩包。只要走到归档核验
         # （p1_archive_check 已落快照）或已交付，体积缺失都是正常现象；
         # 不能据此写「未取到有效日志」，否则等待窗口内又会变成「失败 + 无日志」。
