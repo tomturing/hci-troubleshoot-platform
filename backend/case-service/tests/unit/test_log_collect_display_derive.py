@@ -844,3 +844,86 @@ class TestProgressStalled:
         keys = key_list(derive(task, now=NOW))
         assert "progress_stalled" in keys
         assert "task_stalled" not in keys
+
+
+class TestDeliveryZeroByteStalled:
+    """交付活锁可辨识：已登记交付但平台长时间零分片，必须不同于「还在传」。
+
+    事故形态 Q2026120400033（2026-12-04）：采集 6/6 完成、包 7.99 GiB 已落定，
+    交付 6 次提交、每次拉到 1.3~1.5 GB，平台 ``uploaded`` 恒为 0——旧 bridge 把
+    平台续签的新令牌判成「新会话」，每轮顶替上一轮并归零已拉字节。因为每轮都
+    「有新增进度」，重试预算被反复复位，任务永不收敛，界面永远停在「待补交付」。
+    """
+
+    def test_zero_byte_past_threshold_is_stalled(self):
+        task = make_task(
+            status="completed",
+            delivery_status="queued",
+            delivery_started_at=NOW - timedelta(minutes=31),
+            detail={},
+        )
+
+        assert "delivery_stalled" in key_list(derive(task, now=NOW))
+
+    def test_fresh_submit_is_not_stalled(self):
+        """刚点交付不能报停滞：阈值内仍在正常等待。"""
+        task = make_task(
+            status="completed",
+            delivery_status="queued",
+            delivery_started_at=NOW - timedelta(minutes=5),
+            detail={},
+        )
+
+        assert "delivery_stalled" not in key_list(derive(task, now=NOW))
+
+    def test_uploaded_parts_mean_link_is_progressing(self):
+        """对抗点：只要有分片落盘就证明在推进，慢也不得判停滞。
+
+        否则弱网下 19/233 这类「确实在传」的交付会被报成活锁，用户据此重新提交，
+        反而把所有已传分片作废（正是本类活锁的成因）。
+        """
+        task = make_task(
+            status="completed",
+            delivery_status="uploading",
+            delivery_started_at=NOW - timedelta(hours=2),
+            detail={"upload_progress": {"uploaded": 19, "total": 233}},
+        )
+
+        assert "delivery_stalled" not in key_list(derive(task, now=NOW))
+
+    def test_collecting_never_reports_delivery_stall(self):
+        """采集未结束时零分片是正常的（还没到交付环节）。"""
+        task = make_task(
+            status="collecting",
+            delivery_status="queued",
+            delivery_started_at=NOW - timedelta(hours=2),
+        )
+
+        assert "delivery_stalled" not in key_list(derive(task, now=NOW))
+
+    def test_delivered_never_reports_delivery_stall(self):
+        task = make_task(
+            status="completed",
+            delivery_status="delivered",
+            relay_status="success",
+            archive_size=3 * 1024**3,
+            delivery_started_at=NOW - timedelta(hours=2),
+        )
+
+        assert "delivery_stalled" not in key_list(derive(task, now=NOW))
+
+    def test_stalled_coexists_with_handoff_pending(self):
+        """两条必须同屏：一条说「卡住了」，一条说「还能补交付」。
+
+        只报其中一条都会误导：只报 handoff_pending 用户会一直等；
+        只报 delivery_stalled 用户会以为包废了、去重采（白丢 8 GiB 产物）。
+        """
+        task = make_task(
+            status="completed",
+            delivery_status="queued",
+            delivery_started_at=NOW - timedelta(minutes=31),
+        )
+
+        keys = key_list(derive(task, now=NOW))
+        assert "delivery_stalled" in keys
+        assert "handoff_pending" in keys
