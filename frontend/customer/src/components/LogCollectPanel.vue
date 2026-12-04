@@ -909,6 +909,43 @@ function removeExtraPath(path: string) {
  */
 const sshConnected = computed(() => chatStore.sshConnectionState === 'connected')
 
+/**
+ * 桥侧 needs_reauth 的本地镜像。
+ *
+ * 只认 delivery_status 回包里的结构化布尔：平台 error_message / LC-ENV-006 是
+ * 上一次失败的中文快照，会在用户重连、桥重启、令牌续签后继续误导。二者处置方向
+ * 相反，绝不能用平台文本反推桥侧实时作业状态。
+ */
+const DELIVERY_REAUTH_HINT = '交付已暂停：请重新建立节点连接，然后点击「继续交付」（已传进度保留）'
+const deliveryNeedsReauth = ref(false)
+const deliveryResumeJobId = ref('')
+const resumingDelivery = ref(false)
+
+function resetDeliveryReauthState() {
+  deliveryNeedsReauth.value = false
+  deliveryResumeJobId.value = ''
+  resumingDelivery.value = false
+}
+
+function markDeliveryNeedsReauth(jobId: string) {
+  deliveryNeedsReauth.value = true
+  deliveryResumeJobId.value = jobId
+  errorMessage.value = DELIVERY_REAUTH_HINT
+  // 这不是采集失败：停在 idle 才不会把"等用户重连"渲染成终态错误。
+  stage.value = 'idle'
+}
+
+// 切换展示记录即换了一份作业：上一轮的暂停态不能继续压住新任务的补交付入口。
+// 只在「已有记录换成另一条」时清理：首次从 undefined 载入 resultTask 也会触发 watch，
+// 若无条件 reset，主流程标记暂停后的一次自动对账就会把暂停态抹掉，用户又只剩
+// 「上传到平台」那条会推进代际的错路。
+watch(
+  () => resultTask.value?.task_id,
+  (next, prev) => {
+    if (prev && next && prev !== next) resetDeliveryReauthState()
+  },
+)
+
 const sessionHost = computed(() => {
   if (!sshConnected.value) return ''
   return (chatStore.sshCurrentConfig?.host || '').trim()
@@ -1698,6 +1735,9 @@ const resultSizeText = computed(() => {
  *      点击时再由 stat 校验；包真的没了会得到明确报错，比不给按钮诚实。
  */
 const canUploadFromNode = computed(() => {
+  // 桥侧作业仍在、只是等重连时，「上传到平台」不是补交付而是重新提交：/deliver
+  // 可能推进代际并作废已传分片。唯一合法出口是 delivery_resume 唤醒原作业。
+  if (deliveryNeedsReauth.value) return false
   if (nodeAction.value === 'adopt' && nodeAdoptMode.value === 'deliver') return true
   // 对账已给出别的结论（直传/被阻塞）时以对账为准
   if (nodeAction.value) return false
@@ -1865,6 +1905,11 @@ async function reverifyArchive() {
 const resultArchiveText = computed(() => {
   const task = resultTask.value
   if (!task) return ''
+  // 暂停中的作业不是「交付失败」也不是「已登记未完成」：下面两条兜底文案都会
+  // 引导"可点「上传到平台」"，而那一步会作废已传分片。桥侧作业状态优先于平台快照。
+  if (deliveryNeedsReauth.value && !resultDelivered.value) {
+    return '交付已暂停：等待重新连接节点后点「继续交付」，已传进度保留'
+  }
   // 不写「详见平台任务记录」：结果态本身就展示 error_code/error_message，
   // 再把用户指去别处查同一份数据，只会让"记录是空"的现场更困惑（Q2026102801062）。
   if (task.relay_status === 'failed') {
@@ -2043,6 +2088,9 @@ const resultCleanupTip = computed(() => {
   if (!task || task.archive_deleted) return ''
   // 失败任务不该讲 P1 成功后的清理路径：那是另一种结局，混淆只会让用户以为"其实传成功了"。
   if (task.status === 'failed') return ''
+  // 交付暂停时包是原作业的唯一数据源：此时 canUploadFromNode 会被刻意关掉，
+  // 若继续往下走就会给出一条"可以清理节点包"的路径提示，用户照做等于毁掉待交付产物。
+  if (deliveryNeedsReauth.value) return ''
   // 顶部提示条已经在说"包仍在节点、可点上传到平台"：再说一遍只会在固定区占两行，
   // 而且两条的措辞还会互相冲突（一条说仍在、一条说已删）。
   if (canUploadFromNode.value) return ''
@@ -2086,6 +2134,9 @@ const hasPinnedAlerts = computed(
     // 且没有其它固定提示时）刷新页面会把整块 v-if 掉，用户又只剩一条失败的旧诊断，
     // 表现为“装完了但页面什么都没有”。这正是现场反馈的问题。
     Boolean(reinstallStatus.value) ||
+    // 交付暂停「不处置就没法继续」：漏掉这一条，v-if 会把整块提示连同
+    // 「继续交付」按钮一起隐藏，用户看不到唯一合法出口。
+    deliveryNeedsReauth.value ||
     Boolean(nodeSyncHint.value) ||
     Boolean(cleanupTip.value) ||
     Boolean(resultCleanupTip.value),
@@ -4015,6 +4066,12 @@ async function handleStart() {
   } catch (error: any) {
     // 用户已取消：后台流程静默退出，不再覆盖任务状态
     if (token !== runToken) return
+    // 交付等重连不是采集失败：不能写 failed、不能弹红色诊断，更不能追加
+    // 「可点上传到平台重试」——那会作废原作业已传分片（Q2026120400033 活锁）。
+    if (error instanceof DeliveryNeedsReauthError) {
+      markDeliveryNeedsReauth(error.jobId)
+      return
+    }
     errorMessage.value = normalizeErrorMessage(String(error?.message || error))
     // 必须在改 stage 之前取：stepActive 一旦看到 failed 就会返回 failedStep 本身，
     // 顺序颠倒会让它永远停在第一步。放在这里可同时覆盖"结果未知"与普通失败两条分支。
@@ -5140,15 +5197,8 @@ async function resumeTaskFlow(
     const jobId = `dj-${task.task_id}`
     const probe = await sendAndWait(ws, 'delivery_status', { jobId }, 10000).catch(() => null)
     if (probe && probe.status === 'ok') {
-      await waitDeliveryJob(ws, jobId, token)
-      stage.value = 'relaying'
-      await pollRelay(task.task_id, token)
-      if (token !== runToken) return
-      await markCompleted(task.task_id, {
-        upload_mode: 'bridge_relay',
-        archive_path: task.archive_path || undefined,
-      })
-      stage.value = 'done'
+      // 与「继续交付」共用同一段收尾，避免恢复路径再次漂移成"只等作业、不等 relay"。
+      await waitAndFinalizeDelivery(ws, task, token, jobId)
       return
     }
     // 作业不在：bridge 重启且记录丢失，或任务是在另一台机器发起。
@@ -5298,6 +5348,12 @@ async function adoptNodeTask() {
       await uploadExistingPackage(ws, task, token)
     } catch (error: any) {
       if (token !== runToken) return
+      // 桥侧作业仍在等重连：既不写 failurePatch（会把中文快照归因成 LC-ENV-006），
+      // 也不弹红色诊断；暂停态由固定提示区给出唯一出口「继续交付」。
+      if (error instanceof DeliveryNeedsReauthError) {
+        markDeliveryNeedsReauth(error.jobId)
+        return
+      }
       // 平台瞬时不可用不代表交付失败：后台代传可能仍在跑，此刻 patchTask 多半
       // 也打不通，写进去的只会是一条误导性原因（2026-11-06 Q2026110600940）。
       if (isOutcomeUnknownError(error)) {
@@ -5352,6 +5408,10 @@ async function adoptNodeTask() {
     await resumeTaskFlow(ws, currentTask.value ?? task, token, readProgressHash())
   } catch (error: any) {
     if (token !== runToken) return
+    if (error instanceof DeliveryNeedsReauthError) {
+      markDeliveryNeedsReauth(error.jobId)
+      return
+    }
     errorMessage.value = normalizeErrorMessage(String(error?.message || error))
     failedStep.value = stepActive.value
     stage.value = 'failed'
@@ -5399,6 +5459,11 @@ async function correctFromNode() {
     await resumeTaskFlow(ws, currentTask.value ?? task, token, readProgressHash())
   } catch (error: any) {
     if (token !== runToken) return
+    // 纠正流程同样可能接到桥侧暂停态：不能把它渲染成红色采集失败。
+    if (error instanceof DeliveryNeedsReauthError) {
+      markDeliveryNeedsReauth(error.jobId)
+      return
+    }
     errorMessage.value = normalizeErrorMessage(String(error?.message || error))
     failedStep.value = stepActive.value
     stage.value = 'failed'
@@ -5866,6 +5931,8 @@ async function runP2(
   token: number,
   options: { mode: 'collect' | 'direct'; sourcePath?: string; totalSize?: number } = { mode: 'collect' },
 ) {
+  // 新的提交必然对应新的执行者：上一轮的暂停态不能继续压住入口或误导文案。
+  resetDeliveryReauthState()
   const archivePath = options.sourcePath || progress.value?.archive_path || task.archive_path || ''
   if (!archivePath) throw new Error('未获取到压缩包路径，无法中转')
 
@@ -6053,6 +6120,22 @@ class DeliveryTokenStaleError extends Error {
   }
 }
 
+/**
+ * 桥侧 needs_reauth：作业还在、进度还在，只是凭据需要人重新提供。
+ *
+ * 必须是独立类型而不是普通 Error：外层要据此保留"继续交付"入口、停止写失败补丁，
+ * 不能把这句中文回写平台后被归因成 LC-ENV-006。文案也刻意避开归因规则的关键字，
+ * 因为平台表没有 needs_reauth 字段，任何中文快照都不该被当作实时状态。
+ */
+class DeliveryNeedsReauthError extends Error {
+  jobId: string
+  constructor(jobId: string, message: string) {
+    super(message)
+    this.name = 'DeliveryNeedsReauthError'
+    this.jobId = jobId
+  }
+}
+
 async function waitDeliveryJob(ws: WebSocket, jobId: string, token: number) {
   const deadline = Date.now() + DELIVERY_POLL_BUDGET_MS
   let retryingNotified = false
@@ -6082,9 +6165,8 @@ async function waitDeliveryJob(ws: WebSocket, jobId: string, token: number) {
     transfer.partCount = view.part_count || 0
 
     if (view.phase === 'done') return view
-    if (view.needs_reauth) {
-      throw new Error('交付需要重新认证：请重新连接 SSH 后继续（作业进度已保留）')
-    }
+    // 两个标志若因旧作业残留同时为真，token_stale 必须优先：续签是自愈动作，
+    // needs_reauth 会把用户引向重连并触发新代际，后者作废已传分片的代价不可逆。
     if (view.token_stale) {
       // 平台侧令牌失效（分片 401/403），节点连接完好：续签后原作业重提即可，
       // 绝不能提示"重新连接 SSH"——那会让用户重连并触发新的 /deliver 推进代际，
@@ -6092,6 +6174,11 @@ async function waitDeliveryJob(ws: WebSocket, jobId: string, token: number) {
       throw new DeliveryTokenStaleError(
         view.last_error || '平台上传令牌已失效，正在续签会话并继续（已传分片保留）',
       )
+    }
+    if (view.needs_reauth) {
+      // 只有桥侧作业快照能触发 resume；普通 Error 会被外层当失败写回平台，
+      // 而平台那条中文快照又会被归因成 LC-ENV-006，形成"越修越坏"的闭环。
+      throw new DeliveryNeedsReauthError(jobId, DELIVERY_REAUTH_HINT)
     }
     if (view.phase === 'retrying') {
       // retrying 是 bridge 的**中间态**（后台正在退避重排），不是结论。
@@ -6113,6 +6200,75 @@ async function waitDeliveryJob(ws: WebSocket, jobId: string, token: number) {
     await sleep(attempt < DELIVERY_POLL_FAST_ROUNDS ? DELIVERY_POLL_FAST_MS : DELIVERY_POLL_SLOW_MS)
   }
   throw new Error('交付超过 6 小时仍未完成，作业仍在 bridge 侧继续，可稍后刷新查看')
+}
+
+/**
+ * 已有交付作业完成后的收尾：只等 relay 结论，绝不重新提交 /deliver。
+ * 断线恢复与用户重连后 resume 共用这一条，避免两处收尾逻辑再次漂移。
+ */
+async function waitAndFinalizeDelivery(
+  ws: WebSocket,
+  task: LogCollectTask,
+  token: number,
+  jobId: string,
+) {
+  await waitDeliveryJob(ws, jobId, token)
+  stage.value = 'relaying'
+  await pollRelay(task.task_id, token)
+  if (token !== runToken) return
+  await markCompleted(task.task_id, {
+    upload_mode: 'bridge_relay',
+    archive_path: task.archive_path || undefined,
+  })
+  stage.value = 'done'
+  resetDeliveryReauthState()
+}
+
+/**
+ * 用户重新建立节点连接后，用现成的 delivery_resume 唤醒同一个作业。
+ *
+ * 不能改走「上传到平台」：那会再调 /deliver，可能推进代际并把已传分片作废。
+ * 平台也没有 needs_reauth 字段，这里只信桥侧作业状态与 resume 回执。
+ */
+async function resumeDeliveryAfterReconnect() {
+  const jobId = deliveryResumeJobId.value
+  if (!jobId) return
+  if (!sshConnected.value) {
+    ElMessage.warning(DELIVERY_REAUTH_HINT)
+    return
+  }
+  const token = ++runToken
+  resumingDelivery.value = true
+  try {
+    const ws = await openSocket()
+    const result = await sendAndWait(ws, 'delivery_resume', { jobId }, 10000)
+    if (token !== runToken) return
+    if (result.status !== 'ok') {
+      // 作业确实丢了才解除暂停态，让"上传到平台"重新成为合法的兜底入口。
+      resetDeliveryReauthState()
+      throw new Error('原交付作业已不存在，请点「上传到平台」重新提交（包仍在节点）')
+    }
+    deliveryNeedsReauth.value = false
+    ElMessage.success('已恢复原交付作业，已传进度保留')
+    const task = currentTask.value ?? resultTask.value
+    if (!task) throw new Error('缺少当前日志收集任务，无法等待交付完成')
+    stage.value = 'pulling'
+    await waitAndFinalizeDelivery(ws, task, token, jobId)
+  } catch (error) {
+    if (token !== runToken) return
+    if (error instanceof DeliveryNeedsReauthError) {
+      markDeliveryNeedsReauth(error.jobId)
+      ElMessage.warning(DELIVERY_REAUTH_HINT)
+      return
+    }
+    errorMessage.value = normalizeErrorMessage(
+      error instanceof Error ? error.message : String(error),
+    )
+    stage.value = 'idle'
+    ElMessage.warning(errorMessage.value)
+  } finally {
+    resumingDelivery.value = false
+  }
 }
 
 /**
@@ -6202,6 +6358,13 @@ async function runDeliveryJob(
       return
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
+
+      // needs_reauth 不是失败结论：保留作业与进度，交给用户重连后 resume。
+      // 这里必须原样抛出，外层据此跳过 failurePatch，绝不把中文快照写回平台。
+      if (err instanceof DeliveryNeedsReauthError) {
+        markDeliveryNeedsReauth(err.jobId)
+        throw err
+      }
 
       // 平台令牌失效：作业仍在 bridge 里（分片全保留），只需要一份同代际的新令牌。
       //
@@ -6835,6 +6998,30 @@ onBeforeUnmount(() => {
         不一致时这里给出唯一出口——接管（节点还在跑）或取消并重试（节点异常），
         用户不必再去 SSH 敲 acli log_collect cancel。
       -->
+      <!--
+        桥侧交付作业暂停：唯一合法出口是唤醒原作业（不重新提交 /deliver）。
+        这里刻意不给「上传到平台」——那会推进代际并作废已传分片。
+      -->
+      <el-alert
+        v-if="deliveryNeedsReauth"
+        :title="DELIVERY_REAUTH_HINT"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="lc-sync"
+      >
+        <div class="lc-sync-actions">
+          <el-button
+            size="small"
+            type="primary"
+            :loading="resumingDelivery"
+            :disabled="!sshConnected"
+            @click="resumeDeliveryAfterReconnect"
+          >
+            继续交付
+          </el-button>
+        </div>
+      </el-alert>
       <el-alert
         v-if="nodeSyncHint && !(stage === 'failed' && !nodeAction)"
         :title="nodeSyncHint"
@@ -6843,7 +7030,7 @@ onBeforeUnmount(() => {
         show-icon
         class="lc-sync"
       >
-        <div v-if="nodeAction" class="lc-sync-actions">
+        <div v-if="nodeAction && !deliveryNeedsReauth" class="lc-sync-actions">
           <el-button v-if="nodeAction === 'adopt'" size="small" type="primary" @click="adoptNodeTask">
             {{ nodeAdoptMode === 'deliver' ? '上传到平台' : '接管继续' }}
           </el-button>
@@ -7464,7 +7651,10 @@ onBeforeUnmount(() => {
             >
               重新核验归档
             </el-button>
-            <el-button :type="canUploadFromNode ? 'default' : 'primary'" @click="startRecollect()">
+            <el-button
+              :type="canUploadFromNode || deliveryNeedsReauth ? 'default' : 'primary'"
+              @click="startRecollect()"
+            >
               重新收集
             </el-button>
           </template>

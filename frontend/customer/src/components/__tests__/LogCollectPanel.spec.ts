@@ -217,9 +217,26 @@ vi.mock('@/api/terminal', async () => {
         ...(options.spcFiles?.length ? { spc_files: options.spcFiles } : {}),
         ...(options.spcSlots?.length ? { spc_slots: options.spcSlots } : {}),
       }),
-    // 交付动作走独立消息类型：载荷字段原样透传，用例才能断言 delivery_mode 是否送到 bridge
+    // 交付动作按动作名分型（delivery_status / delivery_resume / ...），字段按
+    // camelCase→snake_case 映射，必须与 terminal.ts 的 buildDeliveryMessage 同构。
+    // 早先桩把所有动作都发成 {type:'delivery', log_action}：页面就算漏发 job_id、
+    // 或把 resume 发成通用 delivery，用例也照样绿灯（Q2026120400033 的协议盲区）。
     buildDeliveryMessage: (action: string, caseId: string, options: any = {}) =>
-      JSON.stringify({ type: 'delivery', case_id: caseId, log_action: action, ...options }),
+      JSON.stringify({
+        type: `delivery_${action}`,
+        case_id: caseId,
+        node_ip: options.nodeIp || undefined,
+        job_id: options.jobId || undefined,
+        exec_id: options.execId || undefined,
+        source_path: options.sourcePath || undefined,
+        platform_url: options.platformUrl || undefined,
+        upload_token: options.uploadToken || undefined,
+        chunk_size: options.chunkSize || undefined,
+        part_count: options.partCount || undefined,
+        total_size: options.totalSize || undefined,
+        uploaded_parts: options.uploadedParts?.length ? options.uploadedParts : undefined,
+        local_path: options.localPath || undefined,
+      }),
     // submit 走独立入口（snake_case 载荷平铺）。mock 必须与真实实现同构，
     // 否则又会像上一轮那样把"字段被丢空"掩盖成绿灯。
     buildDeliverySubmitMessage: (payload: any, caseId: string, nodeIp?: string) =>
@@ -4004,7 +4021,7 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
     await flushPromises()
 
     // 4) 作业完成后等代传终态
-    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"log_action":"status"'))).toBe(true))
+    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"type":"delivery_status"'))).toBe(true))
     fakeSocket.onmessage?.({
       data: JSON.stringify({
         type: 'delivery_result',
@@ -4283,7 +4300,7 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
       }),
     })
     await flushPromises()
-    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"log_action":"status"'))).toBe(true))
+    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"type":"delivery_status"'))).toBe(true))
 
     fakeSocket.onmessage?.({
       data: JSON.stringify({
@@ -4418,7 +4435,7 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
       }),
     })
     await flushPromises()
-    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"log_action":"status"'))).toBe(true))
+    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"type":"delivery_status"'))).toBe(true))
 
     // 失败发生前，后端已把本轮真实原因写进任务记录
     vi.mocked(logCollectApi.getTask).mockImplementation(async () => ({
@@ -4575,7 +4592,7 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
       }),
     })
     await flushPromises()
-    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"log_action":"status"'))).toBe(true))
+    await vi.waitFor(() => expect(sentMessages.some((m) => m.includes('"type":"delivery_status"'))).toBe(true))
 
     // 分片 286 拿到 401：只有令牌失效，节点连接完好
     fakeSocket.onmessage?.({
@@ -4588,6 +4605,9 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
           job_id: 'dj-task-token-stale',
           phase: 'retrying',
           token_stale: true,
+          // 故意同时带上 needs_reauth：桥重启后旧标志可能残留，
+          // 续签（自愈）必须优先于重连（会推进代际、作废 285 片）。
+          needs_reauth: true,
           uploaded_parts: 285,
           part_count: 444,
           error_code: 'LC-TRANSFER-004',
@@ -4617,6 +4637,171 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
       .mocked(logCollectApi.patchTask)
       .mock.calls.some(([, body]: any) => body?.error_code || body?.status === 'failed')
     expect(wroteFailure).toBe(false)
+    wrapper.unmount()
+  })
+
+  /**
+   * 现场回归（工单 Q2026120400033，2026-12-04）：
+   * 采集已完成 7.99 GiB（6/6 节点），桥侧交付在 SSH 保活探测 10s 超时的同一秒断开，
+   * 作业被判 needs_reauth；平台只留下一句中文 error_message 和红色 LC-ENV-006，
+   * 用户每次点「上传到平台」都重新 /deliver，已传分片反复作废，形成"永远 0 片"活锁。
+   *
+   * 契约：needs_reauth 时保留原作业，唯一出口是 delivery_resume；
+   * 不写失败补丁、不给重传/清理提示；恢复后等 relay 收敛为完成。
+   */
+  it('交付作业需重连时只给「继续交付」，恢复后沿用原作业收敛完成', async () => {
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '198.22.15.145', port: 22, username: 'root' }
+    // 路径必须命中 buildNodeCleanupTip 白名单：这样"暂停时误给清理路径"才会被测出来。
+    const archivePath = '/sf/data/local/acli/tmp/data/log_collect/Q2026120400033.zip'
+    const done = taskFixture({
+      task_id: 'task-needs-reauth',
+      case_id: 'Q2026120400033',
+      status: 'completed',
+      progress: 100,
+      archive_path: archivePath,
+      archive_size: 8578762102,
+      upload_mode: 'bridge_relay',
+      relay_status: 'none',
+      delivery_status: 'queued',
+      ips: ['198.22.15.145'],
+      error_message: '交付需要重新认证：请重新连接 SSH 后继续（作业进度已保留）',
+      detail: {},
+    })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 1, items: [done] })
+    vi.mocked(logCollectApi.getTask).mockResolvedValue(done)
+    vi.mocked(logCollectApi.patchTask).mockImplementation(async (_id, body: any) => applyPatch(done, body))
+    vi.mocked(logCollectApi.deliverTask).mockReset().mockResolvedValue({
+      already_delivered: false,
+      delivery_status: 'queued',
+      delivery_attempts: 1,
+      source_path: archivePath,
+      upload: {
+        upload_id: 'up-reauth',
+        upload_token: 'token-reauth',
+        chunk_size: 8388608,
+        part_count: 1024,
+        total_size: 8578762102,
+        uploaded_parts: [],
+        missing_parts: [],
+      },
+    } as any)
+    vi.mocked(logCollectApi.getRelay).mockResolvedValue({ relay_status: 'success' } as any)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    await flushPromises()
+
+    // 平台那条中文快照不是实时状态：结果态仍应给出补交付入口
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'progress',
+        status: 'ok',
+        log_data: {
+          status: '收集任务已完成！', percent: 100, done: 6, total: 6,
+          node_state: 'completed', archive_path: archivePath, archive_exists: true,
+          upload_state: '',
+          hosts: [{ ip: '198.22.15.145', status: '收集完成', percent: 100 }],
+          raw: '状态：收集任务已完成！\n总进度：100% - 6/6',
+        },
+      }),
+    })
+    await flushPromises()
+
+    const upload = wrapper.findAll('button').find((item) => item.text() === '上传到平台')
+    expect(upload).toBeTruthy()
+    vi.mocked(logCollectApi.patchTask).mockClear()
+    sentMessages.length = 0
+    await upload!.trigger('click')
+    await flushPromises()
+
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result', log_action: 'stat', status: 'ok',
+        log_data: { size: 8578762102, exists: true },
+      }),
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(logCollectApi.deliverTask).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() =>
+      expect(sentMessages.some((m) => m.includes('"type":"delivery_submit"'))).toBe(true),
+    )
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'delivery_result', log_action: 'submit', status: 'ok',
+        log_data: { job_id: 'dj-task-needs-reauth' },
+      }),
+    })
+    await flushPromises()
+    await vi.waitFor(() =>
+      expect(sentMessages.some((m) => m.includes('"type":"delivery_status"'))).toBe(true),
+    )
+
+    // 桥侧：作业仍在、进度为零，只是等节点会话重建
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'delivery_result', log_action: 'status', status: 'ok',
+        log_data: {
+          job_id: 'dj-task-needs-reauth', phase: 'failed', needs_reauth: true,
+          uploaded_parts: 0, part_count: 1024,
+        },
+      }),
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('交付已暂停'))
+
+    // 1) 唯一合法出口是「继续交付」：重传按钮、重传文案、清理路径全部消失
+    const resume = wrapper.findAll('button').find((item) => item.text() === '继续交付')
+    expect(resume).toBeTruthy()
+    expect(wrapper.findAll('button').some((item) => item.text() === '上传到平台')).toBe(false)
+    expect(wrapper.text()).not.toContain('可点「上传到平台」')
+    expect(wrapper.findAll('.alert-warning').map((alert) => alert.text()).join('')).not.toContain(archivePath)
+    // 2) 中文快照绝不回写：平台没有 needs_reauth 字段，写回去只会被归因成 LC-ENV-006
+    const wroteFailure = vi.mocked(logCollectApi.patchTask).mock.calls.some(
+      ([, body]: any) => body?.error_code || body?.error_message || body?.status === 'failed',
+    )
+    expect(wroteFailure).toBe(false)
+
+    // 3) resume 必须带原 job_id：不是重新 /deliver，已传分片不会作废
+    sentMessages.length = 0
+    await resume!.trigger('click')
+    await flushPromises()
+    await vi.waitFor(() =>
+      expect(sentMessages.some((m) => m.includes('"type":"delivery_resume"'))).toBe(true),
+    )
+    const resumeMsg = JSON.parse(
+      sentMessages.find((m) => m.includes('"type":"delivery_resume"')) || '{}',
+    )
+    expect(resumeMsg.job_id).toBe('dj-task-needs-reauth')
+    expect(logCollectApi.deliverTask).toHaveBeenCalledTimes(1)
+
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'delivery_result', log_action: 'resume', status: 'ok', message: '已重新排队',
+      }),
+    })
+    await flushPromises()
+    await vi.waitFor(() =>
+      expect(sentMessages.some((m) => m.includes('"type":"delivery_status"'))).toBe(true),
+    )
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'delivery_result', log_action: 'status', status: 'ok',
+        log_data: { job_id: 'dj-task-needs-reauth', phase: 'done' },
+      }),
+    })
+    await flushPromises()
+    await vi.waitFor(() => expect(logCollectApi.getRelay).toHaveBeenCalled())
+    await vi.waitFor(() =>
+      expect(
+        vi.mocked(logCollectApi.patchTask).mock.calls.some(
+          ([, body]: any) => patchStatus(body) === 'completed',
+        ),
+      ).toBe(true),
+    )
+    expect(wrapper.text()).not.toContain('交付已暂停')
     wrapper.unmount()
   })
 

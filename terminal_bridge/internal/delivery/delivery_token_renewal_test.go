@@ -182,3 +182,42 @@ func TestDuplicateExecutionDoesNotCancelLiveJob(t *testing.T) {
 		t.Fatal("重复入队只能撤销自己那次执行，不能取消正在跑的实例")
 	}
 }
+
+// 进程恢复出的 pulling 作业可能既不在退避队列里，也没有执行中的 goroutine。
+// 续签只认 retrying 会让它永久静默；只要非终态且没有执行者，就必须重新入队。
+func TestSubmitRenewalRequeuesIdlePullingJob(t *testing.T) {
+	r := newTestDeliveryRunner(t)
+	r.queue = make(chan *deliveryJob, 4)
+	existing := tokenRenewalJob(7, "tok-old")
+	existing.Phase = phasePulling
+	r.jobs[existing.JobID] = existing
+
+	r.submit(tokenRenewalJob(7, "tok-new"))
+
+	select {
+	case got := <-r.queue:
+		if got != existing {
+			t.Fatal("队列里应是同一个作业，不能新建一份丢掉已传进度")
+		}
+	default:
+		t.Fatal("空闲的 pulling 作业续签后必须重新入队")
+	}
+}
+
+// 反过来：已有 goroutine 在推进时，续签绝不能为"唤醒"再入队一次。
+func TestSubmitRenewalDoesNotRequeueRunningPullingJob(t *testing.T) {
+	r := newTestDeliveryRunner(t)
+	r.queue = make(chan *deliveryJob, 4)
+	existing := tokenRenewalJob(7, "tok-old")
+	existing.Phase = phasePulling
+	r.jobs[existing.JobID] = existing
+	r.cancels[existing.JobID] = func() {}
+
+	r.submit(tokenRenewalJob(7, "tok-new"))
+
+	select {
+	case got := <-r.queue:
+		t.Fatalf("已有执行中实例时不得重复入队，实际入队 %v", got)
+	default:
+	}
+}

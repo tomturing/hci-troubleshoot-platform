@@ -13,8 +13,10 @@ const (
 	sshDialTimeout = 12 * time.Second
 	// tcpKeepAlivePeriod 是 TCP 层保活周期：让中间设备看到这条连接一直在活动。
 	tcpKeepAlivePeriod = 30 * time.Second
-	// sshKeepAliveProbeTimeout 是单次应用层探测的等待上限。
-	// SSH mux 在半开连接上写可能永久阻塞，不能无限等，否则保活 goroutine 自己卡死。
+	// sshKeepAliveProbeTimeout 是单次应用层探测的默认等待上限。
+	// 可用 HCI_BRIDGE_SSH_KEEPALIVE_PROBE_TIMEOUT_MS 覆盖（见 SshKeepAliveProbeTimeout）。
+	// SSH mux 在半开连接上写可能永久阻塞，不能无限等，否则保活 goroutine 自己卡死；
+	// 但长任务期间这个"超时"只能算结果未知，不能据此关闭仍在进行业务传输的连接。
 	sshKeepAliveProbeTimeout = 10 * time.Second
 	// sshKeepAliveIntervalDefault 是应用层探测间隔（秒）。
 	// 可用 HCI_BRIDGE_SSH_KEEPALIVE_SECONDS 覆盖，<=0 表示关闭应用层探测。

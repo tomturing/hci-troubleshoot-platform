@@ -135,9 +135,31 @@ func TestRunCommandPtyRequiresSession(t *testing.T) {
 	}
 }
 
+// TestSshKeepAliveProbeTimeoutEnvOverride 守护现场调优与回归测试的入口。
+// 非法值必须退回 10s 默认值：把探测预算设成 0 会把正常请求全部误判成断链。
+func TestSshKeepAliveProbeTimeoutEnvOverride(t *testing.T) {
+	cases := []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", 10 * time.Second},
+		{"250", 250 * time.Millisecond},
+		{"0", 10 * time.Second},
+		{"-1", 10 * time.Second},
+		{"abc", 10 * time.Second},
+	}
+	for _, c := range cases {
+		t.Setenv("HCI_BRIDGE_SSH_KEEPALIVE_PROBE_TIMEOUT_MS", c.env)
+		if got := sshx.SshKeepAliveProbeTimeout(); got != c.want {
+			t.Fatalf("env=%q 时应为 %s，实际 %s", c.env, c.want, got)
+		}
+	}
+}
+
 func TestMain(m *testing.M) {
 	// 防止宿主环境的保活配置影响断言（其余用例逐个 t.Setenv）。
 	_ = os.Unsetenv("HCI_BRIDGE_SSH_KEEPALIVE_SECONDS")
+	_ = os.Unsetenv("HCI_BRIDGE_SSH_KEEPALIVE_PROBE_TIMEOUT_MS")
 	_ = os.Unsetenv("HCI_BRIDGE_SESSION_BUSY_GRACE_SECONDS")
 	os.Exit(m.Run())
 }

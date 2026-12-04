@@ -162,6 +162,7 @@ terminalBridge:
 | — | `HCI_BRIDGE_DELIVERY_CONCURRENCY` | 任务内分片并发（1–4），默认按可用内存/CPU 自动决策 |
 | — | `HCI_BRIDGE_DELIVERY_TASKS` | 跨任务并发（1–2），默认 1；高配机才允许 2 |
 | — | `HCI_BRIDGE_SSH_KEEPALIVE_SECONDS` | SSH 应用层保活探测间隔（秒），默认 30；设为 `0` 关闭探测，仅保留 TCP keepalive |
+| — | `HCI_BRIDGE_SSH_KEEPALIVE_PROBE_TIMEOUT_MS` | 单次保活全局请求的应答预算（毫秒），默认 10000；`<=0` 或非法值退回默认。仅用于现场调优与回归测试，不决定是否关闭会话 |
 | — | `HCI_BRIDGE_SFTP_DIR` | 文件下载的**本机落地目录**，优先级最高；未设置时按 `$HOME/Downloads/hci-sftp` → `/var/lib/terminal-bridge/downloads` → `$TMPDIR/hci-sftp` 探测可写项 |
 | — | `HCI_BRIDGE_SFTP_MAX_BYTES` | 单文件下载上限（字节），默认 5 GiB；超过直接报 `too_large`，不静默截断 |
 | — | `PLATFORM_ARTIFACT_URL` | 虚拟机控制台截图 PPM 直传的制品服务基址（conversation-service）；**未配置时 `capture_baseline` fail-closed 返回 `artifact_upload_disabled`，不降级 base64 over WS** |
@@ -188,7 +189,7 @@ SSH 会话是 Bridge 里唯一有生命周期的外部资源：`sessions` 只是
 | 层次 | 机制 | 失败判据 |
 |---|---|---|
 | TCP | `SetKeepAlive(true)` + 周期 30s | 由内核判定，Bridge 不感知 |
-| SSH | 每 `HCI_BRIDGE_SSH_KEEPALIVE_SECONDS`（默认 30s）发一次 `keepalive@openssh.com` 全局请求 | 返回传输层错误，或 10s 内无响应 |
+| SSH | 每 `HCI_BRIDGE_SSH_KEEPALIVE_SECONDS`（默认 30s）发一次 `keepalive@openssh.com` 全局请求；同一会话最多一个未完成请求（单飞） | 返回传输层错误；或 `HCI_BRIDGE_SSH_KEEPALIVE_PROBE_TIMEOUT_MS`（默认 10s）内无应答，且当时**没有长任务** |
 
 判定失效后不会静默丢弃：先记 `ssh.keepalive_failed`，再 `close()` 会话。关闭会让 pty 读循环
 立即 EOF，走既有的 `onExit` 清理链路（从 `sessions` 移除并向前端发 `ssh_disconnected`），
@@ -196,6 +197,28 @@ SSH 会话是 Bridge 里唯一有生命周期的外部资源：`sessions` 只是
 
 > 注意：`keepalive@openssh.com` 不被服务端支持时回 `REQUEST_FAILURE`（`wantReply` 为 false、
 > `err` 为 `nil`），这是**链路活着**的证据，不算失败。
+
+### 长任务期间不得因探测超时杀连接
+
+第一性原理：保活只在连接**空闲**时提供新信息。交付拉取 GB 级包时业务 I/O 一直在流动，
+`x/crypto/ssh` 的全局请求走同一条 mux，应答可能明显晚于业务数据；一次「10s 没回」
+只能证明**结果未知**，不能证明链路已死。此时主动 `Close()` 会把一个可恢复的慢应答
+变成确定的数据损失（Q2026120400033：07:54:20 保活超时 → `local_close` → 交付恢复后
+同秒被判 `needs_reauth`，平台永远收到 0 片）。
+
+因此 `StartKeepAlive` 的判定顺序固定为：
+
+1. `longTasks > 0`：本 tick 不发起新探测；
+2. 探测已在飞行、长任务在等待应答期间开始，随后超时：只记 `ssh.keepalive_deferred`
+   （含 `long_tasks`）并保留会话；
+3. 长任务结束后的下一个 tick，若那次探测仍无应答：记
+   `ssh.keepalive_failed`（`reason=probe_timeout_after_long_task`）并关闭会话，
+   同时解除被阻塞的 `SendRequest` goroutine；
+4. 迟到的成功应答会清掉「结果未知」标记，不会误杀链路仍活的连接；
+5. 传输层错误（`SendRequest` 报错、client 已关闭）是确定断链证据，**任何阶段都立即关闭**。
+
+单飞标志 `keepAliveProbeInFlight` 同时解决另一类泄漏：`SendRequest` 没有 context，
+半开链路上每个 tick 各起一个不可取消的 goroutine 会持续堆积。
 
 ### 交互 shell EOF ≠ 连接失效（HCI `TMOUT=600`）
 
@@ -303,7 +326,8 @@ readiness 只表示 Bridge 服务可接受请求，不代表任意 HCI 目标一
 | `session.shell_eof_detached` | WARN | 交互 shell EOF，但连接保留给进行中的业务；含 `long_tasks`/`busy_age_seconds`/`busy_grace_seconds` |
 | `session.shell_respawned` | WARN | 交互 shell 被空闲超时踢出后，已在同一条连接上重建；含 `respawns`/`long_tasks`/`busy_age_seconds` |
 | `ssh.disconnected` | WARN | SSH 连接结束：`reason(remote_eof\|local_close)`/`exit_error`/`duration_seconds` |
-| `ssh.keepalive_failed` | WARN | SSH 保活探测失败，会话判定失效并主动关闭（含 `address`/`error`） |
+| `ssh.keepalive_deferred` | INFO | 长任务期间保活探测超时，仅记录「结果未知」并保留会话（含 `address`/`error`/`long_tasks`） |
+| `ssh.keepalive_failed` | WARN | 保活探测判定失效并主动关闭（含 `address`/`error`；长任务收口时带 `reason=probe_timeout_after_long_task`） |
 | `ssh.output` | INFO | 终端输出回采 |
 | `resource.sample` | INFO | 5 分钟一次的 `goroutines`/`heap_alloc_mb`/`sys_mb`/`num_gc` 采样 |
 | `exec.request` / `exec.start` | INFO | 收到/开始执行命令 |
@@ -325,6 +349,12 @@ readiness 只表示 Bridge 服务可接受请求，不代表任意 HCI 目标一
 | `delivery.runner_started` | INFO | 交付执行器启动，含并发决策（`parts`/`tasks`/`reason`/`cpu`/`mem_mb`） |
 | `delivery.submitted` | INFO | 交付作业已提交（`job_id`/`task_id`/`source_path`） |
 | `delivery.recovered` | INFO | 进程重启后恢复未完成作业（含阶段与已拉/已传量） |
+| `delivery.token_adopted` | INFO | 同代际续签令牌被既有作业接管（`woken` 表示是否补了执行者；已传分片保留） |
+| `delivery.resume` | INFO | 收到 `delivery_resume`，唤醒 `needs_reauth` 的作业（`job_id`/`ok`） |
+| `delivery.session_resolve_started` | INFO | 需要节点的阶段开始解析会话（含 `wait_ms`） |
+| `delivery.session_ready` / `delivery.session_reconnected` | INFO | 会话已就绪 / 已自动重建（`waited_ms`/`pulled_bytes`/`uploaded_parts`） |
+| `delivery.session_auth_required` | WARN | 已存凭据从未保存或被节点明确拒绝，交人工重连（这是唯一置 `needs_reauth` 的会话结论） |
+| `delivery.session_wait_timeout` | WARN | 15s 就绪窗口耗尽，交回退避重排（**不**置 `needs_reauth`） |
 | `delivery.collect_finished` | INFO | 节点采集完成，开始交付（`total`/`archive_path`） |
 | `delivery.digest_probed` | INFO | 已取得节点源包摘要（`algorithm`/`digest`/`source_size`），作为端到端基线 |
 | `delivery.digest_unavailable` | WARN | 节点无可用摘要命令，完整性降级为 `unverified`（不阻断交付） |
@@ -371,9 +401,24 @@ readiness 只表示 Bridge 服务可接受请求，不代表任意 HCI 目标一
 | `ssh_disconnect` | `case_id, node_ip?` | 断开会话 |
 | `bridge_log_token` | `case_id, token, endpoint` | 下发日志直传凭据（短期、绑定工单与实例）；bridge 回 `bridge_log_token_ack` |
 | `delivery_submit` | `case_id, node_ip, exec_id(task_id), source_path, platform_url, upload_token, chunk_size, part_count, total_size, uploaded_parts?` | 提交交付作业，**立即返回 job_id**（执行权在 bridge） |
-| `delivery_status` | `job_id` | 查询作业快照（phase/progress/pulled_bytes/uploaded_parts/needs_reauth） |
-| `delivery_resume` | `job_id` | 重连后唤醒 `needs_reauth` 的作业 |
+| `delivery_status` | `job_id` | 查询作业快照（phase/progress/pulled_bytes/uploaded_parts/needs_reauth/token_stale） |
+| `delivery_resume` | `job_id` | 重连后唤醒 `needs_reauth` 的作业；只清标志、清 `LastErrorCode` 并把 phase 归一为 `retrying`，不新建作业、不推进 `epoch`、不动作废已传分片 |
 | `delivery_cancel` | `job_id` | 取消作业（不碰节点上的 acli 任务） |
+
+交付的「暂停」只认桥侧作业快照里的结构化 `needs_reauth`：平台 `error_message` 是上一次
+失败的中文快照，重连、桥重启、令牌续签后仍会留着，不能拿来反推实时作业状态。二者
+处置方向相反，前端据此只走 `delivery_resume`，绝不重新调用平台 `/deliver`。
+
+三种失败必须分开，否则会互相掩盖：
+
+| 事实 | 桥侧结论 | 处置 |
+|---|---|---|
+| 凭据从未保存 / 被节点明确拒绝 / complete 阶段 401 | `deliveryAuthError` → `needs_reauth` | 人工重新建立节点连接后 `delivery_resume` |
+| 分片上传 401/403 | `token_stale` | 平台同代际续签令牌并重提作业，已传分片全保留；**优先于**残留的 `needs_reauth` |
+| 需要节点的阶段暂时拿不到会话 | `sessionLostError` → `LC-TRANSFER-015` | 15s 就绪窗口内轮询/自动重连，耗尽后交回退避重排，不置 `needs_reauth` |
+
+凭据判定走 `sshx.IsCredentialRejected` 的文本判据与 `app.ErrMissingSSHAuth` 哨兵；
+网络超时、reset、MAC 错误一律不算凭据被拒。错误码用 `errors.As` 判定，包装后不失真。
 
 ### Bridge → 浏览器
 

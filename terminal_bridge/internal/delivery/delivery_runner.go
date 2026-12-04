@@ -78,6 +78,14 @@ const (
 	maxDeliveryDNSAttempts = 3
 )
 
+var (
+	// 恢复出的作业可能在 SSH 建连完成前就被入队：Q2026120400033 的 07:55:28
+	// delivery.recovered(pulling) 与 session.created 同秒出现，旧实现只查一次就判死。
+	// 这里给自动重连一个有界的就绪窗口，而不是无限等或立刻失败。
+	deliverySessionReadyWait         = 15 * time.Second
+	deliverySessionReadyPollInterval = time.Second
+)
+
 // NodeSession 是 delivery 需要的节点能力：remote 执行原语 + 会话生命周期保护。
 //
 // 为什么不再直接用 NodeSession：端口化的价值在于编排逻辑可以离线验证
@@ -194,6 +202,23 @@ func (r *deliveryRunner) requeueEligible(job *deliveryJob) bool {
 		!job.Superseded && r.jobs[job.JobID] == job
 }
 
+// shouldWakeAdoptedJob 判断重提/续签时是否要唤醒既有作业。调用方必须持有 r.mu。
+//
+// 旧实现只认 phaseRetrying：进程恢复出来的 pulling 作业可能既没有 goroutine 在跑、
+// 又不在退避队列里，续签后便永久静默。反过来，cancels 里有执行中实例时绝不能入队，
+// 否则两条 goroutine 会同时改 Phase / UploadedParts。runJob 仍保留 duplicate_run_skipped
+// 作为最后一道重入闸，覆盖"刚入队但尚未注册 cancels"的极窄窗口。
+func (r *deliveryRunner) shouldWakeAdoptedJob(job *deliveryJob) bool {
+	if job == nil || job.Phase.terminal() || job.NeedsReauth || job.Superseded {
+		return false
+	}
+	if owner := r.jobs[job.JobID]; owner != nil && owner != job {
+		return false
+	}
+	_, running := r.cancels[job.JobID]
+	return !running
+}
+
 // errDeliverySuperseded 表示"本作业已不是该任务的合法交付执行者"。
 //
 // 它必须是独立哨兵而不是 context.Canceled：取消是**通知**（可能没送到、可能
@@ -303,7 +328,7 @@ func (r *deliveryRunner) submit(job *deliveryJob) *deliveryJob {
 			// 但**必须唤醒**：作业可能正停在 retrying 等下一轮退避（甚至已被停机
 			// 看门狗掐断），此刻前端主动带同一会话重提，意味着"现在就继续"。
 			// 只返回不复用会让用户点了重试却看不到任何进展。
-			requeue = existing.Phase == phaseRetrying
+			requeue = r.shouldWakeAdoptedJob(existing)
 			r.mu.Unlock()
 			if requeue {
 				r.enqueue(existing)
@@ -329,6 +354,7 @@ func (r *deliveryRunner) submit(job *deliveryJob) *deliveryJob {
 			existing.LastErrorCode = ""
 			_ = r.saveJobLocked(existing)
 			adopted = existing
+			requeue = r.shouldWakeAdoptedJob(existing)
 		default:
 			// 会话参数变了：平台已签发新令牌 / 新 total_size / 新分片方案，
 			// 旧作业的 SubmittedSize 与 PartCount 已经作废。若继续复用，
@@ -343,15 +369,15 @@ func (r *deliveryRunner) submit(job *deliveryJob) *deliveryJob {
 	}
 	if adopted != nil {
 		r.mu.Unlock()
-		evidence.Emit("INFO", "delivery.token_adopted", "平台续签上传令牌，沿用既有作业与已传分片", "", job.CaseID, job.NodeIP, "", map[string]any{
+		traceID := fmt.Sprintf("delivery-token-%s-%d", adopted.JobID, time.Now().UnixNano())
+		evidence.Emit("INFO", "delivery.token_adopted", "平台续签上传令牌，沿用既有作业与已传分片", traceID, job.CaseID, job.NodeIP, "", map[string]any{
 			"job_id": adopted.JobID, "task_id": adopted.TaskID, "delivery_epoch": adopted.DeliveryEpoch,
 			"uploaded_parts": len(adopted.UploadedParts), "part_count": adopted.PartCount,
-			"phase": string(adopted.Phase),
+			"phase": string(adopted.Phase), "woken": requeue,
 		})
-		// 续签本身不推进阶段：作业可能正在 running（旧令牌下还在重试），
-		// 也可能已落到 retrying 等退避。只有后者需要立刻唤醒，前者再入队会让
-		// 同一个 job 被两条 goroutine 同时推进（runJob 之间没有互斥）。
-		if adopted.Phase == phaseRetrying {
+		// 续签不推进阶段，只补齐"没有执行者"的缺口：正在跑的作业由它自己继续，
+		// 恢复后停在 pulling / 等待阶段的作业则必须重新入队，否则用户点了重试也看不到进展。
+		if requeue {
 			r.enqueue(adopted)
 		}
 		return adopted
@@ -463,6 +489,7 @@ func (r *deliveryRunner) resume(jobID string) bool {
 	}
 	job.NeedsReauth = false
 	job.LastError = ""
+	job.LastErrorCode = ""
 	// 唤醒时必须把阶段从终态里拉出来：needs_reauth 时 phase 是 failed（终态），
 	// 只清标志位会让 advance 立刻以"终态拒绝推进"再次失败——用户点"继续"等于没点。
 	// 归一化成 retrying，由 advance 按已拉字节/已传分片决定从哪续。
@@ -732,7 +759,11 @@ func (r *deliveryRunner) advance(ctx context.Context, job *deliveryJob) error {
 		return phaseErr
 	}
 
-	session := r.sessionFor(job)
+	session, resolveErr := r.sessionFor(ctx, job)
+	if resolveErr != nil {
+		// 只有"凭据明确不可用"会在这里直接返回：再自动重连也不会改变结论。
+		return resolveErr
+	}
 	if session != nil {
 		// 交付的每个需要节点的步骤都是"业务使用"：与日志采集一样没有显式包裹，
 		// 靠时间窗保护会话不被空闲租约回收（见 sshx.SSHSession 的 MarkBusy 语义）。
@@ -809,34 +840,83 @@ func (r *deliveryRunner) advance(ctx context.Context, job *deliveryJob) error {
 // sessionFor 按 case+node 解析会话；会话掉线但桥持有该工单的认证信息时，
 // 后台自动重连并续传，把"需要人工回面板重连"变成自愈（见 ReconnectDeliveryNode）。
 // 仅当本阶段确实需要节点时才尝试重连：上传/收尾只读本地副本与平台，不该为它们
-// 去敲一条 SSH 连接（否则会在不需要时开连接、甚至因节点不可达而误报 needs_reauth）。
-// 两个分支都落空才返回 nil（由调用方转成 needs_reauth）。
-func (r *deliveryRunner) sessionFor(job *deliveryJob) NodeSession {
-	sess, key, reason := r.hub.ResolveForNode(models.InMessage{CaseID: job.CaseID, NodeIP: job.NodeIP})
-	// 交付必须落到作业指定的那台节点。only_session_for_case 是"本工单唯一会话"
-	// 的兜底，多节点场景下它可能是另一台机器的会话，拿它执行 acli 命令会落错机器：
-	// 2026-11-25 Q2026112500592 的 .35 会话被销毁后，兜底返回 .38 的僵尸会话，
-	// 连续 5 轮 acli log_collect progress 全部 no-session 直至失败。
-	// 因此兜底命中一律转自动重连，用节点身份重新建链。
-	if sess != nil && deliverySessionResolvable(reason) {
-		// 具体类型的适配只有装配层知道，这里通过端口取回可执行对象。
-		wrapped := r.reconnect.Wrap(key)
-		// 只接受"连接仍活着"的会话：Close() 会置空 Client，但对象可能还留在
-		// 注册表里。钉住一个僵尸会话等于把本轮直接判死。
-		if wrapped != nil && wrapped.Alive() {
-			// 钉住会话：交付拉取十几分钟且期间常常零键盘输入，不能让 reaper 按空闲收走。
-			// 必须在确认存活之后再 Pin，避免把僵尸会话的租约也钉住。
-			r.hub.Pin(key, session.SessionPinTTL())
-			return wrapped
+// 去敲一条 SSH 连接。
+//
+// 返回值只承载两类确定事实：拿到可用会话；或凭据明确不可用（needs_reauth）。
+// "本轮没连上"返回 (nil,nil)，由 requireSessionForPhase 转成可重试的会话丢失，
+// 绝不是"请用户重新认证"。进程恢复时会话创建与作业入队可能同秒发生，所以这里
+// 给自动重连一个有界的就绪窗口；窗口结束仍无会话也只是交回退避重排。
+func (r *deliveryRunner) sessionFor(ctx context.Context, job *deliveryJob) (NodeSession, error) {
+	if !deliveryPhaseNeedsNode(job.Phase) || r.hub == nil || r.reconnect == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	traceID := fmt.Sprintf("delivery-session-%s-%d-%d", job.JobID, job.Attempt, time.Now().UnixNano())
+	started := time.Now()
+	evidence.Emit("INFO", "delivery.session_resolve_started", "开始解析交付所需的节点会话", traceID, job.CaseID, job.NodeIP, "", map[string]any{
+		"job_id": job.JobID, "task_id": job.TaskID, "phase": string(job.Phase),
+		"wait_ms": deliverySessionReadyWait.Milliseconds(),
+	})
+	lastReconnectErr := ""
+	for {
+		if session := r.liveSessionFor(job); session != nil {
+			evidence.Emit("INFO", "delivery.session_ready", "节点会话已就绪，继续原交付进度", traceID, job.CaseID, job.NodeIP, "", map[string]any{
+				"job_id": job.JobID, "task_id": job.TaskID, "waited_ms": time.Since(started).Milliseconds(),
+				"pulled_bytes": job.PulledBytes, "uploaded_parts": len(job.UploadedParts),
+			})
+			return session, nil
+		}
+
+		reconnected, err := r.reconnect.ReconnectDeliveryNode(job.CaseID, job.NodeIP, "delivery-auto")
+		if err == nil && reconnected != nil && reconnected.Alive() {
+			evidence.Emit("INFO", "delivery.session_reconnected", "交付会话已自动重建，续传原进度", traceID, job.CaseID, job.NodeIP, "", map[string]any{
+				"job_id": job.JobID, "task_id": job.TaskID, "phase": string(job.Phase),
+				"waited_ms":    time.Since(started).Milliseconds(),
+				"pulled_bytes": job.PulledBytes, "uploaded_parts": len(job.UploadedParts),
+			})
+			return reconnected, nil
+		}
+		if err != nil && isDeliveryAuthError(err) {
+			evidence.Emit("WARN", "delivery.session_auth_required", "节点凭据不可用，交付等待人工重新建立连接", traceID, job.CaseID, job.NodeIP, "", map[string]any{
+				"job_id": job.JobID, "task_id": job.TaskID, "error": err.Error(),
+			})
+			return nil, err
+		}
+		if err != nil {
+			lastReconnectErr = err.Error()
+		}
+		if time.Since(started) >= deliverySessionReadyWait {
+			evidence.Emit("WARN", "delivery.session_wait_timeout", "节点会话就绪窗口耗尽，交回退避重排", traceID, job.CaseID, job.NodeIP, "", map[string]any{
+				"job_id": job.JobID, "task_id": job.TaskID, "last_error": lastReconnectErr,
+				"pulled_bytes": job.PulledBytes, "uploaded_parts": len(job.UploadedParts),
+			})
+			return nil, nil
+		}
+		wait := time.NewTimer(deliverySessionReadyPollInterval)
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return nil, ctx.Err()
+		case <-wait.C:
 		}
 	}
-	if !deliveryPhaseNeedsNode(job.Phase) {
+}
+
+// liveSessionFor 只接受"本案 + 指定节点 + 仍活着"的会话，并在确认存活后钉住租约。
+// 拒绝 only_session_for_case 兜底，避免把 acli 命令发到另一台机器（Q2026112500592）。
+func (r *deliveryRunner) liveSessionFor(job *deliveryJob) NodeSession {
+	sess, key, reason := r.hub.ResolveForNode(models.InMessage{CaseID: job.CaseID, NodeIP: job.NodeIP})
+	if sess == nil || !deliverySessionResolvable(reason) {
 		return nil
 	}
-	if reconnected, err := r.reconnect.ReconnectDeliveryNode(job.CaseID, job.NodeIP, "delivery-auto"); err == nil && reconnected != nil && reconnected.Alive() {
-		return reconnected
+	wrapped := r.reconnect.Wrap(key)
+	if wrapped == nil || !wrapped.Alive() {
+		return nil
 	}
-	return nil
+	r.hub.Pin(key, session.SessionPinTTL())
+	return wrapped
 }
 
 // deliverySessionResolvable 判断 ResolveForNode 的命中原因能否安全用于交付。
@@ -864,16 +944,27 @@ func deliveryPhaseNeedsNode(phase deliveryPhase) bool {
 	}
 }
 
-// requireSessionForPhase 只在真的需要节点时，把"没有会话"判定为需要重新认证。
+// requireSessionForPhase 只在真的需要节点时，把"没有会话"判定为可重试的会话丢失。
+//
+// 第一性原理：nil 会话只说明"这一轮没有可用连接"，不能推出"已存凭据失效"。
+// 后者是确定结论，已由 sessionFor 的 deliveryAuthError 单独上交。把前者也写成
+// needs_reauth，会让恢复出来的 pulling 作业在 session.created 同秒被判成终态
+// （Q2026120400033，07:55:28），并让前端写回一条误导平台的 LC-ENV-006。
 func requireSessionForPhase(phase deliveryPhase, session NodeSession) error {
-	if session == nil && deliveryPhaseNeedsNode(phase) {
-		return &deliveryAuthError{reason: "SSH 会话不存在（需重新连接节点）"}
+	if session != nil || !deliveryPhaseNeedsNode(phase) {
+		return nil
 	}
-	return nil
+	return &sessionLostError{cause: errors.New("节点连接尚未恢复，桥正在自动重建会话")}
 }
 
-// deliveryAuthError 表示"重试无用，必须人工/前端介入"的失败。
+// deliveryAuthError 表示"重试无用，必须人工/前端重新提供凭据"的失败。
 type deliveryAuthError struct{ reason string }
+
+// NewDeliveryAuthError 是装配层把"凭据被拒/从未保存"转成交付域语义的唯一入口。
+// 用构造器而不是让装配层拼字符串，避免 %w 包装后 isDeliveryAuthError 静默失效。
+func NewDeliveryAuthError(reason string) error {
+	return &deliveryAuthError{reason: reason}
+}
 
 func (e *deliveryAuthError) Error() string { return e.reason }
 

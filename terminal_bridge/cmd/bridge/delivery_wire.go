@@ -4,6 +4,7 @@ package main
 // 两个端口（不 import sshx 具体类型），把 *sshx.SSHSession 适配成端口是装配层的活。
 
 import (
+	"errors"
 	"terminal_bridge/internal/app"
 	"terminal_bridge/internal/delivery"
 	"terminal_bridge/internal/sshx"
@@ -29,9 +30,16 @@ func (a deliveryReconnector) Wrap(key string) delivery.NodeSession {
 }
 
 // ReconnectDeliveryNode 复用装配层的自动重连（它持有 lastAuth 与建连逻辑）。
+//
+// 第一性原理：自动重连能否自愈，只取决于"已存凭据是否还有可能成功"。
+// 凭据从未保存或被节点明确拒绝，是确定结论；网络超时、reset、握手被链路打断
+// 只是"此刻连不上"。前者必须转成 needs_reauth 交给人，后者原样上交给退避重排。
 func (a deliveryReconnector) ReconnectDeliveryNode(caseID, nodeIP, connID string) (delivery.NodeSession, error) {
 	sess, err := a.b.ReconnectDeliveryNode(caseID, nodeIP, connID)
 	if err != nil {
+		if errors.Is(err, app.ErrMissingSSHAuth) || sshx.IsCredentialRejected(err) {
+			return nil, delivery.NewDeliveryAuthError("节点 SSH 凭据不可用，请在面板重新建立节点连接：" + err.Error())
+		}
 		return nil, err
 	}
 	if sess == nil {
