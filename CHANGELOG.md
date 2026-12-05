@@ -1,5 +1,65 @@
 # Changelog
 
+## [2.40.0](https://github.com/tomturing/hci-troubleshoot-platform/compare/v2.39.0...v2.40.0) (2026-12-05)
+
+
+### ✨ 新功能
+
+* **admin:** 任务进展支持批量删除本地副本并标记已删除 ([#1757](https://github.com/tomturing/hci-troubleshoot-platform/issues/1757)) ([92eaa66](https://github.com/tomturing/hci-troubleshoot-platform/commit/92eaa664cd06787fcf54ff4ddc576a210d03abe1))
+* **admin:** 任务进展支持按工单号手动同步日志 ([#1756](https://github.com/tomturing/hci-troubleshoot-platform/issues/1756)) ([fb54376](https://github.com/tomturing/hci-troubleshoot-platform/commit/fb54376c98f8069f3a7cade5e31e7170b4a01c88))
+* **admin:** 任务进展新增最近会话活动列与同步失败原因 ([#1764](https://github.com/tomturing/hci-troubleshoot-platform/issues/1764)) ([1b2c0ef](https://github.com/tomturing/hci-troubleshoot-platform/commit/1b2c0eff27d2bfe98c75ed4b8776559f2c7a39ed))
+* **admin:** 任务进展移除「发起节点 IP」筛选框 ([#1760](https://github.com/tomturing/hci-troubleshoot-platform/issues/1760)) ([53ec969](https://github.com/tomturing/hci-troubleshoot-platform/commit/53ec969f72e0c6abd4e9caafa612f7c179b5a5a0))
+* **admin:** 清理记录迁入任务进展，DSH 工单同步面板下线 ([#1758](https://github.com/tomturing/hci-troubleshoot-platform/issues/1758)) ([6399937](https://github.com/tomturing/hci-troubleshoot-platform/commit/63999376c525293265d3029434cae32533810d07))
+* **dsh:** DSH-V2 规则改为直接引用版本目录并移除分析目录根 ([#1769](https://github.com/tomturing/hci-troubleshoot-platform/issues/1769)) ([ca2b216](https://github.com/tomturing/hci-troubleshoot-platform/commit/ca2b2166c8423e887554a94e8f71ef34a9ebe464))
+* **dsh:** 企微通道改为纯文本交互并新增规则资产只读工具 ([#1746](https://github.com/tomturing/hci-troubleshoot-platform/issues/1746)) ([114e104](https://github.com/tomturing/hci-troubleshoot-platform/commit/114e104c7458c5a59268fcba33a390caa1071161))
+* **dsh:** 会话工作区与只读工单根分离并下发默认规则包 ([#1767](https://github.com/tomturing/hci-troubleshoot-platform/issues/1767)) ([359d31b](https://github.com/tomturing/hci-troubleshoot-platform/commit/359d31bee126d90108f0f11474b920463c89313a))
+* **dsh:** 会话运营台账重构与根因案例查重补方案评审稿 ([#1759](https://github.com/tomturing/hci-troubleshoot-platform/issues/1759)) ([a8a7e19](https://github.com/tomturing/hci-troubleshoot-platform/commit/a8a7e19552f3a2e210991334f00e0e94b74c3562))
+* **dsh:** 多轮诊断按问题接续并恢复证据账本 ([#1749](https://github.com/tomturing/hci-troubleshoot-platform/issues/1749)) ([bf838b8](https://github.com/tomturing/hci-troubleshoot-platform/commit/bf838b8657468d65f6b6768ce60be8889ef36adc))
+* **dsh:** 工单责任人自动补录、首轮复盘与企微初始计划独立发送 ([#1751](https://github.com/tomturing/hci-troubleshoot-platform/issues/1751)) ([69b816b](https://github.com/tomturing/hci-troubleshoot-platform/commit/69b816bd7401aacfbb296967bbec720037cd6767))
+* **dsh:** 技能文件工作台重做（目录树/多标签/高亮与预览编辑） ([#1753](https://github.com/tomturing/hci-troubleshoot-platform/issues/1753)) ([488a905](https://github.com/tomturing/hci-troubleshoot-platform/commit/488a905f9d5ab2611bc23d1e20d6716b15dd4a42))
+* **dsh:** 技能热编辑与版本管理（管理台「DSH技能」页） ([#1747](https://github.com/tomturing/hci-troubleshoot-platform/issues/1747)) ([d66a537](https://github.com/tomturing/hci-troubleshoot-platform/commit/d66a5370e239869c73f792629185de593b462213))
+* **dsh:** 绑定工单诊断任务默认走 ai-troubleshoot 流水线 ([#1788](https://github.com/tomturing/hci-troubleshoot-platform/issues/1788)) ([684c0de](https://github.com/tomturing/hci-troubleshoot-platform/commit/684c0dedfbf44908637dc19ef8edb361a4e4af7b))
+* **dsh:** 统一 DSH-V2 命名并优化取证与插件重装 ([#1742](https://github.com/tomturing/hci-troubleshoot-platform/issues/1742)) ([d013032](https://github.com/tomturing/hci-troubleshoot-platform/commit/d0130320db5dce58b353b1a56e954a3702572768))
+* **dsh:** 诊断任务强制可见初始计划，新增规则知识/归档/SQLite 只读取证 ([#1739](https://github.com/tomturing/hci-troubleshoot-platform/issues/1739)) ([18b78ed](https://github.com/tomturing/hci-troubleshoot-platform/commit/18b78edc949d7d9a07238550c35ef8b8f2082279))
+* **dsh:** 诊断实例接入 ai-troubleshoot 技能（PR1：技能包 + 镜像种子） ([#1745](https://github.com/tomturing/hci-troubleshoot-platform/issues/1745)) ([7e1ef2d](https://github.com/tomturing/hci-troubleshoot-platform/commit/7e1ef2d514eea1cfa312c9bed571f816ecf63f85))
+* **log-collect:** 任务进展同步解压信息与本地副本管理 ([#1752](https://github.com/tomturing/hci-troubleshoot-platform/issues/1752)) ([75cb596](https://github.com/tomturing/hci-troubleshoot-platform/commit/75cb5964adc00a5e3ebd68abd4685360b8725aba))
+* 技能导入支持标准技能包（zip / 目录）解析 ([#1735](https://github.com/tomturing/hci-troubleshoot-platform/issues/1735)) ([155405c](https://github.com/tomturing/hci-troubleshoot-platform/commit/155405c6f50d714cb5caa0e3f7d637e764a09dc5))
+
+
+### 🐛 Bug 修复
+
+* **admin:** DSH 两页标题与菜单图标统一 ([#1763](https://github.com/tomturing/hci-troubleshoot-platform/issues/1763)) ([2bf8e4c](https://github.com/tomturing/hci-troubleshoot-platform/commit/2bf8e4cd3b9779f4b9efaec330f3bf1838f60539))
+* **admin:** DSH小服页标题收敛为单行 ([#1762](https://github.com/tomturing/hci-troubleshoot-platform/issues/1762)) ([855ca1b](https://github.com/tomturing/hci-troubleshoot-platform/commit/855ca1b60b12a6d7b1fae03dd65025a4070452bc))
+* **admin:** 任务进展列宽按内容实测重定，左右留白对称 ([#1770](https://github.com/tomturing/hci-troubleshoot-platform/issues/1770)) ([f8b7c51](https://github.com/tomturing/hci-troubleshoot-platform/commit/f8b7c515289ae3f05a943f9e84c20ca949c7312a))
+* **admin:** 任务进展工具栏收敛为单行，次要操作改图标 ([#1761](https://github.com/tomturing/hci-troubleshoot-platform/issues/1761)) ([7e8a65a](https://github.com/tomturing/hci-troubleshoot-platform/commit/7e8a65a9f6864c79aefec55cec122e5313fb16a8))
+* **admin:** 解压占用与压缩包体积同等醒目 ([#1754](https://github.com/tomturing/hci-troubleshoot-platform/issues/1754)) ([e5bb62e](https://github.com/tomturing/hci-troubleshoot-platform/commit/e5bb62e07e0904c85ebda0110ee7cf3607d38ad9))
+* **dsh:** 修复技能列表 502 并收敛技能管理信息架构 ([#1748](https://github.com/tomturing/hci-troubleshoot-platform/issues/1748)) ([beabab0](https://github.com/tomturing/hci-troubleshoot-platform/commit/beabab0865e42401718aafb8af8d68f9188819c7))
+* **dsh:** 初始排查计划补回「诊断起点」，两实例门禁与提示同步收紧 ([#1740](https://github.com/tomturing/hci-troubleshoot-platform/issues/1740)) ([6a99f57](https://github.com/tomturing/hci-troubleshoot-platform/commit/6a99f57e21f997bde503acf216da80898d077450))
+* **dsh:** 技能报告强制按模板输出并收敛取证 ([#1790](https://github.com/tomturing/hci-troubleshoot-platform/issues/1790)) ([b02833b](https://github.com/tomturing/hci-troubleshoot-platform/commit/b02833b55eb258084b5ee85f494da17f96fcb520))
+* **dsh:** 统一修复全部技能路由缺失的 /skills 前缀 ([#1750](https://github.com/tomturing/hci-troubleshoot-platform/issues/1750)) ([70b84bf](https://github.com/tomturing/hci-troubleshoot-platform/commit/70b84bf9f054ebebb7bc3bb90e31538f02cb8cf2))
+* **log-collect:** 交付令牌失效不再误判为需重连 SSH，同代际续签保留已传分片 ([#1775](https://github.com/tomturing/hci-troubleshoot-platform/issues/1775)) ([d00d272](https://github.com/tomturing/hci-troubleshoot-platform/commit/d00d272e54d2febc9325859d6df34f6c9fc320ba))
+* **log-collect:** 交付重连失败按凭据事实分流，不再一律停成需重连 SSH ([#1782](https://github.com/tomturing/hci-troubleshoot-platform/issues/1782)) ([f41eaca](https://github.com/tomturing/hci-troubleshoot-platform/commit/f41eacaf1bfbb4950fa9deb944622d44a5fe9ca9))
+* **log-collect:** 交付零字节活锁在界面上可辨识 ([#1778](https://github.com/tomturing/hci-troubleshoot-platform/issues/1778)) ([da2cfc5](https://github.com/tomturing/hci-troubleshoot-platform/commit/da2cfc517a07eafc5c32f71a819c4ce7e4991e0b))
+* **log-collect:** 告警有界截断先保严重项，避免 003 被 002 挤出窗口 ([#1774](https://github.com/tomturing/hci-troubleshoot-platform/issues/1774)) ([7eb269d](https://github.com/tomturing/hci-troubleshoot-platform/commit/7eb269dba6f5da277e0a6f361d6266266e49aacb))
+* **log-collect:** 周期筛选改为业务时区自然日，默认当天 ([#1755](https://github.com/tomturing/hci-troubleshoot-platform/issues/1755)) ([c7ff171](https://github.com/tomturing/hci-troubleshoot-platform/commit/c7ff17145365616a2cbb11ce6b788e6ea2a387dc))
+* **log-collect:** 安装缺陷在探测与预检阶段暴露，缺场景原件不再误报专项名不一致 ([#1743](https://github.com/tomturing/hci-troubleshoot-platform/issues/1743)) ([6569529](https://github.com/tomturing/hci-troubleshoot-platform/commit/6569529df86b22b81f677d2506534d890b7cf587))
+* **log-collect:** 已交付任务的补交付不再因会话已清理返回 500 ([#1776](https://github.com/tomturing/hci-troubleshoot-platform/issues/1776)) ([583bd9e](https://github.com/tomturing/hci-troubleshoot-platform/commit/583bd9ec7b0f5af9e8b2e49a50f73de5c746cb87))
+* **log-collect:** 打包失败与漏收文件分成两个条件，不再共用「部分日志未收全」 ([#1771](https://github.com/tomturing/hci-troubleshoot-platform/issues/1771)) ([c071f6b](https://github.com/tomturing/hci-troubleshoot-platform/commit/c071f6b2c32c497c2642d476420cb411ff68b312))
+* **log-collect:** 核验结论先提交再探测内容，detail 改库内原子合并 ([#1738](https://github.com/tomturing/hci-troubleshoot-platform/issues/1738)) ([022bc6b](https://github.com/tomturing/hci-troubleshoot-platform/commit/022bc6b7dc3f7ac5b0eca401ae524886ea8fa72f))
+* **log-collect:** 管理端补取交付停滞判据所需的两个字段 ([#1779](https://github.com/tomturing/hci-troubleshoot-platform/issues/1779)) ([cd1cced](https://github.com/tomturing/hci-troubleshoot-platform/commit/cd1ccedf5d4aed7ff3e09e3a456f4555707875c8))
+* **log-collect:** 节点已自证打包失败时不再显示「尚未探测包内容」 ([#1772](https://github.com/tomturing/hci-troubleshoot-platform/issues/1772)) ([00ba06e](https://github.com/tomturing/hci-troubleshoot-platform/commit/00ba06eed8c7090fde33f0efef98d21830b1208e))
+* **log-collect:** 采集告警按节点合并，修复跨节点互相覆盖 ([#1773](https://github.com/tomturing/hci-troubleshoot-platform/issues/1773)) ([3bf5aec](https://github.com/tomturing/hci-troubleshoot-platform/commit/3bf5aec349f23654202de59a4279115a56ccb64f))
+* **log-collect:** 采集报完成但包未落盘时不再立即判失败 ([#1780](https://github.com/tomturing/hci-troubleshoot-platform/issues/1780)) ([735f20c](https://github.com/tomturing/hci-troubleshoot-platform/commit/735f20cf8e04dd9a216d54640f63cd5198db3d73))
+* **log-collect:** 零产物不再误判成功，并堵住同路径体积串味回填 ([#1765](https://github.com/tomturing/hci-troubleshoot-platform/issues/1765)) ([955085b](https://github.com/tomturing/hci-troubleshoot-platform/commit/955085be8b826d2096d3c4ba3bc9c1148cba2628))
+* **log-server:** 发布门禁失败时打印原因，不再静默退出 ([#1736](https://github.com/tomturing/hci-troubleshoot-platform/issues/1736)) ([a675073](https://github.com/tomturing/hci-troubleshoot-platform/commit/a675073cb1dc54d25d2fcdcc57a921ae4870f6ff))
+* 修复日志收集交付活锁的 SSH 保活误杀与交付恢复闭环 ([f7dc384](https://github.com/tomturing/hci-troubleshoot-platform/commit/f7dc384c2d5dd75d98a09c7f7eadcc25269effb2))
+* 调整企微诊断报告结构与计划文案 ([#1781](https://github.com/tomturing/hci-troubleshoot-platform/issues/1781)) ([2347c2c](https://github.com/tomturing/hci-troubleshoot-platform/commit/2347c2cc6157786a2460b8fd00dc07e1c274f3b7))
+
+
+### 📝 文档
+
+* **log-collect:** 补记迁移 073 已在 staging 执行且变更 0 行 ([#1777](https://github.com/tomturing/hci-troubleshoot-platform/issues/1777)) ([b3aa3c6](https://github.com/tomturing/hci-troubleshoot-platform/commit/b3aa3c6a058a723030c98cec68bf5874d4abb2cd))
+
 ## [2.39.0](https://github.com/tomturing/hci-troubleshoot-platform/compare/v2.38.0...v2.39.0) (2026-12-01)
 
 
