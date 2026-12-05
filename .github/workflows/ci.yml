@@ -136,6 +136,10 @@ jobs:
             # node --test，否则"测试写了但从不跑"，与 tools/ 的历史漏测同型。
             dsh_skill_admin:
               - 'dsh/skills/admin/**'
+              # 技能内容与 DSH 私有全局指令同样会改变运行时行为，必须跑技能管理
+              # 服务测试与插件测试；此前只覆盖 admin/**，改 SKILL.md 全部门禁跳过。
+              - 'dsh/skills/**'
+              - 'dsh/agent-instructions/**'
               - 'dsh/heap-diagnostics.cjs'
               - 'dsh/tests/**'
               - 'dsh/Dockerfile'
@@ -1483,6 +1487,9 @@ jobs:
           node --test dsh/skills/admin/server.test.mjs
           node --test dsh/tests/*.test.cjs
           sh -n dsh/docker-entrypoint.sh
+          # 组装脚本整体重写 SKILL.md（源在 build/templates/），两份不一致说明
+          # 有人只改了产物或只改了模板，下一次组装会静默回退线上行为。
+          diff -q dsh/skills/ai-troubleshoot/SKILL.md dsh/skills/build/templates/SKILL.md
 
       - name: 运行 PR 受影响单元测试
         if: github.event_name == 'pull_request' && needs.changes.outputs.unit_test_mode == 'targeted'
