@@ -222,6 +222,27 @@ def test_dsh_global_instructions_route_bound_tasks_to_the_skill() -> None:
     assert "不要启用该技能" in instructions
 
 
+def test_ai_troubleshoot_skill_pins_report_template_and_bounds_investigation() -> None:
+    """报告必须落到技能模板的章节，且编排后取证有上限。
+
+    历史：Q2026120401612 首次跑通新路径时，模型跑完编排又自行取证 60+ 步、
+    用自制结构写报告，群里 7 分钟只有一条计划，看起来和旧协议没区别。
+    """
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    template = (SKILL / "templates" / "report.md").read_text(encoding="utf-8")
+    # 模板里的八个一级章节，技能正文必须逐节点名，否则模型会自创结构
+    for heading in ("一、基本信息", "二、问题描述", "三、日志分析", "四、根因分析",
+                    "五、解决方案", "六、操作步骤", "七、相关配置", "八、类似案例"):
+        assert heading in template, heading
+        assert heading in text, heading
+    # 报告落点与发送方式
+    assert "AT_REPORTS_DIR/<icare-id>/README.md" in text
+    assert "wecom_send_file" in text
+    # 取证上限：有限次定点补查后必须出报告
+    assert "累计不超过 15 次工具调用" in text
+    assert "不要重复" in text
+
+
 def test_ai_troubleshoot_skill_has_no_remote_fetch_or_code_repo_components() -> None:
     """本部署不做远程抓取、不接代码仓库：对应脚本与文档必须不存在，也不能被别处引用。"""
     files = dict(_skill_files())
