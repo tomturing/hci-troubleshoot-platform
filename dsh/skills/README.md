@@ -5,7 +5,7 @@
 
 | 技能 | 用途 | 调用方式 | 运行时依赖 |
 |---|---|---|---|
-| `ai-troubleshoot/` | HCI 工单日志自动排障流水线（场景匹配 → 并行检索 → KB 匹配 → 环境健康度 → 报告 → 经验沉淀） | 仅用户显式 `/ai-troubleshoot`（`disable-model-invocation: true`，模型侧目录里看不到） | `bash`、`python3`（仅标准库）、`flock` |
+| `ai-troubleshoot/` | HCI 工单日志自动排障流水线（场景匹配 → 并行检索 → KB 匹配 → 环境健康度 → 报告 → 经验沉淀） | **绑定工单的诊断任务默认路径**：模型侧可见（无 `disable-model-invocation`），技能内阶段 0 强制先输出「初始排查计划」再跑编排；普通问答不启用 | `bash`、`python3`（仅标准库）、`flock` |
 
 ## 播种规则
 
