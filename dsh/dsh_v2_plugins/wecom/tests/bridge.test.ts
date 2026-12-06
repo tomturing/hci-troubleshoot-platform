@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type {
   BaseMessage,
   ReplyMsgItem,
@@ -474,6 +477,36 @@ describe('WeComHarnessBridge', () => {
     expect(client.replies[0]?.content).toContain('未知或未开放的命令 /permission')
     expect(client.replies[0]?.content).toContain('没有发送给模型')
     await bridge.stop()
+  })
+
+  it('在已绑定工单的原群拦截确认并主动回传远端终态', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'hci-wecom-repair-'))
+    const ticket = 'Q2026120400001'
+    await mkdir(join(workspace, ticket))
+    const claimRepair = vi.fn(() => ({ status: 'accepted', id: '550e8400-e29b-41d4-a716-446655440000', ticket }))
+    const runRepair = vi.fn(async () => ({ status: 'abnormal', reason: 'interaction', ticket }))
+    const context = Object.assign(agentContext() as object, {
+      get: (name: string) => name === 'hciCaseCore' ? { claimRepair, runRepair } : undefined,
+    })
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(context as never, testConfig({ cwd: workspace }), () => client as never)
+    const groupMessage = (content: string, id: string): BaseMessage => ({
+      ...textMessage(content, id), chattype: 'group', chatid: 'group-a',
+    })
+    try {
+      await bridge.start()
+      await client.message(groupMessage(`目录：${ticket}；问题：查慢盘告警原因`, 'initial'))
+      await client.message(groupMessage(`确认返修 @小服`, 'repair-confirmation'))
+      await vi.waitFor(() => expect(client.activeMarkdown.at(-1)?.content).toContain('Windows DSH 请求人工交互'))
+      expect(claimRepair).toHaveBeenCalledWith(expect.objectContaining({
+        directory: ticket, confirmationId: 'repair-confirmation',
+      }))
+      expect(runRepair).toHaveBeenCalledTimes(1)
+      expect(client.replies.at(-1)?.content).toContain(`已确认 ${ticket}`)
+    } finally {
+      await bridge.stop()
+      await rm(workspace, { recursive: true, force: true })
+    }
   })
 
   it('silently drops a sender excluded by the configured policy', async () => {

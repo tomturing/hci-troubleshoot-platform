@@ -204,6 +204,39 @@ mappings:
     dynamic_values: true
     comparison: identity
 
+  - id: offline.windows_subagent_url
+    compose_env: DSH_OFFLINE_WINDOWS_SUBAGENT_URL
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.HCI_WINDOWS_SUBAGENT_URL]
+    rendered_env: [HCI_WINDOWS_SUBAGENT_URL]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
+  - id: offline.windows_subagent_token
+    compose_env: DSH_OFFLINE_WINDOWS_SUBAGENT_TOKEN
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.HCI_WINDOWS_SUBAGENT_TOKEN]
+    rendered_env: [HCI_WINDOWS_SUBAGENT_TOKEN]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
+  - id: offline.windows_repair_poll_interval
+    compose_env: DSH_OFFLINE_WINDOWS_REPAIR_POLL_INTERVAL_MS
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.HCI_WINDOWS_REPAIR_POLL_INTERVAL_MS]
+    rendered_env: [HCI_WINDOWS_REPAIR_POLL_INTERVAL_MS]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
   # 工单责任人自动补录：URL 与超时属于非敏感参数，凭据只走 Secret。
   - id: offline.session_bi_ticket_owner_app_store_url
     compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_APP_STORE_URL

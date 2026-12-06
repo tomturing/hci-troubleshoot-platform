@@ -111,6 +111,39 @@ interface WeComSlashCommand {
   line: string
 }
 
+interface RepairResult {
+  status: string
+  ticket?: string
+  id?: string
+  reason?: string
+  sessionId?: string
+}
+
+interface RepairRuntime {
+  claimRepair(args: { sessionId: string; directory: string; requestedTicket?: string; actor: string; confirmationId: string }): RepairResult
+  runRepair(id: string, ticket: string, signal: AbortSignal): Promise<RepairResult>
+}
+
+function repairReply(result: RepairResult): string {
+  const ticket = result.ticket ?? '当前工单'
+  switch (result.status) {
+    case 'succeeded': return `${ticket} 返修成功。`
+    case 'failed': return `${ticket} 返修失败，Windows DSH 已明确返回失败，请人工核对。`
+    case 'running': return `${ticket} 的返修已登记，请等待执行结果。`
+    case 'disabled': return '当前实例未启用 Windows DSH 返修。'
+    case 'ticket_mismatch': return '确认消息中的工单与本群绑定工单不一致。'
+    case 'claimed_elsewhere': return `${ticket} 已在另一会话登记返修，请人工核对。`
+    case 'no_recommendation': return `${ticket} 当前没有可登记的返修任务。`
+    default: {
+      const reason = result.reason === 'interaction' ? 'Windows DSH 请求人工交互'
+        : result.reason === 'unconfirmed_result' ? 'Windows DSH 未明确返回成功或失败'
+          : ['transport_acceptance_unknown', 'transport'].includes(result.reason ?? '') ? '无法连接 Windows DSH 或未收到受理回执'
+          : 'Windows DSH 执行结束状态未确认'
+      return `${ticket} 返修异常。${reason}，请人工核对。${result.sessionId ? ` Windows 会话 ID ${result.sessionId}` : ''}`
+    }
+  }
+}
+
 interface WeComResponseStream {
   isStarted(): boolean
   start(): Promise<void>
@@ -154,6 +187,9 @@ export class WeComHarnessBridge {
   private client: WeComClientPort | undefined
   private conversationsReady: Promise<void> = Promise.resolve()
   private stopping = false
+  private readonly repairShutdown = new AbortController()
+  private readonly repairs = new Set<Promise<void>>()
+  private readonly activeRepairIds = new Set<string>()
 
   constructor(
     private readonly ctx: Context,
@@ -261,8 +297,9 @@ export class WeComHarnessBridge {
   async stop(): Promise<void> {
     if (this.stopping) return
     this.stopping = true
+    this.repairShutdown.abort()
     this.client?.disconnect()
-    await this.conversations.dispose()
+    await Promise.all([this.conversations.dispose(), ...this.repairs])
   }
 
   private createClient(secret: string): WeComClientPort {
@@ -368,10 +405,15 @@ export class WeComHarnessBridge {
 
   private async handleMessage(frame: WsFrame<BaseMessage>): Promise<void> {
     const message = frame.body
-    if (message === undefined || this.seen.hasOrAdd(message.msgid) || !this.allowed(message)) return
+    if (this.stopping || message === undefined || this.seen.hasOrAdd(message.msgid) || !this.allowed(message)) return
     await this.conversationsReady
     let responseStream: WeComResponseStream | undefined
     try {
+      const repair = repairCommand(message)
+      if (repair) {
+        await this.handleRepair(frame, message, repair[1])
+        return
+      }
       const command = slashCommand(message)
       const questionCommand = parseQuestionCommand(messageText(message) ?? '')
       if (questionCommand === 'invalid') {
@@ -732,6 +774,43 @@ export class WeComHarnessBridge {
     catch (error) { this.log.warn('WeCom 报告已发送但送达状态写回失败：%s', String(error)) }
   }
 
+  private async handleRepair(frame: WsFrame<BaseMessage>, message: BaseMessage, requestedTicket?: string): Promise<void> {
+    const core = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('hciCaseCore') as RepairRuntime | undefined
+    if (!core?.claimRepair) {
+      await this.sendReply(frame, { text: repairReply({ status: 'disabled' }), images: [] })
+      return
+    }
+    const result = await this.conversations.claimRepair(message, (sessionId, directory) => this.stopping ? undefined : core.claimRepair({
+      sessionId, directory, ...(requestedTicket === undefined ? {} : { requestedTicket }),
+      actor: message.from.userid, confirmationId: message.msgid,
+    }))
+    if (!['accepted', 'running'].includes(result?.status ?? '') || !result?.id || !result.ticket) {
+      await this.sendReply(frame, { text: result ? repairReply(result) : '请在已绑定工单且排查结束的原群确认返修。', images: [] })
+      return
+    }
+    const { id, ticket } = result
+    if (this.activeRepairIds.has(id)) {
+      await this.sendReply(frame, { text: `${ticket} 的返修仍在进行，完成后会通知本群。`, images: [] })
+      return
+    }
+    this.activeRepairIds.add(id)
+    const traceId = id.replaceAll('-', '')
+    const job = (async () => {
+      try {
+        await this.sendReply(frame, { text: result.status === 'accepted'
+          ? `已确认 ${ticket}，返修任务已登记，正在连接 Windows DSH。完成后会通知本群。`
+          : `${ticket} 的返修仍在进行，正在查询 Windows DSH 结果。`, images: [] })
+      } catch {
+        this.log.warn('trace_id=%s 返修确认回执发送失败', traceId)
+      }
+      const outcome = await core.runRepair(id, ticket, this.repairShutdown.signal)
+      this.log.info('trace_id=%s 返修状态 %s', traceId, outcome.status)
+      if (!this.stopping) await this.sendMarkdown(chatTarget(message), repairReply(outcome), 'WeCom repair result')
+    })().catch(() => this.log.error('trace_id=%s 返修结果处理失败', traceId))
+    this.repairs.add(job)
+    void job.finally(() => { this.repairs.delete(job); this.activeRepairIds.delete(id) })
+  }
+
   private async sendReply(frame: WsFrame<BaseMessage>, reply: ConversationReply): Promise<void> {
     const message = frame.body
     if (message === undefined) throw new Error('WeCom reply frame has no message body')
@@ -1012,6 +1091,15 @@ function slashCommand(message: BaseMessage): WeComSlashCommand | undefined {
   if (rawName === undefined) return undefined
   const name = rawName.toLowerCase()
   return { name, line: `/${name}${line.slice(match[0].length)}` }
+}
+
+function repairCommand(message: BaseMessage): RegExpExecArray | null {
+  const text = stripLeadingBotMention(messageText(message) ?? '')
+    .trim()
+    // 企微群消息可能把机器人的 @ 提及追加在正文末尾。
+    .replace(/\s+@[^\s@]+\s*$/u, '')
+    .trim()
+  return /^确认返修(?:\s*(Q\d{8,32}))?[。！!]?$/u.exec(text)
 }
 
 function messageText(message: BaseMessage): string | undefined {

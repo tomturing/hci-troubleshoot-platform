@@ -38,3 +38,26 @@ test('case core persists evidence, knowledge, report revisions and outbox identi
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('企微确认即可原子登记返修，并对同一工单保持幂等', async () => {
+  const ticket = 'Q2026120400001'
+  const sessionId = 'wecom-v2-group-test'
+  const input = { sessionId, directory: ticket, actor: 'operator', confirmationId: 'message-1' }
+  let calls = 0
+  const core = new HciCaseCore(':memory:', async job => {
+    calls += 1
+    assert.equal(job.ticket_id, ticket)
+    return { status: 'abnormal', reason: 'interaction' }
+  })
+  try {
+    assert.equal(core.claimRepair({ ...input, requestedTicket: 'Q2026120400002' }).status, 'ticket_mismatch')
+    const job = core.claimRepair(input)
+    assert.equal(job.status, 'accepted')
+    assert.equal(core.claimRepair({ ...input, confirmationId: 'message-2' }).status, 'running')
+    assert.equal(core.claimRepair({ ...input, sessionId: 'wecom-v2-group-other' }).status, 'claimed_elsewhere')
+    assert.equal((await core.runRepair(job.id, ticket, AbortSignal.timeout(1000))).reason, 'interaction')
+    await assert.rejects(core.runRepair(job.id, ticket, AbortSignal.timeout(1000)), /已派发/u)
+    assert.equal(core.claimRepair(input).status, 'abnormal')
+    assert.equal(calls, 1)
+  } finally { core.db.close() }
+})

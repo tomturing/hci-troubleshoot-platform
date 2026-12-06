@@ -351,6 +351,17 @@ export class ConversationManager {
     return this.currentSessionId(sessionIdFor(this.config.accountId, message))
   }
 
+  /** 在群会话队列内核对当前会话和工单绑定。 */
+  async claimRepair<T>(message: BaseMessage, claim: (sessionId: string, directory: string) => T): Promise<T | undefined> {
+    if (message.chattype !== 'group' || !this.config.groupTaskRouting) return undefined
+    const baseId = sessionIdFor(this.config.accountId, message)
+    return this.enqueue(baseId, async () => {
+      const id = this.currentSessionId(baseId)
+      const task = await this.taskForSession(id)
+      return task === undefined ? undefined : claim(id, task.relativeDirectory)
+    })
+  }
+
   /** Submit one native question-card callback from the originating conversation. */
   answerQuestionCard(
     taskId: string,

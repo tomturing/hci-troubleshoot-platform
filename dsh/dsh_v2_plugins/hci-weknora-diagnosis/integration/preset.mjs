@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
+import { optionalBridgeConfig } from './windows-provider.mjs'
 
 export const name = 'hci-weknora-preset'
 export const inject = ['agentPresets']
@@ -51,6 +52,16 @@ export function resolvePreset(config = {}) {
   const investigationKbSearchEnabled = boolean(config.investigationKbSearchEnabled, true)
 
   const plugins = (config.plugins ?? []).map(entry => {
+    if (entry.id === 'standard-delegation' && Array.isArray(entry.config)) {
+      const windows = optionalBridgeConfig()
+      return {
+        ...entry,
+        config: entry.config.flatMap(plugin => {
+          if (plugin.id !== 'hci-windows-consult') return [plugin]
+          return windows ? [{ ...plugin, name: fileURLToPath(new URL(plugin.name, import.meta.url)) }] : []
+        }),
+      }
+    }
     if (localPlugins.has(entry.name)) {
       const resolvedEntry = { ...entry, name: fileURLToPath(new URL(entry.name, import.meta.url)) }
       if (entry.id === 'hci-weknora-agent-guard') {

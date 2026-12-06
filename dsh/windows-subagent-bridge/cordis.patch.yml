@@ -1,0 +1,3 @@
+- insert:
+    - id: hci-windows-subagent-bridge
+      name: hci-windows-subagent-bridge

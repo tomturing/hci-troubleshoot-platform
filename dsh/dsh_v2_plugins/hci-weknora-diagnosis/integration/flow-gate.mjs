@@ -444,7 +444,8 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'hci_finalize',
-    description: 'Validate the complete HCI report before final output. Cited cases must show their original title and a linked original case ID. Current support-package evidence must show its file path and verbatim log text without E hashes or source line-number prefixes.',
+    description: 'Validate the complete HCI report before final output. Cited cases must show their original title and a linked original case ID. Current support-package evidence must show its file path and verbatim log text without E hashes or source line-number prefixes.'
+      + (caseCore?.dispatchRepair ? ' 企微群绑定工单后，使用人员明确回复「确认返修」即可登记 Windows DSH 返修。诊断报告可以说明依据，但不要代替使用人员确认或宣称已经执行。' : ''),
     parameters: {
       type: 'object',
       properties: {
@@ -467,6 +468,8 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const summary = String(args.summary ?? '')
       const result = validateSummary(exec.agent, summary, String(args.root_cause_status ?? ''), args.output_kind)
+      const durable = durableContext(exec.agent)
+      const directory = durable.owner?.session?.header?.wecomTaskDirectory ?? durable.ticketDirectory
       const state = ledger(exec.agent)
       const claims = args.claims ?? []
       if (args.root_cause_status !== 'undetermined' && claims.length === 0) result.errors.push('有确定程度的判断必须提交 claims，逐条关联对象与已回读证据')
@@ -495,7 +498,6 @@ export function apply(ctx, config = {}) {
       if (!result.valid) {
         return { validated: false, ...result, citation_templates: citationTemplates(result.documents), instruction: '一次性修复 errors；案例引用使用 citation_templates 原样替换，包括重复提及处。保留已经核验的正文，只改错误段落；缺少回读时先调用 hci_evidence_status 补齐，再提交 hci_finalize。' }
       }
-      const durable = durableContext(exec.agent)
       let published
       state.judgments = claims
       saveLedger(exec.agent)
