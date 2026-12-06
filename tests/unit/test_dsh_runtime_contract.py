@@ -183,14 +183,64 @@ def _skill_files() -> list[tuple[str, str]]:
     ]
 
 
-def test_ai_troubleshoot_skill_is_explicit_invocation_only() -> None:
-    """微信群里几乎每条消息都命中"排障/失败"类描述，所以技能必须从模型侧目录整体排除。"""
-    frontmatter = (SKILL / "SKILL.md").read_text(encoding="utf-8").split("---")[1]
+def test_ai_troubleshoot_skill_is_the_default_bound_task_path() -> None:
+    """绑定工单的诊断任务默认走该技能，因此模型侧必须可见，且首轮先出初始排查计划。
+
+    历史：PR1 曾用 `disable-model-invocation: true` 把技能整体排除出模型侧目录，
+    结果企微群的每条消息都走旧三阶段协议、技能永远不被加载（Q2026120401527 实测
+    系统提示里 skill 出现 0 次）。现改为默认路径，靠描述与全局指令收窄适用范围，
+    并强制阶段 0 先出计划以满足通道"先计划后取证"的要求。
+    """
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    frontmatter = text.split("---")[1]
     assert "name: ai-troubleshoot" in frontmatter
-    assert "disable-model-invocation: true" in frontmatter
+    # 可见性：没有 disable-model-invocation 才会进入 dsh-tool-skill 的目录
+    assert "disable-model-invocation" not in frontmatter
     assert "user-invocable: true" in frontmatter
     # DSH 不认 allowed_tools，不能拿它当权限边界
     assert "allowed_tools" not in frontmatter
+    # 阶段 0 必须逐字给出通道校验的三个标题，否则首轮计划缺失会被企微侧判违规
+    assert "## 阶段 0：首轮先出「初始排查计划」（硬要求）" in text
+    for heading in ("## 初始排查计划", "### 诊断起点", "### 云小服 初步推测"):
+        assert heading in text, heading
+    # 计划必须先于任何工具调用，且不允许为写计划先跑工具
+    assert "在任何日志/文件/编排工具调用之前" in text
+    assert "不要为了写计划先去跑工具" in text
+    # 组装脚本整体重写 SKILL.md：模板与产物不一致会让下次组装静默回退线上行为
+    template = (ROOT / "dsh" / "skills" / "build" / "templates" / "SKILL.md").read_text(encoding="utf-8")
+    assert template == text
+
+
+def test_dsh_global_instructions_route_bound_tasks_to_the_skill() -> None:
+    """技能成为默认路径后，DSH 私有全局指令必须放行其脚本，同时守住只读边界。"""
+    instructions = (ROOT / "dsh" / "agent-instructions" / "AGENTS.md").read_text(encoding="utf-8")
+    assert "绑定工单目录的排障任务是本实例的默认诊断路径" in instructions
+    # 规则包脚本禁令仍然有效，例外只针对该技能
+    assert "不执行规则包脚本" in instructions
+    assert "不放宽任何只读边界" in instructions
+    # 非排障任务仍不得自动启用，避免企微群里的普通问答被误触发
+    assert "不要启用该技能" in instructions
+
+
+def test_ai_troubleshoot_skill_pins_report_template_and_bounds_investigation() -> None:
+    """报告必须落到技能模板的章节，且编排后取证有上限。
+
+    历史：Q2026120401612 首次跑通新路径时，模型跑完编排又自行取证 60+ 步、
+    用自制结构写报告，群里 7 分钟只有一条计划，看起来和旧协议没区别。
+    """
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    template = (SKILL / "templates" / "report.md").read_text(encoding="utf-8")
+    # 模板里的八个一级章节，技能正文必须逐节点名，否则模型会自创结构
+    for heading in ("一、基本信息", "二、问题描述", "三、日志分析", "四、根因分析",
+                    "五、解决方案", "六、操作步骤", "七、相关配置", "八、类似案例"):
+        assert heading in template, heading
+        assert heading in text, heading
+    # 报告落点与发送方式
+    assert "AT_REPORTS_DIR/<icare-id>/README.md" in text
+    assert "wecom_send_file" in text
+    # 取证上限：有限次定点补查后必须出报告
+    assert "累计不超过 15 次工具调用" in text
+    assert "不要重复" in text
 
 
 def test_ai_troubleshoot_skill_has_no_remote_fetch_or_code_repo_components() -> None:

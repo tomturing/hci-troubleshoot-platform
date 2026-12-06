@@ -127,6 +127,9 @@ export type ConversationDeferredSender = (reply: ConversationReply) => Promise<v
 /** Publish one model-visible assistant text delta to the channel stream. */
 export type ConversationProgressSender = (textDelta: string) => void
 
+/** 在计划送达后放行正文流；参数表示是否丢弃计划阶段缓存。 */
+export type ConversationProgressReadySender = (discardBuffered: boolean) => void
+
 /** Deliver the visible initial plan as a durable WeCom message. */
 export type ConversationPlanSender = (plan: string) => Promise<void>
 
@@ -222,6 +225,7 @@ export class ConversationManager {
     notifyDeferred?: ConversationDeferredNotifier,
     sendCard?: ConversationCardSender,
     sendPlan?: ConversationPlanSender,
+    sendProgressReady?: ConversationProgressReadySender,
   ): Promise<ConversationReply | undefined> {
     const baseId = sessionIdFor(this.config.accountId, message)
     return this.enqueue(baseId, async () => {
@@ -238,6 +242,7 @@ export class ConversationManager {
       await sendStarted?.()
       return this.processNow(
         route.id, message, client, sendApprovalPrompt, sendDeferred, sendProgress, notifyDeferred, sendCard, sendPlan,
+        sendProgressReady,
       )
     })
   }
@@ -574,6 +579,7 @@ export class ConversationManager {
     notifyDeferred: ConversationDeferredNotifier | undefined,
     sendCard: ConversationCardSender | undefined,
     sendPlan: ConversationPlanSender | undefined,
+    sendProgressReady: ConversationProgressReadySender | undefined,
   ): Promise<ConversationReply | undefined> {
     const binding = await this.getOrCreate(id)
     await this.attachWorkspace(id)
@@ -593,6 +599,9 @@ export class ConversationManager {
       { prepend: true },
     )
     let planSent = false
+    let planObserved = false
+    let planDeliveryFailed = false
+    let progressReadyRequested = false
     let planDelivery: Promise<void> = Promise.resolve()
     const deliverPlan = (plan: string | undefined): void => {
       if (planSent || !sendPlan || plan === undefined || !plan.trim()) return
@@ -600,10 +609,18 @@ export class ConversationManager {
       planDelivery = planDelivery.then(async () => {
         try { await sendPlan(plan) }
         catch (error) {
-          planSent = false
+          planDeliveryFailed = true
+          console.warn('WeCom 初始排查计划发送失败：%s', String(error))
           throw error
         }
       }).catch(() => undefined)
+    }
+    const releaseProgress = (): void => {
+      if (progressReadyRequested) return
+      progressReadyRequested = true
+      void planDelivery.then(() => {
+        sendProgressReady?.(planObserved && !planDeliveryFailed)
+      })
     }
     const stopSessionEvents = typeof this.ctx.on === 'function'
       ? this.ctx.on('session/event', (session, event) => {
@@ -612,7 +629,13 @@ export class ConversationManager {
             const chunk = event.data.chunk
             if (chunk.type === 'text-delta' && chunk.text) sendProgress(chunk.text)
           }
-          if (event.type === 'assistant/message') deliverPlan(extractPlan(event))
+          if (event.type === 'assistant/message') {
+            const plan = extractPlan(event)
+            if (plan !== undefined) {
+              planObserved = true
+              deliverPlan(plan)
+            } else releaseProgress()
+          }
         }, { global: true })
       : () => undefined
     let deferred = false
@@ -628,7 +651,9 @@ export class ConversationManager {
       if (!(await settlesWithin(completion, this.config.responseTimeoutMs))) {
         deferred = true
         await notifyDeferred?.()
-        const delivery = this.completeDeferred(agent, start, completion, sendDeferred, planDelivery, deliverPlan)
+        const delivery = this.completeDeferred(
+          agent, start, completion, sendDeferred, planDelivery, deliverPlan, releaseProgress,
+        )
           .finally(() => {
             cleanup()
             this.deferred.delete(delivery)
@@ -637,7 +662,9 @@ export class ConversationManager {
         return undefined
       }
       const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
+      if (reply.plan !== undefined) planObserved = true
       deliverPlan(reply.plan)
+      releaseProgress()
       await planDelivery
       return stripPlan(reply)
     } finally {
@@ -652,6 +679,7 @@ export class ConversationManager {
     sendDeferred: ConversationDeferredSender | undefined,
     planDelivery: Promise<void>,
     deliverPlan: (plan: string | undefined) => void,
+    releaseProgress: () => void,
   ): Promise<void> {
     if (sendDeferred === undefined) {
       await completion
@@ -661,6 +689,7 @@ export class ConversationManager {
       await completion
       const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
       deliverPlan(reply.plan)
+      releaseProgress()
       await planDelivery
       await sendDeferred(stripPlan(reply))
     } catch {

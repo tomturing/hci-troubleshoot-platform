@@ -25,12 +25,14 @@ interface SentReply {
 class FakeClient {
   isConnected = false
   readonly replies: SentReply[] = []
+  readonly operations: string[] = []
   readonly uploads: Array<{ data: Buffer; type: string; filename: string }> = []
   readonly activeMedia: Array<{ chatid: string; type: WeComMediaType; mediaId: string }> = []
   readonly activeMarkdown: Array<{ chatid: string; content: string }> = []
   readonly activeCards: Array<{ chatid: string; card: TemplateCard }> = []
   readonly updatedCards: TemplateCard[] = []
   readonly welcomes: string[] = []
+  sendMessageGate: Promise<void> | undefined
   private readonly handlers = new Map<string, Array<(...args: never[]) => unknown>>()
 
   on(event: string, handler: (...args: never[]) => unknown): this {
@@ -59,6 +61,7 @@ class FakeClient {
     items?: ReplyMsgItem[],
     feedback?: { id: string },
   ): Promise<void> {
+    this.operations.push(`stream:${finish === true ? 'finish' : 'update'}:${content}`)
     this.replies.push({ content, finish, items, ...(feedback === undefined ? {} : { feedback }) })
   }
 
@@ -86,7 +89,11 @@ class FakeClient {
   }
 
   async sendMessage(chatid: string, body: SendMsgBody): Promise<never> {
-    if (body.msgtype === 'markdown') this.activeMarkdown.push({ chatid, content: body.markdown.content })
+    if (body.msgtype === 'markdown') {
+      await this.sendMessageGate
+      this.operations.push(`markdown:${body.markdown.content}`)
+      this.activeMarkdown.push({ chatid, content: body.markdown.content })
+    }
     if (body.msgtype === 'template_card') this.activeCards.push({ chatid, card: body.template_card })
     return {} as never
   }
@@ -128,35 +135,50 @@ function agentContext(
     result: { kind: 'success' as const, text: 'Harness command completed' },
   })),
   intermediateEvents: unknown[] = [],
+  finalText = '# Model reply\n\n- first\n- second',
 ): never {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
   const events: unknown[] = []
+  const sessionHandlers: Array<(session: unknown, event: unknown) => void> = []
+  let agentSession: unknown
   const ref = { attachmentId: 'sha256:reply', mediaType: 'image/png', bytes: 3, width: 1, height: 1 }
+  const emitSessionEvent = (event: unknown): void => {
+    events.push(event)
+    for (const handler of sessionHandlers) handler(agentSession, event)
+  }
   const agent = {
     status: 'idle',
     options: { provider: 'deepseek', model: 'deepseek-chat' },
     session: { events },
     ctx: { on: vi.fn(() => vi.fn()) },
     followup: vi.fn(() => {
-      events.push(...intermediateEvents)
-      events.push({
+      for (const event of intermediateEvents) emitSessionEvent(event)
+      emitSessionEvent({
         type: 'assistant/message',
         data: {
           message: {
             content: [
-              { type: 'text', text: '# Model reply\n\n- first\n- second' },
+              { type: 'text', text: finalText },
               { type: 'image', attachment: ref },
             ],
           },
         },
       })
-      events.push({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      emitSessionEvent({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
     }),
     whenIdle: vi.fn(async () => undefined),
   }
+  agentSession = agent.session
   let live = false
   return {
-    on: vi.fn(() => vi.fn()),
+    on: vi.fn((eventName: string, handler: (session: unknown, event: unknown) => void) => {
+      if (eventName !== 'session/event') return vi.fn()
+      sessionHandlers.push(handler)
+      return () => {
+        const index = sessionHandlers.indexOf(handler)
+        if (index >= 0) sessionHandlers.splice(index, 1)
+      }
+    }),
     logger: vi.fn(() => logger),
     credentials: { resolve: vi.fn(async () => ({ value: 'resolved-secret', source: 'test' })) },
     commands: { execute: executeCommand },
@@ -311,6 +333,36 @@ describe('WeComHarnessBridge', () => {
     expect(client.activeMarkdown[0]?.content).toContain('## 初始排查计划')
     expect(client.replies.at(-1)?.content).toBe('# Model reply\n\n- first\n- second')
     expect(client.replies.at(-1)?.finish).toBe(true)
+    await bridge.stop()
+  })
+
+  it('holds report chunks until the initial plan Markdown is delivered', async () => {
+    const client = new FakeClient()
+    let releasePlan!: () => void
+    client.sendMessageGate = new Promise<void>(resolve => { releasePlan = resolve })
+    const plan = '## 初始排查计划\n\n### 诊断起点\n- 故障现象：存储异常\n\n### 云小服 初步推测\n- 可能原因：路径超时'
+    const bridge = new WeComHarnessBridge(agentContext(undefined, [
+      { type: 'assistant/chunk', data: { chunk: { type: 'text-delta', text: `${plan}\n\n` } } },
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: plan }] } } },
+      { type: 'assistant/chunk', data: { chunk: { type: 'text-delta', text: '一、当前原因判断（根因未确认）\n' } } },
+    ], '一、当前原因判断（根因未确认）\n\n二、主要依据\n| 来源 | 判断 |'), testConfig(), () => client as never)
+    await bridge.start()
+
+    const pending = client.message(textMessage('请排查存储异常', 'm-plan-order'))
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    expect(client.activeMarkdown).toHaveLength(0)
+    expect(client.operations.some(operation => operation.includes('一、当前原因判断'))).toBe(false)
+
+    releasePlan()
+    await pending
+
+    const markdownIndex = client.operations.findIndex(operation => operation.startsWith('markdown:'))
+    const finalIndex = client.operations.findIndex(operation => operation.startsWith('stream:finish:'))
+    expect(markdownIndex).toBeGreaterThanOrEqual(0)
+    expect(finalIndex).toBeGreaterThan(markdownIndex)
+    expect(client.activeMarkdown[0]?.content).toContain('## 初始排查计划')
+    expect(client.replies.at(-1)?.content).toContain('一、当前原因判断')
     await bridge.stop()
   })
 
