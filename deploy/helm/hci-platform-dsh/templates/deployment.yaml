@@ -7,6 +7,13 @@ metadata:
     {{- include "hci.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.dsh.replicaCount }}
+  strategy:
+    type: {{ .Values.dsh.strategy.type }}
+    {{- if eq .Values.dsh.strategy.type "RollingUpdate" }}
+    rollingUpdate:
+      maxSurge: {{ .Values.dsh.strategy.rollingUpdate.maxSurge | default "25%" | quote }}
+      maxUnavailable: {{ .Values.dsh.strategy.rollingUpdate.maxUnavailable | default "25%" | quote }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "hci.selectorLabels" (dict "name" "dsh" "Release" .Release) | nindent 6 }}
