@@ -5,6 +5,13 @@ templates:
   - configmap.yaml
   - configmap-llm.yaml
 tests:
+  - it: "默认使用 Recreate 避免 WeCom Bot 双连接"
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+
   - it: "独立 Chart 默认保持 workspace-write"
     template: deployment.yaml
     asserts:
