@@ -1,0 +1,9 @@
+{
+  "name": "hci-windows-subagent-bridge",
+  "version": "0.4.0",
+  "type": "module",
+  "main": "./bridge.mjs",
+  "files": ["bridge.mjs", "readonly.mjs", "cordis.patch.yml"],
+  "engines": { "node": ">=24.9.0" },
+  "dsh": { "manifestVersion": 1, "bundle": { "patch": "./cordis.patch.yml" } }
+}

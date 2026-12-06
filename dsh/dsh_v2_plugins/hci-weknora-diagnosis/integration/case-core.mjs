@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
+import { repairClient, ticketFromDirectory, ticketPattern } from './windows-repair.mjs'
 
 export const name = 'hci-case-core'
 export const inject = ['connection']
@@ -14,7 +15,8 @@ const boundedJson = (value, limit = 65536) => {
 }
 
 export class HciCaseCore {
-  constructor(path) {
+  constructor(path, dispatchRepair) {
+    this.dispatchRepair = dispatchRepair
     mkdirSync(dirname(path), { recursive: true })
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;')
@@ -56,6 +58,12 @@ export class HciCaseCore {
         state_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
         trace_id TEXT NOT NULL DEFAULT '',
         PRIMARY KEY(session_id,issue_key,state_key)
+      );
+      CREATE TABLE IF NOT EXISTS windows_repair (
+        ticket_id TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        report_id TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL, confirmation_id TEXT NOT NULL,
+        trace_id TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, remote_session_id TEXT,
+        started_at INTEGER NOT NULL, finished_at INTEGER
       );
       CREATE TABLE IF NOT EXISTS case_evidence (
         citation_id TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT, lines_json TEXT,
@@ -115,13 +123,16 @@ export class HciCaseCore {
   }
 
   publishReport(sessionId, summary, rootCauseStatus, validation, ticketDirectory) {
-    const previous = this.db.prepare('SELECT * FROM report_revision WHERE session_id=? ORDER BY revision DESC LIMIT 1').get(sessionId)
     const channel = sessionId.startsWith('wecom-') ? 'wecom' : 'web'
-    if (previous?.summary === summary && previous.root_cause_status === rootCauseStatus) {
-      return { report_id: previous.report_id, revision: previous.revision, outbox_channel: channel }
-    }
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      const previous = this.db.prepare('SELECT * FROM report_revision WHERE session_id=? ORDER BY revision DESC LIMIT 1').get(sessionId)
+      const lastRepair = previous && this.getDiagnosisState(sessionId, previous.report_id, 'repair_recommendation')
+      if (previous?.summary === summary && previous.root_cause_status === rootCauseStatus
+        && lastRepair?.ticket === validation?.repair_ticket && (!lastRepair || lastRepair.issueKey === validation?.issue_key)) {
+        this.db.exec('COMMIT')
+        return { report_id: previous.report_id, revision: previous.revision, outbox_channel: channel }
+      }
       const runId = this.ensureCase(sessionId, ticketDirectory)
       const existing = this.db.prepare('SELECT report_id,MAX(revision) revision FROM report_revision WHERE session_id=?').get(sessionId)
       const reportId = existing?.report_id || `report-${randomUUID()}`
@@ -132,6 +143,8 @@ export class HciCaseCore {
       this.db.prepare('UPDATE run SET status=?,completed_at=? WHERE run_id=?').run('completed', timestamp, runId)
       this.db.prepare('INSERT OR IGNORE INTO outbox(id,report_id,revision,channel,status,created_at) VALUES(?,?,?,?,?,?)')
         .run(`outbox-${randomUUID()}`, reportId, revision, channel, 'pending', timestamp)
+      this.saveDiagnosisState(sessionId, reportId, 'repair_recommendation', validation?.repair_ticket
+        ? { ticket: validation.repair_ticket, issueKey: validation.issue_key, revision } : null)
       this.db.exec('COMMIT')
       return { report_id: reportId, revision, outbox_channel: channel }
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
@@ -168,7 +181,62 @@ export class HciCaseCore {
     if (!report || report.summary !== summary) return false
     this.db.prepare('UPDATE outbox SET status=?,attempts=attempts+1,last_error=NULL WHERE report_id=? AND revision=?')
       .run('delivered', report.report_id, report.revision)
+    if (sessionId.startsWith('wecom-v2-group-')) {
+      this.saveDiagnosisState(sessionId, report.report_id, 'wecom_delivered_revision', report.revision)
+    }
     return true
+  }
+
+  claimRepair({ sessionId, directory, requestedTicket, actor, confirmationId }) {
+    if (!this.dispatchRepair) return { status: 'disabled' }
+    const ticket = ticketFromDirectory(directory)
+    if (!sessionId.startsWith('wecom-v2-group-') || !ticket || (requestedTicket && requestedTicket !== ticket)) {
+      return { status: 'ticket_mismatch' }
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = this.claimBoundRepair(sessionId, ticket, actor, confirmationId)
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+
+  claimBoundRepair(sessionId, ticket, actor, confirmationId) {
+    const existing = this.db.prepare('SELECT * FROM windows_repair WHERE ticket_id=?').get(ticket)
+    if (existing) {
+      if (existing.session_id !== sessionId) return { status: 'claimed_elsewhere', ticket }
+      const pending = existing.status === 'running' || existing.status === 'dispatching'
+      return { status: pending ? 'running' : existing.status, ticket, id: existing.id,
+        reason: existing.reason, sessionId: existing.remote_session_id }
+    }
+    const id = randomUUID()
+    const confirmationReportId = `wecom-confirmation-${id}`
+    this.db.prepare(`INSERT INTO windows_repair
+      (ticket_id,id,session_id,report_id,revision,actor,confirmation_id,trace_id,status,started_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`)
+      .run(ticket, id, sessionId, confirmationReportId, 0, actor, confirmationId, id.replaceAll('-', ''), 'running', now())
+    return { status: 'accepted', ticket, id }
+  }
+
+  async runRepair(id, ticket, signal) {
+    if (!ticketPattern.test(ticket)) throw new Error('返修工单号无效')
+    const job = this.db.prepare("UPDATE windows_repair SET status='dispatching' WHERE id=? AND ticket_id=? AND status IN ('running','dispatching') RETURNING *").get(id, ticket)
+    if (!job) throw new Error('返修任务未登记或已派发')
+    let outcome
+    try { outcome = await this.dispatchRepair(job, signal) }
+    catch { outcome = { status: 'abnormal', reason: 'dispatch_error' } }
+    if (outcome.reason === 'interrupted' && signal.aborted) {
+      // 本地进程退出只停止轮询，Windows 任务仍由同一 ID 继续执行。
+      return { status: 'running', ticket, id }
+    }
+    return this.finishRepair(job, outcome)
+  }
+
+  finishRepair(job, outcome) {
+    this.db.prepare("UPDATE windows_repair SET status=?,reason=?,remote_session_id=?,finished_at=? WHERE id=? AND status IN ('running','dispatching')")
+      .run(outcome.status, outcome.reason ?? null, outcome.sessionId ?? null, now(), job.id)
+    const saved = this.db.prepare('SELECT status,reason,remote_session_id FROM windows_repair WHERE id=?').get(job.id)
+    return { status: saved.status, reason: saved.reason, sessionId: saved.remote_session_id, ticket: job.ticket_id }
   }
 
   markOutbox(id, status, error) {
@@ -178,7 +246,13 @@ export class HciCaseCore {
 }
 
 export function apply(ctx, config = {}) {
-  const core = new HciCaseCore(config.dbPath || '/home/dsh/.dsh/hci-cases/cases.db')
+  let dispatchRepair
+  try {
+    dispatchRepair = repairClient()
+  } catch (error) {
+    ctx.logger(name).warn(`Windows DSH 返修配置无效，已禁用返修派发：${String(error)}`)
+  }
+  const core = new HciCaseCore(config.dbPath || '/home/dsh/.dsh/hci-cases/cases.db', dispatchRepair)
   ctx.provide('hciCaseCore', core)
   const listDisposer = ctx.connection.fetch.register({
     path: '/api/hci-cases', methods: ['GET'], requestBody: 'buffered',

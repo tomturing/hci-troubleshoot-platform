@@ -1,6 +1,8 @@
 # Opt-in replacement preset. Keep hci-offline-diagnosis-bundle uninstalled or
 # unloaded when this bundle is active; both expose hci_finalize.
 - insert:
+    - id: hci-windows-subagent-provider
+      name: ./integration/windows-provider.mjs
     - id: hci-case-core
       name: ./integration/case-core.mjs
       config:
@@ -124,6 +126,8 @@
                 name: '@deepseek-ai/dsh-tool-workflow'
                 config:
                   enableRunInBackground: false
+              - id: hci-windows-consult
+                name: ./windows-consult.mjs
           - id: standard-tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: standard-tool-todo

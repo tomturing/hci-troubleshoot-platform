@@ -1,6 +1,6 @@
 {
   "name": "wecom",
-  "version": "0.1.41",
+  "version": "0.1.44",
   "description": "WeCom AI Bot text, image, and file channel bridge for DeepSeek Harness",
   "type": "module",
   "main": "dist/index.js",

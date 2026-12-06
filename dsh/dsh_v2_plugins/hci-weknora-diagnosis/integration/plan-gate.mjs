@@ -12,6 +12,7 @@ const PRE_PLAN_LIMITS = new Map([
 
 const PROTECTED_TOOLS = new Set([
   'workflow',
+  'hci_windows_consult',
   'hci_reasoning_ask',
   'hci_kb_search',
   'hci_kb_read_document',

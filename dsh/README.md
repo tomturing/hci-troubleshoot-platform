@@ -20,6 +20,8 @@ DSH-V2 的企微通道只发送普通文本/Markdown、图片和文件，不发�
 诊断需要补充材料时在本轮回复中列明缺口并正常结束，后续人员以自然语言补充后触发新一轮；
 高风险工具审批仍使用纯文本 `/approve`、`/reject` 命令。
 
+DSH-V2 可选接入另一台 Windows 上的 DSH 做只读知识复核。Windows 桥接插件由目标实例独立安装，配置和验收见 [Windows DSH 远程子 Agent](windows-subagent-bridge/README.md)。
+
 ## 本地开发
 
 ```bash
