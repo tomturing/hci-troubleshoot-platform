@@ -335,27 +335,31 @@ trap handle_termination TERM INT
 tail -f "$LOG_FILE" &
 TAIL_PID=$!
 
-# 轮询等待上游就绪行。该行在 Loader 树就绪后才打印，是官方 readiness 信号，
-# 因此拿到它就代表 dsh 已经可以服务。
+# 轮询等待上游就绪行。该行在 Loader 树就绪后才打印，是官方 readiness 信号。
+# 启动超过 120 秒时继续等待；K8s startupProbe 负责限制总启动时间。
 TOKEN=""
 I=0
-while [ "$I" -lt 120 ]; do
-    LINE=$(grep -m1 '^dsh web: ' "$LOG_FILE" 2>/dev/null || true)
+while kill -0 "$DSH_PID" 2>/dev/null; do
+    LINE=$(grep -m1 '^dsh web: .*token=' "$LOG_FILE" 2>/dev/null || true)
     if [ -n "$LINE" ]; then
         # 形如 `dsh web: https://host/dsh/?token=xxx`，取 token= 之后的部分
         TOKEN="${LINE##*token=}"
         break
     fi
     I=$((I + 1))
+    if [ "$I" -eq 120 ]; then
+        echo "[dsh-entrypoint] WARN: 120s 内未捕获 launch token，继续等待上游就绪" >&2
+    fi
     sleep 1
 done
 
 if [ -n "$TOKEN" ]; then
-    # 原子写入：先写临时文件再 mv，防止 sidecar 读到半截内容
+    # 原子写入且显式允许 nginx sidecar 读取，避免继承严格 umask 后返回 403。
     printf '%s' "$TOKEN" > "${TOKEN_FILE}.tmp"
+    chmod 0644 "${TOKEN_FILE}.tmp"
     mv -f "${TOKEN_FILE}.tmp" "$TOKEN_FILE"
 else
-    echo "[dsh-entrypoint] WARN: 120s 内未捕获 launch token，/dsh 会话需等待上游就绪后重建" >&2
+    echo "[dsh-entrypoint] ERROR: DSH 退出前未捕获 launch token" >&2
 fi
 
 # 前台等待 dsh 退出：dsh 挂了容器就退出，交给 kubelet 重启并重新抓取 token

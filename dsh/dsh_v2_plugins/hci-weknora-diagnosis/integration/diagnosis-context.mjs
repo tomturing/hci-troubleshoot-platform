@@ -33,7 +33,8 @@ export function issueContext(agent) {
     : /^(?:@\S+\s+)?(?:继续|接着|恢复)(?:[。！!\s]|$)/u.test(text.replace(/^\[WeCom[^\n]*\]\n/gu, '')) ? 'resume'
       : /(?:日志.*(?:齐|上传|补充)|新增.*(?:日志|材料)|重新.*排查|全面.*排查)/u.test(text) ? 'material_update'
         : /(?:是不是|是否.*搞错|怎么判断|有没有可能|不对|质疑|确认下)/u.test(text) ? 'review' : 'followup'
-  return { events, issueKey, mode, text, diagnosis: humans.some(event => DIAGNOSIS_REQUEST.test(messageText(event))) }
+  return { events, issueKey, mode, text, groupBound,
+    diagnosis: humans.some(event => DIAGNOSIS_REQUEST.test(messageText(event))) }
 }
 
 export function investigationSetting(agent, configuredDefault = true) {

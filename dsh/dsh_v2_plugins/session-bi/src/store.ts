@@ -25,6 +25,7 @@ export interface QueryOptions {
   readonly owner?: string
   readonly group?: string
   readonly directory?: string
+  readonly ticketId?: string
   readonly status?: string
   readonly tag?: string
   readonly from?: number
@@ -381,7 +382,7 @@ export class SessionOpsStore {
 
 function preserveOperationalBindings(record: MutableSessionOpsRecord, previous: MutableSessionOpsRecord): void {
   for (const key of [
-    'responsiblePerson', 'responsibleGroup', 'directory', 'problemDescription',
+    'responsiblePerson', 'responsibleGroup', 'directory', 'problemDescription', 'firstWecomSenderId',
     'rulePackage', 'ruleMaterializedPath', 'ruleMaterializationMode',
     'nextAction', 'operationalQuality',
     ...REVIEW_TEXT_FIELDS.map(([key]) => key), ...REVIEW_ACCURACY_FIELDS.map(([key]) => key),
@@ -484,6 +485,10 @@ function buildAnalytics(records: Iterable<MutableSessionOpsRecord>): QueryResult
 }
 
 function matches(record: SessionOpsRecord, options: QueryOptions, q: string | undefined): boolean {
+  if (options.ticketId !== undefined) {
+    const ticket = record.directory?.split(/[\\/]/u).at(-1)?.toLocaleLowerCase() ?? ''
+    if (!ticket.includes(options.ticketId.trim().toLocaleLowerCase())) return false
+  }
   if (q !== undefined) {
     const haystack = [
       record.sessionId,

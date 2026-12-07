@@ -45,10 +45,36 @@ test('one WeCom group keeps the initial plan across every follow-up', () => {
   const a = { ...agent([
     user('eth4 和 eth5 都 down，查原因', 'u1'), plan(true),
     user('新问题：补充 eth5 的时间线', 'u2'),
-  ]), id: 'wecom-v2-group-1c30671fcac9bfae73ee85666790ccb9' }
+  ]), id: 'wecom-v2-group-1c30671fcac9bfae73ee85666790ccb9',
+  ctx: { get: () => ({ getDiagnosisState: () => ({ status: 'delivered', text: plan(true).data.message.content[0].text }), saveDiagnosisState: () => undefined }) } }
   assert.equal(issueContext(a).issueKey, 'initial')
   assert.equal(visiblePlanState(a).ready, true)
   assert.equal(createPlanGate()({ name: 'mcp__hci_weknora__support_read', agent: a }), undefined)
+})
+
+test('企微群后续切换案例检索开关不使已交付计划失效', () => {
+  const text = plan(false).data.message.content[0].text + '\nWeKnora 排查思路检索：已关闭'
+  const a = { ...agent([
+    user('weknora排查思路是否检索：否\n故障查原因', 'u1'), plan(false),
+    user('weknora排查思路是否检索：是\n继续', 'u2'),
+  ]), id: 'wecom-v2-group-1c30671fcac9bfae73ee85666790ccb9',
+  ctx: { get: () => ({ getDiagnosisState: () => ({ status: 'delivered', text }), saveDiagnosisState: () => undefined }) } }
+  assert.equal(visiblePlanState(a).ready, true)
+})
+
+test('已绑定工单群的“迁移卡住原因”在首轮必须先展示计划', () => {
+  const a = { ...agent([user('迁移虚拟机从12.05日10.09开始，今天还没结束，卡在这里，请分析迁移卡住原因', 'u1')]),
+    id: 'wecom-v2-group-d76d93cce142b4233ad2a87620bb24ca',
+    ctx: { get: () => ({ getDiagnosisState: () => undefined, saveDiagnosisState: () => undefined }) } }
+  assert.equal(issueContext(a).diagnosis, false)
+  assert.equal(visiblePlanState(a).required, true)
+  assert.equal(visiblePlanState(a).ready, false)
+  assert.match(createPlanGate()({ name: 'mcp__hci_weknora__support_search', agent: a }), /初始排查计划/)
+  assert.match(createPlanGate()({ name: 'future_unregistered_tool', agent: a }), /初始排查计划/)
+  a.session.events.push(plan(true))
+  assert.equal(visiblePlanState(a).ready, false)
+  a.ctx.get = () => ({ getDiagnosisState: () => ({ status: 'delivered', text: plan(true).data.message.content[0].text }), saveDiagnosisState: () => undefined })
+  assert.equal(visiblePlanState(a).ready, true)
 })
 
 test('plan is recovered after compaction and process restart from a durable issue record', async () => {

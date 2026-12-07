@@ -413,6 +413,61 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
+  it.each(['missing', 'send-failed'])('工单群计划 %s 时阻止正式回复并显示原因', async failure => {
+    const client = new FakeClient()
+    const plan = '## 初始排查计划\n### 诊断起点\n### 云小服 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 待核 | 读取日志 |\n### 案例候选\n检索失败，待补'
+    const events = failure === 'send-failed'
+      ? [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: plan }] } } }]
+      : []
+    const states = new Map<string, unknown>()
+    const context = Object.assign(agentContext(undefined, events) as object, {
+      get: (name: string) => name === 'hciCaseCore' ? {
+        getDiagnosisState: (_session: string, _issue: string, key: string) => states.get(key),
+        saveDiagnosisState: (_session: string, _issue: string, key: string, value: unknown) => states.set(key, value),
+      } : undefined,
+    })
+    if (failure === 'send-failed') {
+      const original = client.replyStream.bind(client)
+      client.replyStream = async (...args) => {
+        if (args[3] === true && args[2].startsWith('## 初始排查计划')) throw new Error('channel unavailable')
+        return original(...args)
+      }
+    }
+    const bridge = new WeComHarnessBridge(context as never, testConfig({ cwd: process.cwd(), sendRetries: 0 }), () => client as never)
+    try {
+      await bridge.start()
+      await client.message(groupTextMessage('目录：tests；问题：分析日志', 'plan-failure'))
+      expect(client.replies.at(-1)?.content).toContain(failure === 'missing' ? '未生成初始排查计划' : '初始排查计划发送失败')
+      expect(client.activeMarkdown.some(item => item.content.includes('# Model reply'))).toBe(false)
+      if (failure === 'send-failed') expect(states.get('plan_delivery')).toMatchObject({ status: 'pending', text: plan })
+      else expect(states.get('plan_delivery')).toBeUndefined()
+    } finally { await bridge.stop() }
+  })
+
+  it('工单群计划被企微接收后才记录交付并发送正式答复', async () => {
+    const plan = '## 初始排查计划\n### 诊断起点\n### 云小服 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 待核 | 读取日志 |\n### 案例候选\n检索失败，待补'
+    const states = new Map<string, unknown>()
+    const context = Object.assign(agentContext(undefined, [
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: plan }] } } },
+    ]) as object, {
+      get: (name: string) => name === 'hciCaseCore' ? {
+        getDiagnosisState: (_session: string, _issue: string, key: string) => states.get(key),
+        saveDiagnosisState: (_session: string, _issue: string, key: string, value: unknown) => states.set(key, value),
+      } : undefined,
+    })
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(context as never, testConfig({ cwd: process.cwd() }), () => client as never)
+    try {
+      await bridge.start()
+      await client.message(groupTextMessage('目录：tests；问题：分析日志', 'plan-success'))
+      expect(states.get('plan_delivery')).toMatchObject({ status: 'delivered', text: plan })
+      const planIndex = client.operations.findIndex(item => item.startsWith('stream:finish:## 初始排查计划'))
+      const replyIndex = client.operations.findIndex(item => item.startsWith('markdown:# Model reply'))
+      expect(planIndex).toBeGreaterThanOrEqual(0)
+      expect(replyIndex).toBeGreaterThan(planIndex)
+    } finally { await bridge.stop() }
+  })
+
   it('confirms report delivery only after successful full channel output', async () => {
     for (const failFinal of [false, true]) {
       const client = new FakeClient()
@@ -446,7 +501,10 @@ describe('WeComHarnessBridge', () => {
 
   it('binds one group to one shared-workspace log directory and rejects a switch', async () => {
     const client = new FakeClient()
-    const context = agentContext() as unknown as { agents: { get: () => { followup: ReturnType<typeof vi.fn> } } }
+    const context = agentContext() as unknown as { agents: { get: () => { followup: ReturnType<typeof vi.fn> } }; get?: (key: string) => unknown }
+    context.get = key => key === 'hciCaseCore'
+      ? { getDiagnosisState: () => ({ status: 'delivered', text: '## 初始排查计划\n### 诊断起点\n### 云小服 初步推测\n可能原因与验证目标\n### 案例候选' }), saveDiagnosisState: () => undefined }
+      : undefined
     const bridge = new WeComHarnessBridge(
       context as never,
       testConfig({ cwd: process.cwd() }),
@@ -526,7 +584,10 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
-  it('在已绑定工单的原群拦截确认并主动回传远端终态', async () => {
+  it.each([
+    '确认返修', '确认返修 @小服', '确认返修@小服', '请帮忙确认返修，谢谢', '请对 Q2026120400001 确认返修',
+    '前文确认返修后文', '前文\n确认返修\n后文', '不要确认返修',
+  ])('在已绑定工单的原群拦截 %s 并主动回传远端终态', async confirmation => {
     const workspace = await mkdtemp(join(tmpdir(), 'hci-wecom-repair-'))
     const ticket = 'Q2026120400001'
     await mkdir(join(workspace, ticket))
@@ -543,10 +604,11 @@ describe('WeComHarnessBridge', () => {
     try {
       await bridge.start()
       await client.message(groupMessage(`目录：${ticket}；问题：查慢盘告警原因`, 'initial'))
-      await client.message(groupMessage(`确认返修 @小服`, 'repair-confirmation'))
+      await client.message(groupMessage(confirmation, 'repair-confirmation'))
       await vi.waitFor(() => expect(client.activeMarkdown.at(-1)?.content).toContain('Windows DSH 请求人工交互'))
       expect(claimRepair).toHaveBeenCalledWith(expect.objectContaining({
         directory: ticket, confirmationId: 'repair-confirmation',
+        ...(confirmation.includes(ticket) ? { requestedTicket: ticket } : {}),
       }))
       expect(runRepair).toHaveBeenCalledTimes(1)
       expect(client.replies.at(-1)?.content).toContain(`已确认 ${ticket}`)
