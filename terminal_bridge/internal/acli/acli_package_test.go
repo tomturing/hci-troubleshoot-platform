@@ -4,7 +4,7 @@ package acli
 //
 // 覆盖原则（第一性原理）：只测「判定逻辑」本身——哪些输入必须被判失败，因为
 // 这里出现假通过，就等于把坏包放上生产节点，后面所有重试都只是重放错误。
-// 凡是需要 SSH/HTTP 的路径都不在此测（它们是对远端事实的采集，不是判定）。
+// 不接真实 SSH/外网 HTTP；本地 httptest 桩只用于验证「这一跳连到了谁」的判定。
 
 import (
 	"context"
@@ -12,6 +12,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"terminal_bridge/internal/shared/logcontract"
@@ -658,5 +660,190 @@ func TestPluginRepairDecision(t *testing.T) {
 					tc.attempted, tc.before, tc.after, got, tc.want)
 			}
 		})
+	}
+}
+
+// ── 官方源 HTTP 链路：默认直连与 502 定责 ───────────────────────────────────
+//
+// 现场 A/B 事实：默认 curl（继承 HTTP_PROXY）拿到 502、remote=127.0.0.1、
+// 耗时 8.2s；--noproxy '*' 直连拿到 206、remote=14.17.59.69。
+// 下面把这两条事实钉成不可 regress 的判定，避免再把客户机代理故障写成平台侧故障。
+
+func TestAcliUseEnvProxy(t *testing.T) {
+	cases := map[string]bool{
+		"": false, "0": false, "false": false, "off": false, "  ": false,
+		"1": true, "true": true, "TRUE": true, " yes ": true, "on": true, "On": true,
+	}
+	for value, want := range cases {
+		t.Setenv(acliUseEnvProxyEnv, value)
+		if got := acliUseEnvProxy(); got != want {
+			t.Fatalf("%s=%q → %v，期望 %v", acliUseEnvProxyEnv, value, got, want)
+		}
+	}
+}
+
+func TestNewAcliHTTPClientProxyPolicy(t *testing.T) {
+	// 环境里有代理变量时，默认仍必须完全不装 Proxy 函数；
+	// 只看「有没有设置 NO_PROXY」是不够的，那是运行期猜测而非结构性保证。
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv(acliUseEnvProxyEnv, "")
+	client, direct := newAcliHTTPClient(time.Second)
+	defer direct.CloseIdleConnections()
+	if direct.Proxy != nil {
+		t.Fatal("默认必须禁用环境代理，否则本机代理的 502 会被误记到下载源")
+	}
+	if client.Timeout != time.Second {
+		t.Fatalf("下载预算被改动：%v", client.Timeout)
+	}
+
+	t.Setenv(acliUseEnvProxyEnv, "1")
+	_, proxied := newAcliHTTPClient(time.Second)
+	defer proxied.CloseIdleConnections()
+	if proxied.Proxy == nil {
+		t.Fatal("显式开启 HCI_BRIDGE_ACLI_USE_ENV_PROXY 后应恢复环境代理")
+	}
+}
+
+func TestClassifyAcliBadStatus(t *testing.T) {
+	cases := []struct {
+		name  string
+		facts acliHTTPFacts
+		want  string
+	}{
+		{"确认到达源站", acliHTTPFacts{ProxyMode: "direct", StatusCode: 502, TargetHost: "acli.sangfor.com.cn", RemoteIP: "14.17.59.69", ResponseHeaders: map[string]string{"Server": "uvicorn"}}, logcontract.ErrInstallBadStatus},
+		{"显式启用环境代理", acliHTTPFacts{ProxyMode: "env", StatusCode: 502, TargetHost: "acli.sangfor.com.cn", RemoteIP: "14.17.59.69", ResponseHeaders: map[string]string{}}, logcontract.ErrInstallProxyBadStatus},
+		{"响应头暴露代理", acliHTTPFacts{ProxyMode: "direct", StatusCode: 502, TargetHost: "acli.sangfor.com.cn", RemoteIP: "14.17.59.69", ResponseHeaders: map[string]string{"Proxy-Connection": "keep-alive"}}, logcontract.ErrInstallProxyBadStatus},
+		{"公网域名连到 IPv4 回环", acliHTTPFacts{ProxyMode: "direct", StatusCode: 502, TargetHost: "acli.sangfor.com.cn", RemoteIP: "127.0.0.1", ResponseHeaders: map[string]string{}}, logcontract.ErrInstallProxyBadStatus},
+		{"公网域名连到 IPv6 回环", acliHTTPFacts{ProxyMode: "direct", StatusCode: 502, TargetHost: "acli.sangfor.com.cn", RemoteIP: "::1", ResponseHeaders: map[string]string{}}, logcontract.ErrInstallProxyBadStatus},
+		{"remote_ip 缺失不误判", acliHTTPFacts{ProxyMode: "direct", StatusCode: 502, TargetHost: "acli.sangfor.com.cn", ResponseHeaders: map[string]string{}}, logcontract.ErrInstallBadStatus},
+		{"显式配置 127.0.0.1 本地源不误判", acliHTTPFacts{ProxyMode: "direct", StatusCode: 502, TargetHost: "127.0.0.1", RemoteIP: "127.0.0.1", ResponseHeaders: map[string]string{}}, logcontract.ErrInstallBadStatus},
+		{"显式配置 localhost 本地源不误判", acliHTTPFacts{ProxyMode: "direct", StatusCode: 502, TargetHost: "localhost", RemoteIP: "127.0.0.1", ResponseHeaders: map[string]string{}}, logcontract.ErrInstallBadStatus},
+		{"显式配置 IPv6 本地源不误判", acliHTTPFacts{ProxyMode: "direct", StatusCode: 502, TargetHost: "::1", RemoteIP: "::1", ResponseHeaders: map[string]string{}}, logcontract.ErrInstallBadStatus},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyAcliBadStatus(tc.facts); got != tc.want {
+				t.Fatalf("classifyAcliBadStatus(%+v)=%s，期望 %s", tc.facts, got, tc.want)
+			}
+		})
+	}
+}
+
+// newAcliBadStatusServer 复刻现场代理响应：502、Proxy-Connection、零长度 body。
+func newAcliBadStatusServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "clash")
+		w.Header().Set("Proxy-Connection", "keep-alive")
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+}
+
+func TestDoAcliHTTPFacts(t *testing.T) {
+	server := newAcliBadStatusServer(t)
+	defer server.Close()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatalf("构造请求失败: %v", err)
+	}
+	client, transport := newAcliHTTPClient(5 * time.Second)
+	defer transport.CloseIdleConnections()
+	resp, facts, err := doAcliHTTP(client, req, acliProxyMode())
+	if err != nil {
+		t.Fatalf("doAcliHTTP 失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if facts.StatusCode != http.StatusBadGateway || facts.ProxyMode != "direct" {
+		t.Fatalf("状态与代理模式不符: %+v", facts)
+	}
+	if facts.RemoteIP != "127.0.0.1" {
+		t.Fatalf("remote_ip 必须记录这一跳实际连到的地址，实际 %q", facts.RemoteIP)
+	}
+	if facts.TargetHost != "127.0.0.1" {
+		t.Fatalf("target_host 必须记录请求目标，实际 %q", facts.TargetHost)
+	}
+	if facts.ResponseHeaders["Proxy-Connection"] != "keep-alive" || facts.ResponseHeaders["Server"] != "clash" {
+		t.Fatalf("响应头白名单字段缺失: %+v", facts.ResponseHeaders)
+	}
+	if facts.DurationMS < 0 {
+		t.Fatalf("duration_ms 不应为负: %d", facts.DurationMS)
+	}
+	// 本地桩的目标本来就是回环地址，此处命中 012 只能靠 Proxy-Connection，
+	// 而不是「连到本机」——显式配置本地源时不应被误判成客户机代理故障。
+	if got := classifyAcliBadStatus(facts); got != logcontract.ErrInstallProxyBadStatus {
+		t.Fatalf("本机代理 502 应归 %s，实际 %s", logcontract.ErrInstallProxyBadStatus, got)
+	}
+}
+
+func TestDownloadAcliPackageBadStatusFacts(t *testing.T) {
+	server := newAcliBadStatusServer(t)
+	defer server.Close()
+	pkg, err := downloadAcliPackage(context.Background(), server.URL, "acli-installer_x86_64.acli", "")
+	if pkg != nil || err == nil {
+		t.Fatal("502 必须判失败且不产生安装包")
+	}
+	code, detail, retryable := acliSyncErrorCode(err, logcontract.ErrInstallDownload)
+	if code != logcontract.ErrInstallProxyBadStatus {
+		t.Fatalf("本机代理 502 应归 %s，实际 %s", logcontract.ErrInstallProxyBadStatus, code)
+	}
+	if strings.Contains(detail, "下载源返回") || !strings.Contains(detail, "本机代理") {
+		t.Fatalf("文案仍把本机代理故障定责给下载源: %q", detail)
+	}
+	if !retryable {
+		t.Fatal("配置修复后应允许重试")
+	}
+	extra := acliFactsExtra(err, map[string]any{"attempt": 1, "download_url": server.URL})
+	if extra["attempt"] != 1 || extra["download_url"] != server.URL {
+		t.Fatal("已有结构化字段不得被链路事实覆盖")
+	}
+	for _, key := range []string{"status_code", "proxy_mode", "target_host", "remote_ip", "response_headers", "duration_ms"} {
+		if _, ok := extra[key]; !ok {
+			t.Fatalf("download_failed.extra 缺少 %s：%v", key, extra)
+		}
+	}
+	if extra["status_code"] != http.StatusBadGateway {
+		t.Fatalf("status_code 不正确: %v", extra["status_code"])
+	}
+	if got := acliFactsExtra(errors.New("普通错误"), map[string]any{"attempt": 2}); len(got) != 1 {
+		t.Fatalf("无链路事实的错误不得污染 extra: %v", got)
+	}
+}
+
+func TestProbeAcliLatestBadStatusUsesSameAttribution(t *testing.T) {
+	server := newAcliBadStatusServer(t)
+	defer server.Close()
+	_, _, _, downloadURL, err := probeAcliLatest(context.Background(), "x86_64", server.URL)
+	if err == nil || downloadURL != server.URL {
+		t.Fatalf("探测失败必须回传错误与实际 URL: err=%v url=%q", err, downloadURL)
+	}
+	var syncErr *acliSyncError
+	if !errors.As(err, &syncErr) {
+		t.Fatalf("探测错误必须保留链路事实: %v", err)
+	}
+	if syncErr.Code != logcontract.ErrInstallProxyBadStatus {
+		t.Fatalf("探测与下载定责不一致: %s", syncErr.Code)
+	}
+	if strings.Contains(errString(err), "下载源返回") {
+		t.Fatalf("探测文案仍误定责: %q", errString(err))
+	}
+	if acliSyncErrorFacts(err)["status_code"] != http.StatusBadGateway {
+		t.Fatalf("探测事实未带 status_code: %v", acliSyncErrorFacts(err))
+	}
+}
+
+func TestProbeAcliLatestSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=0-0" {
+			t.Errorf("探测必须只读 1 字节，实际 Range=%q", r.Header.Get("Range"))
+		}
+		w.Header().Set("Content-Disposition", `attachment; filename="acli-installer_x86_64_2026-05-20_17-33-24.acli"`)
+		w.WriteHeader(http.StatusPartialContent)
+	}))
+	defer server.Close()
+	filename, _, _, url, err := probeAcliLatest(context.Background(), "x86_64", server.URL)
+	if err != nil || filename == "" || url != server.URL {
+		t.Fatalf("206 探测应返回包名且无错误: filename=%q url=%q err=%v", filename, url, err)
 	}
 }

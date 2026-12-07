@@ -159,8 +159,8 @@
       "owner": "platform",
       "retryable": true,
       "http_status": 502,
-      "user_hint": "安装包源返回异常状态，请稍后重试。",
-      "ops_hint": "记录 HTTP 状态码与 architecture 参数。"
+      "user_hint": "安装包下载链路返回异常状态码。先按诊断字段区分本机代理、出口网关与下载源，再按「如何检查」处理。",
+      "ops_hint": "以 bridge_execution_logs 的 acli_sync.download_failed / acli_sync.probe_failed 为准：status_code、proxy_mode、target_host、remote_ip、response_headers、duration_ms（到响应头的耗时，不含 body 读取）。003 只保留给确认到达下载源的异常状态；本机环境代理或透明网关产生的 502 出 LC-INSTALL-012，责任归 customer。target_host 是本地地址时不得按回环判据误判成代理故障。"
     },
     {
       "code": "LC-INSTALL-004",
@@ -249,6 +249,17 @@
       "http_status": 503,
       "user_hint": "节点插件目录所在分区空间不足（可用低于 200MB），acli 无法解压场景清单等原件。请先清理该分区，再点下方「重新安装」；只清理不重装，残缺的插件目录不会自动补齐。",
       "ops_hint": "acli 内置插件安装对 /sf/data/local 有硬要求（单个插件约 100MB，7 个合计约 700MB）。create 前 preflight 逐台检查该分区可用空间与场景原件，低于阈值即出本码；证据见 detail.plugin_findings 与节点 acli.log 的 Insufficient disk space。"
+    },
+    {
+      "code": "LC-INSTALL-012",
+      "layer": "INSTALL",
+      "stage": "install",
+      "title_zh": "本机代理或出口网关拦截安装包下载",
+      "owner": "customer",
+      "retryable": true,
+      "http_status": 502,
+      "user_hint": "安装包下载被本机代理或出口网关拦截。请先为官方下载域名配置直连（或关闭本机代理），确认后再重试。",
+      "ops_hint": "判据是 proxy_mode=env、响应头含 Proxy-Connection、或目标为公网域名却连到回环地址；三者任一成立即说明请求没到下载源，502 由客户机本机代理或出口网关生成，下载源应用日志无对应请求。target_host 本来就是 localhost/回环地址时排除回环判据，避免把显式配置的本地镜像源误判成代理故障。桥默认对官方源禁用环境代理，只有显式设置 HCI_BRIDGE_ACLI_USE_ENV_PROXY=1 时才恢复使用环境代理。duration_ms 是到响应头的耗时，不含 body 读取。"
     },
     {
       "code": "LC-EXEC-001",

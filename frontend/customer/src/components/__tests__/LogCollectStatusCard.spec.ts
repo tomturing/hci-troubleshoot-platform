@@ -76,3 +76,24 @@ describe('LogCollectStatusCard - 插件不完整重新安装入口', () => {
     expect(wrapper.text()).toContain('LC-INSTALL-010')
   })
 })
+
+// 只测字典不够：用户看到的是状态卡里渲染出来的诊断卡。这里把两个下载类
+// 错误码挂到真实组件上，验证「谁该负责」的文案确实到了页面上。
+describe('LogCollectStatusCard - 官方源下载 502 的用户可见文案', () => {
+  it('LC-INSTALL-012 指向客户机代理直连，不再让用户盲目重试', () => {
+    const text = mountCard('LC-INSTALL-012').text()
+    expect(text).toContain('LC-INSTALL-012')
+    expect(text).toContain('本机代理或出口网关拦截安装包下载')
+    expect(text).toContain('直连')
+    expect(text).toContain('HTTP_PROXY')
+    expect(text).not.toContain('安装包源返回异常状态，请稍后重试')
+  })
+
+  it('LC-INSTALL-003 要求先按链路事实定责，不直接归咎下载源', () => {
+    const text = mountCard('LC-INSTALL-003').text()
+    expect(text).toContain('LC-INSTALL-003')
+    expect(text).toContain('proxy_mode')
+    expect(text).toContain('LC-INSTALL-012')
+    expect(text).not.toContain('安装包源返回异常状态，请稍后重试')
+  })
+})

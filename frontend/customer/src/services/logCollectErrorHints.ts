@@ -108,8 +108,8 @@ const HINTS: Record<string, LogCollectErrorHint> = {
   },
   "LC-INSTALL-003": {
     title: "下载源返回异常状态码",
-    check: ["按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"],
-    fix: ["安装包源返回异常状态，请稍后重试。"],
+    check: ["在任务进展里查看 acli_sync.download_failed 或 acli_sync.probe_failed 的 status_code / proxy_mode / target_host / remote_ip / response_headers，确认异常响应由谁产生。", "确认官方下载域名在发起日志收集的电脑上是否可直连；本机代理或出口网关产生的异常不看本码，按 LC-INSTALL-012 处理。"],
+    fix: ["确认异常来自下载源后，记录工单号与调用链 ID 反馈支持；不要在配置不变时反复重试。", "若确认由本机代理或出口网关产生，请按 LC-INSTALL-012 的指引配置直连后再重试。"],
   },
   "LC-INSTALL-004": {
     title: "安装包上传到 HCI 失败",
@@ -150,6 +150,11 @@ const HINTS: Record<string, LogCollectErrorHint> = {
     title: "插件目录空间不足，插件未安装完整",
     check: ["在节点执行 df -h /sf/data/local，确认可用空间大于 200MB。", "查看 /sf/log/today/acli/acli.log 是否出现 Insufficient disk space in /sf/data/local/acli/plugins。", "确认 .../log_collect/tools/lmt_collect_info/support_bundle_cluster/spc/ 下场景原件是否为空。"],
     fix: ["清理 /sf/data/local 后点「重新安装」，用平台版本覆盖安装并重新分发插件。", "安装完成后点「重新收集」验证；空间未恢复时重装仍会失败。"],
+  },
+  "LC-INSTALL-012": {
+    title: "本机代理或出口网关拦截安装包下载",
+    check: ["在任务进展里查看 acli_sync.download_failed 或 acli_sync.probe_failed 的 proxy_mode / target_host / remote_ip / response_headers：proxy_mode=env、公网域名却连到回环地址、或响应头含 Proxy-Connection 即为本机代理链路。", "在发起日志收集的电脑上检查代理软件与 HTTP_PROXY / HTTPS_PROXY 环境变量；确认该域名直连是否正常。"],
+    fix: ["为本机代理添加官方下载域名的直连规则，或关闭本机代理后重启桥接程序，再点「从头重试（重新下载并校验）」。", "若现场必须走代理才能出网，联系支持人员为该域名配置可转发的代理规则；不要在配置不变时反复重试。"],
   },
   "LC-PLATFORM-001": {
     title: "身份校验失败",
