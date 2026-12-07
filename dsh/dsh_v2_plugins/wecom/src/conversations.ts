@@ -587,6 +587,9 @@ export class ConversationManager {
     const content = await inboundContent(this.ctx, this.config, client, message, await this.includeImages(agent))
     await agent.whenIdle()
     const start = readSessionEvents(agent.session).length
+    const newIssue = /(?:^|\n)\s*(?:新问题|新的故障|新诊断问题|重新开始诊断)\s*[:：]/u.test(message.text?.content ?? '')
+    const reusePlan = readSessionEvents(agent.session).some(event => extractPlan(event) !== undefined)
+      && (message.chattype === 'group' || !newIssue)
     this.activeTurns.set(id, chatTarget(message))
     const stopApprovalAnswerer = agent.ctx.on(
       'approval/request',
@@ -604,7 +607,7 @@ export class ConversationManager {
     let progressReadyRequested = false
     let planDelivery: Promise<void> = Promise.resolve()
     const deliverPlan = (plan: string | undefined): void => {
-      if (planSent || !sendPlan || plan === undefined || !plan.trim()) return
+      if (reusePlan || planSent || !sendPlan || plan === undefined || !plan.trim()) return
       planSent = true
       planDelivery = planDelivery.then(async () => {
         try { await sendPlan(plan) }
@@ -619,7 +622,7 @@ export class ConversationManager {
       if (progressReadyRequested) return
       progressReadyRequested = true
       void planDelivery.then(() => {
-        sendProgressReady?.(planObserved && !planDeliveryFailed)
+        if (!reusePlan) sendProgressReady?.(planObserved && !planDeliveryFailed)
       })
     }
     const stopSessionEvents = typeof this.ctx.on === 'function'
@@ -944,8 +947,31 @@ export class ConversationManager {
     if (texts.length === 0 && images.length === 0) {
       return { text: '处理完成，但没有生成可发送的内容。', images, ...(plan === undefined ? {} : { plan }) }
     }
-    return { text: texts.join('\n\n'), images, ...(plan === undefined ? {} : { plan }) }
+    return { text: normalizeReportSections(texts.join('\n\n')), images, ...(plan === undefined ? {} : { plan }) }
   }
+}
+
+function normalizeReportSections(text: string): string {
+  const headings = [...text.matchAll(/^##\s*[一二三四]、\s*(.+)$/gmu)]
+  if (headings.length < 3 || headings[0]?.index !== 0 || /^##\s*[五六七八九十]、/mu.test(text)) return text
+  const sections = new Map<string, { heading: string; body: string }>()
+  for (const [index, match] of headings.entries()) {
+    const title = match[1]?.trim() ?? ''
+    const key = /^(?:根本原因|当前原因判断)/u.test(title) ? 'cause'
+      : /^下一步与风险/u.test(title) ? 'next'
+        : /^主要依据/u.test(title) ? 'evidence'
+          : /^验证过程/u.test(title) ? 'verification' : undefined
+    if (key === undefined || sections.has(key)) return text
+    const end = headings[index + 1]?.index ?? text.length
+    sections.set(key, { heading: title, body: text.slice((match.index ?? 0) + match[0].length, end).trim() })
+  }
+  if (!sections.has('cause') || !sections.has('evidence') || !sections.has('verification')) return text
+  return (['cause', 'next', 'evidence', 'verification'] as const)
+    .filter(key => sections.has(key))
+    .map((key, index) => {
+      const section = sections.get(key)!
+      return `## ${'一二三四'[index]}、${section.heading}\n\n${section.body}`
+    }).join('\n\n')
 }
 
 function assistantText(event: SessionEvent): string {
@@ -956,13 +982,21 @@ function assistantText(event: SessionEvent): string {
 }
 
 function isPlanMessage(event: SessionEvent): boolean {
-  return /^\s*##\s*初始排查计划(?:\s|$)/mu.test(assistantText(event))
+  const text = assistantText(event)
+  const heading = /^##\s*(?:初始排查计划|诊断起点)(?:\s|$)/mu.exec(text)
+  if (heading === null || heading.index > 256) return false
+  if (/^##\s*初始排查计划/u.test(heading[0])) return true
+  return /(?:云小服|Harness)\s*初步推测/u.test(text)
+    && /可能原因/u.test(text) && /验证目标/u.test(text)
 }
 
 function extractPlan(event: SessionEvent): string | undefined {
   if (!isPlanMessage(event)) return undefined
   const text = assistantText(event)
-  return text.trim() || undefined
+  const heading = /^##\s*(?:初始排查计划|诊断起点)(?:\s|$)/mu.exec(text)
+  if (heading?.index === undefined) return undefined
+  const plan = text.slice(heading.index).replace(/^##\s*诊断起点(?:\s|$)/u, '## 初始排查计划\n\n### 诊断起点')
+  return plan.replace(/###\s*Harness\s*初步推测/gu, '### 云小服 初步推测').trim()
 }
 
 function stripPlan(reply: ConversationReply): ConversationReply {

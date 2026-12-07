@@ -12,9 +12,11 @@ export const isHuman = event => event?.type === 'user/message'
 
 export function issueContext(agent) {
   const all = sessionEvents(agent)
+  const groupSessionId = String(agent?.id ?? agent?.session?.header?.id ?? '')
+  const groupBound = /^wecom-v2-group-[a-f0-9]{32}(?:-n[1-9][0-9]*)?$/u.test(groupSessionId)
   let start = 0
   for (let index = 0; index < all.length; index += 1) {
-    if (isHuman(all[index]) && NEW_ISSUE.test(messageText(all[index]))) start = index
+    if (!groupBound && isHuman(all[index]) && NEW_ISSUE.test(messageText(all[index]))) start = index
   }
   const events = all.slice(start)
   const humans = events.filter(isHuman)
@@ -23,8 +25,9 @@ export function issueContext(agent) {
   const text = messageText(latest)
   const { core, sessionId } = caseStateContext(agent)
   const previous = sessionId ? core?.getDiagnosisState?.(sessionId, 'session', 'active_issue') : undefined
-  const explicit = first && NEW_ISSUE.test(messageText(first))
-  const issueKey = explicit ? String(eventMessage(first)?.id ?? first?.seq ?? `message-${start}`) : previous?.issueKey ?? 'initial'
+  const explicit = !groupBound && first && NEW_ISSUE.test(messageText(first))
+  const issueKey = groupBound ? 'initial'
+    : explicit ? String(eventMessage(first)?.id ?? first?.seq ?? `message-${start}`) : previous?.issueKey ?? 'initial'
   if (sessionId && explicit && previous?.issueKey !== issueKey) core?.saveDiagnosisState?.(sessionId, 'session', 'active_issue', { issueKey })
   const mode = humans.length <= 1 ? 'initial'
     : /^(?:@\S+\s+)?(?:继续|接着|恢复)(?:[。！!\s]|$)/u.test(text.replace(/^\[WeCom[^\n]*\]\n/gu, '')) ? 'resume'

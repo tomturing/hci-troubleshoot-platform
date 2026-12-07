@@ -136,9 +136,10 @@ function agentContext(
   })),
   intermediateEvents: unknown[] = [],
   finalText = '# Model reply\n\n- first\n- second',
+  priorEvents: unknown[] = [],
 ): never {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
-  const events: unknown[] = []
+  const events: unknown[] = [...priorEvents]
   const sessionHandlers: Array<(session: unknown, event: unknown) => void> = []
   let agentSession: unknown
   const ref = { attachmentId: 'sha256:reply', mediaType: 'image/png', bytes: 3, width: 1, height: 1 }
@@ -317,29 +318,76 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
-  it('sends an initial diagnosis plan as a separate Markdown message before the final stream', async () => {
+  it('uses the first stream message for the plan and sends the report afterward', async () => {
     const client = new FakeClient()
+    const oldReport = '## 一、当前原因判断\n\n原因正文\n\n## 二、主要依据\n\n依据正文\n\n## 三、验证过程\n\n验证正文\n\n## 四、下一步与风险\n\n建议正文'
     const bridge = new WeComHarnessBridge(agentContext(undefined, [{
       type: 'assistant/message',
       data: { message: { content: [
-        { type: 'text', text: '## 初始排查计划\n\n### 诊断起点\n- 故障现象：存储异常\n\n### 云小服 初步推测\n- 可能原因：路径超时' },
+        { type: 'text', text: 'WeKnora 排查思路检索：本轮未指定，按部署默认开启。\n\n## 诊断起点\n- 故障现象：存储异常\n\n### Harness 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 路径超时 | 读取日志 |' },
         { type: 'tool-call', name: 'support_inventory', arguments: '{}' },
       ] } },
-    }]), testConfig(), () => client as never)
+    }], oldReport), testConfig(), () => client as never)
     await bridge.start()
     await client.message(textMessage('请排查存储异常', 'm-plan'))
 
-    expect(client.activeMarkdown).toHaveLength(1)
-    expect(client.activeMarkdown[0]?.content).toContain('## 初始排查计划')
-    expect(client.replies.at(-1)?.content).toBe('# Model reply\n\n- first\n- second')
+    expect(client.replies.at(-1)?.content).toMatch(/^## 初始排查计划/u)
+    expect(client.replies.at(-1)?.content).toContain('### 云小服 初步推测')
+    expect(client.replies.at(-1)?.content).not.toContain('Harness 初步推测')
     expect(client.replies.at(-1)?.finish).toBe(true)
+    expect(client.activeMarkdown[0]?.content).toBe('## 一、当前原因判断\n\n原因正文\n\n## 二、下一步与风险\n\n建议正文\n\n## 三、主要依据\n\n依据正文\n\n## 四、验证过程\n\n验证正文')
+    expect(client.operations.findIndex(operation => operation.startsWith('markdown:')))
+      .toBeGreaterThan(client.operations.findIndex(operation => operation.startsWith('stream:finish:')))
     await bridge.stop()
   })
 
-  it('holds report chunks until the initial plan Markdown is delivered', async () => {
+  it('reuses the initial plan for follow-ups and starts a plan only for an explicit new issue', async () => {
+    const legacy = '## 诊断起点\n\n- 故障现象：eth4 down\n\n### 云小服 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 链路 | 核对日志 |'
+    const current = '## 初始排查计划\n\n### 诊断起点\n- 故障现象：eth4 down\n\n### 云小服 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 链路 | 核对日志 |'
+    const priorEvents = [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: legacy }] } } }]
+    const intermediate = [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: current }] } } }]
+    for (const [question, needsPlan] of [
+      ['@云小服 eth4 和 eth5 的时间线梳理下', false],
+      ['新问题：排查另一台主机的磁盘异常', true],
+    ] as const) {
+      const client = new FakeClient()
+      const bridge = new WeComHarnessBridge(agentContext(undefined, intermediate, '追问结论', priorEvents), testConfig(), () => client as never)
+      await bridge.start()
+      await client.message(textMessage(question, `m-${needsPlan}`))
+      expect(client.operations.some(operation => operation.startsWith('stream:finish:## 初始排查计划'))).toBe(needsPlan)
+      expect((client.activeMarkdown.length > 0)).toBe(needsPlan)
+      expect((client.activeMarkdown[0]?.content ?? client.replies.at(-1)?.content)).toBe('追问结论')
+      await bridge.stop()
+    }
+  })
+
+  it('keeps one plan per group even when a follow-up says new issue', async () => {
+    const plan = '## 初始排查计划\n### 诊断起点\n### 云小服 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 链路 | 核对日志 |'
+    const priorEvents = [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: plan }] } } }]
+    const intermediate = [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: plan }] } } }]
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(
+      agentContext(undefined, intermediate, '继续原工单结论', priorEvents),
+      testConfig({ groupTaskRouting: false }), () => client as never,
+    )
+    await bridge.start()
+    await client.message(groupTextMessage('新问题：补充 eth5 的时间线', 'm-group-followup'))
+    expect(client.operations.some(operation => operation.startsWith('stream:finish:## 初始排查计划'))).toBe(false)
+    expect(client.replies.at(-1)?.content).toBe('继续原工单结论')
+    await client.message(groupTextMessage('/new', 'm-group-new'))
+    expect(client.replies.at(-1)?.content).toContain('企微群沿用首轮排查计划')
+    await bridge.stop()
+  })
+
+  it('holds report delivery until the initial plan stream is finished', async () => {
     const client = new FakeClient()
     let releasePlan!: () => void
-    client.sendMessageGate = new Promise<void>(resolve => { releasePlan = resolve })
+    const planGate = new Promise<void>(resolve => { releasePlan = resolve })
+    const sendStream = client.replyStream.bind(client)
+    client.replyStream = async (...args) => {
+      if (args[3] === true && args[2].startsWith('## 初始排查计划')) await planGate
+      return sendStream(...args)
+    }
     const plan = '## 初始排查计划\n\n### 诊断起点\n- 故障现象：存储异常\n\n### 云小服 初步推测\n- 可能原因：路径超时'
     const bridge = new WeComHarnessBridge(agentContext(undefined, [
       { type: 'assistant/chunk', data: { chunk: { type: 'text-delta', text: `${plan}\n\n` } } },
@@ -357,12 +405,11 @@ describe('WeComHarnessBridge', () => {
     releasePlan()
     await pending
 
-    const markdownIndex = client.operations.findIndex(operation => operation.startsWith('markdown:'))
-    const finalIndex = client.operations.findIndex(operation => operation.startsWith('stream:finish:'))
-    expect(markdownIndex).toBeGreaterThanOrEqual(0)
-    expect(finalIndex).toBeGreaterThan(markdownIndex)
-    expect(client.activeMarkdown[0]?.content).toContain('## 初始排查计划')
-    expect(client.replies.at(-1)?.content).toContain('一、当前原因判断')
+    const planIndex = client.operations.findIndex(operation => operation.startsWith('stream:finish:## 初始排查计划'))
+    const reportIndex = client.operations.findIndex(operation => operation.startsWith('markdown:一、当前原因判断'))
+    expect(planIndex).toBeGreaterThanOrEqual(0)
+    expect(reportIndex).toBeGreaterThan(planIndex)
+    expect(client.activeMarkdown[0]?.content).toContain('一、当前原因判断')
     await bridge.stop()
   })
 

@@ -32,6 +32,8 @@ const CHILD_TOOLS = new Set([...TOOL_NAMES.filter(name => name !== 'hci_evidence
 export function apply(ctx, config = {}) {
   const searchDefault = config.investigationKbSearchEnabled !== false
   ctx.on('agent/created', ({ agent }) => {
+    const groupBound = /^wecom-v2-group-[a-f0-9]{32}(?:-n[1-9][0-9]*)?$/u
+      .test(String(agent?.id ?? agent?.session?.header?.id ?? ''))
     agent.ctx.systemPrompt.section({
       name: 'hci:investigation-efficiency',
       order: agent.ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
@@ -40,7 +42,9 @@ export function apply(ctx, config = {}) {
     agent.ctx.systemPrompt.section({
       name: 'tool:workflow',
       order: agent.ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
-      text: '同一诊断问题只在首次正式取证前展示初始排查计划，包含诊断起点、云小服 初步推测、可能原因、验证目标与区分判据；开启案例检索时先取一次案例候选，失败则注明限制。追问、质疑、补充日志、继续和重启恢复均沿用已有计划与证据。新增材料只说明本轮复核重点；局部追问直接回答，不重跑三阶段、不重复案例检索。检索开关表示本轮允许检索，不表示必须调用；只有新机制、竞争解释冲突或用户明确要求才追加知识检索。用户明确以“新问题：”“新的故障：”“新诊断问题：”“重新开始诊断：”开启独立问题时建立新的计划；不明确时先沿用当前问题，必要时澄清。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。',
+      text: groupBound
+        ? '企微群只在首轮正式取证前展示一次初始排查计划，覆盖首轮同时提出的全部问题，包含诊断起点、云小服 初步推测、可能原因、验证目标与区分判据；开启案例检索时先取一次案例候选，失败则注明限制。此群后续追问、质疑、补充日志、继续和重启恢复均沿用首轮计划与证据，包括使用“新问题：”等措辞的消息；新增材料只说明本轮复核重点，局部追问直接回答，不重发计划、不重跑三阶段。检索开关表示本轮允许检索，不表示必须调用；只有新机制、竞争解释冲突或用户明确要求才追加知识检索。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。'
+        : '同一诊断问题只在首次正式取证前展示初始排查计划，包含诊断起点、云小服 初步推测、可能原因、验证目标与区分判据；开启案例检索时先取一次案例候选，失败则注明限制。追问、质疑、补充日志、继续和重启恢复均沿用已有计划与证据。新增材料只说明本轮复核重点；局部追问直接回答，不重跑三阶段、不重复案例检索。检索开关表示本轮允许检索，不表示必须调用；只有新机制、竞争解释冲突或用户明确要求才追加知识检索。用户明确以“新问题：”“新的故障：”“新诊断问题：”“重新开始诊断：”开启独立问题时建立新的计划；不明确时先沿用当前问题，必要时澄清。独立只读取证有明确并行收益时才使用 workflow，最多三个直接子 Agent，等待并核对全部结果后再收尾。',
     })
     agent.ctx.systemPrompt.section({
       name: 'hci:continuation-state', order: 195,

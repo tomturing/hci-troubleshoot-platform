@@ -41,6 +41,16 @@ test('new issue has its own plan and preflight allowance without resetting on a 
   assert.match(gate({ name: 'mcp__hci_weknora__support_read', agent: a }), /初始排查计划/)
 })
 
+test('one WeCom group keeps the initial plan across every follow-up', () => {
+  const a = { ...agent([
+    user('eth4 和 eth5 都 down，查原因', 'u1'), plan(true),
+    user('新问题：补充 eth5 的时间线', 'u2'),
+  ]), id: 'wecom-v2-group-1c30671fcac9bfae73ee85666790ccb9' }
+  assert.equal(issueContext(a).issueKey, 'initial')
+  assert.equal(visiblePlanState(a).ready, true)
+  assert.equal(createPlanGate()({ name: 'mcp__hci_weknora__support_read', agent: a }), undefined)
+})
+
 test('plan is recovered after compaction and process restart from a durable issue record', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'hci-resume-'))
   try {

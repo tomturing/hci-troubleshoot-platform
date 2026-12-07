@@ -146,6 +146,7 @@ function repairReply(result: RepairResult): string {
 
 interface WeComResponseStream {
   isStarted(): boolean
+  isClosed(): boolean
   start(): Promise<void>
   /** 计划发送完成后放行正文；成功发送计划时丢弃此前缓存的计划/草稿。 */
   allowProgress(discardBuffered: boolean): void
@@ -455,11 +456,13 @@ export class WeComHarnessBridge {
         return
       }
       if (command?.name === 'new' || command?.name === 'reset') {
+        if (message.chattype === 'group') {
+          await this.sendReply(frame, { text: '企微群沿用首轮排查计划与会话。请直接补充或追问当前工单。', images: [] })
+          return
+        }
         await this.conversations.reset(message)
         await this.sendReply(frame, {
-          text: message.chattype === 'group' && this.config.groupTaskRouting
-            ? '已开启新对话。当前群绑定的日志目录保持不变，旧会话历史仍保留在网页端。'
-            : '已开启新对话。下一条消息会使用全新的 Harness 上下文，旧会话历史仍保留在网页端。',
+          text: '已开启新对话。下一条消息会使用全新的 Harness 上下文，旧会话历史仍保留在网页端。',
           images: [],
         })
         return
@@ -596,12 +599,13 @@ export class WeComHarnessBridge {
         () => responseStream?.defer() ?? Promise.resolve(),
         undefined,
         async plan => {
-          await this.sendMarkdown(chatTarget(message), plan, 'WeCom initial diagnosis plan', feedbackId)
+          await responseStream?.finish({ text: plan, images: [] })
         },
         discardBuffered => responseStream?.allowProgress(discardBuffered),
       )
       if (reply !== undefined) {
-        await responseStream.finish(reply)
+        if (responseStream.isClosed()) await this.sendActiveReply(chatTarget(message), reply, feedbackId)
+        else await responseStream.finish(reply)
         this.confirmReportDelivery(message, reply)
         await this.sendCompletionMention(message)
       }
@@ -631,8 +635,8 @@ export class WeComHarnessBridge {
     const harnessCommands = [...this.allowedHarnessCommands].map(name => `/${name}`).join('、') || '（未开放）'
     return [
       'DeepSeek Harness 企微机器人',
-      '/new — 开启全新的持久会话，旧历史保留',
-      '/reset — /new 的别名',
+      '/new — 单聊开启全新的持久会话，旧历史保留',
+      '/reset — 单聊中 /new 的别名',
       '/help、/bot-help — 显示本帮助',
       '/bot-ping — 检查连通性',
       '/bot-image-test — 发送一张蓝色图片，检查图片出站链路',
@@ -716,6 +720,7 @@ export class WeComHarnessBridge {
 
     return {
       isStarted: () => started,
+      isClosed: () => closed,
       start: async () => {
         if (started) return
         await this.retry(async () => withTimeout(
