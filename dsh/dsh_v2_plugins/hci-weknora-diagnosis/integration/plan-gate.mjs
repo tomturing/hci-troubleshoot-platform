@@ -41,7 +41,7 @@ export function visiblePlanState(agent, configuredDefault = true) {
     if (event.type !== 'assistant/message') continue
     const text = messageText(event)
     // 计划按单条可见消息确认，不把多轮不相关标题拼成一份计划。
-    if (/##\s*(?:初始排查计划|排查计划)/u.test(text) && /诊断起点/u.test(text)
+    if (/##\s*(?:初始排查计划|排查计划|诊断起点)/u.test(text) && /诊断起点/u.test(text)
       && /云小服\s*(?:初步)?推测/iu.test(text) && /可能原因/u.test(text) && /验证目标/u.test(text)
       && (!enabled || /案例候选|案例检索.*(?:失败|不可用|无命中)/u.test(text))) ready = true
   }
