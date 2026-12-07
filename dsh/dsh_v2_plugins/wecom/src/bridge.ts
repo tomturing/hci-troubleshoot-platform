@@ -411,8 +411,8 @@ export class WeComHarnessBridge {
     let responseStream: WeComResponseStream | undefined
     try {
       const repair = repairCommand(message)
-      if (repair) {
-        await this.handleRepair(frame, message, repair[1])
+      if (repair !== null) {
+        await this.handleRepair(frame, message, repair || undefined)
         return
       }
       const command = slashCommand(message)
@@ -691,7 +691,6 @@ export class WeComHarnessBridge {
 
     const final = async (reply: ConversationReply): Promise<void> => {
       if (closed) return
-      closed = true
       await queue
       const inline = reply.images.filter(image =>
         (image.mediaType === 'image/png' || image.mediaType === 'image/jpeg') && image.data.byteLength <= 10 * 1024 * 1024,
@@ -712,6 +711,7 @@ export class WeComHarnessBridge {
         this.config.sendTimeoutMs,
         'WeCom stream finish',
       ))
+      closed = true
       for (const image of active) {
         const filename = image.name?.trim() || imageFilename(image.mediaType)
         await this.sendMedia(chatTarget(frame.body as BaseMessage), Buffer.from(image.data), 'image', filename, 'WeCom image')
@@ -1098,13 +1098,12 @@ function slashCommand(message: BaseMessage): WeComSlashCommand | undefined {
   return { name, line: `/${name}${line.slice(match[0].length)}` }
 }
 
-function repairCommand(message: BaseMessage): RegExpExecArray | null {
-  const text = stripLeadingBotMention(messageText(message) ?? '')
-    .trim()
-    // 企微群消息可能把机器人的 @ 提及追加在正文末尾。
-    .replace(/\s+@[^\s@]+\s*$/u, '')
-    .trim()
-  return /^确认返修(?:\s*(Q\d{8,32}))?[。！!]?$/u.exec(text)
+function repairCommand(message: BaseMessage): string | null {
+  // 企微可能在正文任意位置附加 @ 提及或说明文字，出现确认短语即进入返修入口。
+  const text = messageText(message) ?? ''
+  if (!text.includes('确认返修')) return null
+  // 工单号也可能写在确认短语之前；仍传入现有工单一致性门禁核对。
+  return /\bQ\d{8,32}\b/u.exec(text)?.[0] ?? ''
 }
 
 function messageText(message: BaseMessage): string | undefined {

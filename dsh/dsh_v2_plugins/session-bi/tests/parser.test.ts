@@ -2,6 +2,15 @@ import { describe, expect, it } from 'vitest'
 import { applyEvent, baseRecord, eventText, isDirectUserMessage, parseSessionRegistration, parseTaskEnvelope, shouldPrepareWebTask } from '../src/parser.js'
 
 describe('parseSessionRegistration', () => {
+  it('首轮企微发送人 ID 从真实消息恢复且后续发送人不能覆盖', () => {
+    const record = baseRecord('wecom-v2-group-test')
+    for (const [time, sender] of [[10, 'first-user'], [20, 'second-user']] as const) {
+      applyEvent(record, { type: 'user/message', time, data: {
+        source: { kind: 'user' }, content: [{ type: 'text', text: '[WeCom group message from WeCom user ' + sender + ']\n请分析工单' }],
+      } } as never)
+    }
+    expect(record.firstWecomSenderId).toBe('first-user')
+  })
   it('admits the first Web step independently of the initially recorded preset', () => {
     expect(shouldPrepareWebTask('session-web', 1)).toBe(true)
     expect(shouldPrepareWebTask('session-web', 2)).toBe(false)

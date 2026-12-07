@@ -35,6 +35,7 @@ export interface SessionOpsRecord extends SessionReview {
   readonly directory?: string
   readonly problemDescription?: string
   readonly rawFirstMessage?: string
+  readonly firstWecomSenderId?: string
   readonly firstResponseAt?: number
   readonly completedAt?: number
   readonly lastError?: string
@@ -284,6 +285,8 @@ export function applyEvent(record: MutableSessionOpsRecord, event: SessionEvent)
       const text = eventText(event)
       if (text !== undefined) {
         record.rawFirstMessage = text
+        const sender = /^\[WeCom (?:group|private chat) message from WeCom user ([^\]\s]+)\]/u.exec(text)?.[1]
+        if (sender !== undefined) record.firstWecomSenderId = sender
         const registration = parseSessionRegistration(text)
         if (registration === undefined) {
           if (record.registrationStatus !== 'registered') {

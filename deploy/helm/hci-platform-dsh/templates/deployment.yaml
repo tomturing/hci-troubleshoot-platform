@@ -184,7 +184,7 @@ spec:
               protocol: TCP
           readinessProbe:
             httpGet:
-              path: /__internal/healthz
+              path: /__internal/token
               port: {{ .Values.proxy.port }}
             periodSeconds: 10
             failureThreshold: 3

@@ -251,6 +251,7 @@ function createRecordsRoute(store: SessionOpsStore, path: string) {
         owner: optionalParam(url, 'owner'),
         group: optionalParam(url, 'group'),
         directory: optionalParam(url, 'directory'),
+        ticketId: optionalParam(url, 'ticketId'),
         status: optionalParam(url, 'status'),
         tag: optionalParam(url, 'tag'),
         from: numberParam(url, 'from'),

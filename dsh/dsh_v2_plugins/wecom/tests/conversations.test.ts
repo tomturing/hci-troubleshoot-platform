@@ -350,6 +350,9 @@ describe('ConversationManager', () => {
     const ctx = {
       sessionPersistence: { list: vi.fn(async () => []) },
       workspaceRegistry: { create: createWorkspace },
+      get: (key: string) => key === 'hciCaseCore'
+        ? { getDiagnosisState: () => ({ status: 'delivered', text: '## 初始排查计划\n### 诊断起点\n### 云小服 初步推测\n可能原因与验证目标\n### 案例候选' }), saveDiagnosisState: () => undefined }
+        : undefined,
       agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
       agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
       llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },

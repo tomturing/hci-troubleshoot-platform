@@ -588,8 +588,22 @@ export class ConversationManager {
     await agent.whenIdle()
     const start = readSessionEvents(agent.session).length
     const newIssue = /(?:^|\n)\s*(?:新问题|新的故障|新诊断问题|重新开始诊断)\s*[:：]/u.test(message.text?.content ?? '')
-    const reusePlan = readSessionEvents(agent.session).some(event => extractPlan(event) !== undefined)
-      && (message.chattype === 'group' || !newIssue)
+    const eventPlan = readSessionEvents(agent.session).map(extractPlan).find(plan => plan !== undefined)
+    const strictPlan = message.chattype === 'group' && this.groupTasks.has(id)
+    const core = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('hciCaseCore') as {
+      getDiagnosisState?: (sessionId: string, issueKey: string, key: string) => { status?: string; text?: string } | undefined
+      saveDiagnosisState?: (sessionId: string, issueKey: string, key: string, value: unknown) => void
+    } | undefined
+    if (strictPlan && (!core?.getDiagnosisState || !core.saveDiagnosisState)) {
+      throw new GroupTaskRoutingError('初始排查计划状态不可用，已暂停正式诊断。')
+    }
+    const delivery = core?.getDiagnosisState?.(id, 'initial', 'plan_delivery')
+    const previousPlan = eventPlan ?? (delivery?.status === 'pending' ? delivery.text : undefined)
+    const planDelivered = () => {
+      const state = core?.getDiagnosisState?.(id, 'initial', 'plan_delivery')
+      return state?.status === 'delivered' && typeof state.text === 'string' && isDeliverableGroupPlan(state.text)
+    }
+    const reusePlan = strictPlan ? planDelivered() : previousPlan !== undefined && (message.chattype === 'group' || !newIssue)
     this.activeTurns.set(id, chatTarget(message))
     const stopApprovalAnswerer = agent.ctx.on(
       'approval/request',
@@ -608,22 +622,25 @@ export class ConversationManager {
     let planDelivery: Promise<void> = Promise.resolve()
     const deliverPlan = (plan: string | undefined): void => {
       if (reusePlan || planSent || !sendPlan || plan === undefined || !plan.trim()) return
+      if (strictPlan && !isDeliverableGroupPlan(plan)) return
       planSent = true
       planDelivery = planDelivery.then(async () => {
+        if (strictPlan) core?.saveDiagnosisState?.(id, 'initial', 'plan_delivery', { status: 'pending', text: plan, createdAt: Date.now() })
         try { await sendPlan(plan) }
         catch (error) {
           planDeliveryFailed = true
           console.warn('WeCom 初始排查计划发送失败：%s', String(error))
-          throw error
+          throw new GroupTaskRoutingError('初始排查计划发送失败，已暂停正式诊断。')
         }
-      }).catch(() => undefined)
+        if (strictPlan) core?.saveDiagnosisState?.(id, 'initial', 'plan_delivery', { status: 'delivered', text: plan, deliveredAt: Date.now() })
+      })
     }
     const releaseProgress = (): void => {
       if (progressReadyRequested) return
       progressReadyRequested = true
       void planDelivery.then(() => {
-        if (!reusePlan) sendProgressReady?.(planObserved && !planDeliveryFailed)
-      })
+        if (!reusePlan && (!strictPlan || planDelivered())) sendProgressReady?.(planObserved && !planDeliveryFailed)
+      }).catch(() => undefined)
     }
     const stopSessionEvents = typeof this.ctx.on === 'function'
       ? this.ctx.on('session/event', (session, event) => {
@@ -649,13 +666,18 @@ export class ConversationManager {
       this.activeTurns.delete(id)
     }
     try {
+      if (strictPlan && !reusePlan && previousPlan !== undefined) {
+        deliverPlan(previousPlan)
+        await planDelivery
+      }
       agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
       const completion = agent.whenIdle()
       if (!(await settlesWithin(completion, this.config.responseTimeoutMs))) {
         deferred = true
         await notifyDeferred?.()
         const delivery = this.completeDeferred(
-          agent, start, completion, sendDeferred, planDelivery, deliverPlan, releaseProgress,
+          agent, start, completion, sendDeferred, () => planDelivery, deliverPlan, releaseProgress,
+          strictPlan ? planDelivered : undefined,
         )
           .finally(() => {
             cleanup()
@@ -669,6 +691,7 @@ export class ConversationManager {
       deliverPlan(reply.plan)
       releaseProgress()
       await planDelivery
+      if (strictPlan && !planDelivered()) throw new GroupTaskRoutingError('本轮未生成初始排查计划，已暂停正式诊断。')
       return stripPlan(reply)
     } finally {
       if (!deferred) cleanup()
@@ -680,9 +703,10 @@ export class ConversationManager {
     start: number,
     completion: Promise<void>,
     sendDeferred: ConversationDeferredSender | undefined,
-    planDelivery: Promise<void>,
+    planDelivery: () => Promise<void>,
     deliverPlan: (plan: string | undefined) => void,
     releaseProgress: () => void,
+    requirePlanDelivered?: () => boolean,
   ): Promise<void> {
     if (sendDeferred === undefined) {
       await completion
@@ -693,10 +717,13 @@ export class ConversationManager {
       const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
       deliverPlan(reply.plan)
       releaseProgress()
-      await planDelivery
+      await planDelivery()
+      if (requirePlanDelivered !== undefined && !requirePlanDelivered()) {
+        throw new GroupTaskRoutingError('本轮未生成初始排查计划，已暂停正式诊断。')
+      }
       await sendDeferred(stripPlan(reply))
-    } catch {
-      await sendDeferred({ text: '处理消息时发生错误，请稍后重试。', images: [] })
+    } catch (error) {
+      await sendDeferred({ text: error instanceof GroupTaskRoutingError ? error.message : '处理消息时发生错误，请稍后重试。', images: [] })
     }
   }
 
@@ -997,6 +1024,13 @@ function extractPlan(event: SessionEvent): string | undefined {
   if (heading?.index === undefined) return undefined
   const plan = text.slice(heading.index).replace(/^##\s*诊断起点(?:\s|$)/u, '## 初始排查计划\n\n### 诊断起点')
   return plan.replace(/###\s*Harness\s*初步推测/gu, '### 云小服 初步推测').trim()
+}
+
+function isDeliverableGroupPlan(text: string): boolean {
+  return /^##\s*初始排查计划/u.test(text) && /###\s*诊断起点/u.test(text)
+    && /###\s*(?:云小服|Harness)\s*初步推测/u.test(text)
+    && /可能原因/u.test(text) && /验证目标/u.test(text)
+    && /案例候选|案例检索.*(?:失败|不可用|无命中)|排查思路检索.*(?:关闭|未开启)/u.test(text)
 }
 
 function stripPlan(reply: ConversationReply): ConversationReply {

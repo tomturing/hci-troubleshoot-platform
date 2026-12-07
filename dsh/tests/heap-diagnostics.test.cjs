@@ -63,7 +63,7 @@ test('entrypoint terminates its own DSH child after a safe diagnostic attempt', 
   const token = path.join(root, 'token')
   fs.mkdirSync(token)
   fs.writeFileSync(path.join(root, 'dsh'), '#!/usr/bin/env node\nconsole.log("dsh web: http://localhost/?token=test");setInterval(()=>{},1000)\n', { mode: 0o755 })
-  const child = spawn('sh', [path.resolve(__dirname, '../docker-entrypoint.sh')], {
+  const child = spawn('sh', ['-c', 'umask 077; exec sh "$1"', 'sh', path.resolve(__dirname, '../docker-entrypoint.sh')], {
     env: { ...process.env, PATH: root + path.delimiter + process.env.PATH, NODE_OPTIONS: '',
       DSH_HOME: home, TOKEN_DIR: token, DSH_PLUGIN_PACKAGES: '', DSH_PROFILE_PATCH_SOURCE: '',
       DSH_SKILL_ADMIN_ENABLED: 'false', DSH_SEED_SKILLS: '', DSH_SEED_GLOBAL_INSTRUCTIONS: 'false',
@@ -76,6 +76,7 @@ test('entrypoint terminates its own DSH child after a safe diagnostic attempt', 
   const exited = new Promise(resolve => child.once('exit', code => resolve(code)))
   try {
     for (let attempt = 0; attempt < 100 && !fs.existsSync(path.join(token, 'token')); attempt += 1) await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(fs.statSync(path.join(token, 'token')).mode & 0o777, 0o644)
     assert.ok(fs.existsSync(path.join(token, 'heap-snapshot-ready')), output)
     child.kill('SIGTERM')
     assert.equal(await exited, 143)
@@ -84,6 +85,47 @@ test('entrypoint terminates its own DSH child after a safe diagnostic attempt', 
     for (const file of files) assert.ok(JSON.parse(fs.readFileSync(path.join(home, 'heap-snapshots', file), 'utf8')).snapshot)
   } finally {
     if (child.exitCode === null) child.kill('SIGKILL')
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('入口等待超过 120 次轮询后仍捕获 token，并允许 sidecar 读取', { timeout: 20000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-delayed-token-'))
+  const home = path.join(root, 'home')
+  const tokenDir = path.join(root, 'token')
+  const marker = path.join(root, 'warned')
+  fs.mkdirSync(tokenDir)
+  fs.writeFileSync(path.join(root, 'sleep'), '#!/bin/sh\nexec /bin/sleep 0.01\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(root, 'dsh'),
+    '#!/usr/bin/env node\nconst fs = require("node:fs"); const timer = setInterval(() => { if (!fs.existsSync(process.env.TOKEN_DELAY_MARKER)) return; clearInterval(timer); console.log("dsh web: http://localhost/?token=late"); setInterval(() => {}, 1000) }, 10)\n',
+    { mode: 0o755 })
+  const child = spawn('sh', ['-c', 'umask 077; exec sh "$1"', 'sh', path.resolve(__dirname, '../docker-entrypoint.sh')], {
+    env: { ...process.env, PATH: root + path.delimiter + process.env.PATH, NODE_OPTIONS: '',
+      DSH_HOME: home, TOKEN_DIR: tokenDir, DSH_PLUGIN_PACKAGES: '', DSH_PROFILE_PATCH_SOURCE: '',
+      DSH_SKILL_ADMIN_ENABLED: 'false', DSH_SEED_SKILLS: '', DSH_SEED_GLOBAL_INSTRUCTIONS: 'false',
+      DSH_HEAP_SNAPSHOT_ON_TERM: 'false', TOKEN_DELAY_MARKER: marker },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  })
+  let output = ''
+  child.stdout.on('data', data => { output += data.toString() })
+  child.stderr.on('data', data => {
+    output += data.toString()
+    if (output.includes('120s 内未捕获 launch token') && !fs.existsSync(marker)) fs.writeFileSync(marker, '')
+  })
+  const exited = new Promise(resolve => child.once('exit', code => resolve(code)))
+  try {
+    const tokenFile = path.join(tokenDir, 'token')
+    for (let attempt = 0; attempt < 300 && !fs.existsSync(tokenFile); attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    assert.match(output, /120s 内未捕获 launch token，继续等待上游就绪/)
+    assert.equal(fs.readFileSync(tokenFile, 'utf8'), 'late')
+    assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o644)
+    child.kill('SIGTERM')
+    assert.equal(await exited, 143)
+  } finally {
+    try { process.kill(-child.pid, 'SIGKILL') } catch {}
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

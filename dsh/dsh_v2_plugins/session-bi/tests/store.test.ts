@@ -10,6 +10,25 @@ function header(id: string): SessionHeader {
 }
 
 describe('SessionOpsStore persistence', () => {
+  it('台账按工单 ID 筛选目录末段，支持部分匹配', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-ticket-search-'))
+    const store = new SessionOpsStore(join(root, 'records.json'), 100)
+    let restored: SessionOpsStore | undefined
+    try {
+      await store.onCreated('ticket-session', header('ticket-session'))
+      await store.bindRegistration('ticket-session', { directory: '/data/tickets/Q2026120500427', problemDescription: '迁移卡住' })
+      await store.onEvent('ticket-session', { type: 'user/message', time: 10, data: {
+        source: { kind: 'user' }, content: [{ type: 'text', text: '[WeCom group message from WeCom user first-user]\n请分析工单' }],
+      } } as never)
+      expect(store.query({ ticketId: 'q20261205', limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['ticket-session'])
+      expect(store.query({ ticketId: 'Q999', limit: 10, offset: 0 }).total).toBe(0)
+      await store.close()
+      restored = new SessionOpsStore(join(root, 'records.json'), 100)
+      await restored.initialize()
+      await restored.hydrate('ticket-session', header('ticket-session'), [])
+      expect(restored.get('ticket-session')?.firstWecomSenderId).toBe('first-user')
+    } finally { await restored?.close(); await store.close(); await rm(root, { recursive: true, force: true }) }
+  })
   it('淘汰热缓存后仍能查询并更新持久历史，重启不会丢失记录', async () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-memory-'))
     const file = join(root, 'records.json')
