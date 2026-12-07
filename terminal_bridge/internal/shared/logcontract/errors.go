@@ -58,6 +58,10 @@ const (
 	// 本码是安装期空间不足（单插件约 100MB、合计约 700MB）。两者处置不同：
 	// 004 清空间即可重采，本码必须清理后重装，否则残缺目录不会自愈。
 	ErrInstallPluginDiskLow = "LC-INSTALL-011"
+	// 本机代理/出口网关在请求到达下载源之前返回异常状态码：源站应用日志里
+	// 没有这条请求，责任在客户机网络配置。必须与 003（下载源自身异常）分开，
+	// 否则「本机 Clash 返回 502」会被记成 platform 侧故障，处置动作也全错。
+	ErrInstallProxyBadStatus = "LC-INSTALL-012"
 
 	// ── ARTIFACT：产物内容体检（按 zip 中央目录事实，不是传输失败）──────────
 	// 与 TRANSFER 区分：TRANSFER-001 是「包不存在」，ARTIFACT 是「包在但内容不可用」。
@@ -240,6 +244,7 @@ var logCollectErrorMeta = map[string]errorMeta{
 	ErrInstallBusy:             {"INSTALL", "platform", "true", "install"},
 	ErrInstallPluginIncomplete: {"INSTALL", "customer", "manual", "verify"},
 	ErrInstallPluginDiskLow:    {"INSTALL", "customer", "manual", "install"},
+	ErrInstallProxyBadStatus:   {"INSTALL", "customer", "true", "install"},
 
 	// 产物体检结论属于客户可处理项（放宽范围/换场景重采），不可自动重试：
 	// 同样的输入再跑一次只会得到同样的空包。

@@ -54,15 +54,19 @@ func probeAcliLatest(ctx context.Context, targetArch, customURL string) (filenam
 	}
 	req.Header.Set("Range", "bytes=0-0")
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	// 探测与下载必须走同一条网络路径；否则探测被本机代理挡住、下载却直连，
+	// 会出现「包名回退默认名」与版本判序失真。
+	client, transport := newAcliHTTPClient(10 * time.Second)
+	defer transport.CloseIdleConnections()
+	resp, facts, err := doAcliHTTP(client, req, acliProxyMode())
 	if err != nil {
-		return "", "", "", downloadURL, err
+		return "", "", "", downloadURL, newAcliSyncErrorWithFacts("", "download", true,
+			"探测官方源失败", err, facts.asMap())
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return "", "", "", downloadURL, fmt.Errorf("下载源返回 HTTP %d", resp.StatusCode)
+		return "", "", "", downloadURL, acliBadStatusError(facts)
 	}
 
 	cd := resp.Header.Get("Content-Disposition")
@@ -226,18 +230,18 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 	case "probe_failed":
 		// B6：期望证据缺失（源探测失败/包名解析落空）时不得回"已是最新"。
 		// 旧实现只打一行日志就落进 up_to_date 分支，断网被伪装成最新。
-		evidence.Emit("WARN", "acli_sync.probe_failed", "期望证据缺失，未做升级判定（可强制更新）", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+		evidence.Emit("WARN", "acli_sync.probe_failed", "期望证据缺失，未做升级判定（可强制更新）", traceID, msg.CaseID, msg.NodeIP, cui, acliFactsExtra(probeErr, map[string]any{
 			"probe_error": errString(probeErr), "remote_filename": remoteFilename,
 			"current_version": currentVer,
-		})
+		}))
 	}
 
-	evidence.Emit("INFO", "acli_sync.version_check", "acli 版本判定完成", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+	evidence.Emit("INFO", "acli_sync.version_check", "acli 版本判定完成", traceID, msg.CaseID, msg.NodeIP, cui, acliFactsExtra(probeErr, map[string]any{
 		"architecture": targetArch, "current_version": currentVer, "current_build": currentBuild,
 		"current_binary":  currentBinary,
 		"remote_filename": remoteFilename, "remote_build": remoteBuild, "remote_version": remoteVersion,
 		"need_install": needInstall, "force": msg.Force, "probe_error": errString(probeErr),
-	})
+	}))
 
 	if !needInstall {
 		evidence.Emit("INFO", "acli_sync.up_to_date", "acli 已就绪无需安装", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
@@ -435,9 +439,13 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 					pkg, transferErr = downloadAcliPackage(downloadCtx, downloadURL, remoteFilename, remoteBuild)
 					cancelDownload()
 					if transferErr != nil {
-						evidence.Emit("ERROR", "acli_sync.download_failed", "下载 acli 安装包失败", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
-							"attempt": attempt, "architecture": targetArch, "download_url": downloadURL, "error": errString(transferErr),
-						})
+						// 错误码与链路事实同一条调用链落库：只记 error 文本时，
+						// 事后无法回答「502 是本机代理给的还是下载源给的」。
+						code, _, _ := acliSyncErrorCode(transferErr, logcontract.ErrInstallDownload)
+						evidence.Emit("ERROR", "acli_sync.download_failed", "下载 acli 安装包失败", traceID, msg.CaseID, msg.NodeIP, cui, acliFactsExtra(transferErr, map[string]any{
+							"attempt": attempt, "architecture": targetArch, "download_url": downloadURL,
+							"error_code": code, "error": errString(transferErr),
+						}))
 					} else {
 						cache.put(key, pkg)
 						// 摘要必须落日志：事后核对“当时到底下到了什么”只能靠这一行。
@@ -485,11 +493,11 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 			// 失败：丢弃缓存。下一轮重新下载，排除“下载侧被污染”这一可能。
 			cache.drop(key)
 			pkg = nil
-			evidence.Emit("ERROR", "acli_sync.transfer_failed", "acli 安装包传输/校验失败", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			evidence.Emit("ERROR", "acli_sync.transfer_failed", "acli 安装包传输/校验失败", traceID, msg.CaseID, msg.NodeIP, cui, acliFactsExtra(transferErr, map[string]any{
 				"attempt": attempt, "dest_path": destPath, "error": errString(transferErr),
 				"remote_size": writeRes.RemoteSize, "remote_algo": writeRes.Algo, "remote_digest": writeRes.Digest,
 				"remote_fail_reason": writeRes.FailReason,
-			})
+			}))
 			if acliShouldRetry(attempt) {
 				backoff := acliRetryBackoff(attempt)
 				models.SendMsg(ws, models.OutMessage{
@@ -523,10 +531,10 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 			PackageFilename: pkgName, PackagePath: destPath, Percent: 0,
 			Message: fmt.Sprintf("%s（已尝试 %d/%d 次）：%s", title, attempts, acliMaxAttempts, detail),
 		})
-		evidence.Emit("ERROR", "acli_sync.upload_failed", "acli 安装包上传失败", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+		evidence.Emit("ERROR", "acli_sync.upload_failed", "acli 安装包上传失败", traceID, msg.CaseID, msg.NodeIP, cui, acliFactsExtra(transferErr, map[string]any{
 			"dest_path": destPath, "attempts": attempts, "retry_stage": retryStage,
 			"error_code": code, "stage": stage, "error": detail,
-		})
+		}))
 		return
 	}
 

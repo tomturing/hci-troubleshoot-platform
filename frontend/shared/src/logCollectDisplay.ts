@@ -1259,16 +1259,18 @@ export const FAULT_CATALOG = {
     "tone": "error"
   },
   "LC-INSTALL-003": {
-    "action": "安装包源返回异常状态，请稍后重试。",
-    "admin_detail": "记录 HTTP 状态码与 architecture 参数。",
+    "action": "安装包下载链路返回异常状态码。先按诊断字段区分本机代理、出口网关与下载源，再按「如何检查」处理。",
+    "admin_detail": "以 bridge_execution_logs 的 acli_sync.download_failed / acli_sync.probe_failed 为准：status_code、proxy_mode、target_host、remote_ip、response_headers、duration_ms（到响应头的耗时，不含 body 读取）。003 只保留给确认到达下载源的异常状态；本机环境代理或透明网关产生的 502 出 LC-INSTALL-012，责任归 customer。target_host 是本地地址时不得按回环判据误判成代理故障。",
     "business_stage": "install",
     "check": [
-      "按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"
+      "在任务进展里查看 acli_sync.download_failed 或 acli_sync.probe_failed 的 status_code / proxy_mode / target_host / remote_ip / response_headers，确认异常响应由谁产生。",
+      "确认官方下载域名在发起日志收集的电脑上是否可直连；本机代理或出口网关产生的异常不看本码，按 LC-INSTALL-012 处理。"
     ],
     "component": "acli",
-    "evidence": "detail.spc_hosts / bridge_execution_logs（INSTALL 层原始输出）",
+    "evidence": "bridge_execution_logs（acli_sync.download_failed / acli_sync.probe_failed 的 status_code/proxy_mode/target_host/remote_ip/response_headers）",
     "fix": [
-      "安装包源返回异常状态，请稍后重试。"
+      "确认异常来自下载源后，记录工单号与调用链 ID 反馈支持；不要在配置不变时反复重试。",
+      "若确认由本机代理或出口网关产生，请按 LC-INSTALL-012 的指引配置直连后再重试。"
     ],
     "http_status": 502,
     "kind": "runtime",
@@ -1277,7 +1279,7 @@ export const FAULT_CATALOG = {
       "下载源返回异常状态码"
     ],
     "owner": "platform",
-    "problem": "下载源返回异常状态码",
+    "problem": "安装包下载链路返回非 200/206 状态码；本机代理、出口网关与下载源都可能产生，必须按链路诊断字段定责",
     "retryable": true,
     "scope": "intranet",
     "stage": "S2",
@@ -1499,6 +1501,35 @@ export const FAULT_CATALOG = {
     "scope": "intranet",
     "stage": "S2",
     "title_zh": "插件目录空间不足，插件未安装完整",
+    "tone": "error"
+  },
+  "LC-INSTALL-012": {
+    "action": "安装包下载被本机代理或出口网关拦截。请先为官方下载域名配置直连（或关闭本机代理），确认后再重试。",
+    "admin_detail": "判据是 proxy_mode=env、响应头含 Proxy-Connection、或目标为公网域名却连到回环地址；三者任一成立即说明请求没到下载源，502 由客户机本机代理或出口网关生成，下载源应用日志无对应请求。target_host 本来就是 localhost/回环地址时排除回环判据，避免把显式配置的本地镜像源误判成代理故障。桥默认对官方源禁用环境代理，只有显式设置 HCI_BRIDGE_ACLI_USE_ENV_PROXY=1 时才恢复使用环境代理。duration_ms 是到响应头的耗时，不含 body 读取。",
+    "business_stage": "install",
+    "check": [
+      "在任务进展里查看 acli_sync.download_failed 或 acli_sync.probe_failed 的 proxy_mode / target_host / remote_ip / response_headers：proxy_mode=env、公网域名却连到回环地址、或响应头含 Proxy-Connection 即为本机代理链路。",
+      "在发起日志收集的电脑上检查代理软件与 HTTP_PROXY / HTTPS_PROXY 环境变量；确认该域名直连是否正常。"
+    ],
+    "component": "acli",
+    "evidence": "bridge_execution_logs（acli_sync.download_failed / acli_sync.probe_failed 的 proxy_mode/target_host/remote_ip/response_headers/duration_ms）",
+    "fix": [
+      "为本机代理添加官方下载域名的直连规则，或关闭本机代理后重启桥接程序，再点「从头重试（重新下载并校验）」。",
+      "若现场必须走代理才能出网，联系支持人员为该域名配置可转发的代理规则；不要在配置不变时反复重试。"
+    ],
+    "http_status": 502,
+    "kind": "runtime",
+    "layer": "INSTALL",
+    "match_keywords": [
+      "本机代理",
+      "出口网关拦截下载"
+    ],
+    "owner": "customer",
+    "problem": "本机 HTTP 代理或出口网关在请求到达官方下载源之前返回异常状态码，下载源应用没有收到该请求",
+    "retryable": true,
+    "scope": "intranet",
+    "stage": "S2",
+    "title_zh": "本机代理或出口网关拦截安装包下载",
     "tone": "error"
   },
   "LC-PLATFORM-001": {

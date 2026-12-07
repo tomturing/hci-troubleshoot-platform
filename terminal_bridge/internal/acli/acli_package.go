@@ -32,7 +32,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -89,6 +92,10 @@ type acliSyncError struct {
 	Retryable bool
 	Detail    string
 	Err       error
+	// Facts 是这一跳的链路诊断事实，随 acli_sync.download_failed /
+	// upload_failed 落到 bridge_execution_logs.extra，供事后定责。
+	// 它不参与错误文案，避免把客户机代理故障写成「下载源故障」。
+	Facts map[string]any
 }
 
 func (e *acliSyncError) Error() string {
@@ -104,7 +111,32 @@ func (e *acliSyncError) Error() string {
 func (e *acliSyncError) Unwrap() error { return e.Err }
 
 func newAcliSyncError(code, stage string, retryable bool, detail string, err error) *acliSyncError {
-	return &acliSyncError{Code: code, Stage: stage, Retryable: retryable, Detail: detail, Err: err}
+	return newAcliSyncErrorWithFacts(code, stage, retryable, detail, err, nil)
+}
+
+// newAcliSyncErrorWithFacts 在同一条错误链上保留链路诊断事实。
+func newAcliSyncErrorWithFacts(code, stage string, retryable bool, detail string, err error, facts map[string]any) *acliSyncError {
+	return &acliSyncError{Code: code, Stage: stage, Retryable: retryable, Detail: detail, Err: err, Facts: facts}
+}
+
+// acliSyncErrorFacts 从错误链里取链路诊断事实；没有则返回 nil。
+func acliSyncErrorFacts(err error) map[string]any {
+	var syncErr *acliSyncError
+	if errors.As(err, &syncErr) {
+		return syncErr.Facts
+	}
+	return nil
+}
+
+// acliFactsExtra 把链路诊断字段并入事件 extra，已有字段优先，避免覆盖
+// attempt / download_url 等结构化字段。
+func acliFactsExtra(err error, extra map[string]any) map[string]any {
+	for key, value := range acliSyncErrorFacts(err) {
+		if _, exists := extra[key]; !exists {
+			extra[key] = value
+		}
+	}
+	return extra
 }
 
 // acliSyncErrorCode 从错误链里取规范错误码；取不到时回退到调用方给的兜底码，
@@ -116,6 +148,132 @@ func acliSyncErrorCode(err error, fallback string) (code string, detail string, 
 		return code, syncErr.Error(), syncErr.Retryable
 	}
 	return fallback, errString(err), true
+}
+
+// ── 官方源 HTTP 链路：默认直连 + 可定责诊断 ──────────────────────────────────
+//
+// 第一性原理：官方源是平台固定的公网 HTTP 端点，请求是否经过客户机的
+// HTTP_PROXY 决定了「502 是谁产生的」。默认继承环境代理时，本机代理失败
+// 会被写成「下载源返回 HTTP 502」，责任方与处置动作全错。
+// 因此默认禁用环境代理，只保留显式开关给「必须走代理才能出网」的网络。
+const acliUseEnvProxyEnv = "HCI_BRIDGE_ACLI_USE_ENV_PROXY"
+
+func acliUseEnvProxy() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(acliUseEnvProxyEnv))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func acliProxyMode() string {
+	if acliUseEnvProxy() {
+		return "env"
+	}
+	return "direct"
+}
+
+// acliHTTPFacts 只记能定责的字段：不记下载 URL（含票据）与代理地址（可能含凭据）。
+type acliHTTPFacts struct {
+	ProxyMode       string
+	StatusCode      int
+	TargetHost      string
+	RemoteIP        string
+	ResponseHeaders map[string]string
+	// 只计到响应头，不含 body 读取；失败定责时这正是「本机代理等待耗时」。
+	DurationMS int64
+}
+
+func (f acliHTTPFacts) asMap() map[string]any {
+	return map[string]any{
+		"proxy_mode":       f.ProxyMode,
+		"status_code":      f.StatusCode,
+		"target_host":      f.TargetHost,
+		"remote_ip":        f.RemoteIP,
+		"response_headers": f.ResponseHeaders,
+		"duration_ms":      f.DurationMS,
+	}
+}
+
+// newAcliHTTPClient 返回独立 Transport：Clone 保留默认连接池策略，
+// 只覆盖 Proxy。调用方负责 CloseIdleConnections，避免每次下载留下空闲连接。
+func newAcliHTTPClient(timeout time.Duration) (*http.Client, *http.Transport) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if !acliUseEnvProxy() {
+		transport.Proxy = nil
+	}
+	return &http.Client{Transport: transport, Timeout: timeout}, transport
+}
+
+// doAcliHTTP 记录「这一跳实际连到了谁」，这是区分本机代理与源站的唯一事实。
+func doAcliHTTP(client *http.Client, req *http.Request, proxyMode string) (*http.Response, acliHTTPFacts, error) {
+	facts := acliHTTPFacts{ProxyMode: proxyMode, TargetHost: req.URL.Hostname(), ResponseHeaders: map[string]string{}}
+	var remoteAddr string
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Conn != nil {
+				remoteAddr = info.Conn.RemoteAddr().String()
+			}
+		},
+	}
+	start := time.Now()
+	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	facts.DurationMS = time.Since(start).Milliseconds()
+	if host, _, splitErr := net.SplitHostPort(remoteAddr); splitErr == nil {
+		facts.RemoteIP = host
+	} else {
+		facts.RemoteIP = remoteAddr
+	}
+	if err != nil {
+		return nil, facts, err
+	}
+	facts.StatusCode = resp.StatusCode
+	for _, key := range []string{"Server", "Proxy-Connection", "Via", "Content-Length", "X-Cache"} {
+		if value := resp.Header.Get(key); value != "" {
+			facts.ResponseHeaders[key] = value
+		}
+	}
+	return resp, facts, nil
+}
+
+// classifyAcliBadStatus 按「谁生成了这次异常状态」分流错误码。
+// 三条判据都只依赖这一跳的客观事实，不去猜 HTTP 状态码的字面含义：
+//  1. proxy_mode=env：显式启用了环境代理，异常可能由代理产生；
+//  2. 响应头含 Proxy-Connection：本机代理/出口网关自己生成的响应；
+//  3. remote_ip 为回环地址而 target_host 不是本地地址：目标是公网域名却
+//     连到本机，只可能是本机代理或 hosts 劫持，请求同样没到官方源。
+//     显式把下载源配成 localhost/127.0.0.1 时不算异常，否则会把本地
+//     镜像源自身的 502 误判成客户机代理故障。
+//
+// 三条都不满足才保留 003（确认到达下载源的异常状态，仍归 platform）。
+func classifyAcliBadStatus(facts acliHTTPFacts) string {
+	if facts.ProxyMode == "env" || facts.ResponseHeaders["Proxy-Connection"] != "" {
+		return logcontract.ErrInstallProxyBadStatus
+	}
+	if ip := net.ParseIP(facts.RemoteIP); ip != nil && ip.IsLoopback() && !acliIsLoopbackHost(facts.TargetHost) {
+		return logcontract.ErrInstallProxyBadStatus
+	}
+	return logcontract.ErrInstallBadStatus
+}
+
+// acliIsLoopbackHost 判断目标主机是否本来就是本机（含 localhost 与 IPv6 回环）。
+func acliIsLoopbackHost(host string) bool {
+	if strings.EqualFold(strings.TrimSpace(host), "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// acliBadStatusError 让探测与下载共用同一套定责结论，避免其中一侧
+// 仍把本机代理的 502 写成「下载源返回 HTTP 502」。
+func acliBadStatusError(facts acliHTTPFacts) *acliSyncError {
+	code := classifyAcliBadStatus(facts)
+	detail := fmt.Sprintf("下载源返回 HTTP %d", facts.StatusCode)
+	if code == logcontract.ErrInstallProxyBadStatus {
+		detail = fmt.Sprintf("本机代理或出口网关返回 HTTP %d（请求未到达下载源）", facts.StatusCode)
+	}
+	return newAcliSyncErrorWithFacts(code, "download", true, detail, nil, facts.asMap())
 }
 
 // acliPackage 是"已读完且已算出摘要"的安装包，是上传前唯一的事实来源。
@@ -146,16 +304,17 @@ func downloadAcliPackage(ctx context.Context, rawURL, filename, remoteBuild stri
 		return nil, newAcliSyncError(logcontract.ErrInstallReqFailed, "download", true, "创建安装包下载请求失败", err)
 	}
 
-	client := &http.Client{Timeout: acliDownloadTimeout}
-	resp, err := client.Do(req)
+	client, transport := newAcliHTTPClient(acliDownloadTimeout)
+	defer transport.CloseIdleConnections()
+	resp, facts, err := doAcliHTTP(client, req, acliProxyMode())
 	if err != nil {
-		return nil, newAcliSyncError(logcontract.ErrInstallDownload, "download", true, "从官方源下载 acli 安装包失败", err)
+		return nil, newAcliSyncErrorWithFacts(logcontract.ErrInstallDownload, "download", true,
+			"从官方源下载 acli 安装包失败", err, facts.asMap())
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return nil, newAcliSyncError(logcontract.ErrInstallBadStatus, "download", true,
-			fmt.Sprintf("下载源返回 HTTP %d", resp.StatusCode), nil)
+		return nil, acliBadStatusError(facts)
 	}
 
 	declared := resp.ContentLength
@@ -166,19 +325,21 @@ func downloadAcliPackage(ctx context.Context, rawURL, filename, remoteBuild stri
 	// 多读 1 字节用于识别"超过上限"，避免把 256MB 以上的响应整个吞进内存。
 	written, err := io.Copy(io.MultiWriter(&buf, sha, md5Hasher), io.LimitReader(resp.Body, acliMaxPackageBytes+1))
 	if err != nil {
-		return nil, newAcliSyncError(logcontract.ErrInstallDownload, "download", true, "读取安装包响应体失败", err)
+		return nil, newAcliSyncErrorWithFacts(logcontract.ErrInstallDownload, "download", true,
+			"读取安装包响应体失败", err, facts.asMap())
 	}
 	if written > acliMaxPackageBytes {
-		return nil, newAcliSyncError(logcontract.ErrInstallDownload, "download", false,
-			fmt.Sprintf("安装包超过 %d MiB 上限，已中止", acliMaxPackageBytes>>20), nil)
+		return nil, newAcliSyncErrorWithFacts(logcontract.ErrInstallDownload, "download", false,
+			fmt.Sprintf("安装包超过 %d MiB 上限，已中止", acliMaxPackageBytes>>20), nil, facts.asMap())
 	}
 	if written == 0 {
-		return nil, newAcliSyncError(logcontract.ErrInstallDownload, "download", true, "下载到的安装包为 0 字节（源站可能返回了错误页）", nil)
+		return nil, newAcliSyncErrorWithFacts(logcontract.ErrInstallDownload, "download", true,
+			"下载到的安装包为 0 字节（源站可能返回了错误页）", nil, facts.asMap())
 	}
 	// 声明长度与实际字节必须一致：这是唯一一个由服务端产生、又与内容绑定的锚点。
 	if declared >= 0 && written != declared {
-		return nil, newAcliSyncError(logcontract.ErrInstallTruncated, "download", true,
-			fmt.Sprintf("安装包下载不完整：服务端声明 %d 字节，实际收到 %d 字节", declared, written), nil)
+		return nil, newAcliSyncErrorWithFacts(logcontract.ErrInstallTruncated, "download", true,
+			fmt.Sprintf("安装包下载不完整：服务端声明 %d 字节，实际收到 %d 字节", declared, written), nil, facts.asMap())
 	}
 
 	return &acliPackage{

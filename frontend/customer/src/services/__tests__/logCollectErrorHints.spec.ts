@@ -18,6 +18,8 @@ describe('logCollectErrorHint', () => {
     'LC-PLUGIN-015',
     'LC-PLUGIN-016',
     'LC-TRANSFER-011',
+    'LC-INSTALL-003',
+    'LC-INSTALL-012',
   ])('%s 有标题、检查步骤与处理步骤', (code) => {
     const hint = logCollectErrorHint(code)
     expect(hint?.title).toBeTruthy()
@@ -43,5 +45,20 @@ describe('logCollectErrorHint', () => {
     const text = [...(hint?.check ?? []), ...(hint?.fix ?? [])].join(' ')
     expect(text).toContain('校准节点时间')
     expect(text).not.toContain('早于本次采集开始')
+  })
+
+  // 旧文案把客户机本机代理的 502 写成「安装包源返回异常状态，请稍后重试」，
+  // 责任方与处置动作全错：用户会反复重试、支持会去查根本没收到请求的源站。
+  it('LC-INSTALL-003 先按链路事实定责，不直接归咎下载源', () => {
+    const text = [...(logCollectErrorHint('LC-INSTALL-003')?.check ?? []), ...(logCollectErrorHint('LC-INSTALL-003')?.fix ?? [])].join(' ')
+    expect(text).toContain('proxy_mode')
+    expect(text).toContain('LC-INSTALL-012')
+    expect(text).not.toContain('请稍后重试')
+  })
+
+  it('LC-INSTALL-012 指向客户机代理配置而非平台侧故障', () => {
+    const text = [...(logCollectErrorHint('LC-INSTALL-012')?.check ?? []), ...(logCollectErrorHint('LC-INSTALL-012')?.fix ?? [])].join(' ')
+    expect(text).toContain('直连')
+    expect(text).toContain('HTTP_PROXY')
   })
 })
