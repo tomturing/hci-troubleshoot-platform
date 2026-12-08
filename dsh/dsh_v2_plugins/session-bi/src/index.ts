@@ -132,6 +132,8 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
   const route = createRecordsRoute(store, API_PATH)
   const disposer = ctx.connection.fetch.register(route)
   ctx.effect(() => disposer, `${name}: records API`)
+  const conversationDisposer = ctx.connection.fetch.register(createConversationRoute(persistence, '/api/session-bi/conversation'))
+  ctx.effect(() => conversationDisposer, `${name}: conversation API`)
   const rulesDisposer = ctx.connection.fetch.register({
     path: '/api/session-bi/rules',
     methods: ['GET', 'POST'],
@@ -320,3 +322,47 @@ export function isRecoverableRulePreparationError(error: unknown): boolean {
 }
 
 export default { name, inject, Config, apply }
+function createConversationRoute(persistence: SessionPersistenceCompat, path: string) {
+  return {
+    path,
+    methods: ['GET'] as const,
+    requestBody: 'buffered' as const,
+    fetch: async (request: Request): Promise<Response> => {
+      const sessionId = new URL(request.url).searchParams.get('sessionId')?.trim()
+      if (!sessionId) return new Response('sessionId is required', { status: 400 })
+      try {
+        const inspection = await inspectSession(persistence, sessionId as SessionId)
+        const events = inspection.events.map(event => serializeConversationEvent(event))
+        return new Response(JSON.stringify({ sessionId, events }), {
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+      } catch {
+        return new Response('session not found', { status: 404 })
+      }
+    },
+  }
+}
+
+function serializeConversationEvent(event: SessionEvent): Record<string, unknown> {
+  const data = event.data as Record<string, unknown>
+  const message = (data.message ?? data) as Record<string, unknown>
+  const content = Array.isArray(message.content) ? message.content : []
+  const blocks = content.map(block => {
+    const value = block as Record<string, unknown>
+    return {
+      type: typeof value.type === 'string' ? value.type : 'unknown',
+      text: typeof value.text === 'string' ? value.text.slice(0, 12000) : undefined,
+      name: typeof value.name === 'string' ? value.name : undefined,
+      arguments: typeof value.arguments === 'string' ? value.arguments.slice(0, 4000) : undefined,
+    }
+  })
+  return {
+    type: event.type,
+    time: event.time,
+    turn: typeof data.turn === 'number' ? data.turn : undefined,
+    step: typeof data.step === 'number' ? data.step : undefined,
+    reason: typeof (data.reason as Record<string, unknown> | undefined)?.kind === 'string'
+      ? (data.reason as Record<string, unknown>).kind : undefined,
+    blocks,
+  }
+}
