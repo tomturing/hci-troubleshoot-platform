@@ -6,12 +6,12 @@ export const providerName = 'windows-dsh'
 export const maxQuestionLength = 1000
 const stopReasons = new Set(['completed', 'aborted', 'error', 'max-tokens', 'refusal'])
 
-export async function readResult(response) {
+export async function readResult(response, maxBytes = 64 * 1024) {
   const chunks = []
   let bytes = 0
   for await (const chunk of response.body) {
     bytes += chunk.byteLength
-    if (bytes > 64 * 1024) throw new Error('Windows 复核响应过大')
+    if (bytes > maxBytes) throw new Error('Windows DSH 响应过大')
     chunks.push(chunk)
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))

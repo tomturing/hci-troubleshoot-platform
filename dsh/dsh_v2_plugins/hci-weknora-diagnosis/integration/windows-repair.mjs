@@ -77,3 +77,62 @@ export function repairClient(config, fetcher = fetch, pollIntervalMs) {
     return { status: 'abnormal', reason: signal.aborted ? 'interrupted' : 'deadline' }
   }
 }
+
+/**
+ * 按工单复用 Windows DSH 会话的转发客户端。
+ * PUT 只负责首次建立工单会话，POST 继续向同一会话发送后续企微消息；
+ * Windows 是否创建一张或多张实际返修单不在平台侧解释。
+ */
+export function repairSessionClient(config, fetcher = fetch) {
+  const resolvedConfig = config === undefined ? bridgeConfig() : config
+  if (!resolvedConfig) return undefined
+  const send = async ({ ticketId, requestId, message, existing = false }, signal) => {
+    if (!ticketPattern.test(ticketId)) return { status: 'abnormal', reason: 'invalid_ticket' }
+    if (signal.aborted) return { status: 'abnormal', reason: 'interrupted' }
+    const endpoint = resolvedConfig.url.replace(/\/tasks$/u, '/repair-sessions') + '/' + ticketId
+    const traceId = requestId.replaceAll('-', '').slice(0, 32).padEnd(32, '0')
+    const headers = {
+      authorization: `Bearer ${resolvedConfig.token}`,
+      traceparent: `00-${traceId}-${traceId.slice(0, 16)}-01`,
+      'content-type': 'application/json',
+    }
+    try {
+      const response = await fetcher(endpoint, {
+        method: existing ? 'POST' : 'PUT', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+        headers, body: JSON.stringify({ requestId, message }),
+      })
+      const body = response.body === undefined ? {} : await readResult(response, 512 * 1024)
+      if (response.status !== 200 && response.status !== 202) {
+        return { status: 'abnormal', reason: `http_${response.status}`, ...(body && typeof body === 'object' ? body : {}) }
+      }
+      if (body?.status === 'error') return { status: 'abnormal', reason: body.reason ?? 'remote_message_rejected', ...(body && typeof body === 'object' ? body : {}) }
+      if (typeof body?.sessionId !== 'string') return { status: 'abnormal', reason: 'remote_session_missing' }
+      return { status: 'accepted', ticket: ticketId, sessionId: body.sessionId, ...(typeof body.text === 'string' ? { text: body.text } : {}), ...(body.stopReason ? { stopReason: body.stopReason } : {}) }
+    } catch {
+      return { status: 'abnormal', reason: signal.aborted ? 'interrupted' : 'transport_acceptance_unknown' }
+    }
+  }
+  send.status = async ({ ticketId }, signal) => {
+    if (!ticketPattern.test(ticketId)) return { status: 'abnormal', reason: 'invalid_ticket' }
+    const endpoint = resolvedConfig.url.replace(/\/tasks$/u, '/repair-sessions') + '/' + ticketId
+    try {
+      const response = await fetcher(endpoint, { method: 'GET', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]), headers: { authorization: `Bearer ${resolvedConfig.token}` } })
+      if (response.status === 404) return { status: 'not_found', ticket: ticketId }
+      const body = await readResult(response, 512 * 1024)
+      return response.ok ? { status: 'accepted', ticket: ticketId, ...body } : { status: 'abnormal', reason: `http_${response.status}`, ...body }
+    } catch {
+      return { status: 'abnormal', reason: signal.aborted ? 'interrupted' : 'transport' }
+    }
+  }
+  send.ack = async ({ ticketId, ids }, signal) => {
+    const endpoint = resolvedConfig.url.replace(/\/tasks$/u, '/repair-sessions') + '/' + ticketId + '/ack'
+    try {
+      const response = await fetcher(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]), headers: { authorization: `Bearer ${resolvedConfig.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ ids }) })
+      const body = await readResult(response)
+      return response.ok ? { status: 'accepted', ...body } : { status: 'abnormal', reason: `http_${response.status}`, ...body }
+    } catch {
+      return { status: signal.aborted ? 'interrupted' : 'transport' }
+    }
+  }
+  return send
+}

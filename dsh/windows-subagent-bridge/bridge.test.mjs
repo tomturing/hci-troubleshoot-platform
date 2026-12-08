@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { agentExecutor, createBridge } from './bridge.mjs'
+import { agentExecutor, createBridge, createRepairSessionManager } from './bridge.mjs'
 import { apply as configureReadonly } from './readonly.mjs'
 import { bridgeConfig, createProvider, optionalBridgeConfig } from '../dsh_v2_plugins/hci-weknora-diagnosis/integration/windows-provider.mjs'
 import { apply as installConsultTool } from '../dsh_v2_plugins/hci-weknora-diagnosis/integration/windows-consult.mjs'
@@ -253,4 +253,230 @@ test('会话结束、疑问、否定语义和工单不匹配均不判为成功',
   }
   assert.equal(classifyRepair({ stopReason: 'completed', text: `返修失败 ${ticket}`, sessionId }, ticket).status, 'failed')
   assert.equal(classifyRepair({ stopReason: 'completed', text: `返修成功 ${ticket}`, sessionId, interaction: true }, ticket).reason, 'interaction')
+})
+
+test('持续返修管理器按工单只创建一个 Windows 会话并串行转发 follow-up', async () => {
+  let created = 0
+  let activated = false
+  const messages = []
+  const events = []
+  const agent = {
+    ctx: { systemPrompt: { section() {} } },
+    followup(value) {
+      messages.push(value.content[0].text)
+      events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: `已处理：${value.content[0].text}` }] } } })
+    },
+    whenIdle: async () => {},
+    session: { snapshotEvents: () => events },
+  }
+  const manager = createRepairSessionManager({
+    cwd: 'workspace', repairPreset: 'repair', logger: {},
+    ctx: {
+      workspaceRegistry: { create: async () => ({ id: 'workspace-id' }) },
+      sessionController: { create: async options => { created += 1; return { sessionId: options.sessionId } } },
+      agents: { get: () => activated ? agent : (activated = true, undefined) },
+    },
+  })
+  const first = await manager.send('Q2026120400001', '第一条消息', 'request-1')
+  const second = await manager.send('Q2026120400001', '第二条消息', 'request-2')
+  await manager.close()
+  assert.equal(created, 1)
+  assert.deepEqual(messages, ['第一条消息', '第二条消息'])
+  assert.equal(first.sessionId, second.sessionId)
+  assert.equal(first.status, 'accepted')
+  assert.equal(second.status, 'accepted')
+})
+
+test('持续返修管理器在同工单并发创建时只激活一个会话，单轮失败不阻塞下一轮', async () => {
+  let created = 0
+  let activated = false
+  let turn = 0
+  const messages = []
+  const agent = {
+    ctx: { systemPrompt: { section() {} } },
+    followup(value) { messages.push(value.content[0].text); turn += 1; if (turn === 1) throw new Error('one turn failed') },
+    whenIdle: async () => {},
+    session: { snapshotEvents: () => [] },
+  }
+  const manager = createRepairSessionManager({
+    cwd: 'workspace', repairPreset: 'repair', logger: {},
+    ctx: {
+      workspaceRegistry: { create: async () => ({ id: 'workspace-id' }) },
+      sessionController: { create: async options => { created += 1; activated = true; return { sessionId: options.sessionId } } },
+      agents: { get: () => activated ? agent : undefined },
+    },
+  })
+  const [first, second] = await Promise.all([
+    manager.send('Q2026120402', '第一条', 'request-a'),
+    manager.send('Q2026120402', '另一条', 'request-b'),
+  ])
+  await manager.close()
+  assert.equal(created, 1)
+  assert.equal(first.sessionId, second.sessionId)
+
+  const retry = await manager.send('Q2026120402', '第二条', 'request-c')
+  await manager.close()
+  assert.equal(retry.status, 'accepted')
+  assert.deepEqual(messages, ['第一条', '另一条', '第二条'])
+})
+
+test('不同工单共享固定工作区，但各自拥有独立 Windows DSH 会话', async () => {
+  const workspaceIds = []
+  const sessionIds = []
+  const agent = id => ({
+    ctx: { systemPrompt: { section() {} } },
+    followup() {},
+    whenIdle: async () => {},
+    session: { snapshotEvents: () => [] },
+    id,
+  })
+  const agents = new Map()
+  const manager = createRepairSessionManager({
+    cwd: 'workspace', repairPreset: 'repair', logger: {},
+    ctx: {
+      workspaceRegistry: { create: async () => ({ id: 'fixed-repair-workspace' }) },
+      sessionController: { create: async options => { workspaceIds.push(options.workspaceId); sessionIds.push(options.sessionId); agents.set(options.sessionId, agent(options.sessionId)); return { sessionId: options.sessionId } } },
+      agents: { get: id => agents.get(id) },
+    },
+  })
+  await Promise.all([
+    manager.send('Q2026120400010', '工单 10', 'request-10'),
+    manager.send('Q2026120400011', '工单 11', 'request-11'),
+  ])
+  await manager.close()
+  assert.deepEqual(workspaceIds, ['fixed-repair-workspace', 'fixed-repair-workspace'])
+  assert.equal(new Set(sessionIds).size, 2)
+})
+
+test('持续返修管理器可从账本中的 session id 恢复 Agent', async () => {
+  let resumed = 0
+  const agent = {
+    ctx: { systemPrompt: { section() {} } },
+    followup() {},
+    whenIdle: async () => {},
+    session: { snapshotEvents: () => [] },
+  }
+  const manager = createRepairSessionManager({
+    cwd: 'workspace', repairPreset: 'repair', logger: {},
+    ledger: { getSession: () => ({ sessionId: 'persisted-session' }), saveSession() {}, seenMessage: () => false, recordMessage() {}, finishMessage() {} },
+    ctx: {
+      agents: { get: () => undefined, resume: async options => { resumed += 1; await options.setup({}); return { agent } } },
+      agentDefaultModel: { currentSelection: () => ({ provider: 'local', model: 'test' }) },
+      agentPresets: { mount: async () => {} },
+    },
+  })
+  const result = await manager.send('Q2026120400003', '恢复后的消息', 'request-resume')
+  await manager.close()
+  assert.equal(resumed, 1)
+  assert.equal(result.sessionId, 'persisted-session')
+})
+
+test('持续返修管理器把 Windows aborted turn 映射为 paused 状态', async () => {
+  const events = []
+  const agent = {
+    ctx: { systemPrompt: { section() {} } },
+    followup() {},
+    whenIdle: async () => {},
+    session: { snapshotEvents: () => events },
+  }
+  const manager = createRepairSessionManager({
+    cwd: 'workspace', repairPreset: 'repair', logger: {},
+    ctx: {
+      workspaceRegistry: { create: async () => ({ id: 'workspace-id' }) },
+      sessionController: { create: async options => ({ sessionId: options.sessionId }) },
+      agents: { get: () => agent },
+    },
+  })
+  const accepted = await manager.send('Q2026120400005', '启动', 'request-pause')
+  events.push({ type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+  await new Promise(resolve => setImmediate(resolve))
+  const state = await manager.status('Q2026120400005')
+  await manager.send('Q2026120400005', '新一轮补充', 'request-resume-after-pause')
+  const resumedState = await manager.status('Q2026120400005')
+  await manager.close()
+  assert.equal(accepted.status, 'accepted')
+  assert.equal(state.status, 'paused')
+  assert.equal(resumedState.status, 'running')
+})
+
+test('状态查询读取平台之外新增的 Windows assistant 回显', async () => {
+  const events = []
+  const agent = {
+    ctx: { systemPrompt: { section() {} } },
+    followup() {},
+    whenIdle: async () => {},
+    session: { snapshotEvents: () => events },
+  }
+  const manager = createRepairSessionManager({
+    cwd: 'workspace', repairPreset: 'repair', logger: {},
+    ctx: {
+      workspaceRegistry: { create: async () => ({ id: 'workspace-id' }) },
+      sessionController: { create: async options => ({ sessionId: options.sessionId }) },
+      agents: { get: () => agent },
+    },
+  })
+  await manager.send('Q2026120400006', '启动', 'request-output')
+  events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第一条 Windows 回显' }] } } })
+  events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第二条 Windows 回显' }] } } })
+  const state = await manager.status('Q2026120400006')
+  const ack = manager.ack('Q2026120400006', state.messages.map(item => item.id))
+  const afterAck = await manager.status('Q2026120400006')
+  await manager.close()
+  assert.deepEqual(state.messages.map(item => item.text), ['第一条 Windows 回显', '第二条 Windows 回显'])
+  assert.equal(ack.acknowledged, 2)
+  assert.deepEqual(afterAck.messages, [])
+})
+
+test('Windows 普通文本要求补充材料时保持正常回显，不判为交互异常', async () => {
+  const events = []
+  const agent = {
+    ctx: { systemPrompt: { section() {} }, on: () => () => {} },
+    followup() {},
+    cancel() {},
+    whenIdle: async () => {},
+    session: { snapshotEvents: () => events },
+  }
+  const manager = createRepairSessionManager({
+    cwd: 'workspace', repairPreset: 'repair', logger: {},
+    ctx: {
+      workspaceRegistry: { create: async () => ({ id: 'workspace-id' }) },
+      sessionController: { create: async options => ({ sessionId: options.sessionId }) },
+      agents: { get: () => agent },
+    },
+  })
+  await manager.send('Q2026120400008', '启动', 'request-material')
+  events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '请补充设备序列号。' }] } } })
+  const state = await manager.status('Q2026120400008')
+  await manager.close()
+  assert.equal(state.status, 'running')
+  assert.equal(state.text, '请补充设备序列号。')
+})
+
+test('返修会话遇到审批或问答请求时返回不支持交互的异常', async () => {
+  const handlers = new Map()
+  const events = []
+  const agent = {
+    ctx: { systemPrompt: { section() {} }, on: (event, handler) => { handlers.set(event, handler); return () => handlers.delete(event) } },
+    followup() {},
+    cancel() {},
+    whenIdle: async () => {},
+    session: { snapshotEvents: () => events },
+  }
+  const manager = createRepairSessionManager({
+    cwd: 'workspace', repairPreset: 'repair', logger: {},
+    ctx: {
+      workspaceRegistry: { create: async () => ({ id: 'workspace-id' }) },
+      sessionController: { create: async options => ({ sessionId: options.sessionId }) },
+      agents: { get: () => agent },
+    },
+  })
+  await manager.send('Q2026120400007', '启动', 'request-interaction')
+  events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '先输出普通文本，再请求补充信息。' }] } } })
+  handlers.get('user-questions/request')()
+  const state = await manager.status('Q2026120400007')
+  await manager.close()
+  assert.equal(state.status, 'error')
+  assert.equal(state.reason, 'interaction_unsupported')
+  assert.match(state.text, /只支持文本消息/u)
+  assert.deepEqual(state.messages.map(item => item.text), ['先输出普通文本，再请求补充信息。'])
 })

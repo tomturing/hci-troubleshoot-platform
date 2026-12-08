@@ -647,6 +647,38 @@ describe('WeComHarnessBridge', () => {
     }
   })
 
+  it('新版返修命令按工单转发并复用平台 Windows 会话，不进入日志分析模型', async () => {
+    const forwardRepair = vi.fn(async (args: { ticket: string; message: string }) => ({
+      status: 'accepted', ticket: args.ticket, repairSessionId: `wecom-repair-${args.ticket}`,
+      sessionId: 'windows-session-1', text: 'Windows 已接收，实际建单由 Windows 决定',
+    }))
+    const recordRepairSession = vi.fn(async () => undefined)
+    const context = Object.assign(agentContext() as object, {
+      get: (name: string) => name === 'hciCaseCore' ? { forwardRepair } : name === 'sessionOps' ? { recordRepairSession } : undefined,
+    })
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(context as never, testConfig(), () => client as never)
+    await bridge.start()
+    await client.message({ ...textMessage('返修 Q2026120400008\n设备 SN123', 'repair-forward-1'), chattype: 'group', chatid: 'group-a' })
+    expect(forwardRepair).toHaveBeenCalledWith(expect.objectContaining({ ticket: 'Q2026120400008', message: '返修 Q2026120400008\n设备 SN123', requestId: 'repair-forward-1', create: true }))
+    expect(recordRepairSession).toHaveBeenCalled()
+    expect(client.replies.at(-1)?.content).toContain('已建立并复用 Windows DSH 会话')
+    expect(client.activeMarkdown.at(-1)?.content).toContain('实际建单由 Windows 决定')
+    await client.message({ ...textMessage('返修 Qabc', 'repair-forward-invalid'), chattype: 'group', chatid: 'group-a' })
+    expect(client.replies.at(-1)?.content).toContain('返修命令格式不正确')
+    await client.message({ ...textMessage('返修列表', 'repair-forward-list'), chattype: 'group', chatid: 'group-a' })
+    expect(client.replies.at(-1)?.content).toContain('当前群没有已登记的返修会话')
+    await client.message({
+      ...textMessage('卡慢盘', 'repair-quote-followup'),
+      chattype: 'group',
+      chatid: 'group-a',
+      quote: { msgtype: 'text', text: { content: '【返修｜Q2026120400008｜Windows DSH】请补充设备信息。' } },
+    })
+    expect(forwardRepair).toHaveBeenLastCalledWith(expect.objectContaining({ ticket: 'Q2026120400008', message: expect.stringContaining('卡慢盘'), create: false }))
+    expect(forwardRepair).toHaveBeenLastCalledWith(expect.objectContaining({ message: expect.stringContaining('【返修｜Q2026120400008｜Windows DSH】') }))
+    await bridge.stop()
+  })
+
   it('silently drops a sender excluded by the configured policy', async () => {
     const client = new FakeClient()
     const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig({

@@ -1,14 +1,15 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
-import { repairClient, ticketFromDirectory, ticketPattern } from './windows-repair.mjs'
+import { createHash, randomUUID } from 'node:crypto'
+import { repairSessionClient, ticketFromDirectory, ticketPattern } from './windows-repair.mjs'
 
 export const name = 'hci-case-core'
 export const inject = ['connection']
 
 const now = () => Date.now()
 const json = value => JSON.stringify(value ?? null)
+const messageHash = value => createHash('sha256').update(String(value), 'utf8').digest('hex')
 const boundedJson = (value, limit = 65536) => {
   const text = json(value)
   return text.length <= limit ? text : json({ truncated: true, prefix: text.slice(0, limit) })
@@ -17,6 +18,7 @@ const boundedJson = (value, limit = 65536) => {
 export class HciCaseCore {
   constructor(path, dispatchRepair) {
     this.dispatchRepair = dispatchRepair
+    this.repairQueues = new Map()
     mkdirSync(dirname(path), { recursive: true })
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;')
@@ -65,6 +67,26 @@ export class HciCaseCore {
         trace_id TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, remote_session_id TEXT,
         started_at INTEGER NOT NULL, finished_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS windows_repair_session (
+        ticket_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, chat_id TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL,
+        remote_session_id TEXT, status TEXT NOT NULL, last_reason TEXT,
+        pause_notified_at INTEGER,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, trace_id TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_windows_repair_session_group ON windows_repair_session(session_id, updated_at);
+      CREATE TABLE IF NOT EXISTS windows_repair_message (
+        request_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        actor TEXT NOT NULL, message TEXT NOT NULL, message_hash TEXT, status TEXT NOT NULL,
+        result_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_windows_repair_message_ticket ON windows_repair_message(ticket_id, created_at);
+      CREATE TABLE IF NOT EXISTS windows_repair_delivery (
+        ticket_id TEXT NOT NULL, event_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+        sent_at INTEGER, acked_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY(ticket_id,event_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_windows_repair_delivery_ticket ON windows_repair_delivery(ticket_id, updated_at);
       CREATE TABLE IF NOT EXISTS case_evidence (
         citation_id TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT, lines_json TEXT,
         observed_at INTEGER NOT NULL, trace_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(session_id,citation_id)
@@ -72,6 +94,11 @@ export class HciCaseCore {
       INSERT OR IGNORE INTO case_evidence(citation_id,session_id,path,lines_json,observed_at)
         SELECT citation_id,session_id,path,lines_json,observed_at FROM evidence;
     `)
+    const repairSessionColumns = this.db.prepare('PRAGMA table_info(windows_repair_session)').all().map(row => row.name)
+    if (!repairSessionColumns.includes('chat_id')) this.db.exec("ALTER TABLE windows_repair_session ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
+    if (!repairSessionColumns.includes('pause_notified_at')) this.db.exec('ALTER TABLE windows_repair_session ADD COLUMN pause_notified_at INTEGER')
+    const repairMessageColumns = this.db.prepare('PRAGMA table_info(windows_repair_message)').all().map(row => row.name)
+    if (!repairMessageColumns.includes('message_hash')) this.db.exec('ALTER TABLE windows_repair_message ADD COLUMN message_hash TEXT')
   }
 
   getDiagnosisState(sessionId, issueKey, key) {
@@ -239,6 +266,166 @@ export class HciCaseCore {
     return { status: saved.status, reason: saved.reason, sessionId: saved.remote_session_id, ticket: job.ticket_id }
   }
 
+  /**
+   * 将企微的一条返修消息转发到工单唯一的 Windows 会话。
+   * 平台不创建实际返修单，也不根据 Windows 文本推断建单数量。
+   */
+  forwardRepair({ sessionId, chatId = '', ticket, actor, requestId, message, signal, create = false }) {
+    if (!this.dispatchRepair || typeof this.dispatchRepair !== 'function') return Promise.resolve({ status: 'disabled', ticket })
+    const repairSessionId = `wecom-repair-${ticket}`
+    if (!sessionId?.startsWith('wecom-v2-group-') || !ticketPattern.test(ticket)) {
+      return Promise.resolve({ status: 'invalid_request', ticket, repairSessionId })
+    }
+    const previous = this.repairQueues.get(ticket) ?? Promise.resolve()
+    const run = previous.then(async () => {
+      let savedMessage
+      let ownsMessage = false
+      const requestDigest = messageHash(message)
+      savedMessage = this.db.prepare('SELECT * FROM windows_repair_message WHERE request_id=?').get(requestId)
+      if (savedMessage && (savedMessage.ticket_id !== ticket || (savedMessage.message_hash ?? messageHash(savedMessage.message)) !== requestDigest)) {
+        return { status: 'request_conflict', ticket, repairSessionId, reason: 'request_id_reused_with_different_message' }
+      }
+      if (savedMessage?.status === 'accepted' && savedMessage.result_json) return { ...JSON.parse(savedMessage.result_json), ticket, repairSessionId: `wecom-repair-${ticket}` }
+      let existing
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        savedMessage = this.db.prepare('SELECT * FROM windows_repair_message WHERE request_id=?').get(requestId)
+        if (savedMessage && (savedMessage.ticket_id !== ticket || (savedMessage.message_hash ?? messageHash(savedMessage.message)) !== requestDigest)) {
+          this.db.exec('COMMIT')
+          return { status: 'request_conflict', ticket, repairSessionId, reason: 'request_id_reused_with_different_message' }
+        }
+        if (savedMessage?.status === 'accepted' && savedMessage.result_json) {
+          this.db.exec('COMMIT')
+          return { ...JSON.parse(savedMessage.result_json), ticket, repairSessionId }
+        }
+        existing = this.db.prepare('SELECT * FROM windows_repair_session WHERE ticket_id=?').get(ticket)
+        if (existing && existing.session_id !== sessionId) {
+          this.db.exec('COMMIT')
+          return { status: 'claimed_elsewhere', ticket, repairSessionId }
+        }
+        if (!existing && !create) {
+          this.db.exec('COMMIT')
+          return { status: 'not_found', ticket, repairSessionId }
+        }
+        if (!existing) {
+          const timestamp = now()
+          const legacy = this.db.prepare('SELECT * FROM windows_repair WHERE ticket_id=? ORDER BY started_at DESC LIMIT 1').get(ticket)
+          if (legacy && legacy.session_id !== sessionId) {
+            this.db.exec('COMMIT')
+            return { status: 'claimed_elsewhere', ticket, repairSessionId }
+          }
+          this.db.prepare(`INSERT INTO windows_repair_session(ticket_id,session_id,chat_id,actor,remote_session_id,status,created_at,updated_at,trace_id)
+            VALUES(?,?,?,?,?,?,?,?,?)`).run(ticket, sessionId, chatId, actor, legacy?.remote_session_id ?? null,
+              legacy?.remote_session_id ? 'connected' : 'creating', timestamp, timestamp, requestId.replaceAll('-', ''))
+          existing = this.db.prepare('SELECT * FROM windows_repair_session WHERE ticket_id=?').get(ticket)
+        }
+        if (!savedMessage) {
+          const timestamp = now()
+          ownsMessage = this.db.prepare(`INSERT OR IGNORE INTO windows_repair_message(request_id,ticket_id,session_id,actor,message,message_hash,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?)`).run(requestId, ticket, sessionId, actor, message, requestDigest, 'pending', timestamp, timestamp).changes === 1
+          if (!ownsMessage) {
+            const conflict = this.db.prepare('SELECT ticket_id,message,message_hash FROM windows_repair_message WHERE request_id=?').get(requestId)
+            this.db.exec('COMMIT')
+            if (conflict && (conflict.ticket_id !== ticket || (conflict.message_hash ?? messageHash(conflict.message)) !== requestDigest)) {
+              return { status: 'request_conflict', ticket, repairSessionId, reason: 'request_id_reused_with_different_message' }
+            }
+            return { status: 'accepted', ticket, repairSessionId, pending: true }
+          }
+        }
+        this.db.exec('COMMIT')
+      } catch (error) { this.db.exec('ROLLBACK'); throw error }
+      const outcome = await this.dispatchRepair({
+        ticketId: ticket, requestId, message, existing: Boolean(existing.remote_session_id),
+      }, signal)
+      const status = outcome.status === 'accepted' ? 'connected' : 'error'
+      this.db.prepare('UPDATE windows_repair_session SET remote_session_id=COALESCE(?,remote_session_id),status=?,last_reason=?,pause_notified_at=NULL,updated_at=? WHERE ticket_id=?')
+        .run(outcome.sessionId ?? null, status, outcome.reason ?? null, now(), ticket)
+      this.db.prepare('UPDATE windows_repair_message SET status=?,result_json=?,updated_at=? WHERE request_id=? AND ticket_id=?')
+        .run(outcome.status === 'accepted' ? 'accepted' : 'error', JSON.stringify(outcome), now(), requestId, ticket)
+      return { ...outcome, ticket, repairSessionId }
+    })
+    const queued = run.catch(() => undefined)
+    this.repairQueues.set(ticket, queued)
+    void run.then(() => { if (this.repairQueues.get(ticket) === queued) this.repairQueues.delete(ticket) }, () => { if (this.repairQueues.get(ticket) === queued) this.repairQueues.delete(ticket) })
+    return run
+  }
+
+  getRepairSession(sessionId, ticket) {
+    const row = this.db.prepare('SELECT * FROM windows_repair_session WHERE ticket_id=? AND session_id=?').get(ticket, sessionId)
+    return row ? { ticket: row.ticket_id, sessionId: row.session_id, remoteSessionId: row.remote_session_id,
+      status: row.status, reason: row.last_reason, createdAt: row.created_at, updatedAt: row.updated_at } : undefined
+  }
+
+  listRepairSessions(sessionId) {
+    return this.db.prepare('SELECT ticket_id AS ticket, chat_id AS chatId, actor, status, remote_session_id AS remoteSessionId, created_at AS createdAt, updated_at AS updatedAt, last_reason AS reason FROM windows_repair_session WHERE session_id=? ORDER BY updated_at DESC').all(sessionId)
+  }
+
+  listAllRepairSessions() {
+    return this.db.prepare('SELECT ticket_id AS ticket, session_id AS sessionId, chat_id AS chatId, actor, status, updated_at AS updatedAt FROM windows_repair_session ORDER BY updated_at DESC').all()
+  }
+
+  async repairStatus({ sessionId, ticket, signal }) {
+    const row = this.db.prepare('SELECT * FROM windows_repair_session WHERE ticket_id=? AND session_id=?').get(ticket, sessionId)
+    if (!row) return { status: 'not_found', ticket }
+    if (typeof this.dispatchRepair?.status !== 'function') return { status: row.status, ticket, sessionId: row.remote_session_id, reason: row.last_reason }
+    const result = await this.dispatchRepair.status({ ticketId: ticket }, signal)
+    const mappedStatus = ['accepted', 'connected', 'running', 'idle'].includes(result.status) ? 'connected'
+      : result.status === 'paused' ? 'paused'
+        : result.status === 'recovering' ? 'recovering' : 'error'
+    this.db.prepare(`UPDATE windows_repair_session SET status=?,last_reason=?,pause_notified_at=CASE WHEN ?='paused' THEN pause_notified_at ELSE NULL END,updated_at=? WHERE ticket_id=?`)
+      .run(mappedStatus, result.reason ?? null, mappedStatus, now(), ticket)
+    const saved = this.db.prepare('SELECT pause_notified_at FROM windows_repair_session WHERE ticket_id=?').get(ticket)
+    return { ...result, ticket, sessionId: result.sessionId ?? row.remote_session_id, pauseNotifiedAt: saved?.pause_notified_at ?? null }
+  }
+
+  markRepairPauseNotified({ sessionId, ticket }) {
+    const changed = this.db.prepare("UPDATE windows_repair_session SET pause_notified_at=?,updated_at=? WHERE ticket_id=? AND session_id=? AND status='paused' AND pause_notified_at IS NULL")
+      .run(now(), now(), ticket, sessionId).changes
+    return changed === 1
+  }
+
+  async repairAck({ sessionId, ticket, ids, signal }) {
+    const row = this.db.prepare('SELECT * FROM windows_repair_session WHERE ticket_id=? AND session_id=?').get(ticket, sessionId)
+    if (!row) return { status: 'not_found', ticket }
+    if (typeof this.dispatchRepair?.ack !== 'function') return { status: 'accepted', ticket, acknowledged: ids.length }
+    return this.dispatchRepair.ack({ ticketId: ticket, ids }, signal)
+  }
+
+  getRepairDelivery({ sessionId, ticket, eventId }) {
+    const row = this.db.prepare('SELECT * FROM windows_repair_delivery WHERE ticket_id=? AND event_id=? AND session_id=?').get(ticket, eventId, sessionId)
+    return row ? { ticket: row.ticket_id, eventId: row.event_id, status: row.status, attempts: row.attempts, sentAt: row.sent_at, ackedAt: row.acked_at, lastError: row.last_error } : undefined
+  }
+
+  markRepairDeliverySent({ sessionId, ticket, eventId }) {
+    const timestamp = now()
+    this.db.prepare(`INSERT INTO windows_repair_delivery(ticket_id,event_id,session_id,status,attempts,last_error,sent_at,acked_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(ticket_id,event_id) DO UPDATE SET status='sent',attempts=windows_repair_delivery.attempts+1,last_error=NULL,sent_at=excluded.sent_at,updated_at=excluded.updated_at`)
+      .run(ticket, eventId, sessionId, 'sent', 1, null, timestamp, null, timestamp, timestamp)
+    return this.getRepairDelivery({ sessionId, ticket, eventId })
+  }
+
+  markRepairDeliveryAcked({ sessionId, ticket, eventId }) {
+    const timestamp = now()
+    this.db.prepare("UPDATE windows_repair_delivery SET status='acked',acked_at=?,updated_at=? WHERE ticket_id=? AND event_id=? AND session_id=? AND status IN ('sent','acked')")
+      .run(timestamp, timestamp, ticket, eventId, sessionId)
+    return this.getRepairDelivery({ sessionId, ticket, eventId })
+  }
+
+  async recoverPendingRepairs() {
+    if (!this.dispatchRepair) return
+    const pending = this.db.prepare("SELECT request_id AS requestId,ticket_id AS ticket,session_id AS sessionId,actor,message FROM windows_repair_message WHERE status='pending' ORDER BY created_at").all()
+    for (const item of pending) {
+      try {
+        const outcome = await this.forwardRepair({ ...item, signal: new AbortController().signal, create: true })
+        if (outcome.status !== 'accepted') this.db.prepare("UPDATE windows_repair_message SET status='pending',updated_at=? WHERE request_id=?").run(now(), item.requestId)
+      } catch (error) {
+        this.db.prepare("UPDATE windows_repair_message SET status='pending',result_json=?,updated_at=? WHERE request_id=?")
+          .run(JSON.stringify({ reason: String(error) }), now(), item.requestId)
+      }
+    }
+  }
+
   markOutbox(id, status, error) {
     if (!['delivered', 'failed', 'pending'].includes(status)) throw new Error('invalid outbox status')
     this.db.prepare('UPDATE outbox SET status=?,attempts=attempts+1,last_error=? WHERE id=?').run(status, error || null, id)
@@ -248,12 +435,13 @@ export class HciCaseCore {
 export function apply(ctx, config = {}) {
   let dispatchRepair
   try {
-    dispatchRepair = repairClient()
+    dispatchRepair = repairSessionClient()
   } catch (error) {
     ctx.logger(name).warn(`Windows DSH 返修配置无效，已禁用返修派发：${String(error)}`)
   }
   const core = new HciCaseCore(config.dbPath || '/home/dsh/.dsh/hci-cases/cases.db', dispatchRepair)
   ctx.provide('hciCaseCore', core)
+  void core.recoverPendingRepairs().catch(error => ctx.logger(name).warn(`返修待发消息恢复失败：${String(error)}`))
   const listDisposer = ctx.connection.fetch.register({
     path: '/api/hci-cases', methods: ['GET'], requestBody: 'buffered',
     fetch: request => {

@@ -117,11 +117,40 @@ interface RepairResult {
   id?: string
   reason?: string
   sessionId?: string
+  repairSessionId?: string
+  text?: string
+  stopReason?: string
+  messages?: Array<{ id: string; text: string }>
+  pauseNotifiedAt?: number | null
+}
+
+interface RepairForwardAction {
+  readonly kind: 'create' | 'followup'
+  readonly ticket: string
+  readonly body: string
+}
+
+interface RepairManagementAction {
+  readonly kind: 'list' | 'status' | 'invalid'
+  readonly ticket?: string
 }
 
 interface RepairRuntime {
   claimRepair(args: { sessionId: string; directory: string; requestedTicket?: string; actor: string; confirmationId: string }): RepairResult
   runRepair(id: string, ticket: string, signal: AbortSignal): Promise<RepairResult>
+  forwardRepair(args: { sessionId: string; chatId?: string; ticket: string; actor: string; requestId: string; message: string; signal: AbortSignal; create?: boolean }): Promise<RepairResult>
+  listRepairSessions?(sessionId: string): Array<{ ticket: string; status: string; remoteSessionId?: string; updatedAt?: number }>
+  listAllRepairSessions?(): Array<{ ticket: string; sessionId: string; chatId: string; actor: string; status: string }>
+  repairStatus?(args: { sessionId: string; ticket: string; signal: AbortSignal }): Promise<RepairResult>
+  markRepairPauseNotified?(args: { sessionId: string; ticket: string }): boolean
+  repairAck?(args: { sessionId: string; ticket: string; ids: string[]; signal: AbortSignal }): Promise<RepairResult>
+  getRepairDelivery?(args: { sessionId: string; ticket: string; eventId: string }): { status: string; attempts?: number } | undefined
+  markRepairDeliverySent?(args: { sessionId: string; ticket: string; eventId: string }): { status: string; attempts?: number } | undefined
+  markRepairDeliveryAcked?(args: { sessionId: string; ticket: string; eventId: string }): { status: string; attempts?: number } | undefined
+}
+
+interface RepairSessionBiRuntime {
+  recordRepairSession(input: { sessionId: string; ticketId: string; groupId: string; remoteSessionId?: string; actor?: string; message?: string; requestId?: string; output?: string; eventId?: string; deliveryStatus?: 'pending' | 'sent' | 'acked' | 'failed' | 'unknown'; attempts?: number; status?: 'active' | 'completed' | 'cancelled' | 'error'; lastError?: string }): Promise<unknown>
 }
 
 function repairReply(result: RepairResult): string {
@@ -185,12 +214,14 @@ export class WeComHarnessBridge {
   private readonly seenCardEvents: SeenMessageIds
   private readonly allowedHarnessCommands: ReadonlySet<string>
   private readonly feedbackBindings = new Map<string, FeedbackBinding>()
+  private readonly repairOutputMessageTickets = new Map<string, string>()
   private client: WeComClientPort | undefined
   private conversationsReady: Promise<void> = Promise.resolve()
   private stopping = false
   private readonly repairShutdown = new AbortController()
   private readonly repairs = new Set<Promise<void>>()
   private readonly activeRepairIds = new Set<string>()
+  private readonly activeRepairTickets = new Set<string>()
 
   constructor(
     private readonly ctx: Context,
@@ -287,6 +318,7 @@ export class WeComHarnessBridge {
       this.log.info('WeCom AI Bot authenticated for Bot ID %s', this.config.botId)
       await withTimeout(conversationsReady, this.config.startupTimeoutMs, 'WeCom conversation initialization')
       wecomDiagnostic('conversation manager initialized')
+      void this.recoverRepairTrackers()
     } catch (error) {
       wecomDiagnostic(`start failed: ${formatDiagnosticError(error)}`)
       await this.stop()
@@ -410,6 +442,25 @@ export class WeComHarnessBridge {
     await this.conversationsReady
     let responseStream: WeComResponseStream | undefined
     try {
+      const forwardedRepair = parseRepairForwardCommand(message)
+      if (forwardedRepair !== undefined) {
+        await this.handleRepairForward(frame, message, forwardedRepair)
+        return
+      }
+      const quotedRepair = this.parseTrustedRepairQuote(message)
+      if (quotedRepair !== undefined) {
+        await this.handleRepairForward(frame, message, quotedRepair)
+        return
+      }
+      const repairManagement = parseRepairManagementCommand(message)
+      if (repairManagement !== undefined) {
+        await this.handleRepairManagement(frame, message, repairManagement)
+        return
+      }
+      if (looksLikeRepairCommand(message)) {
+        await this.sendReply(frame, { text: '返修命令格式不正确。请使用“返修 Q工单号”或“补充 Q工单号 内容”。', images: [] })
+        return
+      }
       const repair = repairCommand(message)
       if (repair !== null) {
         await this.handleRepair(frame, message, repair || undefined)
@@ -651,6 +702,7 @@ export class WeComHarnessBridge {
       ...(this.config.groupTaskRouting
         ? ['群聊首次任务完整格式：目录：{工单号}；问题：{需要分析的问题}。目录必须是日志目录下已同步的工单日志目录。同一群永久绑定一个目录。']
         : []),
+      '返修群聊用法：@机器人 返修 Qxxxxxxxx；已有工单补充用“补充 Qxxxxxxxx 内容”；引用他人消息后加“补充 Qxxxxxxxx”。同一工单持续复用原 Windows DSH 会话，实际返修单数量由 Windows 决定。',
       '其他斜杠命令会被插件拒绝，不会送给模型；普通消息会交给当前 Harness 默认模型处理。',
     ].join('\n')
   }
@@ -816,6 +868,227 @@ export class WeComHarnessBridge {
     void job.finally(() => { this.repairs.delete(job); this.activeRepairIds.delete(id) })
   }
 
+  /** 将企微返修消息原样路由到工单唯一的 Windows DSH 会话。 */
+  private async handleRepairForward(
+    frame: WsFrame<BaseMessage>,
+    message: BaseMessage,
+    action: RepairForwardAction,
+  ): Promise<void> {
+    if (message.chattype !== 'group') {
+      await this.sendReply(frame, { text: '返修仅支持企微群聊，请在群内发送。', images: [] })
+      return
+    }
+    this.log.info('trace_id=%s wecom_repair_received ticket=%s kind=%s msgid=%s chatid=%s', message.msgid.replaceAll('-', ''), action.ticket, action.kind, message.msgid, chatTarget(message))
+    const core = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('hciCaseCore') as RepairRuntime | undefined
+    if (core?.forwardRepair === undefined) {
+      await this.sendReply(frame, { text: '当前实例未启用 Windows DSH 返修转发。', images: [] })
+      return
+    }
+    if (repairAttachmentPresent(message)) {
+      await this.sendReply(frame, { text: `【返修｜${action.ticket}】本条包含图片、文件或视频，但 Windows DSH 附件转发协议尚未启用；本批材料未提交。请先发送文本，或联系平台升级附件桥接。`, images: [] })
+      return
+    }
+    const payload = repairForwardPayload(message, action.body)
+    const result = await core.forwardRepair({
+      sessionId: this.conversations.sessionIdForMessage(message),
+      chatId: chatTarget(message),
+      ticket: action.ticket,
+      actor: message.from.userid,
+      requestId: message.msgid,
+      message: payload,
+      signal: this.repairShutdown.signal,
+      create: action.kind === 'create',
+    })
+    const bi = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('sessionOps') as RepairSessionBiRuntime | undefined
+    if (result.repairSessionId !== undefined && !['not_found', 'claimed_elsewhere', 'invalid_request'].includes(result.status)) {
+      try {
+        await bi?.recordRepairSession({
+          sessionId: result.repairSessionId,
+          ticketId: action.ticket,
+          groupId: chatTarget(message),
+          ...(result.sessionId === undefined ? {} : { remoteSessionId: result.sessionId }),
+          actor: message.from.userid,
+          message: payload,
+          requestId: message.msgid,
+          status: result.status === 'accepted' ? 'active' : 'error',
+          ...(result.reason === undefined ? {} : { lastError: result.reason }),
+        })
+      } catch (error) {
+        this.log.warn('返修会话 BI 记录写入失败：%s', String(error))
+      }
+      if (typeof result.text === 'string' && result.text.trim()) {
+        try {
+          await bi?.recordRepairSession({ sessionId: result.repairSessionId, ticketId: action.ticket, groupId: chatTarget(message), ...(result.sessionId === undefined ? {} : { remoteSessionId: result.sessionId }), output: result.text, status: result.status === 'accepted' ? 'active' : 'error' })
+        } catch (error) {
+          this.log.warn('返修 Windows 回显 BI 写入失败：%s', String(error))
+        }
+      }
+    }
+    const text = repairForwardReply(action, result)
+    await this.sendReply(frame, { text, images: [] })
+    if (typeof result.text === 'string' && result.text.trim() && result.text.trim() !== text.trim() && !this.stopping) {
+      await this.sendRepairOutput(chatTarget(message), action.ticket, result.text)
+    }
+    if (result.status === 'accepted' && !this.stopping) this.trackRepairSession(message, action.ticket, result.text)
+  }
+
+  private trackRepairSession(message: BaseMessage, ticket: string, initialText?: string, initialStatus = 'idle'): void {
+    if (this.activeRepairTickets.has(ticket)) return
+    const core = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('hciCaseCore') as RepairRuntime | undefined
+    if (core?.repairStatus === undefined) return
+    this.activeRepairTickets.add(ticket)
+    const job = (async () => {
+      let lastText = initialText?.trim() ?? ''
+      let lastStatus = initialStatus
+      const deadline = Date.now() + 24 * 60 * 60 * 1000
+      while (!this.stopping && !this.repairShutdown.signal.aborted && Date.now() < deadline) {
+        const state = await core.repairStatus?.({ sessionId: this.conversations.sessionIdForMessage(message), ticket, signal: this.repairShutdown.signal })
+        if (state?.status === 'not_found') break
+        if (typeof state?.status === 'string') {
+          const statusChanged = state.status !== lastStatus
+          if (statusChanged) lastStatus = state.status
+          if (state.status === 'paused' && (statusChanged || state.pauseNotifiedAt === null || state.pauseNotifiedAt === undefined)) {
+            if (state.pauseNotifiedAt === null || state.pauseNotifiedAt === undefined) {
+              try {
+                await this.sendMarkdown(chatTarget(message), `【返修｜${ticket}｜平台通知】Windows DSH 会话已暂停，当前未继续执行；恢复后平台会继续轮询该会话。`, 'WeCom repair paused notification', undefined, ticket)
+                core.markRepairPauseNotified?.({ sessionId: this.conversations.sessionIdForMessage(message), ticket })
+              } catch (error) {
+                this.log.warn('返修暂停通知发送失败：%s', String(error))
+              }
+            }
+          } else if (statusChanged && state.status === 'error') {
+            const detail = state.reason === 'interaction_unsupported'
+              ? 'Windows DSH 请求交互，但当前返修通道只支持文本消息，请联系技术支持。'
+              : 'Windows DSH 会话状态异常，请核对 Windows 会话。'
+            await this.sendMarkdown(chatTarget(message), `【返修｜${ticket}｜平台通知】${detail}`, 'WeCom repair state notification', undefined, ticket).catch(error => this.log.warn('返修异常通知发送失败：%s', String(error)))
+          }
+        }
+        let deliveryFailed = false
+        if (Array.isArray(state?.messages) && state.messages.length > 0) {
+          for (const item of state.messages) {
+            try {
+              const localSessionId = this.conversations.sessionIdForMessage(message)
+              const delivery = core.getRepairDelivery?.({ sessionId: localSessionId, ticket, eventId: item.id })
+              if (delivery?.status !== 'sent' && delivery?.status !== 'acked') {
+                await this.sendRepairOutput(chatTarget(message), ticket, item.text, { core, sessionId: localSessionId, eventId: item.id })
+                core.markRepairDeliverySent?.({ sessionId: localSessionId, ticket, eventId: item.id })
+              }
+              const ack = await core.repairAck?.({ sessionId: localSessionId, ticket, ids: [item.id], signal: this.repairShutdown.signal })
+              if (ack !== undefined && ack.status !== 'accepted') throw new Error(`远端回显 ACK 未确认：${ack.status}`)
+              const deliveryAfter = core.markRepairDeliveryAcked?.({ sessionId: localSessionId, ticket, eventId: item.id })
+              try {
+                const bi = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('sessionOps') as RepairSessionBiRuntime | undefined
+                await bi?.recordRepairSession({
+                  sessionId: `wecom-repair-${ticket}`,
+                  ticketId: ticket,
+                  groupId: chatTarget(message),
+                  ...(state?.sessionId === undefined ? {} : { remoteSessionId: state.sessionId }),
+                  output: item.text,
+                  eventId: item.id,
+                  deliveryStatus: 'acked',
+                  ...(deliveryAfter?.attempts === undefined ? {} : { attempts: deliveryAfter.attempts }),
+                  status: 'active',
+                })
+              } catch (error) {
+                this.log.warn('返修 Windows 回显 BI 写入失败：%s', String(error))
+              }
+            } catch (error) {
+              this.log.warn('返修分段回显送达或确认失败：%s', String(error))
+              deliveryFailed = true
+              break
+            }
+          }
+          lastText = state.text?.trim() ?? state.messages.at(-1)?.text?.trim() ?? lastText
+        }
+        // 新版桥接始终返回 messages；messages=[] 代表没有新的未确认回显。
+        // status.text 只是最近一次历史回显，不能在重启恢复时再次转发。
+        // 仅对不返回 messages 的旧桥接保留 text 兼容兜底。
+        if (!Array.isArray(state?.messages) && typeof state?.text === 'string' && state.text.trim() && state.text.trim() !== lastText) {
+          lastText = state.text.trim()
+          try {
+            await this.sendRepairOutput(chatTarget(message), ticket, lastText)
+          } catch (error) {
+            this.log.warn('返修 Windows 回显企微送达失败：%s', String(error))
+          }
+          try {
+            const bi = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('sessionOps') as RepairSessionBiRuntime | undefined
+            await bi?.recordRepairSession({ sessionId: `wecom-repair-${ticket}`, ticketId: ticket, groupId: chatTarget(message), ...(state?.sessionId === undefined ? {} : { remoteSessionId: state.sessionId }), output: lastText, status: 'active' })
+          } catch (error) {
+            this.log.warn('返修 Windows 回显 BI 写入失败：%s', String(error))
+          }
+        }
+        // paused 不是返修轮询的终态：Windows DSH 可能在平台观察到暂停后恢复，
+        // 也可能在暂停状态下才补写本轮回显。此时必须保留跟踪器，避免把后续
+        // 回显留在桥接端 pending 队列而没有机会转发；error 才表示当前跟踪器终止。
+        if (!deliveryFailed && (state?.status === 'idle' || state?.status === 'error')) break
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, repairPollIntervalMs())
+          const stop = () => { clearTimeout(timer); this.repairShutdown.signal.removeEventListener('abort', stop); resolve() }
+          this.repairShutdown.signal.addEventListener('abort', stop, { once: true })
+        })
+      }
+    })().catch(error => this.log.warn('返修会话回显跟踪失败：%s', String(error)))
+    this.repairs.add(job)
+    void job.finally(() => { this.repairs.delete(job); this.activeRepairTickets.delete(ticket) })
+  }
+
+  private async recoverRepairTrackers(): Promise<void> {
+    const core = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('hciCaseCore') as RepairRuntime | undefined
+    const rows = core?.listAllRepairSessions?.() ?? []
+    for (const row of rows) {
+      if (!row.chatId || row.status === 'error') continue
+      const synthetic = { msgid: `repair-recovery-${row.ticket}`, aibotid: this.config.botId, chattype: 'group', chatid: row.chatId, from: { userid: row.actor }, msgtype: 'text', text: { content: '' } } as unknown as BaseMessage
+      this.trackRepairSession(synthetic, row.ticket, undefined, row.status)
+    }
+  }
+  private parseTrustedRepairQuote(message: BaseMessage): RepairForwardAction | undefined {
+    if (message.chattype !== 'group' || message.quote === undefined) return undefined
+    const quoteId = typeof (message.quote as BaseMessage & { msgid?: unknown }).msgid === 'string'
+      ? String((message.quote as BaseMessage & { msgid: string }).msgid) : undefined
+    const ticket = (quoteId === undefined ? undefined : this.repairOutputMessageTickets.get(quoteId))
+      ?? quotedRepairTicket(message.quote)
+    if (ticket === undefined) return undefined
+    return { kind: 'followup', ticket, body: messageText(message)?.trim() ?? '' }
+  }
+
+  private async sendRepairOutput(target: string, ticket: string, text: string, delivery?: { core: RepairRuntime; sessionId: string; eventId: string }): Promise<void> {
+    const prefix = `【返修｜${ticket}｜Windows DSH】\n`
+    const chunks = chunkUtf8(text, Math.max(256, this.config.maxReplyBytes - Buffer.byteLength(prefix) - 24))
+    for (const [index, chunk] of chunks.entries()) {
+      const chunkId = delivery === undefined ? undefined : `${delivery.eventId}#chunk-${index + 1}`
+      if (delivery !== undefined && ['sent', 'acked'].includes(delivery.core.getRepairDelivery?.({ sessionId: delivery.sessionId, ticket, eventId: chunkId! })?.status ?? '')) continue
+      const marker = chunks.length > 1 ? `（第 ${index + 1}/${chunks.length} 段）\n` : ''
+      await this.sendMarkdown(target, `${prefix}${marker}${chunk}`, 'WeCom forwarded repair output', undefined, ticket)
+      if (delivery !== undefined) delivery.core.markRepairDeliverySent?.({ sessionId: delivery.sessionId, ticket, eventId: chunkId! })
+    }
+  }
+
+  private async handleRepairManagement(frame: WsFrame<BaseMessage>, message: BaseMessage, action: RepairManagementAction): Promise<void> {
+    const core = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('hciCaseCore') as RepairRuntime | undefined
+    if (action.kind === 'invalid' || core === undefined) {
+      await this.sendReply(frame, { text: action.kind === 'invalid' ? '返修命令格式不正确。请使用“返修 Q工单号”或“补充 Q工单号 内容”。' : '当前实例未启用 Windows DSH 返修。', images: [] })
+      return
+    }
+    const groupSessionId = this.conversations.sessionIdForMessage(message)
+    if (action.kind === 'list') {
+      const rows = core.listRepairSessions?.(groupSessionId) ?? []
+      const content = rows.length === 0
+        ? '当前群没有已登记的返修会话。'
+        : ['【返修会话列表｜本群】', ...rows.map(row => `${row.ticket}｜${row.status}｜最近活动 ${row.updatedAt ? new Date(row.updatedAt).toLocaleString('zh-CN') : '未知'}`)].join('\n')
+      await this.sendReply(frame, { text: content, images: [] })
+      return
+    }
+    if (core.repairStatus === undefined || action.ticket === undefined) {
+      await this.sendReply(frame, { text: '当前实例暂不支持返修状态查询。', images: [] })
+      return
+    }
+    const result = await core.repairStatus({ sessionId: groupSessionId, ticket: action.ticket, signal: this.repairShutdown.signal })
+    const content = result.status === 'not_found'
+      ? `【返修｜${action.ticket}】当前群没有该工单的返修会话。`
+      : `【返修｜${action.ticket}】会话状态：${result.status}。实际返修单数量和业务结果请查看 Windows DSH 原始回显。`
+    await this.sendReply(frame, { text: content, images: [] })
+  }
+
   private async sendReply(frame: WsFrame<BaseMessage>, reply: ConversationReply): Promise<void> {
     const message = frame.body
     if (message === undefined) throw new Error('WeCom reply frame has no message body')
@@ -856,9 +1129,9 @@ export class WeComHarnessBridge {
     await this.sendMedia(target, data, 'file', file.name, 'WeCom file')
   }
 
-  private async sendMarkdown(target: string, text: string, operation: string, feedbackId?: string): Promise<void> {
+  private async sendMarkdown(target: string, text: string, operation: string, feedbackId?: string, repairTicket?: string): Promise<void> {
     const content = truncateUtf8(text, this.config.maxReplyBytes)
-    await this.retry(async () => withTimeout(
+    const sent = await this.retry(async () => withTimeout(
       this.requireClient().sendMessage(target, {
         msgtype: 'markdown',
         markdown: {
@@ -869,6 +1142,17 @@ export class WeComHarnessBridge {
       this.config.sendTimeoutMs,
       operation,
     ))
+    if (repairTicket !== undefined) {
+      const messageId = extractSentMessageId(sent)
+      if (messageId !== undefined) {
+        this.repairOutputMessageTickets.set(messageId, repairTicket)
+        while (this.repairOutputMessageTickets.size > this.config.maxSeenMessageIds) {
+          const oldest = this.repairOutputMessageTickets.keys().next().value as string | undefined
+          if (oldest === undefined) break
+          this.repairOutputMessageTickets.delete(oldest)
+        }
+      }
+    }
   }
 
   private async sendActiveReply(target: string, reply: ConversationReply, feedbackId?: string): Promise<void> {
@@ -944,6 +1228,18 @@ export class WeComHarnessBridge {
     }
     return this.client
   }
+}
+
+function quotedRepairTicket(quote: BaseMessage['quote']): string | undefined {
+  const text = quotedRepairText(quote)
+  const match = typeof text === 'string' ? /^\s*【返修[｜|]\s*(Q\d{8,32})\s*[｜|]/u.exec(text) : null
+  return match?.[1]?.toUpperCase()
+}
+
+function quotedRepairText(quote: BaseMessage['quote']): string | undefined {
+  return quote?.msgtype === 'text' ? quote.text?.content
+    : quote?.msgtype === 'mixed' ? (quote.mixed?.msg_item ?? []).filter(item => item.msgtype === 'text').map(item => item.text?.content ?? '').join('')
+      : undefined
 }
 
 export interface ParsedTemplateCardCallback {
@@ -1059,6 +1355,15 @@ function recordKeys(value: unknown): string {
   return isRecord(value) ? Object.keys(value).sort().join(',') || '(none)' : '(not-an-object)'
 }
 
+function extractSentMessageId(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined
+  for (const key of ['msgid', 'msg_id', 'message_id', 'messageId']) {
+    const candidate = value[key]
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+  }
+  return undefined
+}
+
 /** Render bounded diagnostics without exposing credential-shaped fields. */
 export function formatDiagnosticError(error: unknown): string {
   if (error instanceof Error) {
@@ -1106,6 +1411,70 @@ function repairCommand(message: BaseMessage): string | null {
   return /\bQ\d{8,32}\b/u.exec(text)?.[0] ?? ''
 }
 
+/** 识别新版显式返修命令；未命中时由普通消息继续走日志分析。 */
+function parseRepairForwardCommand(message: BaseMessage): RepairForwardAction | undefined {
+  if (message.chattype !== 'group') return undefined
+  const text = messageText(message) ?? ''
+  const match = /^(返修|确认返修|补充)\s+(Q\d{8,32})(?:[\t ]*\n?([\s\S]*))?$/u.exec(text)
+  if (match === null) return undefined
+  const verb = match[1]
+  const ticket = match[2]
+  if (verb === undefined || ticket === undefined) return undefined
+  const kind = verb === '补充' ? 'followup' : 'create'
+  // 返修命令是用户希望 Windows DSH 看到的原始消息的一部分；只在上游移除 @机器人，保留“返修 Q...”和后续正文。
+  return { kind, ticket: ticket.toUpperCase(), body: text }
+}
+
+function parseRepairManagementCommand(message: BaseMessage): RepairManagementAction | undefined {
+  if (message.chattype !== 'group') return undefined
+  const text = messageText(message)?.trim() ?? ''
+  if (text === '返修列表') return { kind: 'list' }
+  if (text === '返修状态') return { kind: 'invalid' }
+  const match = /^返修状态\s+(Q\d{8,32})$/u.exec(text)
+  if (match !== null && match[1] !== undefined) return { kind: 'status', ticket: match[1].toUpperCase() }
+  return undefined
+}
+
+function looksLikeRepairCommand(message: BaseMessage): boolean {
+  if (message.chattype !== 'group') return false
+  const text = messageText(message)?.trim() ?? ''
+  return /^(?:返修|补充)(?:\s|$)/u.test(text)
+}
+
+/** 保留正文和引用正文，路由命令本身不进入 Windows 业务材料。 */
+function repairForwardPayload(message: BaseMessage, body: string): string {
+  const parts: string[] = []
+  if (body) parts.push(body)
+  const quote = (message as BaseMessage & { quote?: { msgtype?: string; text?: { content?: string }; mixed?: { msg_item?: Array<{ msgtype?: string; text?: { content?: string } }> } } }).quote
+  const quotedText = quotedRepairText(quote)
+  const materialText = body.replace(/^(?:返修|确认返修|补充)\s+Q\d{8,32}(?:[\t ]*\n)?/u, '').trim()
+  if (quotedText && quotedText.trim() !== materialText) parts.push(`[企微引用原文]\n${quotedText}`)
+  if (message.msgtype === 'image' || message.msgtype === 'file' || message.msgtype === 'video') {
+    parts.push(`[企微附件消息：${message.msgtype}，请按 Windows DSH 的附件能力处理]`)
+  }
+  return parts.join('\n\n') || '用户发起返修请求，请按工单上下文继续处理。'
+}
+
+function repairAttachmentPresent(message: BaseMessage): boolean {
+  if (message.msgtype === 'image' || message.msgtype === 'file' || message.msgtype === 'video') return true
+  if (message.msgtype === 'mixed' && ((message.mixed as { msg_item?: Array<{ msgtype?: string }> } | undefined)?.msg_item ?? []).some(item => item.msgtype === 'image')) return true
+  const quote = message.quote
+  return quote?.msgtype === 'image' || quote?.msgtype === 'file' || quote?.msgtype === 'mixed'
+    || quote?.msgtype === 'voice'
+}
+
+function repairForwardReply(action: RepairForwardAction, result: RepairResult): string {
+  if (result.status === 'disabled') return `【返修｜${action.ticket}】当前实例未启用 Windows DSH 返修转发。`
+  if (result.status === 'not_found') return `【返修｜${action.ticket}】尚未建立返修会话，请先发送“返修 ${action.ticket}”。`
+  if (result.status === 'claimed_elsewhere') return `【返修｜${action.ticket}】该工单已绑定其他群会话，当前群无权转发。`
+  if (result.status === 'invalid_request') return `【返修｜${action.ticket}】工单号或群会话无效，本条未转发。`
+  if (result.status === 'request_conflict') return `【返修｜${action.ticket}】来源消息 ID 与已有消息内容不一致，本条未转发，请重新发送。`
+  if (result.status !== 'accepted') return `【返修｜${action.ticket}】转发失败：${result.reason ?? 'Windows DSH 状态未知'}。`
+  return action.kind === 'create'
+    ? `【返修｜${action.ticket}】已建立并复用 Windows DSH 会话，本次消息已转发。`
+    : `【返修｜${action.ticket}】本次补充已转发到原 Windows DSH 会话。`
+}
+
 function messageText(message: BaseMessage): string | undefined {
   let text: string
   if (message.msgtype === 'text') {
@@ -1129,4 +1498,27 @@ function imageFilename(mediaType: string): string {
   if (mediaType === 'image/gif') return 'image.gif'
   if (mediaType === 'image/webp') return 'image.webp'
   return 'image.png'
+}
+
+function chunkUtf8(text: string, maxBytes: number): string[] {
+  const chunks: string[] = []
+  let current = ''
+  let bytes = 0
+  for (const codePoint of text) {
+    const size = Buffer.byteLength(codePoint)
+    if (current && bytes + size > maxBytes) {
+      chunks.push(current)
+      current = ''
+      bytes = 0
+    }
+    current += codePoint
+    bytes += size
+  }
+  if (current) chunks.push(current)
+  return chunks.length > 0 ? chunks : ['']
+}
+
+function repairPollIntervalMs(): number {
+  const parsed = Number(process.env.HCI_WINDOWS_REPAIR_POLL_INTERVAL_MS ?? 10_000)
+  return Number.isSafeInteger(parsed) && parsed >= 1_000 && parsed <= 300_000 ? parsed : 10_000
 }

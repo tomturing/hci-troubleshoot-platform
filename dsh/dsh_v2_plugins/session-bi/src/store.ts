@@ -13,6 +13,7 @@ import {
   type SessionOpsRecord,
   type WeComFeedbackRecord,
   type OperationalQuality,
+  type SessionType,
 } from './parser.js'
 
 interface FileShape {
@@ -21,6 +22,7 @@ interface FileShape {
 }
 
 export interface QueryOptions {
+  readonly sessionType?: SessionType
   readonly query?: string
   readonly owner?: string
   readonly group?: string
@@ -181,6 +183,59 @@ export class SessionOpsStore {
     if (this.getRecord(sessionId)) return
     this.setRecord(sessionId, baseRecord(sessionId, header))
     await this.persist()
+  }
+
+  /** 记录平台返修转发会话；返修不是 Harness Agent 会话，但需要在 BI 独立展示。 */
+  async recordRepairSession(input: {
+    sessionId: string
+    ticketId: string
+    groupId: string
+    remoteSessionId?: string
+    actor?: string
+    message?: string
+    requestId?: string
+    output?: string
+    eventId?: string
+    deliveryStatus?: 'pending' | 'sent' | 'acked' | 'failed' | 'unknown'
+    attempts?: number
+    status?: 'active' | 'completed' | 'cancelled' | 'error'
+    lastError?: string
+  }): Promise<SessionOpsRecord> {
+    const now = Date.now()
+    const existing = this.getRecord(input.sessionId)
+    const record = existing ?? baseRecord(input.sessionId)
+    record.sessionType = 'repair'
+    record.repairGroupId = input.groupId
+    if (input.remoteSessionId !== undefined) record.repairRemoteSessionId = input.remoteSessionId
+    const timeline = [...(record.repairTimeline ?? [])]
+    record.directory = input.ticketId
+    record.registrationStatus = 'registered'
+    record.ticketStatus = 'analyzing'
+    record.status = input.status ?? 'active'
+    record.updatedAt = now
+    record.firstWecomSenderId ??= input.actor
+    record.rawFirstMessage ??= input.message
+    if (input.message !== undefined) {
+      record.userMessages += 1
+      record.problemDescription = input.message
+      timeline.push({ direction: 'inbound', text: input.message, at: now,
+        ...(input.actor === undefined ? {} : { actor: input.actor }),
+        ...(input.requestId === undefined ? {} : { requestId: input.requestId }) })
+    }
+    if (input.output !== undefined) {
+      record.assistantMessages += 1
+      record.problemDescription = input.output
+      record.firstResponseAt ??= now
+      timeline.push({ direction: 'outbound', text: input.output, at: now,
+        ...(input.eventId === undefined ? {} : { eventId: input.eventId }),
+        ...(input.deliveryStatus === undefined ? {} : { deliveryStatus: input.deliveryStatus }),
+        ...(input.attempts === undefined ? {} : { attempts: input.attempts }) })
+    }
+    record.repairTimeline = timeline
+    if (input.lastError !== undefined) record.lastError = input.lastError
+    this.setRecord(input.sessionId, record)
+    await this.persist()
+    return cloneRecord(record)
   }
 
   async onEvent(sessionId: string, event: SessionEvent): Promise<void> {
@@ -422,7 +477,7 @@ function buildAnalytics(records: Iterable<MutableSessionOpsRecord>): QueryResult
     total += 1
     if (record.status === 'completed') completed += 1
     if (record.registrationStatus === 'registered') registered += 1
-    const name = record.responsibleGroup ?? '未登记'
+    const name = (record.sessionType === 'repair' ? record.repairGroupId : record.responsibleGroup) ?? '未登记'
     const team = teams.get(name) ?? { name, sessions: 0, active: 0, completed: 0, errors: 0, durationSum: 0, durationCount: 0 }
     team.sessions += 1
     if (record.status === 'active') team.active += 1
@@ -489,6 +544,7 @@ function matches(record: SessionOpsRecord, options: QueryOptions, q: string | un
     const ticket = record.directory?.split(/[\\/]/u).at(-1)?.toLocaleLowerCase() ?? ''
     if (!ticket.includes(options.ticketId.trim().toLocaleLowerCase())) return false
   }
+  if (options.sessionType !== undefined && record.sessionType !== options.sessionType) return false
   if (q !== undefined) {
     const haystack = [
       record.sessionId,
@@ -500,8 +556,8 @@ function matches(record: SessionOpsRecord, options: QueryOptions, q: string | un
     ].filter(Boolean).join(' ').toLocaleLowerCase()
     if (!haystack.includes(q)) return false
   }
-  if (options.owner !== undefined && record.responsiblePerson !== options.owner) return false
-  if (options.group !== undefined && record.responsibleGroup !== options.group) return false
+  if (options.owner !== undefined && (record.sessionType === 'repair' ? record.firstWecomSenderId : record.responsiblePerson) !== options.owner) return false
+  if (options.group !== undefined && (record.sessionType === 'repair' ? record.repairGroupId : record.responsibleGroup) !== options.group) return false
   if (options.directory !== undefined && record.directory !== options.directory) return false
   if (options.status !== undefined && record.status !== options.status) return false
   if (options.tag !== undefined && !record.issueLabels.includes(options.tag)) return false
@@ -515,9 +571,11 @@ function isRecord(value: unknown): value is SessionOpsRecord {
 }
 
 function normalizeRecord(record: SessionOpsRecord): MutableSessionOpsRecord {
-  const value = record as SessionOpsRecord & { issueLabels?: unknown; ticketStatus?: unknown; labelSource?: unknown; feedbacks?: unknown; operationalQuality?: unknown }
+  const value = record as SessionOpsRecord & { sessionType?: unknown; repairTimeline?: unknown; issueLabels?: unknown; ticketStatus?: unknown; labelSource?: unknown; feedbacks?: unknown; operationalQuality?: unknown }
   return {
     ...record,
+    sessionType: value.sessionType === 'repair' ? 'repair' : 'log_analysis',
+    ...(Array.isArray(value.repairTimeline) ? { repairTimeline: value.repairTimeline.filter(item => typeof item === 'object' && item !== null && typeof (item as { text?: unknown }).text === 'string') as MutableSessionOpsRecord['repairTimeline'] } : {}),
     issueLabels: Array.isArray(value.issueLabels) ? value.issueLabels.filter((item): item is string => typeof item === 'string') : [],
     ticketStatus: typeof value.ticketStatus === 'string' ? value.ticketStatus as MutableSessionOpsRecord['ticketStatus'] : 'new',
     labelSource: value.labelSource === 'operator' || value.labelSource === 'mixed' ? value.labelSource : 'system',

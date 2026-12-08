@@ -47,6 +47,7 @@ export interface SessionOpsRuntime {
   importZipRulePackage(packageId: string, version: string, zipBytes: Uint8Array, description?: string): Promise<RulePackageSummary>
   recordFeedback(sessionId: string, feedback: WeComFeedbackRecord): Promise<SessionOpsRecord>
   updateTicket(sessionId: string, patch: { status?: TicketStatus; labels?: readonly string[]; nextAction?: string; quality?: OperationalQuality; responsiblePerson?: string; responsibleGroup?: string }): Promise<SessionOpsRecord>
+  recordRepairSession(input: { sessionId: string; ticketId: string; groupId: string; remoteSessionId?: string; actor?: string; message?: string; output?: string; status?: 'active' | 'completed' | 'cancelled' | 'error'; lastError?: string }): Promise<SessionOpsRecord>
 }
 
 interface RuleConfigFile {
@@ -242,6 +243,10 @@ export class RulePackageStore implements SessionOpsRuntime {
 
   async updateTicket(sessionId: string, patch: { status?: TicketStatus; labels?: readonly string[]; nextAction?: string; quality?: OperationalQuality; responsiblePerson?: string; responsibleGroup?: string }): Promise<SessionOpsRecord> {
     return this.records.updateTicket(sessionId, patch)
+  }
+
+  async recordRepairSession(input: { sessionId: string; ticketId: string; groupId: string; remoteSessionId?: string; actor?: string; message?: string; output?: string; status?: 'active' | 'completed' | 'cancelled' | 'error'; lastError?: string }): Promise<SessionOpsRecord> {
+    return this.records.recordRepairSession(input)
   }
 
   async updateRulePackageDescription(key: string, description: string): Promise<RulePackageSummary> {
