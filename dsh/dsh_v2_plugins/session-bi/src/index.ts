@@ -252,6 +252,7 @@ function createRecordsRoute(store: SessionOpsStore, path: string) {
         group: optionalParam(url, 'group'),
         directory: optionalParam(url, 'directory'),
         ticketId: optionalParam(url, 'ticketId'),
+        sessionType: url.searchParams.get('sessionType') === 'repair' ? 'repair' : 'log_analysis',
         status: optionalParam(url, 'status'),
         tag: optionalParam(url, 'tag'),
         from: numberParam(url, 'from'),

@@ -4,6 +4,7 @@ import { validIssueLabels } from './labels.js'
 
 export type RegistrationStatus = 'pending' | 'registered' | 'invalid'
 export type SessionOpsStatus = 'active' | 'completed' | 'cancelled' | 'error'
+export type SessionType = 'log_analysis' | 'repair'
 export type WeComFeedbackRating = 'accurate' | 'inaccurate' | 'cancelled' | 'unknown'
 export type OperationalQuality = 'usable' | 'partial' | 'unusable'
 
@@ -26,6 +27,19 @@ export interface SessionRegistration {
 
 export interface SessionOpsRecord extends SessionReview {
   readonly sessionId: string
+  readonly sessionType: SessionType
+  readonly repairGroupId?: string
+  readonly repairRemoteSessionId?: string
+  readonly repairTimeline?: readonly {
+    direction: 'inbound' | 'outbound' | 'system'
+    text: string
+    at: number
+    actor?: string
+    requestId?: string
+    eventId?: string
+    deliveryStatus?: 'pending' | 'sent' | 'acked' | 'failed' | 'unknown'
+    attempts?: number
+  }[]
   readonly createdAt: number
   readonly updatedAt: number
   readonly status: SessionOpsStatus
@@ -247,6 +261,7 @@ export function baseRecord(sessionId: string, header?: SessionHeader): MutableSe
   const registered = Boolean(directory && problemDescription)
   return {
     sessionId,
+    sessionType: 'log_analysis',
     createdAt,
     updatedAt: createdAt,
     status: 'active',

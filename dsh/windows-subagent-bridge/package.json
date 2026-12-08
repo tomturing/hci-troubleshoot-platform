@@ -1,6 +1,6 @@
 {
   "name": "hci-windows-subagent-bridge",
-  "version": "0.4.0",
+  "version": "0.4.14",
   "type": "module",
   "main": "./bridge.mjs",
   "files": ["bridge.mjs", "readonly.mjs", "cordis.patch.yml"],
