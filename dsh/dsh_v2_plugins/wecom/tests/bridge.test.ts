@@ -341,6 +341,35 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
+  it('归一化自定义结论和脚本核算标题为企微既定报告模板', async () => {
+    const client = new FakeClient()
+    const report = [
+      '## 结论先说\n\n5 号盘已不可用，建议更换。',
+      '## 一、按 diskchecker.py 逻辑核算\n\nSMART 判据未命中。',
+      '## 二、按 get_log_info.py 逻辑核算\n\n卡盘特征命中。',
+    ].join('\n\n')
+    const bridge = new WeComHarnessBridge(agentContext(undefined, [], report), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('请给出结论', 'm-template-normalize'))
+    expect(client.replies.at(-1)?.content).toContain('## 一、当前原因判断')
+    expect(client.replies.at(-1)?.content).toContain('## 二、下一步与风险')
+    expect(client.replies.at(-1)?.content).toContain('## 三、主要依据')
+    expect(client.replies.at(-1)?.content).toContain('## 四、验证过程')
+    expect(client.replies.at(-1)?.content).not.toContain('## 结论先说')
+    await bridge.stop()
+  })
+
+  it('后续普通追问保留原文，不强制套用正式报告模板', async () => {
+    const client = new FakeClient()
+    const report = '## 结论先说\n\n当前结论\n\n## 一、按脚本逻辑核算\n\n核算结果'
+    const prior = [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '首轮问题' }] } }]
+    const bridge = new WeComHarnessBridge(agentContext(undefined, [], report, prior), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('补充一个细节', 'm-followup-format'))
+    expect(client.replies.at(-1)?.content).toBe(report)
+    await bridge.stop()
+  })
+
   it('reuses the initial plan for follow-ups and starts a plan only for an explicit new issue', async () => {
     const legacy = '## 诊断起点\n\n- 故障现象：eth4 down\n\n### 云小服 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 链路 | 核对日志 |'
     const current = '## 初始排查计划\n\n### 诊断起点\n- 故障现象：eth4 down\n\n### 云小服 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 链路 | 核对日志 |'

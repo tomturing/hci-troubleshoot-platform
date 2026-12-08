@@ -54,6 +54,12 @@ declare module '@deepseek-ai/dsh-session' {
   }
 }
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'plugin:wecom': { kind: 'plugin:wecom' }
+  }
+}
+
 interface SessionOpsRuntime {
   prepareSession(sessionId: string, requested?: string, directory?: string, registration?: {
     readonly responsiblePerson?: string
@@ -311,7 +317,7 @@ export class ConversationManager {
         await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, 'DeepSeek Harness command response')
         const events = readSessionEvents(agent.session).slice(start)
         const response = events.some(event => event.type === 'assistant/message')
-          ? await this.collectReply(agent, events)
+          ? await this.collectReply(agent, events, false)
           : undefined
         return { execution, response }
       } finally {
@@ -587,7 +593,11 @@ export class ConversationManager {
     const content = await inboundContent(this.ctx, this.config, client, message, await this.includeImages(agent))
     await agent.whenIdle()
     const start = readSessionEvents(agent.session).length
+    const priorUserMessages = readSessionEvents(agent.session).slice(0, start)
+      .filter(event => event.type === 'user/message' && (event.data.source?.kind === 'user')).length
     const newIssue = /(?:^|\n)\s*(?:新问题|新的故障|新诊断问题|重新开始诊断)\s*[:：]/u.test(message.text?.content ?? '')
+    const formalReport = priorUserMessages === 0 || newIssue
+      || /同步结论|完整(?:总结|报告|结论)|总结一下|输出报告/u.test(message.text?.content ?? '')
     const eventPlan = readSessionEvents(agent.session).map(extractPlan).find(plan => plan !== undefined)
     const strictPlan = message.chattype === 'group' && this.groupTasks.has(id)
     const core = ((this.ctx.root ?? this.ctx) as Context & { get?: (key: string) => unknown }).get?.('hciCaseCore') as {
@@ -639,7 +649,7 @@ export class ConversationManager {
       if (progressReadyRequested) return
       progressReadyRequested = true
       void planDelivery.then(() => {
-        if (!reusePlan && (!strictPlan || planDelivered())) sendProgressReady?.(planObserved && !planDeliveryFailed)
+        if (!strictPlan && !reusePlan) sendProgressReady?.(planObserved && !planDeliveryFailed)
       }).catch(() => undefined)
     }
     const stopSessionEvents = typeof this.ctx.on === 'function'
@@ -654,7 +664,7 @@ export class ConversationManager {
             if (plan !== undefined) {
               planObserved = true
               deliverPlan(plan)
-            } else releaseProgress()
+            } else if (!strictPlan || !isPlanDraftMessage(event)) releaseProgress()
           }
         }, { global: true })
       : () => undefined
@@ -671,12 +681,23 @@ export class ConversationManager {
         await planDelivery
       }
       agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
-      const completion = agent.whenIdle()
-      if (!(await settlesWithin(completion, this.config.responseTimeoutMs))) {
+      let completion = agent.whenIdle()
+      let settled = await settlesWithin(completion, this.config.responseTimeoutMs)
+      if (settled && strictPlan && planObserved && planDelivered()
+        && !hasSuccessfulFormalEvidence(readSessionEvents(agent.session).slice(start))) {
+        agent.followup(createUserMessage({
+          content: [{ type: 'text', text: '初始排查计划已经交付。现在按该计划立即开始正式只读取证，不要重复计划，也不要只回复“同步结论”；完成关键证据核对后再给结论。' }],
+          source: { kind: 'plugin:wecom' },
+        }))
+        completion = agent.whenIdle()
+        settled = await settlesWithin(completion, this.config.responseTimeoutMs)
+      }
+      if (!settled) {
         deferred = true
         await notifyDeferred?.()
         const delivery = this.completeDeferred(
           agent, start, completion, sendDeferred, () => planDelivery, deliverPlan, releaseProgress,
+          formalReport,
           strictPlan ? planDelivered : undefined,
         )
           .finally(() => {
@@ -686,7 +707,7 @@ export class ConversationManager {
         this.deferred.add(delivery)
         return undefined
       }
-      const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
+      const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start), formalReport)
       if (reply.plan !== undefined) planObserved = true
       deliverPlan(reply.plan)
       releaseProgress()
@@ -706,6 +727,7 @@ export class ConversationManager {
     planDelivery: () => Promise<void>,
     deliverPlan: (plan: string | undefined) => void,
     releaseProgress: () => void,
+    formalReport: boolean,
     requirePlanDelivered?: () => boolean,
   ): Promise<void> {
     if (sendDeferred === undefined) {
@@ -714,7 +736,7 @@ export class ConversationManager {
     }
     try {
       await completion
-      const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start))
+      const reply = await this.collectReply(agent, readSessionEvents(agent.session).slice(start), formalReport)
       deliverPlan(reply.plan)
       releaseProgress()
       await planDelivery()
@@ -938,7 +960,7 @@ export class ConversationManager {
     }))
   }
 
-  private async collectReply(agent: Agent, events: readonly SessionEvent[]): Promise<ConversationReply> {
+  private async collectReply(agent: Agent, events: readonly SessionEvent[], formalReport: boolean): Promise<ConversationReply> {
     const assistantMessages = events.filter(event => event.type === 'assistant/message')
     const hasDeliverableContent = (event: (typeof assistantMessages)[number]) =>
       event.data.message.content.some(block =>
@@ -948,8 +970,8 @@ export class ConversationManager {
     // 若旧版 Agent 没有生成独立收尾消息，才回退到最后一条非计划可交付消息。
     const plan = assistantMessages.map(extractPlan).find(value => value !== undefined)
     const selected = [...assistantMessages].reverse().find(event =>
-      hasDeliverableContent(event) && !isPlanMessage(event) && !event.data.message.content.some(block => block.type === 'tool-call'),
-    ) ?? [...assistantMessages].reverse().find(event => hasDeliverableContent(event) && !isPlanMessage(event))
+      hasDeliverableContent(event) && !isPlanDraftMessage(event) && !event.data.message.content.some(block => block.type === 'tool-call'),
+    ) ?? [...assistantMessages].reverse().find(event => hasDeliverableContent(event) && !isPlanDraftMessage(event))
 
     const texts: string[] = []
     const images: ConversationReply['images'] = []
@@ -974,11 +996,41 @@ export class ConversationManager {
     if (texts.length === 0 && images.length === 0) {
       return { text: '处理完成，但没有生成可发送的内容。', images, ...(plan === undefined ? {} : { plan }) }
     }
-    return { text: normalizeReportSections(texts.join('\n\n')), images, ...(plan === undefined ? {} : { plan }) }
+    const text = texts.join('\n\n')
+    return { text: formalReport ? normalizeReportSections(text) : text, images, ...(plan === undefined ? {} : { plan }) }
   }
 }
 
 function normalizeReportSections(text: string): string {
+  const headings = [...text.matchAll(/^##\s*(?:(?:[一二三四五六七八九十]+)、)?\s*(.+)$/gmu)]
+  const titles = headings.map(match => match[1]?.trim() ?? '')
+  const customTemplate = titles.some(title =>
+    /结论先说|diskchecker|待补齐|get_log_info|脚本逻辑/u.test(title),
+  )
+  if (customTemplate || (headings.length < 2 && /^\s*\*{0,2}结论(?:：|:)/mu.test(text))) {
+    const bodyFor = (index: number) => {
+      const start = headings[index]?.index ?? 0
+      const end = headings[index + 1]?.index ?? text.length
+      return text.slice(start, end).replace(/^##.*$/mu, '').trim()
+    }
+    const cause = headings.findIndex(match => /结论|判断|原因|现象/u.test(match[1] ?? ''))
+    const next = headings.findIndex(match => /下一步|风险|建议|处置|更换|返修|补齐/u.test(match[1] ?? ''))
+    const evidence = headings.map((_, index) => index).filter(index => index !== cause && index !== next)
+    const fallback = '原始答复未单独列出本节，需结合已提供证据继续核对。'
+    const causeText = cause >= 0 ? bodyFor(cause) : text.trim()
+    const nextText = next >= 0 ? bodyFor(next) : fallback
+    const evidenceText = evidence.length > 0 ? evidence.map(bodyFor).filter(Boolean).join('\n\n') : fallback
+    return [
+      '## 一、当前原因判断\n\n' + causeText,
+      '## 二、下一步与风险\n\n' + nextText,
+      '## 三、主要依据\n\n' + evidenceText,
+      '## 四、验证过程\n\n' + fallback,
+    ].join('\n\n')
+  }
+  return normalizeCanonicalReportSections(text)
+}
+
+function normalizeCanonicalReportSections(text: string): string {
   const headings = [...text.matchAll(/^##\s*[一二三四]、\s*(.+)$/gmu)]
   if (headings.length < 3 || headings[0]?.index !== 0 || /^##\s*[五六七八九十]、/mu.test(text)) return text
   const sections = new Map<string, { heading: string; body: string }>()
@@ -1015,6 +1067,35 @@ function isPlanMessage(event: SessionEvent): boolean {
   if (/^##\s*初始排查计划/u.test(heading[0])) return true
   return /(?:云小服|Harness)\s*初步推测/u.test(text)
     && /可能原因/u.test(text) && /验证目标/u.test(text)
+}
+
+function isPlanDraftMessage(event: SessionEvent): boolean {
+  const text = assistantText(event)
+  return /^#{1,4}\s*(?:初始排查计划|排查计划|诊断起点)(?:\s|$)/mu.test(text)
+    || /^###\s*诊断起点(?:\s|$)/mu.test(text)
+}
+
+function hasSuccessfulFormalEvidence(events: readonly SessionEvent[]): boolean {
+  const formal = new Set([
+    'mcp__hci_weknora__support_search',
+    'mcp__hci_weknora__support_read',
+    'mcp__hci_weknora__support_sqlite_query',
+    'mcp__hci_weknora__support_archive_search',
+    'mcp__hci_weknora__support_archive_read',
+  ])
+  const calls = new Map<string, string>()
+  for (const event of events) {
+    if (event.type === 'tool/call') {
+      const call = event.data as unknown as { callId?: unknown; name?: unknown }
+      if (typeof call.callId === 'string' && typeof call.name === 'string') calls.set(call.callId, call.name)
+    }
+    if (event.type === 'tool/result') {
+      const result = event.data as unknown as { message?: { isError?: unknown; toolCallId?: unknown } }
+      if (result.message?.isError !== true && typeof result.message?.toolCallId === 'string'
+        && formal.has(calls.get(result.message.toolCallId) ?? '')) return true
+    }
+  }
+  return false
 }
 
 function extractPlan(event: SessionEvent): string | undefined {
