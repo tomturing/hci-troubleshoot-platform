@@ -50,9 +50,19 @@ interface SessionPersistenceCompat {
 }
 
 export async function apply(ctx: Context, config: SessionBiConfig): Promise<void> {
-  process.stderr.write('dsh: Session BI: plugin apply invoked\n')
+  const applyStartedAt = Date.now()
+  process.stderr.write(`dsh: Session BI: plugin apply invoked uptime_s=${process.uptime().toFixed(1)}\n`)
+  // 启动埋点：只观察根 Fiber 的状态跃迁，用来区分“插件/加载器慢”和“web 启动慢”。
+  let startupProbeActive = true
+  const statusDisposer = ctx.root.on('internal/status', (fiber, oldState) => {
+    if (!startupProbeActive || fiber.uid !== 0) return
+    process.stderr.write(`dsh: Session BI: root status ${oldState}->${fiber.state} uptime_s=${process.uptime().toFixed(1)}\n`)
+  })
+  ctx.effect(() => statusDisposer, `${name}: startup-probe`)
   const store = new SessionOpsStore(config.dataFile, config.maxRecords, LEGACY_DATA_FILE)
+  const storeStartedAt = Date.now()
   await store.initialize()
+  const storeMs = Date.now() - storeStartedAt
   ctx.effect(() => () => store.close(), `${name}: persistence`)
   const ticketOwner = new TicketOwnerClient({
     appStoreUrl: config.ticketOwnerAppStoreUrl,
@@ -71,7 +81,9 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
     ticketOwner.enabled ? ticketOwner : undefined,
     message => ctx.logger(name).warn('%s', message),
   )
+  const rulesStartedAt = Date.now()
   await rules.initialize()
+  const rulesMs = Date.now() - rulesStartedAt
   ctx.provide('sessionOps', rules)
   const webRuleSections = new WeakMap<object, { text: string }>()
   ctx.root.on('agent/pre-step', async ({ agent, messages, step }, next) => {
@@ -118,7 +130,11 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
     })] }
   }, { global: true })
   const persistence = ctx.sessionPersistence as unknown as SessionPersistenceCompat
-  await hydratePersistedSessions(store, persistence)
+  const hydrateStartedAt = Date.now()
+  const hydration = await hydratePersistedSessions(store, persistence)
+  const hydrateMs = Date.now() - hydrateStartedAt
+  startupProbeActive = false
+  process.stderr.write(`dsh: Session BI: startup phases store=${storeMs}ms rules=${rulesMs}ms hydrate=${hydrateMs}ms sessions=${hydration.hydrated} skipped=${hydration.skipped} apply=${Date.now() - applyStartedAt}ms uptime_s=${process.uptime().toFixed(1)}\n`)
 
   ctx.on('session/created', session => {
     void store.onCreated(String(session.id), session.header).catch(error => ctx.logger(name).warn('session create record failed: %s', String(error)))
@@ -270,18 +286,26 @@ function createRecordsRoute(store: SessionOpsStore, path: string) {
   }
 }
 
-async function hydratePersistedSessions(store: SessionOpsStore, persistence: SessionPersistenceCompat): Promise<void> {
+async function hydratePersistedSessions(store: SessionOpsStore, persistence: SessionPersistenceCompat): Promise<{ hydrated: number; skipped: number }> {
+  let hydrated = 0
+  let skipped = 0
   for (const listed of await persistence.list()) {
     const header = 'header' in listed ? listed.header : listed
     const id = header?.id ?? ('id' in listed ? listed.id : undefined)
-    if (header === undefined || id === undefined) continue
+    if (header === undefined || id === undefined) {
+      skipped += 1
+      continue
+    }
     try {
       const inspection = await inspectSession(persistence, id)
       await store.hydrate(String(id), inspection.meta, inspection.events)
+      hydrated += 1
     } catch {
-      // A listed session may disappear while the Host is starting. Live events will recreate it.
+      // 启动期间列出的会话可能已经消失；实时事件会重建台账。
+      skipped += 1
     }
   }
+  return { hydrated, skipped }
 }
 
 async function inspectSession(

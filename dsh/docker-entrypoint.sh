@@ -294,6 +294,10 @@ if { [ "$HEAP_SNAPSHOT_ENABLED" = "true" ] || [ "$HEAP_SNAPSHOT_ENABLED" = "1" ]
 fi
 "$@" > "$LOG_FILE" 2>&1 &
 DSH_PID=$!
+# 启动阶段埋点：记录从 DSH 主进程拉起到 token 落盘的耗时，便于定位慢启动发生在哪一层。
+DSH_START_TS=$(date +%s)
+dsh_elapsed() { echo $(( $(date +%s) - DSH_START_TS )); }
+echo "[dsh-entrypoint] DSH 主进程已启动 pid=$DSH_PID t=0s"
 
 capture_heap_snapshot() {
     [ "$HEAP_SNAPSHOT_ENABLED" = "true" ] || [ "$HEAP_SNAPSHOT_ENABLED" = "1" ] || return 0
@@ -348,12 +352,13 @@ while kill -0 "$DSH_PID" 2>/dev/null; do
     fi
     I=$((I + 1))
     if [ "$I" -eq 120 ]; then
-        echo "[dsh-entrypoint] WARN: 120s 内未捕获 launch token，继续等待上游就绪" >&2
+        echo "[dsh-entrypoint] WARN: $(dsh_elapsed)s 内未捕获 launch token，继续等待上游就绪" >&2
     fi
     sleep 1
 done
 
 if [ -n "$TOKEN" ]; then
+    echo "[dsh-entrypoint] launch token 已捕获 t=$(dsh_elapsed)s，准备写入 $TOKEN_FILE"
     # 原子写入且显式允许 nginx sidecar 读取，避免继承严格 umask 后返回 403。
     printf '%s' "$TOKEN" > "${TOKEN_FILE}.tmp"
     chmod 0644 "${TOKEN_FILE}.tmp"

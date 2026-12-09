@@ -1067,7 +1067,7 @@ function assistantText(event: SessionEvent): string {
 
 function isPlanMessage(event: SessionEvent): boolean {
   const text = assistantText(event)
-  const heading = /^##\s*(?:初始排查计划|诊断起点)(?:\s|$)/mu.exec(text)
+  const heading = planHeading(text)
   if (heading === null || heading.index > 256) return false
   if (/^##\s*初始排查计划/u.test(heading[0])) return true
   return /(?:云小服|Harness)\s*初步推测/u.test(text)
@@ -1118,10 +1118,17 @@ function hasSuccessfulFormalEvidence(events: readonly SessionEvent[]): boolean {
 function extractPlan(event: SessionEvent): string | undefined {
   if (!isPlanMessage(event)) return undefined
   const text = assistantText(event)
-  const heading = /^##\s*(?:初始排查计划|诊断起点)(?:\s|$)/mu.exec(text)
+  const heading = planHeading(text)
   if (heading?.index === undefined) return undefined
-  const plan = text.slice(heading.index).replace(/^##\s*诊断起点(?:\s|$)/u, '## 初始排查计划\n\n### 诊断起点')
+  const plan = text.slice(heading.index)
+    .replace(/^##\s*诊断起点(?:\s|$)/u, '## 初始排查计划\n\n### 诊断起点')
+    .replace(/^###\s*诊断起点(?:\s|$)/u, '## 初始排查计划\n\n### 诊断起点')
   return plan.replace(/###\s*Harness\s*初步推测/gu, '### 云小服 初步推测').trim()
+}
+
+function planHeading(text: string): RegExpExecArray | null {
+  return /^##\s*(?:初始排查计划|诊断起点)(?:\s|$)/mu.exec(text)
+    ?? /^###\s*诊断起点(?:\s|$)/mu.exec(text)
 }
 
 function isDeliverableGroupPlan(text: string): boolean {
