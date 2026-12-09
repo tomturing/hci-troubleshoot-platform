@@ -330,7 +330,7 @@ export function apply(ctx, config = {}) {
   ctx.tools.guard(exec => {
     if (INVESTIGATION_TOOLS.has(exec.name)
       && !investigationKbSearchEnabled(exec.agent, limits.investigationKbSearchEnabled)) {
-      return '当前机器人消息已关闭 WeKnora 排查思路检索；请仅使用当前支持包 E 证据定位问题。当 E 支持根因方向后，仍可使用 hci_kb_search 和 hci_kb_read_document 检索并回读解决方案。'
+      return '当前机器人消息已关闭排查思路检索；请仅使用当前支持包 E 证据定位问题。当 E 支持根因方向后，仍可使用 hci_kb_search 和 hci_kb_read_document 检索并回读解决方案。'
     }
     if (exec.name !== 'hci_kb_search') return undefined
     if (limits.caseKnowledgeBaseIds.length === 0 && limits.playbookKnowledgeBaseIds.length === 0) {

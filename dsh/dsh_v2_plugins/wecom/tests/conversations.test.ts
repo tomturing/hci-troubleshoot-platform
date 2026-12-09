@@ -198,6 +198,84 @@ describe('ConversationManager', () => {
     await manager.dispose()
   })
 
+  it('从“计划复述 + 报告”混排消息里截取四章节报告，避免整条被当作草稿丢弃', async () => {
+    const config = testConfig()
+    const events: unknown[] = []
+    const plan = '## 初始排查计划\n\n### 诊断起点\n- 故障现象：迁移失败\n\n### 云小服 初步推测\n- 可能原因：目标主机不可用\n- 验证目标：查看节点状态\n\n### 案例候选\n- 检索失败，待补'
+    // 复刻线上形态：报告消息顶部附带“初始排查计划（首轮，供对照）”，随后才是四章节报告正文
+    const mixedReport = [
+      '# 虚拟机 X 迁移失败原因分析',
+      '## 初始排查计划（首轮，供对照）',
+      '### 诊断起点',
+      '- 故障现象：迁移失败',
+      '### 云小服 初步推测',
+      '- 可能原因：目标主机不可用',
+      '### 案例候选',
+      '- 检索失败，待补',
+      '## 一、当前原因判断',
+      '目标主机侧不可用。',
+      '## 二、下一步与风险',
+      '检查目标主机网络。',
+      '## 三、主要依据',
+      '节点状态日志。',
+      '## 四、验证过程',
+      '已核对 clview。',
+    ].join('\n\n')
+    const agent = {
+      status: 'idle',
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      session: { events },
+      ctx: { on: vi.fn(() => vi.fn()) },
+      followup: vi.fn(() => {
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [
+            { type: 'text', text: plan },
+            { type: 'tool-call', name: 'support_inventory', arguments: '{}' },
+          ] } },
+        })
+        events.push({
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: mixedReport }] } },
+        })
+        events.push({ type: 'turn/end', data: { reason: { kind: 'stop' } } })
+      }),
+      whenIdle: vi.fn(async () => undefined),
+    }
+    let live = false
+    const ctx = {
+      sessionPersistence: { list: vi.fn(async () => []) },
+      agentDefaultModel: { currentSelection: vi.fn(() => ({ provider: 'deepseek', model: 'deepseek-chat' })) },
+      agentPresets: { defaultId: 'standard', mount: vi.fn(async () => ({ id: 'standard' })) },
+      llm: { resolveModelInfo: vi.fn(async () => ({ inputModalities: ['text'] })) },
+      agents: {
+        create: vi.fn(async () => {
+          live = true
+          return { agent, dispose: vi.fn(async () => { live = false }) }
+        }),
+        get: vi.fn(() => live ? agent : undefined),
+      },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4, maxMessageImageBytes: 10_000, maxImageBytes: 10_000 },
+      },
+    } as never
+    const manager = new ConversationManager(ctx, config, vi.fn(async () => undefined))
+    await manager.initialize()
+
+    const sendPlan = vi.fn(async (_plan: string) => undefined)
+    const reply = await manager.process(
+      textMessage('u-mixed', 'm-mixed'), downloadPort, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, sendPlan,
+    )
+
+    expect(sendPlan).toHaveBeenCalledOnce()
+    expect(sendPlan.mock.calls[0]?.[0]).toContain('## 初始排查计划')
+    expect(reply?.text).toContain('## 一、当前原因判断')
+    expect(reply?.text).toContain('## 四、验证过程')
+    expect(reply?.text).not.toContain('初始排查计划（首轮，供对照）')
+    await manager.dispose()
+  })
+
   it('defers ordinary supplemental questions to a later natural-language turn', async () => {
     const sendPrompt = vi.fn(async () => undefined)
     const sendCard = vi.fn(async () => undefined)
