@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
-	"terminal_bridge/internal/shared/bruntime"
 	"terminal_bridge/internal/shared/metrics"
 	"terminal_bridge/internal/shared/obslog"
+	bruntime "terminal_bridge/internal/shared/runtime"
 )
 
 func (b *Bridge) corsWebSocketHandler(config runtimeConfig) http.Handler {

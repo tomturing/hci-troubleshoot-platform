@@ -184,8 +184,18 @@ func TestNormalizeRuntimeConfigDefaults(t *testing.T) {
 			if config.ListenAddress != test.wantAddress {
 				t.Fatalf("ListenAddress = %q, want %q", config.ListenAddress, test.wantAddress)
 			}
-			if len(config.AllowedOrigins) != 1 || config.AllowedOrigins[0] != test.wantOrigin {
-				t.Fatalf("AllowedOrigins = %#v, want %q", config.AllowedOrigins, test.wantOrigin)
+			// 桌面默认已从单一 Origin 收紧为显式白名单，默认 Origin 必须在白名单内。
+			found := false
+			for _, origin := range config.AllowedOrigins {
+				if origin == test.wantOrigin {
+					found = true
+				}
+				if origin == "*" {
+					t.Fatal("AllowedOrigins 不得包含通配符")
+				}
+			}
+			if !found {
+				t.Fatalf("AllowedOrigins = %#v, want contain %q", config.AllowedOrigins, test.wantOrigin)
 			}
 		})
 	}
@@ -978,18 +988,33 @@ func TestUploadVMConsolePPMContract(t *testing.T) {
 // TestVMConsoleOpDispatchRejectsInvalidMessageOverWebSocket 经 WebSocket 派发入口：
 // 非法 operation 直接回 vm_console_result 拒绝，不建立任何 SSH 执行。
 func TestVMConsoleOpDispatchRejectsInvalidMessageOverWebSocket(t *testing.T) {
+	// 桌面握手现在要求配对令牌；测试显式注入，不关闭生产侧门禁。
+	t.Setenv("HCI_BRIDGE_WS_TOKEN", "test-pairing-token")
 	config, err := app.NormalizeRuntimeConfig(bruntime.DesktopMode, "", app.DefaultWSPort, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// httptest 随机端口不在桌面 Host/Origin 默认白名单内，按测试实际监听地址补入，
+	// 避免为了测试通过而放宽生产默认边界。
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverHost := listener.Addr().String()
+	config.AllowedHosts = []string{serverHost}
+	config.AllowedOrigins = append(config.AllowedOrigins, "http://"+serverHost)
+
 	// R0 装配缝：测试直接起 server，需自行接线 WS 派发入口（生产路径在 main 接线）。
 	app.WSHandlerFunc = handle
-	handler := app.NewHTTPHandler(app.NewBridge(), config)
-	server := httptest.NewServer(handler)
+	server := httptest.NewUnstartedServer(app.NewHTTPHandler(app.NewBridge(), config))
+	server.Listener.Close()
+	server.Listener = listener
+	server.Start()
 	defer server.Close()
 
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/"
-	conn, err := websocket.Dial(wsURL, "", "http://hci.local")
+	wsURL := "ws://" + serverHost + "/?token=test-pairing-token"
+	conn, err := websocket.Dial(wsURL, "", "http://"+serverHost)
 	if err != nil {
 		t.Fatalf("WebSocket 连接失败: %v", err)
 	}
