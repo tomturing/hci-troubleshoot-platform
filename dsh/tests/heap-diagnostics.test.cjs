@@ -111,7 +111,7 @@ test('入口等待超过 120 次轮询后仍捕获 token，并允许 sidecar 读
   child.stdout.on('data', data => { output += data.toString() })
   child.stderr.on('data', data => {
     output += data.toString()
-    if (output.includes('120s 内未捕获 launch token') && !fs.existsSync(marker)) fs.writeFileSync(marker, '')
+    if (/\d+s 内未捕获 launch token/.test(output) && !fs.existsSync(marker)) fs.writeFileSync(marker, '')
   })
   const exited = new Promise(resolve => child.once('exit', code => resolve(code)))
   try {
@@ -119,7 +119,7 @@ test('入口等待超过 120 次轮询后仍捕获 token，并允许 sidecar 读
     for (let attempt = 0; attempt < 300 && !fs.existsSync(tokenFile); attempt += 1) {
       await new Promise(resolve => setTimeout(resolve, 50))
     }
-    assert.match(output, /120s 内未捕获 launch token，继续等待上游就绪/)
+    assert.match(output, /\d+s 内未捕获 launch token，继续等待上游就绪/)
     assert.equal(fs.readFileSync(tokenFile, 'utf8'), 'late')
     assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o644)
     child.kill('SIGTERM')

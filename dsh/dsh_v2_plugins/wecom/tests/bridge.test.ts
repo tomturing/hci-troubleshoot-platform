@@ -403,6 +403,16 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
+  it('识别带前置说明且从三级诊断起点开始的首轮计划', async () => {
+    const client = new FakeClient()
+    const plan = '## 排查思路检索：是\n\n已完成一次案例检索。\n\n### 诊断起点\n- 故障现象：存储异常\n\n### 云小服 初步推测\n- 可能原因：路径超时\n- 验证目标：读取日志\n### 案例候选\n- 历史案例'
+    const bridge = new WeComHarnessBridge(agentContext(undefined, [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: plan }] } } }], '## 一、当前原因判断\n原因'), testConfig(), () => client as never)
+    await bridge.start()
+    await client.message(textMessage('请排查存储异常', 'm-plan-preface'))
+    expect(client.activeMarkdown.some(item => item.content.startsWith('## 初始排查计划'))).toBe(true)
+    await bridge.stop()
+  })
+
   it('后续普通追问保留原文，不强制套用正式报告模板', async () => {
     const client = new FakeClient()
     const report = '## 结论先说\n\n当前结论\n\n## 一、按脚本逻辑核算\n\n核算结果'
