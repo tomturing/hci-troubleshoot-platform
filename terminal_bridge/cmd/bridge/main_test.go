@@ -171,7 +171,7 @@ func TestNormalizeRuntimeConfigDefaults(t *testing.T) {
 		wantAddress string
 		wantOrigin  string
 	}{
-		{name: "桌面模式", mode: bruntime.DesktopMode, wantAddress: "127.0.0.1", wantOrigin: "*"},
+		{name: "桌面模式", mode: bruntime.DesktopMode, wantAddress: "127.0.0.1", wantOrigin: app.DefaultDesktopAllowedOrigins[0]},
 		{name: "集群模式", mode: bruntime.ClusterMode, wantAddress: "0.0.0.0", wantOrigin: "same-origin"},
 	}
 
@@ -1169,5 +1169,74 @@ func TestResolveAcliSyncSessionFallsBackToOnlySession(t *testing.T) {
 	// 4) 不串工单
 	if s, _ := b.ResolveAcliSync(models.InMessage{CaseID: "Q2026101499999"}); s != nil {
 		t.Fatalf("不应命中其它工单的会话")
+	}
+}
+
+// SRC-2026-6673：桌面桥的最外层防线必须能单独被证明——Origin/Host/令牌任一
+// 不满足都不得进入 WebSocket 升级；配对令牌只在 /status 出现，健康口不泄露。
+func TestDesktopHandshakeGuardsAndStatusTokenScope(t *testing.T) {
+	const token = "test-pairing-token-0123456789"
+	t.Setenv("HCI_BRIDGE_WS_TOKEN", token)
+	config, err := app.NormalizeRuntimeConfig(bruntime.DesktopMode, "", app.DefaultWSPort, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.WSHandlerFunc = handle
+	handler := app.NewHTTPHandler(app.NewBridge(), config)
+
+	newWSRequest := func(host, origin, queryToken string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/?token="+queryToken, nil)
+		req.Host = host
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Sec-WebSocket-Version", "13")
+		req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+		return req
+	}
+
+	allowedOrigin := "https://acli.sangfor.com.cn:4443"
+	for _, test := range []struct {
+		name   string
+		host   string
+		origin string
+		token  string
+	}{
+		{name: "外部 Origin", host: "127.0.0.1:9999", origin: "https://evil.example", token: token},
+		{name: "缺失 Origin", host: "127.0.0.1:9999", origin: "", token: token},
+		{name: "篡改 Host", host: "evil.example:9999", origin: allowedOrigin, token: token},
+		{name: "缺失配对令牌", host: "127.0.0.1:9999", origin: allowedOrigin, token: ""},
+		{name: "错误配对令牌", host: "127.0.0.1:9999", origin: allowedOrigin, token: "wrong"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, newWSRequest(test.host, test.origin, test.token))
+			if recorder.Code != http.StatusForbidden {
+				t.Fatalf("期望 403，实际 %d", recorder.Code)
+			}
+		})
+	}
+
+	statusRequest := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9999/status", nil)
+	statusRequest.Host = "127.0.0.1:9999"
+	statusRequest.Header.Set("Origin", allowedOrigin)
+	statusRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(statusRecorder, statusRequest)
+	if statusRecorder.Code != http.StatusOK {
+		t.Fatalf("/status 期望 200，实际 %d", statusRecorder.Code)
+	}
+	if !strings.Contains(statusRecorder.Body.String(), token) {
+		t.Fatalf("/status 应返回桌面配对令牌，实际 %s", statusRecorder.Body.String())
+	}
+	if got := statusRecorder.Header().Get("Access-Control-Allow-Origin"); got != allowedOrigin {
+		t.Fatalf("配对令牌响应的 CORS 必须精确回显白名单 Origin，实际 %q", got)
+	}
+
+	healthRequest := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9999/health/live", nil)
+	healthRequest.Host = "127.0.0.1:9999"
+	healthRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(healthRecorder, healthRequest)
+	if strings.Contains(healthRecorder.Body.String(), token) {
+		t.Fatal("公开健康口不得泄露配对令牌")
 	}
 }

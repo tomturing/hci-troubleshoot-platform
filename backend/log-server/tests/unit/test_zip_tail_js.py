@@ -256,13 +256,24 @@ def test_js_failure_messages_are_actionable(node_bin, tmp_path):
 
 def test_init_upload_records_zip_precheck(log_server_env):
     client = log_server_env["client"]
+    case_id = "Q2026120100003"
+    sha256 = "a" * 64
+    headers = log_server_env["write_headers"](
+        case_id,
+        filename=f"{case_id}.zip",
+        channel="p1_ticket",
+        permissions=["upload"],
+        expected_sha256=sha256,
+    )
     resp = client.post(
         "/init_upload",
         data={
-            "filename": "Q2026120100003.zip",
+            "filename": f"{case_id}.zip",
             "file_size": "1024",
+            "sha256": sha256,
             "zip_precheck": "forced",
         },
+        headers=headers,
         content_type="multipart/form-data",
     )
     assert resp.status_code == 200, resp.get_data(as_text=True)
@@ -270,18 +281,33 @@ def test_init_upload_records_zip_precheck(log_server_env):
     assert len(sessions) == 1
     payload = json.loads(sessions[0].read_text(encoding="utf-8"))
     assert payload["zip_precheck"] == "forced"
+    # 写口会话必须带上票据绑定与声明摘要（SRC-2026-6674）
+    assert payload["declared_sha256"] == sha256
+    assert payload["auth_case_id"] == case_id
+    assert payload["allow_replace"] is False
 
 
 def test_init_upload_sanitizes_zip_precheck(log_server_env):
     """任意字符串不能直接落进会话字段。"""
     client = log_server_env["client"]
+    case_id = "Q2026120100004"
+    sha256 = "b" * 64
+    headers = log_server_env["write_headers"](
+        case_id,
+        filename=f"{case_id}.zip",
+        channel="p1_ticket",
+        permissions=["upload"],
+        expected_sha256=sha256,
+    )
     resp = client.post(
         "/init_upload",
         data={
-            "filename": "Q2026120100004.zip",
+            "filename": f"{case_id}.zip",
             "file_size": "1024",
+            "sha256": sha256,
             "zip_precheck": "<script>alert(1)</script>",
         },
+        headers=headers,
         content_type="multipart/form-data",
     )
     assert resp.status_code == 200, resp.get_data(as_text=True)

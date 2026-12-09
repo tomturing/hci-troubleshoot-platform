@@ -308,6 +308,20 @@ def process(upload_id):
         )
         # 1. 合片
         merged_path, sha256_hex, md5_hex = merge_chunks(session, upload_id)
+        # 1.3 内容完整性（SRC-2026-6674）：声明摘要是服务端从票据/表单写入会话
+        # 的"预期字节"，合片得到的真实摘要必须逐字节相等。不符立刻 ValueError，
+        # 且必须发生在落盘/替换之前——一旦 os.replace 完成，坏包已占住规范名。
+        # 历史会话没有该字段时只留痕（读侧容忍历史数据，写侧新会话一律强制）。
+        declared_sha256 = str(session.get('declared_sha256') or '').strip().lower()
+        if declared_sha256 and declared_sha256 != sha256_hex:
+            raise ValueError(
+                f"合片摘要与声明不符: 声明 {declared_sha256}，实际 {sha256_hex}"
+            )
+        if not declared_sha256:
+            log.warning(
+                f"历史会话缺少 declared_sha256，跳过声明摘要比对 upload_id={upload_id} "
+                f"trace={trace_id}"
+            )
         # 1.5 大小校验（2026-10-31）：合片结果必须等于 init 声明的 file_size。
         # 为什么必须在这里拦：/upload_chunk 不校验分片边界，客户端若按错误的分片方案
         # 切片（例如源包在传输期间被重新生成），合片会得到大小不符的文件，而后续流程
@@ -324,11 +338,22 @@ def process(upload_id):
         # 占住 /sf/log，也不会被自动巡检同步到平台。
         entries = verify_zip_archive(merged_path)
         if entries is None:
-            # 历史上有"名字是 .zip、实际是 tar"的归档，平台侧已按魔数兼容；
-            # 这里不改变放行结论，但必须留痕，异常格式不该静默通过。
+            # 写侧严格（SRC-2026-6674）：非 zip 容器默认拒收。历史上"名字是
+            # .zip、实际是 tar"的归档由读侧按魔数兼容；写口不再无条件放行
+            # 44 字节垃圾或任意容器。仅当运维显式开启环境变量、且会话由票据
+            # 授权 legacy_container 时才保留旧行为（双开关，缺一不可）。
+            legacy_allowed = (
+                os.environ.get('ACLI_ALLOW_LEGACY_NON_ZIP', '').strip() == '1'
+                and bool(session.get('allow_legacy_container'))
+            )
+            if not legacy_allowed:
+                raise ValueError(
+                    f"归档不是 zip 容器且未获授权: upload_id={upload_id} "
+                    f"size={actual_size} trace={trace_id}"
+                )
             log.warning(
-                f"归档不是 zip（按非 zip 容器放行，未做结构校验）upload_id={upload_id} "
-                f"size={actual_size} trace={trace_id}"
+                f"归档不是 zip（legacy 双开关已授权，按非 zip 容器放行）"
+                f"upload_id={upload_id} size={actual_size} trace={trace_id}"
             )
         else:
             log.info(
@@ -341,6 +366,16 @@ def process(upload_id):
         target_dir = os.path.join(UPLOAD_FOLDER, base)
         os.makedirs(target_dir, exist_ok=True)
         target_path = os.path.join(target_dir, filename)
+
+        # 覆盖规范名前检查授权（SRC-2026-6674）：票据未授予 force 时，
+        # 目标已存在就拒收并保留旧包。必须放在 shutil.move / 改戳 / 判重删旧包
+        # 之前——拒绝路径不能碰旧包的任何一个字节，也不能留下半截暂存件。
+        allow_replace = bool(session.get('allow_replace'))
+        if not allow_replace and os.path.exists(target_path):
+            raise ValueError(
+                f"覆盖未授权: {target_path} 已存在，票据未授予 force 权限 "
+                f"upload_id={upload_id} trace={trace_id}"
+            )
 
         # 先把新包挪进同目录的暂存名，再动旧包：任何时刻磁盘上都至少有一份完整
         # 归档。反过来做（先删旧再 move 新）在磁盘写满或 rename 失败时会让工单

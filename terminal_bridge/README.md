@@ -151,7 +151,8 @@ terminalBridge:
 | `--mode` | `HCI_BRIDGE_MODE` | `desktop` 或 `cluster` |
 | `--listen-address` | `HCI_BRIDGE_LISTEN_ADDRESS` | 监听 IP |
 | `--port` | `HCI_BRIDGE_PORT` | 监听端口，默认 `9999` |
-| `--allowed-origins` | `HCI_BRIDGE_ALLOWED_ORIGINS` | 逗号分隔 Origin；支持 `*`、`same-origin` |
+| `--allowed-origins` | `HCI_BRIDGE_ALLOWED_ORIGINS` | 逗号分隔 Origin；仅接受完整 `http/https` Origin 或 `same-origin`，`*` 已禁用；桌面默认白名单见 `internal/app/cfg.go` |
+| — | `HCI_BRIDGE_WS_TOKEN` | WebSocket 配对令牌；桌面未配置时启动期随机生成，只经本机 `/status` 暴露；集群未配置时不强制 |
 | — | `HCI_BRIDGE_LOG_DIR` | 本地日志目录，**优先级最高**；设置后覆盖桌面默认目录 |
 | — | `HCI_BRIDGE_LOG_MAX_BYTES` | 单个日志文件最大字节数，默认 64 MiB，超限轮转为 `*.log.1` |
 | — | `HCI_BRIDGE_LOG_TO_DESKTOP` | desktop 模式桌面落盘开关，设为 `false`/`0`/`no` 关闭，默认开启 |

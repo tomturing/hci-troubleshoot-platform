@@ -13,7 +13,7 @@ import (
 	"golang.org/x/net/websocket"
 )
 
-func handle(b *app.Bridge, ws *websocket.Conn, customUI string) {
+func handle(b *app.Bridge, ws *websocket.Conn, customUI string, auth app.WSAuthInfo) {
 	cui := app.CustomUIHost(customUI)
 	// connID 是本连接的唯一标识：没有它，connected/disconnected 与业务消息无法配对，
 	// 现场只能看到"19 次连、17 次断"却不知道哪次断掉了哪条会话。
@@ -96,6 +96,7 @@ func handle(b *app.Bridge, ws *websocket.Conn, customUI string) {
 	ctx := &app.WSContext{
 		Hub: b.Hub, Life: b, WS: ws, CUI: cui, ConnID: connID, Role: role,
 		Sub: sub, Owned: ownedSessions,
+		PairingVerified: auth.PairingVerified, SensitiveRestricted: auth.SensitiveRestricted,
 	}
 
 	for {
@@ -127,6 +128,14 @@ func handle(b *app.Bridge, ws *websocket.Conn, customUI string) {
 			})
 		}
 
+		// SRC-2026-6673：桌面直连下会话枚举只服务于攻击者踩点，没有任何
+		// 合法前端调用；在派发入口直接丢弃，避免各 handler 各自判一遍。
+		if ctx.SensitiveRestricted && msg.Type == "list_sessions" {
+			obslog.Emit("WARN", "ws.sensitive_rejected", "拒绝桌面直连的会话枚举请求", msg.TraceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+				"msg_type": msg.Type, "conn_id": connID, "pairing_verified": ctx.PairingVerified,
+			})
+			continue
+		}
 		// R0c：注册式路由取代中央 switch；未知类型静默忽略（与旧行为一致）。
 		if h := app.LookupWSRoute(msg.Type); h != nil {
 			h(ctx, msg)

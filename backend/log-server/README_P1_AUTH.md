@@ -1,91 +1,64 @@
-# 5888 P1 直传鉴权：两阶段开关运维说明
+# 5888 上传鉴权：平台票据严格模式
 
-> 当前状态：**阶段一（临时放宽）**，`ACLI_P1_REQUIRE_AUTH=0`，P1 直传可用。
-> 最后更新：2026-11-06
+> 当前状态：**严格模式**。写口只认平台签发的 `p1.v1.` 短期票据，匿名放行开关已删除。
+> 最后更新：2026-12-09；背景见 `docs/solution/events/2026-12-09-SRC-2026-6672-6673-6674三报告鉴权修复.md`。
 
-## 为什么要有这个开关
+## 为什么取消阶段一
 
-acli 的 `remote_transfer.py` 传输层是「深信服域名分块上传」的最小实现：
-`http_transfer` / `TransferToSangfor.upload_init` / `chunk_upload` 里 `headers={}`
-硬编码、未接 `auth=`；`-u` 只认 3 个 sangfor 域名并硬编码 `/init_upload`。
-`create` 会解析 `-H` / `-L` / `-U` / `-P` / 自定义 path，但真正发请求的组件
-不用它们。2026-11-06 实测（acli 1.0.0 与 1.0.3 均如此）：
+2026-11-06 曾因 acli 传输层不携带 header，临时允许上传链路匿名放行。
+SRC-2026-6674 证明该兜底会被任意人利用：写垃圾包、伪造来源、覆盖客户归档。
+第一性原理上，**client 能否携带 header 是实现问题，不能拿它换掉授权事实**。
+正确做法是由平台按任务签发票据，写口只认票据；旧 acli 不能带票据就走 P2 代传。
 
-| 参数 | 5888 实际收到 |
+## 凭据模型
+
+| 凭据 | 用途 | 关键约束 |
+|---|---|---|
+| `p1.v1.<payload>.<sig>` 票据 | 唯一可改变 5888 状态的凭据 | 平台 HMAC 签发；绑定 case/filename，可含 task/channel/sha/perm；12h 过期 |
+| `ACLI_UPLOAD_TOKEN` | 只读口令：`/case_status`、`/archive_status`、`/cases/status/batch` 等 | 不再赋予写权限；公开页面不再内联；上线后必须轮换 |
+| `ACLI_P1_TICKET_SECRET` | 票据验签密钥 | case-service 与 5888 必须一致；缺失时写口 503、读口 401 |
+
+写口清单：`/precheck`、`/init_upload`、`/upload_chunk`、`/upload_status/<id>`。
+持全局口令或 `?token=` 访问写口一律 403；票据密钥缺失时 fail-closed。
+
+## 票据 claims
+
+基础字段沿用旧协议：`v` / `cid` / `fn` / `iat` / `exp` / `jti`。增量字段全部可选：
+
+| 字段 | 含义 | 缺省 |
+|---|---|---|
+| `perm` | 权限列表，如 `upload` / `force` / `legacy_container` | `["upload"]` |
+| `tid` | 平台任务号，服务端据此覆盖表单 `task_id` | `null` |
+| `chn` | 通道 `p1_ticket` / `p2_relay`，服务端据此派生 `upload_source` | `unknown` |
+| `sha` | 平台声明的合片 sha256 | 无；写侧要求表单提供并强校验 |
+
+旧票据没有增量字段仍可验签，但**绝不隐式获得 force 或其它扩展权限**。
+
+## 覆盖与内容强校验
+
+- `force=1` 表单字段不再有效，只有票据 `perm` 含 `force` 才允许覆盖；
+- `declared_sha256` 由票据优先写入会话，合片摘要不符立即失败且不落规范名；
+- 非 zip 容器默认拒收；仅在运维显式开启 `ACLI_ALLOW_LEGACY_NON_ZIP=1` 且票据授权 `legacy_container` 时保留旧行为；
+- 会话绑定票据 `jti/case/filename`，换票据无法续传别人的 `upload_id`。
+
+## 切换顺序
+
+1. case-service 与 5888 同时配置相同 `ACLI_P1_TICKET_SECRET`；
+2. 发布 case-service（P1/P2 均现签票据）与 5888（写口严格模式）；
+3. 轮换 `ACLI_UPLOAD_TOKEN`，并确认没有任何页面/脚本内联旧值；
+4. 逐单验证 `[P1] 票据通过` 与归档链尾摘要。
+
+顺序不能倒：只发 5888 不发 case-service，旧票据/全局口令都会写不进去。
+旧 acli 的匿名直传会 403，这是预期行为；业务上必须改用 P2。
+
+## 验收要点
+
+| 用例 | 期望 |
 |---|---|
-| `-H Authorization: Bearer …` | 无任何 Authorization 头 |
-| `-L 0:Authorization:Bearer …` | 同上 |
-| `-U probe -P probe`（Basic） | 同上 |
-| `-u …:5888/p1/probe/` | 请求仍是 `/init_upload`，路径被吞 |
-
-因此只要 5888 强制要凭据，P1 直传 100% 在 `/init_upload` 被 401 打回并降级 P2。
-
-## 两阶段
-
-| 阶段 | `ACLI_P1_REQUIRE_AUTH` | 行为 | 适用 |
-|---|---|---|---|
-| 一（当前） | `0` | 允许「完全无认证头」的直传请求命中上传链路白名单 | acli 修复前，保证 P1 可用 |
-| 二 | `1` | 恢复强制鉴权，匿名直传一律 401 | acli 修好 headers/auth 并分发后 |
-
-## 一键切换（无需改代码）
-
-```bash
-sudo /acli/switch_p1_auth.sh on    # 阶段二：恢复强制鉴权
-sudo /acli/switch_p1_auth.sh off   # 阶段一：临时放宽
-```
-
-脚本写 `/etc/systemd/system/acli-5888.service.d/p1-auth.conf` 并重启服务。
-当前同一目录的 `p1-ticket.conf` 保存 `ACLI_P1_TICKET_SECRET`，两者互不覆盖。
-
-## 放宽范围（刻意收紧）
-
-只允许**同时满足**以下条件的请求匿名放行：
-
-1. 开关为 `0`；
-2. 请求**完全没有任何认证信息**（无 `Authorization` 头、无 `?token=`）——带错头、
-   错票据一律 401，防止「随便发个错头就绕过鉴权」；
-3. 路径在上传链路白名单：`/precheck`、`/init_upload`、`/upload_chunk`、
-   `/upload_status/<id>`。
-
-**仍强制鉴权**：`/archive_status`（平台归档核验）、其它任何路径。
-`/`、`/static/*`、`/healthz` 本来就是白名单。
-
-原有校验全部保留：产物名格式、大小、分片序号、会话清理。每次匿名放行都打
-审计日志（`[P1] 匿名直传放行(临时)`，带工单号与来源 IP），`init_upload`
-用 WARNING，分片请求用 INFO 以免刷屏。
-
-## 保留的鉴权能力（阶段一也在生效）
-
-- **P1 票据**：`p1.v1.<payload>.<sig>` HMAC 验签、绑定产物名、12h 过期。
-  哪个 acli 版本能带出票据，会优先命中票据通道，与放宽互不影响。
-- **全局 Bearer**：`ACLI_UPLOAD_TOKEN`，P2 平台代传与页面人工上传继续用它。
-- **归档核验**：`/archive_status` + 平台 `verify-archive` 端点。
-
-阶段二只是把「匿名」这条兜底关掉，上述代码一行都不用删。
-
-## 验收记录（2026-11-06）
-
-| 用例 | 结果 |
-|---|---|
-| 无头 `init_upload` | 200 + upload_id，日志有匿名放行审计 |
-| 错头 `init_upload` | 401 |
-| 无头 `/archive_status` | 401 |
-| 无头 `/upload_chunk` | 400（业务层，已过鉴权） |
-| 全局 Bearer `init_upload` | 200 |
-| P1 票据 `init_upload` | 200 |
-| 启动日志 | `[P1] 鉴权模式: relaxed(临时匿名直传放行)` |
-
-## 回滚 / 备份
-
-- 代码备份：`/acli/app.py.bak.p1relax`（本次改动前）、`.bak.p1basic`（上一轮）
-- 关闭票据通道：删 `p1-ticket.conf` 并重启（平台侧会停止签发票据，自动走 P2）
-- 完全回到加鉴权前：把 `p1-auth.conf` 设为 `0` 且移除 `ACLI_UPLOAD_TOKEN`
-
-## 阶段二前置条件
-
-1. acli `remote_transfer.py` 修好：`headers=remote_dict["headers"]` 与
-   `auth=` 接进 `requests.post(...)`，`upload_init` / `chunk_upload` 都要透传；
-2. 新版 acli 已分发到目标节点（平台 `acli_sync` 会自动安装，实测 45 秒铺 2 节点）；
-3. 先跑一单确认 5888 出现 `[P1] 票据通过`，**再**执行 `switch_p1_auth.sh on`。
-
-顺序不能倒：先开强制鉴权而节点还是旧 acli，P1 会立刻全量退回 401。
+| 无头 `init_upload` / `upload_chunk` | 403 |
+| `?token=<全局口令>` 访问读口 | 401 |
+| 全局口令访问写口 | 403 `p1_ticket_required` |
+| 票据 SHA 与表单冲突 | 403 `sha256_mismatch` |
+| 表单 `force=1` 但票据无 force | 403 `force_not_permitted` |
+| 非 zip 且无 legacy 授权 | 合片失败，规范名不被占用 |
+| 票据密钥缺失 | 写口 503 / 读口 401 |

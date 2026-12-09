@@ -67,6 +67,10 @@ type Context struct {
 	ActiveKey string
 	// LastInputRejectAt 输入被丢弃的提示节流：用户连按回车时不必重复回包刷屏。
 	LastInputRejectAt time.Time
+	// PairingVerified 来自握手层：桌面配对令牌已验证，集群为网关同源身份。
+	PairingVerified bool
+	// SensitiveRestricted 来自握手层：桌面直连必须拒绝会话枚举、任意命令注入与跨工单 resume。
+	SensitiveRestricted bool
 }
 
 // InputRejectNoticeInterval 是「输入被丢弃」提示的节流间隔。

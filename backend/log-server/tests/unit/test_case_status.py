@@ -49,10 +49,27 @@ def _upload_and_archive(
     headers: dict[str, str] | None = None,
     extra_form: dict[str, str] | None = None,
 ) -> tuple[str, dict]:
-    """执行一次完整的 init -> single chunk -> 同步 process_upload.process 归档流程。"""
+    """执行一次完整的 init -> single chunk -> 同步 process_upload.process 归档流程。
+
+    写口只认票据：这里按 extra_form 表达的业务意图签一张带 channel/tid/sha/
+    perm 的 per-task 票据；表单里同名的 upload_source/task_id/force 只作留痕，
+    服务端会按票据覆盖它们（SRC-2026-6674）。
+    """
     client = env["client"]
     app_mod = env["app_mod"]
     process_mod = env["process_mod"]
+    extra_form = dict(extra_form or {})
+    sha256 = hashlib.sha256(payload).hexdigest()
+    force_requested = str(extra_form.get("force") or "").strip().lower() in ("1", "true", "yes")
+    ticket_headers = env["write_headers"](
+        case_id,
+        filename=f"{case_id}.zip",
+        channel="p2_relay" if extra_form.get("upload_source") == "p2_relay" else "p1_ticket",
+        task_id=extra_form.get("task_id"),
+        permissions=["upload", "force"] if force_requested else ["upload"],
+        expected_sha256=sha256,
+    )
+    merged_headers = {**ticket_headers, **(headers or {})}
 
     dispatched: list[str] = []
     original_popen = app_mod.subprocess.Popen
@@ -62,10 +79,14 @@ def _upload_and_archive(
 
     app_mod.subprocess.Popen = fake_popen
     try:
-        form = {"filename": f"{case_id}.zip", "file_size": str(len(payload))}
+        form = {
+            "filename": f"{case_id}.zip",
+            "file_size": str(len(payload)),
+            "sha256": sha256,
+        }
         if extra_form:
             form.update(extra_form)
-        init_resp = client.post("/init_upload", data=form, headers=headers or {})
+        init_resp = client.post("/init_upload", data=form, headers=merged_headers)
         assert init_resp.status_code == 200, init_resp.get_data(as_text=True)
         upload_id = init_resp.get_json()["upload_id"]
 
@@ -77,7 +98,7 @@ def _upload_and_archive(
                 "chunk_total": "1",
                 "chunk": (io.BytesIO(payload), "chunk0.bin"),
             },
-            headers=headers or {},
+            headers=merged_headers,
         )
         assert chunk_resp.status_code == 200
         assert chunk_resp.get_json()["status"] == "complete"
@@ -124,7 +145,8 @@ def test_multi_archive_metadata_preserved_across_rename(log_server_env: dict) ->
     first_sha = hashlib.sha256(first_bytes).hexdigest()
     second_sha = hashlib.sha256(second_bytes).hexdigest()
 
-    # 第一次：手工经 5888 Web 上传
+    # 第一次：页面自报 upload_source=web_manual，服务端必须按票据通道
+    # 覆盖成 p1_ticket（SRC-2026-6674：客户端自报字段不参与来源判定）。
     uid1, _ = _upload_and_archive(
         log_server_env,
         case_id,
@@ -173,7 +195,7 @@ def test_multi_archive_metadata_preserved_across_rename(log_server_env: dict) ->
     # 旧包改名后 metadata 与 archive_bind_key 均保持不变
     assert older["stored_name"].startswith(f"{case_id}-") and older["stored_name"].endswith(".zip")
     assert older["sha256"] == first_sha
-    assert older["upload_source"] == "web_manual"
+    assert older["upload_source"] == "p1_ticket"
     assert older["upload_id"] == uid1
     assert older["archive_bind_key"] == first_bind_key
 
@@ -365,66 +387,194 @@ def test_batch_case_status_and_limits(log_server_env: dict) -> None:
 
 
 def test_security_auth_and_path_traversal_guards(log_server_env: dict) -> None:
-    """安全验证：鉴权 fail-closed、P1 票据防跨工单越权、禁止票据调批量接口、阻断目录穿越。"""
+    """安全验证：fail-closed、票据防跨工单越权、写口只认票据、阻断目录穿越。"""
     app_mod = log_server_env["app_mod"]
-    client = log_server_env["client"]
-
-    app_mod.AUTH_TOKEN = "global-secret-token"
-    app_mod.P1_TICKET_SECRET = "p1-hmac-secret-key"
-    app_mod.P1_REQUIRE_AUTH = False  # 即使处于匿名直传放宽期，查询端点也必须强制鉴权
+    client = log_server_env["client"]        # 默认携带服务端读口令
+    anon = log_server_env["anon_client"]     # 真正无任何凭据
+    bearer = log_server_env["bearer"]
 
     c1, c2 = "Q2026112800021", "Q2026112800022"
-    p1_ticket_c1 = _sign_p1_ticket(app_mod.P1_TICKET_SECRET, c1)
+    p1_ticket_c1 = log_server_env["issue_ticket"](
+        c1, channel="p1_ticket", permissions=["upload"]
+    )
 
-    # 1. 无凭据访问 /case_status 与 /cases/status/batch 一律 401
-    assert client.get(f"/case_status?case_id={c1}").status_code == 401
-    assert client.post("/cases/status/batch", json={"case_ids": [c1]}).status_code == 401
+    # 1. 无凭据访问 /case_status 与 /cases/status/batch 一律 401；
+    #    ?token= 已被废弃，即便值正确也不能当凭据。
+    assert anon.get(f"/case_status?case_id={c1}").status_code == 401
+    assert anon.post("/cases/status/batch", json={"case_ids": [c1]}).status_code == 401
+    assert anon.get(
+        f"/case_status?case_id={c1}&token={log_server_env['global_token']}"
+    ).status_code == 401
 
     # 2. P1 票据可查自身工单 /case_status
-    ok_resp = client.get(
-        f"/case_status?case_id={c1}",
-        headers={"Authorization": f"Bearer {p1_ticket_c1}"},
-    )
+    ok_resp = client.get(f"/case_status?case_id={c1}", headers=bearer(p1_ticket_c1))
     assert ok_resp.status_code == 200
 
     # 3. P1 票据跨工单查询被拒绝（401 filename_mismatch）
-    cross_resp = client.get(
-        f"/case_status?case_id={c2}",
-        headers={"Authorization": f"Bearer {p1_ticket_c1}"},
-    )
+    cross_resp = client.get(f"/case_status?case_id={c2}", headers=bearer(p1_ticket_c1))
     assert cross_resp.status_code == 401
     assert cross_resp.get_json()["reason"] == "filename_mismatch"
 
     # 4. P1 票据访问批量接口被拒绝（403）
     batch_p1_resp = client.post(
-        "/cases/status/batch",
-        json={"case_ids": [c1]},
-        headers={"Authorization": f"Bearer {p1_ticket_c1}"},
+        "/cases/status/batch", json={"case_ids": [c1]}, headers=bearer(p1_ticket_c1)
     )
     assert batch_p1_resp.status_code == 403
     assert batch_p1_resp.get_json()["reason"] == "batch_requires_global_token"
 
-    # 5. 全局 Bearer 访问 /case_status 与 /cases/status/batch 正常放行
-    global_headers = {"Authorization": "Bearer global-secret-token"}
+    # 5. 全局 Bearer 只读：读口正常，写口一律拒绝
+    global_headers = log_server_env["read_headers"]
     assert client.get(f"/case_status?case_id={c2}", headers=global_headers).status_code == 200
     assert (
         client.post("/cases/status/batch", json={"case_ids": [c1, c2]}, headers=global_headers).status_code
         == 200
     )
+    write_with_global = client.post(
+        "/init_upload",
+        data={"filename": f"{c1}.zip", "file_size": "16", "sha256": "a" * 64},
+        headers=global_headers,
+    )
+    assert write_with_global.status_code == 403
+    assert write_with_global.get_json()["reason"] == "p1_ticket_required"
 
     # 6. 路径穿越与非法工单号全部 400（含 URL 编码换行注入 %0A）
     for bad in ("../../etc", "Q1899010100001", "Q2026112800021\n", "Q2026112800021/x", "bad"):
         bad_resp = client.get("/case_status", query_string={"case_id": bad}, headers=global_headers)
         assert bad_resp.status_code == 400, f"应拒绝非法 case_id={bad!r}"
 
-    # 7. P1 票据初始化上传时强制标注 upload_source=p1_ticket（不可被表单伪造为 web_manual）
+    # 7. 写口来源完全由票据派生：表单伪造 upload_source/task_id 一律被覆盖
     init_resp = client.post(
         "/init_upload",
-        data={"filename": f"{c1}.zip", "file_size": "16", "upload_source": "web_manual"},
-        headers={"Authorization": f"Bearer {p1_ticket_c1}"},
+        data={
+            "filename": f"{c1}.zip",
+            "file_size": "16",
+            "sha256": "a" * 64,
+            "upload_source": "web_manual",
+            "task_id": "forged-task",
+        },
+        headers=bearer(p1_ticket_c1),
     )
     assert init_resp.status_code == 200
     uid = init_resp.get_json()["upload_id"]
     sess_doc = json.loads((log_server_env["session_dir"] / f"{uid}.json").read_text(encoding="utf-8"))
+    # 票据带 chn=p1_ticket 但无 tid：服务端只认票据通道，绝不采信表单自报值。
     assert sess_doc["upload_source"] == "p1_ticket"
+    assert sess_doc["task_id"] is None
     assert sess_doc["status"] == "uploading"
+    assert sess_doc["declared_sha256"] == "a" * 64
+    assert sess_doc["allow_replace"] is False
+
+    # 8. 票据密钥缺失时受保护端点 fail-closed（写口 503 / 读口 401）并告警
+    saved_secret = app_mod.P1_TICKET_SECRET
+    app_mod.P1_TICKET_SECRET = ""
+    try:
+        assert anon.post(
+            "/init_upload", data={"filename": f"{c1}.zip", "file_size": "16"}
+        ).status_code == 503
+        assert anon.get(f"/case_status?case_id={c1}").status_code == 401
+    finally:
+        app_mod.P1_TICKET_SECRET = saved_secret
+
+
+def test_init_upload_force_requires_ticket_permission(log_server_env: dict) -> None:
+    """表单 force=1 不能替代票据 perm=force（SRC-2026-6674）。"""
+    client = log_server_env["client"]
+    case_id = "Q2026120300101"
+    headers = log_server_env["write_headers"](
+        case_id,
+        filename=f"{case_id}.zip",
+        permissions=["upload"],
+        expected_sha256="a" * 64,
+    )
+    resp = client.post(
+        "/init_upload",
+        data={
+            "filename": f"{case_id}.zip",
+            "file_size": "16",
+            "sha256": "a" * 64,
+            "force": "1",
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 403
+    assert resp.get_json()["reason"] == "force_not_permitted"
+
+
+def test_init_upload_rejects_sha_conflict_and_missing_sha(log_server_env: dict) -> None:
+    """票据 sha 优先且与表单冲突时拒绝；没有声明摘要一律不发会话。"""
+    client = log_server_env["client"]
+    case_id = "Q2026120300102"
+    conflicting = log_server_env["write_headers"](
+        case_id, filename=f"{case_id}.zip", expected_sha256="a" * 64
+    )
+    conflict_resp = client.post(
+        "/init_upload",
+        data={"filename": f"{case_id}.zip", "file_size": "16", "sha256": "b" * 64},
+        headers=conflicting,
+    )
+    assert conflict_resp.status_code == 403
+    assert conflict_resp.get_json()["reason"] == "sha256_mismatch"
+
+    no_sha = log_server_env["write_headers"](case_id, filename=f"{case_id}.zip")
+    missing_resp = client.post(
+        "/init_upload",
+        data={"filename": f"{case_id}.zip", "file_size": "16"},
+        headers=no_sha,
+    )
+    assert missing_resp.status_code == 400
+    assert missing_resp.get_json()["error"] == "sha256_required"
+
+
+def test_process_rejects_non_zip_even_with_matching_sha(log_server_env: dict) -> None:
+    """摘要相符也不接受非 zip 容器；归档规范名不能被垃圾字节占用。"""
+    client = log_server_env["client"]
+    process_mod = log_server_env["process_mod"]
+    case_id = "Q2026120300103"
+    payload = b"pentest 2026-12-09 not a zip"
+    digest = hashlib.sha256(payload).hexdigest()
+    headers = log_server_env["write_headers"](
+        case_id,
+        filename=f"{case_id}.zip",
+        channel="p2_relay",
+        permissions=["upload"],
+        expected_sha256=digest,
+    )
+
+    dispatched: list[str] = []
+    original_popen = log_server_env["app_mod"].subprocess.Popen
+
+    def fake_popen(args, **kwargs):
+        dispatched.append(args[-1] if isinstance(args, (list, tuple)) else str(args))
+        return io.StringIO()
+
+    log_server_env["app_mod"].subprocess.Popen = fake_popen
+    try:
+        init_resp = client.post(
+            "/init_upload",
+            data={"filename": f"{case_id}.zip", "file_size": str(len(payload)), "sha256": digest},
+            headers=headers,
+        )
+        assert init_resp.status_code == 200
+        upload_id = init_resp.get_json()["upload_id"]
+        chunk_resp = client.post(
+            "/upload_chunk",
+            data={
+                "upload_id": upload_id,
+                "chunk_index": "0",
+                "chunk_total": "1",
+                "chunk": (io.BytesIO(payload), "chunk0.bin"),
+            },
+            headers=headers,
+        )
+        assert chunk_resp.status_code == 200
+        assert chunk_resp.get_json()["status"] == "complete"
+        assert process_mod.process(upload_id) is False
+    finally:
+        log_server_env["app_mod"].subprocess.Popen = original_popen
+
+    session_doc = json.loads(
+        (log_server_env["session_dir"] / f"{upload_id}.json").read_text(encoding="utf-8")
+    )
+    assert session_doc["status"] == "failed"
+    assert "不是 zip" in session_doc["error"]
+    assert not (log_server_env["upload_dir"] / case_id / f"{case_id}.zip").exists()

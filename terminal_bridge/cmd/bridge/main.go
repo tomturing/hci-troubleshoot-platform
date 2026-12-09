@@ -67,7 +67,7 @@ func main() {
 	mode := flag.String("mode", bruntime.EnvOrDefault("HCI_BRIDGE_MODE", bruntime.DesktopMode), "运行模式：desktop 或 cluster")
 	listenAddress := flag.String("listen-address", strings.TrimSpace(os.Getenv("HCI_BRIDGE_LISTEN_ADDRESS")), "监听地址；默认 desktop=127.0.0.1，cluster=0.0.0.0")
 	port := flag.Int("port", bruntime.EnvIntOrDefault("HCI_BRIDGE_PORT", app.DefaultWSPort), "HTTP/WebSocket 监听端口")
-	allowedOrigins := flag.String("allowed-origins", strings.TrimSpace(os.Getenv("HCI_BRIDGE_ALLOWED_ORIGINS")), "允许的 Origin，逗号分隔；支持 * 和 same-origin")
+	allowedOrigins := flag.String("allowed-origins", strings.TrimSpace(os.Getenv("HCI_BRIDGE_ALLOWED_ORIGINS")), "允许的 Origin，逗号分隔；仅接受完整 http/https Origin 或 same-origin，* 已禁用")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("terminal_bridge %s (commit: %s, built: %s)\n", getVersion(), CommitID, BuildTime)
@@ -117,7 +117,8 @@ func main() {
 		"built":           BuildTime,
 		"mode":            config.Mode,
 		"listen":          config.Address(),
-		"allowed_origins": config.AllowedOriginsRaw,
+		"allowed_origins":     config.AllowedOriginsRaw,
+		"pairing_token_source": config.PairingTokenSource,
 		"log_dir":         obslog.DefaultHub.LogDir,
 		"log_path":        obslog.DefaultHub.LogPath,
 		"log_dir_source":  obslog.DefaultHub.LogDirSource,

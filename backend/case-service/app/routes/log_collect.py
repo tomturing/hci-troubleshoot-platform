@@ -49,7 +49,11 @@ from ..schemas.log_collect import (
 )
 from ..schemas.log_collect_display import build_display_payload
 from ..schemas.log_collect_errors import build_problem
-from ..security.auth import get_client_id, verify_case_exists
+from ..security.auth import (
+    get_client_id,
+    require_case_data_access,
+    verify_case_exists,
+)
 from ..services.log_collect_custom_scenario_service import (
     CustomScenarioNotFoundError,
     LogCollectCustomScenarioService,
@@ -181,6 +185,8 @@ def _build_relay_service() -> LogCollectRelayService:
             settings.LOG_COLLECT_RELAY_URL,
             token=settings.LOG_COLLECT_RELAY_TOKEN,
         ),
+        # P2 上传现签 per-task 票据，写口不再依赖 5888 首页的全局 token。
+        ticket_service=get_p1_ticket_service(),
     )
 
 
@@ -1248,7 +1254,12 @@ async def create_task(
             response.config_sha256 = config_plan[1]
         response.path_count = config_plan[2]
     _attach_display(response, task)
-    _attach_p1_ticket(response, tickets)
+    await _attach_p1_ticket(
+        response,
+        tickets,
+        client_id=client_id,
+        session=service.repository.session,
+    )
     # 证据票据只在创建时签发：bridge 用它上报探测/速率/包内容/进程日志，
     # 票据同时绑定 task_id、创建者 client_id 与真实 client_epoch（>=1），
     # 无论是跨端接管还是同端重接管，旧代际票据均立即失效。
@@ -1337,7 +1348,13 @@ async def _case_archive_verified(case_id: str, session) -> bool:
     return result.first() is not None
 
 
-def _attach_p1_ticket(response: LogCollectTaskResponse, tickets: P1TicketService) -> None:
+async def _attach_p1_ticket(
+    response: LogCollectTaskResponse,
+    tickets: P1TicketService,
+    *,
+    client_id: str,
+    session,
+) -> None:
     """给 P1 任务附上直传票据；不满足条件时留空，由调用方决定是否降级。
 
     为什么不在缺票据时直接改 ``upload_mode``：路径是用户在创建那一刻做出的
@@ -1345,12 +1362,37 @@ def _attach_p1_ticket(response: LogCollectTaskResponse, tickets: P1TicketService
     回答"这次能不能带凭据出门"，把降级交给真正会发包的一方。
 
     票据不进库：它 12 小时就过期，存下来只会让后续读到一张废票。
+
+    SRC-2026-6672：票据是"读这单数据"的等价物——拿到它就能把字节写进该
+    工单归档。因此签发前必须过与读接口同一个门禁。建任务本身仍只校验工单
+    存在（保留壳工单授权链与跨客户端补采），门禁拒绝仅表现为"不签票、走 P2"，
+    不阻断任务创建，也不把 404 抛给前端。
     """
     if response.upload_mode != "acli_direct":
         return
+    try:
+        await require_case_data_access(response.case_id, client_id, session)
+    except HTTPException:
+        # 门禁内部已按调用链记录拒绝审计；这里只补一条"降级"结论，避免重复
+        # 回显 owned/shell_case 等内部判定信号。
+        logger.warning(
+            "P1 票据签发前门禁拒绝，降级 P2 case=%s client=%s trace_id=%s",
+            response.case_id,
+            client_id,
+            getattr(response, "trace_id", None) or "-",
+        )
+        response.p1_ticket = None
+        response.p1_ticket_expires_at = None
+        return
     filename = archive_filename_for(response.case_id)
     try:
-        response.p1_ticket = tickets.issue(response.case_id, filename)
+        response.p1_ticket = tickets.issue(
+            response.case_id,
+            filename,
+            task_id=str(response.task_id),
+            channel="p1_ticket",
+            permissions=["upload"],
+        )
         response.p1_ticket_expires_at = tickets.verify(response.p1_ticket, filename=filename).expires_at
     except P1TicketError as exc:
         # 未配置密钥 / 输入异常都不阻断建任务：任务仍可走 P2。
@@ -1842,8 +1884,14 @@ async def list_artifacts(
     第一性原理：P1 是节点直传日志服务器，平台**不留副本**，所以 object_* 为 NULL；
     P2 才会有对象 key/size/sha。此前只能进容器 `ls`，导致"有没有包"无法产品化回答。
     """
-    await verify_case_exists(case_id, service.repository.session)
-    items, _ = await service.list_tasks(case_id, created_by=client_id, limit=limit)
+    access = await require_case_data_access(case_id, client_id, service.repository.session)
+    # active-client 被显式登记为该工单的接管者，可读本工单下全部任务与产物；
+    # 其余身份仍按创建者隔离，防止陌生身份借共用工单号枚举他人制品。
+    items, _ = await service.list_tasks(
+        case_id,
+        created_by=None if access["is_active_client"] else client_id,
+        limit=limit,
+    )
     return {
         "items": [
             {
@@ -1925,8 +1973,12 @@ async def list_probes(
     """探测历史：把"节点清单为什么空、日志服务器为什么不可达"变成可回看的事实。
 
     数据源是 bridge 事件表（jsonb extra），只取下发前探测与下发两条事件。
+    探测记录含节点清单、目标 IP 等敏感事实，必须与任务/产物共用同一门禁：
+    此前只校验工单存在，跨租户凭单号即可枚举。
     """
-    await verify_case_exists(case_id, service.repository.session)
+    await require_case_data_access(case_id, client_id, service.repository.session)
+    # 探测表没有 created_by/user_id 列，过滤条件不能凭空杜撰；
+    # 越权防护完全由上面的工单级门禁承担。
     rows = (
         (
             await service.repository.session.execute(
@@ -2006,25 +2058,11 @@ async def list_tasks(
     若当前身份是该工单唯一生效客户端（通过同目标 HCI SSH 接管），返回该工单下全部任务
     （支持多任务切换与手动上传归档查看）；否则按创建者隔离，防止陌生身份越权枚举。
     """
-    await verify_case_exists(case_id, service.repository.session)
-    is_active = False
-    session = getattr(getattr(service, "repository", None), "session", None)
-    if session is not None:
-        try:
-            active_res = await session.execute(
-                text(
-                    "SELECT 1 FROM case_log_collect_client "
-                    "WHERE case_id = :case_id AND client_id = :client_id AND is_active = true LIMIT 1"
-                ),
-                {"case_id": case_id, "client_id": client_id},
-            )
-            first_fn = getattr(active_res, "first", None)
-            is_active = bool(callable(first_fn) and first_fn() is not None)
-        except Exception:  # noqa: BLE001 - 客户端活跃态查询异常时保守退回按创建者过滤
-            is_active = False
+    # active-client 判定不再内联 SQL：统一复用门禁结果，避免两条口径漂移。
+    access = await require_case_data_access(case_id, client_id, service.repository.session)
     items, total = await service.list_tasks(
         case_id,
-        created_by=None if is_active else client_id,
+        created_by=None if access["is_active_client"] else client_id,
         limit=limit,
         offset=offset,
     )

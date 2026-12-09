@@ -1,12 +1,16 @@
 package app
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -23,14 +27,27 @@ const (
 	// 它约束的是连接级状态 ctx.LastInputRejectAt，由域 handler 直接使用。
 )
 
+const (
+	// 桌面默认 Origin 必须是显式白名单：浏览器能从任意页面发起本机 WebSocket，
+	// 因此不能用通配符把本机 SSH 能力开放给所有站点。
+	defaultDesktopAllowedOriginsRaw = "https://acli.sangfor.com.cn:4443,https://acli.sangfor.com.cn:3443,http://hci.local,http://hci.local:4888,http://localhost:5173,http://127.0.0.1:5173,http://localhost:4888,http://127.0.0.1:4888"
+	defaultClusterAllowedOriginsRaw = "same-origin"
+)
+
+// DefaultDesktopAllowedOrigins 暴露桌面默认白名单，供测试与文档核对；运行期以规范化结果为准。
+var DefaultDesktopAllowedOrigins = strings.Split(defaultDesktopAllowedOriginsRaw, ",")
+
 const portBindRetryAttempts = 3
 
 type runtimeConfig struct {
-	Mode              string
-	ListenAddress     string
-	Port              int
-	AllowedOrigins    []string
-	AllowedOriginsRaw string
+	Mode               string
+	ListenAddress      string
+	Port               int
+	AllowedOrigins     []string
+	AllowedOriginsRaw  string
+	AllowedHosts       []string
+	PairingToken       string
+	PairingTokenSource string
 }
 
 // BridgeSelfPort 记录启动时最终生效的监听端口，供对端不可达辅助探测回查 bridge 自身 /health/live（修复 E）。
@@ -60,33 +77,137 @@ func NormalizeRuntimeConfig(mode, listenAddress string, port int, allowedOrigins
 	allowedOrigins = strings.TrimSpace(allowedOrigins)
 	if allowedOrigins == "" {
 		if mode == bruntime.ClusterMode {
-			allowedOrigins = "same-origin"
+			allowedOrigins = defaultClusterAllowedOriginsRaw
 		} else {
-			allowedOrigins = "*"
+			allowedOrigins = defaultDesktopAllowedOriginsRaw
 		}
 	}
-	origins := make([]string, 0, 4)
-	for _, item := range strings.Split(allowedOrigins, ",") {
-		item = strings.TrimRight(strings.TrimSpace(item), "/")
-		if item != "" {
-			origins = append(origins, item)
-		}
+	origins, normalizedOriginsRaw, err := normalizeAllowedOriginList(allowedOrigins)
+	if err != nil {
+		return runtimeConfig{}, err
 	}
-	if len(origins) == 0 {
-		return runtimeConfig{}, fmt.Errorf("至少需要配置一个允许的 Origin")
+
+	pairingToken := strings.TrimSpace(os.Getenv("HCI_BRIDGE_WS_TOKEN"))
+	if strings.ContainsAny(pairingToken, "\r\n\x00") {
+		return runtimeConfig{}, fmt.Errorf("HCI_BRIDGE_WS_TOKEN 含控制字符")
+	}
+	pairingTokenSource := "none"
+	if pairingToken != "" {
+		pairingTokenSource = "env"
+	} else if mode == bruntime.DesktopMode {
+		// 桌面桥没有服务端会话可绑定：启动时生成 256 位随机配对令牌，
+		// 只经本机 /status（Host + Origin 双重校验）交给平台页面，
+		// 任意外部网页既猜不到也读不到。集群模式沿用网关同源鉴权，不强加令牌。
+		bytes := make([]byte, 32)
+		if _, err := rand.Read(bytes); err != nil {
+			return runtimeConfig{}, fmt.Errorf("生成桌面配对令牌失败: %w", err)
+		}
+		pairingToken = hex.EncodeToString(bytes)
+		pairingTokenSource = "generated"
+	}
+	allowedHosts := []string(nil)
+	if mode == bruntime.DesktopMode {
+		allowedHosts = desktopAllowedHosts(port)
 	}
 
 	return runtimeConfig{
-		Mode:              mode,
-		ListenAddress:     listenAddress,
-		Port:              port,
-		AllowedOrigins:    origins,
-		AllowedOriginsRaw: allowedOrigins,
+		Mode:               mode,
+		ListenAddress:      listenAddress,
+		Port:               port,
+		AllowedOrigins:     origins,
+		AllowedOriginsRaw:  normalizedOriginsRaw,
+		AllowedHosts:       allowedHosts,
+		PairingToken:       pairingToken,
+		PairingTokenSource: pairingTokenSource,
 	}, nil
 }
 
 func (c runtimeConfig) Address() string {
 	return net.JoinHostPort(c.ListenAddress, strconv.Itoa(c.Port))
+}
+
+// normalizeAllowedOriginList 把配置解析为规范化 Origin 列表。
+// 通配符与畸形 Origin 一律启动期失败，避免运行期出现宽松回显。
+func normalizeAllowedOriginList(raw string) ([]string, string, error) {
+	origins := make([]string, 0, 4)
+	seen := make(map[string]struct{})
+	for _, item := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		normalized, err := validateAllowedOrigin(trimmed)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		origins = append(origins, normalized)
+	}
+	if len(origins) == 0 {
+		return nil, "", fmt.Errorf("至少需要配置一个允许的 Origin")
+	}
+	return origins, strings.Join(origins, ","), nil
+}
+
+// validateAllowedOrigin 接受 same-origin 或完整的 http/https Origin，拒绝通配符和非 Origin 形式。
+func validateAllowedOrigin(raw string) (string, error) {
+	item := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if item == "*" {
+		return "", fmt.Errorf("不允许配置通配符 Origin %q", item)
+	}
+	if strings.EqualFold(item, "same-origin") {
+		return "same-origin", nil
+	}
+	parsed, err := url.Parse(item)
+	if err != nil {
+		return "", fmt.Errorf("Origin %q 格式非法: %w", item, err)
+	}
+	if parsed.User != nil || parsed.Opaque != "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return "", fmt.Errorf("Origin %q 不能包含路径、查询、片段或用户信息", item)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("Origin %q 仅支持 http/https", item)
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Host))
+	if host == "" || parsed.Hostname() == "" || strings.HasSuffix(host, ":") {
+		return "", fmt.Errorf("Origin %q 缺少合法 Host", item)
+	}
+	if portText := parsed.Port(); portText != "" {
+		port, err := strconv.Atoi(portText)
+		if err != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("Origin %q 端口非法", item)
+		}
+	}
+	return scheme + "://" + host, nil
+}
+
+// desktopAllowedHosts 构造本机 Host 白名单：仅允许 127.0.0.1/localhost 加当前端口或备用端口。
+func desktopAllowedHosts(port int) []string {
+	if port < 1 || port > 65535 {
+		port = DefaultWSPort
+	}
+	ports := []int{port, BackupWSPort}
+	hosts := []string{"127.0.0.1", "localhost"}
+	allowed := make([]string, 0, 4)
+	seen := make(map[string]struct{})
+	for _, host := range hosts {
+		for _, candidatePort := range ports {
+			if candidatePort < 1 || candidatePort > 65535 {
+				continue
+			}
+			value := net.JoinHostPort(host, strconv.Itoa(candidatePort))
+			if _, ok := seen[value]; ok {
+				continue
+			}
+			seen[value] = struct{}{}
+			allowed = append(allowed, value)
+		}
+	}
+	return allowed
 }
 
 // isAddressInUse 判断 bind 错误是否为"该地址当前不可绑定"，这是端口自愈
@@ -247,26 +368,85 @@ func AcquireListener(config runtimeConfig, allowBackup bool) (listener net.Liste
 	return nil, resolved, false, fmt.Errorf("端口 %d 不可绑定（被占用或被系统保留）: %w", config.Port, err)
 }
 
-func (c runtimeConfig) OriginAllowed(origin, requestHost string) bool {
-	if origin == "" {
-		// 非浏览器客户端可能不发送 Origin；鉴权和访问控制由上层网络边界负责。
+// HostAllowed 执行 Host 白名单校验。桌面模式拒绝 DNS rebinding 域名；集群模式要求 Host 非空，
+// 具体同源关系由 AllowedOrigin 的 same-origin 分支比较。
+func (c runtimeConfig) HostAllowed(requestHost string) bool {
+	requestHost = strings.TrimSpace(requestHost)
+	if requestHost == "" {
+		return false
+	}
+	if c.Mode != bruntime.DesktopMode {
 		return true
 	}
-	normalizedOrigin := strings.TrimRight(strings.TrimSpace(origin), "/")
-	for _, allowed := range c.AllowedOrigins {
-		switch allowed {
-		case "*":
+	host, portText, err := net.SplitHostPort(requestHost)
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 || portText != strconv.Itoa(port) {
+		return false
+	}
+	normalized := net.JoinHostPort(strings.ToLower(strings.Trim(host, "[]")), strconv.Itoa(port))
+	hosts := c.AllowedHosts
+	if len(hosts) == 0 {
+		hosts = desktopAllowedHosts(c.Port)
+	}
+	for _, allowed := range hosts {
+		if strings.EqualFold(normalized, allowed) {
 			return true
-		case "same-origin":
-			parsed, err := url.Parse(normalizedOrigin)
-			if err == nil && strings.EqualFold(parsed.Host, requestHost) {
-				return true
-			}
-		default:
-			if strings.EqualFold(normalizedOrigin, allowed) {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+// AllowedOrigin 返回可精确回显的 Origin；空 Origin、异源、畸形 Origin 与空 Host 均不通过。
+func (c runtimeConfig) AllowedOrigin(origin, requestHost string) (string, bool) {
+	normalizedOrigin := strings.TrimRight(strings.TrimSpace(origin), "/")
+	if normalizedOrigin == "" || requestHost == "" {
+		return "", false
+	}
+	for _, allowed := range c.AllowedOrigins {
+		if strings.EqualFold(allowed, "same-origin") {
+			parsed, err := url.Parse(normalizedOrigin)
+			if err != nil || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+				continue
+			}
+			scheme := strings.ToLower(parsed.Scheme)
+			if (scheme != "http" && scheme != "https") || parsed.Host == "" || !strings.EqualFold(parsed.Host, requestHost) {
+				continue
+			}
+			return normalizedOrigin, true
+		}
+		if strings.EqualFold(normalizedOrigin, allowed) {
+			return allowed, true
+		}
+	}
+	return "", false
+}
+
+// OriginAllowed 只判断 Origin 是否允许；空 Origin 不再沿用历史放行逻辑。
+func (c runtimeConfig) OriginAllowed(origin, requestHost string) bool {
+	_, ok := c.AllowedOrigin(origin, requestHost)
+	return ok
+}
+
+// PairingTokenValid 用常量时间比较握手令牌，避免通过响应时延逐字节探测令牌。
+func (c runtimeConfig) PairingTokenValid(candidate string) bool {
+	expected := strings.TrimSpace(c.PairingToken)
+	if expected == "" || candidate == "" {
+		return false
+	}
+	if len(expected) != len(candidate) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1
+}
+
+// ensureTraceID 保证每条新增拒绝日志都有唯一调用链字段。
+func ensureTraceID(traceID string) string {
+	traceID = strings.TrimSpace(traceID)
+	if traceID != "" {
+		return traceID
+	}
+	return NewConnID()
 }

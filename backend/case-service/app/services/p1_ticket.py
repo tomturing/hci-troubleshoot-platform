@@ -56,13 +56,43 @@ class P1TicketError(Exception):
 
 @dataclass(frozen=True)
 class P1TicketClaims:
-    """验签通过后的票据内容。"""
+    """验签通过后的票据内容。
+
+    SRC-2026-6674 增量字段全部可选且有默认值：旧票据（载荷里没有
+    ``perm``/``tid``/``chn``/``sha``）验签后 ``permissions == ("upload",)``，
+    即"仅允许上传、不允许 force/覆盖"，两端都不必停机轮换。
+    """
 
     case_id: str
     filename: str
     expires_at: int
     ticket_id: str
     issued_at: int
+    permissions: tuple[str, ...] = ("upload",)
+    task_id: str | None = None
+    channel: str | None = None
+    expected_sha256: str | None = None
+
+
+def _clean_permissions(raw: Any) -> list[str]:
+    """把 perm 收敛成去重、去空的字符串列表；非法类型一律视为空。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    for item in raw:
+        value = str(item).strip()
+        if value and value not in cleaned:
+            cleaned.append(value)
+    return cleaned
+
+
+def _optional_text(raw: Any) -> str | None:
+    value = str(raw or "").strip()
+    return value or None
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -105,11 +135,22 @@ class P1TicketService:
         *,
         now: int | None = None,
         ttl_seconds: int | None = None,
+        permissions: list[str] | tuple[str, ...] | None = None,
+        task_id: str | None = None,
+        channel: str | None = None,
+        expected_sha256: str | None = None,
     ) -> str:
         """签发一张绑定「工单 + 产物名」的票据。
 
         ``filename`` 必须显式给出而不是由 case_id 推导：产物名是平台与 5888
         之间唯一的对账键，两边各推一次就可能因为后缀/大小写不一致而对不上。
+
+        增量 claims（SRC-2026-6674）全部可选，旧调用只传 case_id/filename 时
+        载荷与旧版逐字节一致，保证滚动升级期间两侧都能验签：
+          - ``perm``：权限列表，缺省 = 不写该键（验签端视为仅 upload、无 force）；
+          - ``tid``：任务号，用于 5888 服务端覆盖伪造的 task_id；
+          - ``chn``：通道（p1_ticket / p2_relay），用于服务端派生 upload_source；
+          - ``sha``：期望摘要，服务端据此绑定合片结果，防止票据被复用到别的包。
         """
         if not self.enabled:
             raise P1TicketError("disabled", "未配置 P1 票据密钥，不能签发直传票据")
@@ -128,6 +169,18 @@ class P1TicketService:
             "exp": expires_at,
             "jti": uuid.uuid4().hex,
         }
+        perms = _clean_permissions(permissions)
+        if perms:
+            payload["perm"] = perms
+        clean_task_id = _optional_text(task_id)
+        if clean_task_id:
+            payload["tid"] = clean_task_id
+        clean_channel = _optional_text(channel)
+        if clean_channel:
+            payload["chn"] = clean_channel
+        clean_sha = _optional_text(expected_sha256)
+        if clean_sha:
+            payload["sha"] = clean_sha.lower()
         encoded = _b64url_encode(
             json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         )
@@ -195,12 +248,19 @@ class P1TicketService:
         if not case_id:
             raise P1TicketError("malformed", "票据缺少 case_id")
 
+        raw_perms = payload.get("perm")
+        permissions = tuple(_clean_permissions(raw_perms)) if raw_perms is not None else ("upload",)
         return P1TicketClaims(
             case_id=case_id,
             filename=claimed_filename,
             expires_at=expires_at,
             ticket_id=str(payload.get("jti") or ""),
             issued_at=int(payload.get("iat") or 0),
+            # 旧票据没有 perm：只给 upload，绝不隐式带上 force/覆盖能力。
+            permissions=permissions,
+            task_id=_optional_text(payload.get("tid")),
+            channel=_optional_text(payload.get("chn")),
+            expected_sha256=_optional_text(payload.get("sha")),
         )
 
 
