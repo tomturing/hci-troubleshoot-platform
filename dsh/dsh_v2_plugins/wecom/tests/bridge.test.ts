@@ -91,8 +91,18 @@ class FakeClient {
   async sendMessage(chatid: string, body: SendMsgBody): Promise<never> {
     if (body.msgtype === 'markdown') {
       await this.sendMessageGate
-      this.operations.push(`markdown:${body.markdown.content}`)
-      this.activeMarkdown.push({ chatid, content: body.markdown.content })
+      const content = body.markdown.content
+      const feedback = (body.markdown as { feedback?: { id?: string } }).feedback
+      this.operations.push(`markdown:${content}`)
+      this.activeMarkdown.push({ chatid, content })
+      // 主动 markdown 都是完整消息；思考提示不算最终答复。
+      const finish = !content.startsWith('当前正在思考分析中')
+      this.replies.push({
+        content,
+        finish,
+        items: undefined,
+        ...(feedback?.id === undefined ? {} : { feedback: { id: feedback.id } }),
+      })
     }
     if (body.msgtype === 'template_card') this.activeCards.push({ chatid, card: body.template_card })
     return {} as never
@@ -269,17 +279,17 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
-  it('sends an inline PNG and MD5 through the official image reply fields', async () => {
+  it('sends a PNG through the official media API after the text reply', async () => {
     const client = new FakeClient()
     const bridge = new WeComHarnessBridge(commandContext('resolved-secret'), testConfig(), () => client as never)
     await bridge.start()
     await client.message(textMessage('/bot-image-test', 'm-image'))
 
-    const item = client.replies[0]?.items?.[0]
-    expect(item?.msgtype).toBe('image')
-    expect(Buffer.from(item?.image.base64 ?? '', 'base64').subarray(0, 8))
+    expect(client.replies[0]?.content).toContain('蓝色测试图片发送成功')
+    expect(client.uploads).toEqual([expect.objectContaining({ type: 'image', filename: 'wecom-image-test.png' })])
+    expect(Buffer.from(client.uploads[0]?.data ?? []).subarray(0, 8))
       .toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    expect(item?.image.md5).toMatch(/^[0-9a-f]{32}$/)
+    expect(client.activeMedia).toEqual([{ chatid: 'u1', type: 'image', mediaId: 'media-1' }])
     await bridge.stop()
   })
 
@@ -290,7 +300,7 @@ describe('WeComHarnessBridge', () => {
     await client.message(textMessage('/bot-file-test', 'm-file'))
 
     expect(client.uploads).toEqual([expect.objectContaining({
-      data: Buffer.from('DeepSeek Harness WeCom file upload test\n', 'utf8'),
+      data: Buffer.from('WeCom file upload test\n', 'utf8'),
       type: 'file',
       filename: 'wecom-file-test.txt',
     })])
@@ -309,12 +319,41 @@ describe('WeComHarnessBridge', () => {
     expect(client.replies[0]).toMatchObject({
       content: '当前正在思考分析中，分析完成以后会回复您结果，请稍候...',
       finish: false,
-      feedback: { id: expect.stringMatching(/^dshfb/u) },
     })
     expect(client.replies[1]?.content).toBe('# Model reply\n\n- first\n- second')
-    expect(client.replies[1]?.items).toHaveLength(1)
-    expect(client.activeMarkdown).toEqual([])
+    expect(client.replies[1]?.finish).toBe(true)
+    expect(client.replies[1]?.feedback).toEqual({ id: expect.stringMatching(/^dshfb/u) })
+    expect(client.activeMarkdown.map(item => item.content)).toEqual([
+      '当前正在思考分析中，分析完成以后会回复您结果，请稍候...',
+      '# Model reply\n\n- first\n- second',
+    ])
     expect(client.activeCards).toEqual([])
+    await bridge.stop()
+  })
+
+  it('keeps internal retrieval, runtime and model brand names out of WeCom replies', async () => {
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(
+      agentContext(undefined, [], [
+        'WeKnora 排查思路检索：是',
+        'weknora 排查思路检索：否',
+        'DeepSeek Harness 企微机器人',
+        '后续由 Harness 使用现场 E 证据求证',
+        '### 云小服 初步推测（Harness）',
+        '处理建议',
+      ].join('\n')),
+      testConfig(),
+      () => client as never,
+    )
+    await bridge.start()
+    await client.message(textMessage('继续分析', 'm-sanitize'))
+
+    const content = client.replies.at(-1)?.content ?? ''
+    expect(content).toContain('排查思路检索：是')
+    expect(content).toContain('排查思路检索：否')
+    expect(content).not.toMatch(/weknora/iu)
+    expect(content).not.toMatch(/harness/iu)
+    expect(content).not.toMatch(/deepseek/iu)
     await bridge.stop()
   })
 
@@ -324,20 +363,25 @@ describe('WeComHarnessBridge', () => {
     const bridge = new WeComHarnessBridge(agentContext(undefined, [{
       type: 'assistant/message',
       data: { message: { content: [
-        { type: 'text', text: 'WeKnora 排查思路检索：本轮未指定，按部署默认开启。\n\n## 诊断起点\n- 故障现象：存储异常\n\n### Harness 初步推测\n| 可能原因 | 验证目标 |\n|---|---|\n| 路径超时 | 读取日志 |' },
+        { type: 'text', text: 'WeKnora 排查思路检索：本轮未指定，按部署默认开启。\n\n## 诊断起点\n- 故障现象：存储异常\n\n### 云小服 初步推测（Harness）\n| 可能原因 | 验证目标 |\n|---|---|\n| 路径超时 | 读取日志 |' },
         { type: 'tool-call', name: 'support_inventory', arguments: '{}' },
       ] } },
     }], oldReport), testConfig(), () => client as never)
     await bridge.start()
     await client.message(textMessage('请排查存储异常', 'm-plan'))
 
-    expect(client.replies.at(-1)?.content).toMatch(/^## 初始排查计划/u)
-    expect(client.replies.at(-1)?.content).toContain('### 云小服 初步推测')
-    expect(client.replies.at(-1)?.content).not.toContain('Harness 初步推测')
-    expect(client.replies.at(-1)?.finish).toBe(true)
-    expect(client.activeMarkdown[0]?.content).toBe('## 一、当前原因判断\n\n原因正文\n\n## 二、下一步与风险\n\n建议正文\n\n## 三、主要依据\n\n依据正文\n\n## 四、验证过程\n\n验证正文')
-    expect(client.operations.findIndex(operation => operation.startsWith('markdown:')))
-      .toBeGreaterThan(client.operations.findIndex(operation => operation.startsWith('stream:finish:')))
+    expect(client.replies).toHaveLength(3)
+    expect(client.replies[1]?.content).toMatch(/^## 初始排查计划/u)
+    expect(client.replies[1]?.content).toContain('### 云小服 初步推测')
+    expect(client.replies[1]?.content).not.toContain('Harness 初步推测')
+    expect(client.replies[1]?.content).not.toMatch(/harness/iu)
+    expect(client.replies[1]?.content).not.toMatch(/weknora/iu)
+    expect(client.replies[1]?.finish).toBe(true)
+    expect(client.replies.at(-1)?.content).toContain('## 一、当前原因判断')
+    expect(client.activeMarkdown.at(-1)?.content).toBe('## 一、当前原因判断\n\n原因正文\n\n## 二、下一步与风险\n\n建议正文\n\n## 三、主要依据\n\n依据正文\n\n## 四、验证过程\n\n验证正文')
+    const planIndex = client.operations.findIndex(operation => operation.startsWith('markdown:## 初始排查计划'))
+    const reportIndex = client.operations.findIndex(operation => operation.startsWith('markdown:## 一、当前原因判断'))
+    expect(reportIndex).toBeGreaterThan(planIndex)
     await bridge.stop()
   })
 
@@ -383,9 +427,8 @@ describe('WeComHarnessBridge', () => {
       const bridge = new WeComHarnessBridge(agentContext(undefined, intermediate, '追问结论', priorEvents), testConfig(), () => client as never)
       await bridge.start()
       await client.message(textMessage(question, `m-${needsPlan}`))
-      expect(client.operations.some(operation => operation.startsWith('stream:finish:## 初始排查计划'))).toBe(needsPlan)
-      expect((client.activeMarkdown.length > 0)).toBe(needsPlan)
-      expect((client.activeMarkdown[0]?.content ?? client.replies.at(-1)?.content)).toBe('追问结论')
+      expect(client.replies.some(reply => reply.content.startsWith('## 初始排查计划'))).toBe(needsPlan)
+      expect(client.replies.at(-1)?.content).toBe('追问结论')
       await bridge.stop()
     }
   })
@@ -401,21 +444,21 @@ describe('WeComHarnessBridge', () => {
     )
     await bridge.start()
     await client.message(groupTextMessage('新问题：补充 eth5 的时间线', 'm-group-followup'))
-    expect(client.operations.some(operation => operation.startsWith('stream:finish:## 初始排查计划'))).toBe(false)
-    expect(client.replies.at(-1)?.content).toBe('继续原工单结论')
+    expect(client.replies.some(reply => reply.content.startsWith('## 初始排查计划'))).toBe(false)
+    expect(client.replies.some(reply => reply.content === '继续原工单结论')).toBe(true)
     await client.message(groupTextMessage('/new', 'm-group-new'))
-    expect(client.replies.at(-1)?.content).toContain('企微群沿用首轮排查计划')
+    expect(client.replies.some(reply => reply.content.includes('企微群沿用首轮排查计划'))).toBe(true)
     await bridge.stop()
   })
 
-  it('holds report delivery until the initial plan stream is finished', async () => {
+  it('holds report delivery until the initial plan message is finished', async () => {
     const client = new FakeClient()
     let releasePlan!: () => void
     const planGate = new Promise<void>(resolve => { releasePlan = resolve })
-    const sendStream = client.replyStream.bind(client)
-    client.replyStream = async (...args) => {
-      if (args[3] === true && args[2].startsWith('## 初始排查计划')) await planGate
-      return sendStream(...args)
+    const send = client.sendMessage.bind(client)
+    client.sendMessage = async (chatid, body) => {
+      if (body.msgtype === 'markdown' && body.markdown.content.startsWith('## 初始排查计划')) await planGate
+      return send(chatid, body)
     }
     const plan = '## 初始排查计划\n\n### 诊断起点\n- 故障现象：存储异常\n\n### 云小服 初步推测\n- 可能原因：路径超时'
     const bridge = new WeComHarnessBridge(agentContext(undefined, [
@@ -428,17 +471,17 @@ describe('WeComHarnessBridge', () => {
     const pending = client.message(textMessage('请排查存储异常', 'm-plan-order'))
     await new Promise(resolve => setTimeout(resolve, 0))
 
-    expect(client.activeMarkdown).toHaveLength(0)
     expect(client.operations.some(operation => operation.includes('一、当前原因判断'))).toBe(false)
+    expect(client.operations.some(operation => operation.startsWith('markdown:## 初始排查计划'))).toBe(false)
 
     releasePlan()
     await pending
 
-    const planIndex = client.operations.findIndex(operation => operation.startsWith('stream:finish:## 初始排查计划'))
+    const planIndex = client.operations.findIndex(operation => operation.startsWith('markdown:## 初始排查计划'))
     const reportIndex = client.operations.findIndex(operation => operation.startsWith('markdown:一、当前原因判断'))
     expect(planIndex).toBeGreaterThanOrEqual(0)
     expect(reportIndex).toBeGreaterThan(planIndex)
-    expect(client.activeMarkdown[0]?.content).toContain('一、当前原因判断')
+    expect(client.activeMarkdown.at(-1)?.content).toContain('一、当前原因判断')
     await bridge.stop()
   })
 
@@ -456,17 +499,17 @@ describe('WeComHarnessBridge', () => {
       } : undefined,
     })
     if (failure === 'send-failed') {
-      const original = client.replyStream.bind(client)
-      client.replyStream = async (...args) => {
-        if (args[3] === true && args[2].startsWith('## 初始排查计划')) throw new Error('channel unavailable')
-        return original(...args)
+      const original = client.sendMessage.bind(client)
+      client.sendMessage = async (chatid, body) => {
+        if (body.msgtype === 'markdown' && body.markdown.content.startsWith('## 初始排查计划')) throw new Error('channel unavailable')
+        return original(chatid, body)
       }
     }
     const bridge = new WeComHarnessBridge(context as never, testConfig({ cwd: process.cwd(), sendRetries: 0 }), () => client as never)
     try {
       await bridge.start()
       await client.message(groupTextMessage('目录：tests；问题：分析日志', 'plan-failure'))
-      expect(client.replies.at(-1)?.content).toContain(failure === 'missing' ? '未生成初始排查计划' : '初始排查计划发送失败')
+      expect(client.replies.some(reply => reply.content.includes(failure === 'missing' ? '未生成初始排查计划' : '初始排查计划发送失败'))).toBe(true)
       expect(client.activeMarkdown.some(item => item.content.includes('# Model reply'))).toBe(false)
       if (failure === 'send-failed') expect(states.get('plan_delivery')).toMatchObject({ status: 'pending', text: plan })
       else expect(states.get('plan_delivery')).toBeUndefined()
@@ -490,7 +533,7 @@ describe('WeComHarnessBridge', () => {
       await bridge.start()
       await client.message(groupTextMessage('目录：tests；问题：分析日志', 'plan-success'))
       expect(states.get('plan_delivery')).toMatchObject({ status: 'delivered', text: plan })
-      const planIndex = client.operations.findIndex(item => item.startsWith('stream:finish:## 初始排查计划'))
+      const planIndex = client.operations.findIndex(item => item.startsWith('markdown:## 初始排查计划'))
       const replyIndex = client.operations.findIndex(item => item.startsWith('markdown:# Model reply'))
       expect(planIndex).toBeGreaterThanOrEqual(0)
       expect(replyIndex).toBeGreaterThan(planIndex)
@@ -502,10 +545,12 @@ describe('WeComHarnessBridge', () => {
       const client = new FakeClient()
       const delivered = vi.fn()
       const ctx = Object.assign(agentContext(), { get: (name: string) => name === 'hciCaseCore' ? { markDeliveredBySummary: delivered } : undefined })
-      const send = client.replyStream.bind(client)
-      client.replyStream = async (...args) => {
-        if (failFinal && args[3] === true) throw new Error('test delivery failed')
-        return send(...args)
+      const send = client.sendMessage.bind(client)
+      client.sendMessage = async (chatid, body) => {
+        if (failFinal && body.msgtype === 'markdown' && body.markdown.content.startsWith('# Model reply')) {
+          throw new Error('test delivery failed')
+        }
+        return send(chatid, body)
       }
       const bridge = new WeComHarnessBridge(ctx, testConfig({ sendRetries: 0 }), () => client as never)
       await bridge.start()
@@ -544,20 +589,14 @@ describe('WeComHarnessBridge', () => {
     await client.message(groupTextMessage('@云服务虾兵蟹将 继续分析', 'm-group-followup'))
     await client.message(groupTextMessage('目录：src；问题：换一个目录', 'm-group-switch'))
 
-    const finished = client.replies.filter(reply => reply.finish === true)
-    expect(finished[0]?.content).toContain('# Model reply')
-    expect(finished[1]?.content).toContain('# Model reply')
-    expect(finished[2]?.content).toContain('不能切换')
+    expect(client.replies.filter(reply => reply.content.includes('# Model reply'))).toHaveLength(2)
+    expect(client.replies.some(reply => reply.content.includes('不能切换'))).toBe(true)
     expect(JSON.stringify(context.agents.get().followup.mock.calls[0]?.[0])).toContain('weknora排查思路是否检索：否')
-    expect(client.activeMarkdown).toHaveLength(3)
     expect(client.activeMarkdown[0]).toEqual({
       chatid: 'group-a',
       content: expect.stringMatching(/^分析会话已经建立，会话ID：wecom-v2-group-/u),
     })
-    expect(client.activeMarkdown.slice(1).map(item => item.content)).toEqual([
-      '原提问人，分析结果已回复，请查看上方消息。',
-      '原提问人，分析结果已回复，请查看上方消息。',
-    ])
+    expect(client.activeMarkdown.filter(item => item.content === '原提问人，分析结果已回复，请查看上方消息。')).toHaveLength(2)
     await bridge.stop()
   })
 
@@ -640,7 +679,7 @@ describe('WeComHarnessBridge', () => {
         ...(confirmation.includes(ticket) ? { requestedTicket: ticket } : {}),
       }))
       expect(runRepair).toHaveBeenCalledTimes(1)
-      expect(client.replies.at(-1)?.content).toContain(`已确认 ${ticket}`)
+      expect(client.replies.some(reply => reply.content.includes(`已确认 ${ticket}`))).toBe(true)
     } finally {
       await bridge.stop()
       await rm(workspace, { recursive: true, force: true })
@@ -662,12 +701,12 @@ describe('WeComHarnessBridge', () => {
     await client.message({ ...textMessage('返修 Q2026120400008\n设备 SN123', 'repair-forward-1'), chattype: 'group', chatid: 'group-a' })
     expect(forwardRepair).toHaveBeenCalledWith(expect.objectContaining({ ticket: 'Q2026120400008', message: '返修 Q2026120400008\n设备 SN123', requestId: 'repair-forward-1', create: true }))
     expect(recordRepairSession).toHaveBeenCalled()
-    expect(client.replies.at(-1)?.content).toContain('已建立并复用 Windows DSH 会话')
+    expect(client.replies.some(reply => reply.content.includes('已建立并复用 Windows DSH 会话'))).toBe(true)
     expect(client.activeMarkdown.at(-1)?.content).toContain('实际建单由 Windows 决定')
     await client.message({ ...textMessage('返修 Qabc', 'repair-forward-invalid'), chattype: 'group', chatid: 'group-a' })
     expect(client.replies.at(-1)?.content).toContain('返修命令格式不正确')
     await client.message({ ...textMessage('返修列表', 'repair-forward-list'), chattype: 'group', chatid: 'group-a' })
-    expect(client.replies.at(-1)?.content).toContain('当前群没有已登记的返修会话')
+    expect(client.replies.at(-1)?.content).toContain('当前群没有进行中的返修会话')
     await client.message({
       ...textMessage('卡慢盘', 'repair-quote-followup'),
       chattype: 'group',
@@ -676,6 +715,110 @@ describe('WeComHarnessBridge', () => {
     })
     expect(forwardRepair).toHaveBeenLastCalledWith(expect.objectContaining({ ticket: 'Q2026120400008', message: expect.stringContaining('卡慢盘'), create: false }))
     expect(forwardRepair).toHaveBeenLastCalledWith(expect.objectContaining({ message: expect.stringContaining('【返修｜Q2026120400008｜Windows DSH】') }))
+    await bridge.stop()
+  })
+
+  it('返修帮助返回完整命令说明，不进入返修转发或日志分析', async () => {
+    const client = new FakeClient()
+    const context = agentContext() as unknown as { agents: { create: ReturnType<typeof vi.fn> } }
+    const bridge = new WeComHarnessBridge(context as never, testConfig(), () => client as never)
+    await bridge.start()
+    for (const [text, msgid] of [
+      ['返修帮助', 'repair-help'],
+      ['返修 /help', 'repair-help-slash'],
+      ['返修 help', 'repair-help-alias'],
+      ['help 返修', 'repair-help-command'],
+      ['/help 返修', 'repair-help-command-slash'],
+    ] as const) {
+      await client.message(groupTextMessage(text, msgid))
+      const reply = client.replies.at(-1)?.content ?? ''
+      expect(reply).toContain('【返修帮助｜Windows DSH】')
+      expect(reply).toContain('结束返修 R7K2')
+      expect(reply).toContain('补充 R7K2')
+    }
+    expect(context.agents.create).not.toHaveBeenCalled()
+    await bridge.stop()
+  })
+
+  it('返修列表默认只看进行中，支持历史、工单筛选和编号操作', async () => {
+    const activeRows = Array.from({ length: 25 }, (_, index) => ({
+      ticket: `Q20261204${String(index + 1).padStart(5, '0')}`,
+      repairNo: `R2${String(index + 1).padStart(3, '0')}`,
+      status: 'connected',
+      actor: '张工',
+      updatedAt: 1_000_000 - index,
+      endedAt: null as number | null,
+    }))
+    const historyRows = Array.from({ length: 5 }, (_, index) => ({
+      ticket: `Q20261205${String(index + 1).padStart(5, '0')}`,
+      repairNo: `R3${String(index + 1).padStart(3, '0')}`,
+      status: 'ended',
+      actor: '李工',
+      updatedAt: 900_000 - index,
+      endedAt: 900_000 - index,
+    }))
+    const rows = [...activeRows, ...historyRows]
+    const findRow = (args: { ticket?: string; repairNo?: string }) => rows.find(item =>
+      args.ticket !== undefined ? item.ticket === args.ticket : item.repairNo === args.repairNo)
+    const forwardRepair = vi.fn(async (args: { ticket: string }) => ({
+      status: 'accepted', ticket: args.ticket, repairNo: 'R2001',
+    }))
+    const repairStatus = vi.fn(async (args: { ticket: string }) => ({
+      status: 'connected', ticket: args.ticket, repairNo: 'R2001',
+    }))
+    const endRepairSession = vi.fn((args: { ticket?: string; repairNo?: string }) => {
+      const row = findRow(args)
+      if (row === undefined) return undefined
+      row.status = 'ended'
+      row.endedAt = Date.now()
+      row.updatedAt = Date.now()
+      return row
+    })
+    const context = Object.assign(agentContext() as object, {
+      get: (name: string) => name === 'hciCaseCore' ? {
+        listRepairSessions: () => rows,
+        findRepairSession: findRow,
+        endRepairSession,
+        repairStatus,
+        forwardRepair,
+      } : undefined,
+    })
+    const client = new FakeClient()
+    const bridge = new WeComHarnessBridge(context as never, testConfig(), () => client as never)
+    await bridge.start()
+
+    await client.message(groupTextMessage('返修列表', 'repair-list-page'))
+    const page = client.replies.at(-1)?.content ?? ''
+    expect(page).toContain('【返修会话列表｜本群】')
+    expect(page).toContain('共 25 条，仅显示最近 20 条')
+    expect(page).toContain('R2001｜Q2026120400001｜connected')
+    expect(page).not.toContain('R2025')
+    expect(page).not.toContain('R3001')
+
+    await client.message(groupTextMessage('返修列表 历史', 'repair-list-history'))
+    expect(client.replies.at(-1)?.content).toContain('【返修历史｜本群】')
+    expect(client.replies.at(-1)?.content).toContain('R3001｜Q2026120500001｜ended')
+
+    await client.message(groupTextMessage('返修列表 Q2026120500001', 'repair-list-ticket'))
+    expect(client.replies.at(-1)?.content).toContain('【返修会话列表｜本群｜Q2026120500001】')
+
+    await client.message(groupTextMessage('返修状态 R2001', 'repair-status-no'))
+    expect(client.replies.at(-1)?.content).toContain('【返修 R2001｜Q2026120400001】会话状态：connected')
+
+    await client.message(groupTextMessage('补充 R2001 补充材料', 'repair-followup-no'))
+    expect(forwardRepair).toHaveBeenCalledWith(expect.objectContaining({ ticket: 'Q2026120400001', create: false }))
+    expect(client.replies.at(-1)?.content).toContain('本次补充已转发到原 Windows DSH 会话')
+
+    await client.message(groupTextMessage('补充 R9999 不存在', 'repair-followup-missing'))
+    expect(client.replies.at(-1)?.content).toContain('没有找到该返修编号')
+
+    await client.message(groupTextMessage('结束返修 R2002', 'repair-end-no'))
+    expect(endRepairSession).toHaveBeenCalledWith(expect.objectContaining({ ticket: 'Q2026120400002' }))
+    expect(client.replies.at(-1)?.content).toContain('已结束本群返修跟踪')
+    await client.message(groupTextMessage('返修列表', 'repair-list-after-end'))
+    expect(client.replies.at(-1)?.content).not.toContain('R2002')
+    await client.message(groupTextMessage('返修列表 历史', 'repair-history-after-end'))
+    expect(client.replies.at(-1)?.content).toContain('R2002')
     await bridge.stop()
   })
 

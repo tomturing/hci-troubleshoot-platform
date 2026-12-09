@@ -70,7 +70,7 @@ export function createPlanGate(configuredDefault = true) {
     }
     const caseRequirement = state.weknora
       ? '新问题默认先做一次 hci_quick_ask，再展示“### 案例候选”；已调用或检索失败时复用结果或注明限制，不要重试已耗尽的预检额度。'
-      : '本轮已关闭 WeKnora 排查思路检索，计划中注明该状态即可。'
+      : '本轮已关闭排查思路检索，计划中注明该状态即可。'
     return `正式取证前必须先向用户展示“## 初始排查计划”，包含“### 诊断起点”与“### 云小服 初步推测”、可能原因、验证目标与区分判据。${caseRequirement}计划可与下一次工具调用放在同一条 Assistant 消息中。`
   }
 }
