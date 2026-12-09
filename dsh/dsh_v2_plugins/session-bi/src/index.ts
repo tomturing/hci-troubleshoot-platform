@@ -17,6 +17,7 @@ import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
 import { shouldPrepareWebTask } from './parser.js'
 import { TicketOwnerClient } from './ticket-owner.js'
 import { prepareSessionWorkspace } from './session-workspace.js'
+import { serializeConversationEvent } from './conversation-serialize.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -343,26 +344,3 @@ function createConversationRoute(persistence: SessionPersistenceCompat, path: st
   }
 }
 
-function serializeConversationEvent(event: SessionEvent): Record<string, unknown> {
-  const data = event.data as Record<string, unknown>
-  const message = (data.message ?? data) as Record<string, unknown>
-  const content = Array.isArray(message.content) ? message.content : []
-  const blocks = content.map(block => {
-    const value = block as Record<string, unknown>
-    return {
-      type: typeof value.type === 'string' ? value.type : 'unknown',
-      text: typeof value.text === 'string' ? value.text.slice(0, 12000) : undefined,
-      name: typeof value.name === 'string' ? value.name : undefined,
-      arguments: typeof value.arguments === 'string' ? value.arguments.slice(0, 4000) : undefined,
-    }
-  })
-  return {
-    type: event.type,
-    time: event.time,
-    turn: typeof data.turn === 'number' ? data.turn : undefined,
-    step: typeof data.step === 'number' ? data.step : undefined,
-    reason: typeof (data.reason as Record<string, unknown> | undefined)?.kind === 'string'
-      ? (data.reason as Record<string, unknown>).kind : undefined,
-    blocks,
-  }
-}
