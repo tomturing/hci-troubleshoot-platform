@@ -112,19 +112,19 @@ func main() {
 	delivery.DeliveryRunnerInstance = delivery.NewDeliveryRunner(bridge.Hub, deliveryReconnector{b: bridge})
 	delivery.DeliveryRunnerInstance.Start()
 	obslog.Emit("INFO", "bridge.startup", "terminal_bridge 已启动", "", "", "", "", map[string]any{
-		"version":         getVersion(),
-		"commit":          CommitID,
-		"built":           BuildTime,
-		"mode":            config.Mode,
-		"listen":          config.Address(),
-		"allowed_origins":     config.AllowedOriginsRaw,
+		"version":              getVersion(),
+		"commit":               CommitID,
+		"built":                BuildTime,
+		"mode":                 config.Mode,
+		"listen":               config.Address(),
+		"allowed_origins":      config.AllowedOriginsRaw,
 		"pairing_token_source": config.PairingTokenSource,
-		"log_dir":         obslog.DefaultHub.LogDir,
-		"log_path":        obslog.DefaultHub.LogPath,
-		"log_dir_source":  obslog.DefaultHub.LogDirSource,
-		"log_level":       obslog.DefaultHub.LogLevelName(),
-		"pid":             os.Getpid(),
-		"goos":            runtime.GOOS,
+		"log_dir":              obslog.DefaultHub.LogDir,
+		"log_path":             obslog.DefaultHub.LogPath,
+		"log_dir_source":       obslog.DefaultHub.LogDirSource,
+		"log_level":            obslog.DefaultHub.LogLevelName(),
+		"pid":                  os.Getpid(),
+		"goos":                 runtime.GOOS,
 		// 起跑线资源快照：与 resource.sample / bridge.shutdown 对齐，
 		// 才能回答"是不是一路涨到崩溃"。
 		"goroutines": runtime.NumGoroutine(),
