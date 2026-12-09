@@ -91,6 +91,37 @@ func validateInjectedCommand(restricted bool, command string) error {
 	return nil
 }
 
+// restrictedSessionAllowed 把桌面直连的会话操作收敛到“本连接绑定工单 + 本连接拥有的会话”。
+// 只按 case_id/node_ip 查全局 Hub 会让拿到配对令牌的消息猜中键后打到别人的终端；
+// 集群桥仍由网关同源与 RBAC 约束，不在这里重复限制。
+func restrictedSessionAllowed(ctx *wsctx.Context, msg models.InMessage, key string, sess *sshx.SSHSession) bool {
+	if !ctx.SensitiveRestricted {
+		return true
+	}
+	bound := ctx.Sub.BoundCase()
+	if bound == "" || key == "" || sess == nil {
+		return false
+	}
+	if msg.CaseID != "" && msg.CaseID != bound {
+		return false
+	}
+	if key != bound && !strings.HasPrefix(key, bound+"@") {
+		return false
+	}
+	owned := ctx.Owned.Snapshot()[key]
+	return owned == sess && ctx.Hub.Get(key) == sess
+}
+
+// rejectRestrictedSession 记录并回执被拒绝的会话操作，避免桌面直连的越权输入静默丢失。
+func rejectRestrictedSession(ctx *wsctx.Context, msg models.InMessage, inputType string) {
+	obslog.Emit("WARN", "ssh_input.scope_rejected", "拒绝桌面直连的跨连接会话输入", msg.TraceID, msg.CaseID, msg.NodeIP, ctx.CUI, map[string]any{
+		"input_type": inputType, "bound_case": ctx.Sub.BoundCase(), "conn_id": ctx.ConnID,
+	})
+	models.SendMsg(ctx.WS, models.OutMessage{
+		Type: "ssh_input_rejected", CaseID: msg.CaseID, Message: "会话不属于当前连接，输入未送达远端",
+	})
+}
+
 // handleConnect 建立一条到节点的 SSH 会话，并把连接级状态（活跃键、认证快照、
 // 工单归属）一并挂到这条 WebSocket 上。
 func handleConnect(ctx *wsctx.Context, msg models.InMessage, deps SessionDeps) {
@@ -211,6 +242,10 @@ func handleInput(ctx *wsctx.Context, msg models.InMessage) {
 		}
 		return
 	}
+	if !restrictedSessionAllowed(ctx, msg, key, s) {
+		rejectRestrictedSession(ctx, msg, "ssh_input")
+		return
+	}
 	if key != session.SessionKey(msg.CaseID, "") && key != session.SessionKey(msg.CaseID, msg.NodeIP) {
 		log.Printf("[Bridge] ssh_input 兜底命中会话: case=%s key=%s active=%s", msg.CaseID, key, ctx.ActiveKey)
 	}
@@ -248,6 +283,10 @@ func handleResize(ctx *wsctx.Context, msg models.InMessage) {
 		obslog.Emit("WARN", "ssh_resize.session_missing", "SSH 会话不存在，忽略窗口尺寸同步", msg.TraceID, msg.CaseID, msg.NodeIP, ctx.CUI, map[string]any{
 			"cols": msg.Cols, "rows": msg.Rows, "active_key": ctx.ActiveKey,
 		})
+		return
+	}
+	if !restrictedSessionAllowed(ctx, msg, key, s) {
+		rejectRestrictedSession(ctx, msg, "ssh_resize")
 		return
 	}
 
@@ -291,6 +330,10 @@ func handleInjectCommand(ctx *wsctx.Context, msg models.InMessage) {
 				Message: "SSH 会话不存在，命令未送达远端（请重新连接终端）",
 			})
 		}
+		return
+	}
+	if !restrictedSessionAllowed(ctx, msg, key, s) {
+		rejectRestrictedSession(ctx, msg, "ssh_inject_command")
 		return
 	}
 	if key != session.SessionKey(msg.CaseID, "") && key != session.SessionKey(msg.CaseID, msg.NodeIP) {
