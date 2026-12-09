@@ -1,7 +1,10 @@
 package terminal
 
 import (
+	"fmt"
 	"log"
+	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -39,9 +42,99 @@ func SessionRoutes(deps SessionDeps) []wsctx.Route {
 	}
 }
 
+// validateConnectTarget 在桌面直连下把 bridge 当内网跳板的目标收敛到"非本机、非链路本地"。
+// SRC-2026-6673 的 PoC 用 127.0.0.1:2222 证明可借工程师办公机探内网；集群桥由网关
+// 同源与 RBAC 约束，不在这里重复限制，避免打断受管 Service 的运维连接。
+func validateConnectTarget(restricted bool, host string, port int) error {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return fmt.Errorf("缺少连接目标")
+	}
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("端口 %d 非法", port)
+	}
+	if strings.ContainsAny(host, " \t\r\n\x00;&|`$(){}[]<>\"'\\") {
+		return fmt.Errorf("目标地址含非法字符")
+	}
+	if !restricted {
+		return nil
+	}
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return fmt.Errorf("禁止连接本机回环目标")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return fmt.Errorf("禁止连接回环、链路本地或未指定地址")
+	}
+	return nil
+}
+
+// validateInjectedCommand 只让桌面直连注入平台生成的 acli 命令；任意 shell 命令
+// 必须在平台页面走 SSH 终端人工输入，桥不替网页执行第二条命令链。
+func validateInjectedCommand(restricted bool, command string) error {
+	if strings.TrimSpace(command) == "" {
+		return fmt.Errorf("命令为空")
+	}
+	if len(command) > 16*1024 {
+		return fmt.Errorf("命令过长")
+	}
+	if strings.ContainsAny(command, "\r\n\x00") {
+		return fmt.Errorf("命令含控制字符")
+	}
+	if restricted && !strings.HasPrefix(strings.TrimSpace(command), "acli ") {
+		return fmt.Errorf("桌面直连仅允许注入 acli 命令，其它命令请在 SSH 终端手工输入")
+	}
+	return nil
+}
+
+// restrictedSessionAllowed 把桌面直连的会话操作收敛到“本连接绑定工单 + 本连接拥有的会话”。
+// 只按 case_id/node_ip 查全局 Hub 会让拿到配对令牌的消息猜中键后打到别人的终端；
+// 集群桥仍由网关同源与 RBAC 约束，不在这里重复限制。
+func restrictedSessionAllowed(ctx *wsctx.Context, msg models.InMessage, key string, sess *sshx.SSHSession) bool {
+	if !ctx.SensitiveRestricted {
+		return true
+	}
+	bound := ctx.Sub.BoundCase()
+	if bound == "" || key == "" || sess == nil {
+		return false
+	}
+	if msg.CaseID != "" && msg.CaseID != bound {
+		return false
+	}
+	if key != bound && !strings.HasPrefix(key, bound+"@") {
+		return false
+	}
+	owned := ctx.Owned.Snapshot()[key]
+	return owned == sess && ctx.Hub.Get(key) == sess
+}
+
+// rejectRestrictedSession 记录并回执被拒绝的会话操作，避免桌面直连的越权输入静默丢失。
+func rejectRestrictedSession(ctx *wsctx.Context, msg models.InMessage, inputType string) {
+	obslog.Emit("WARN", "ssh_input.scope_rejected", "拒绝桌面直连的跨连接会话输入", msg.TraceID, msg.CaseID, msg.NodeIP, ctx.CUI, map[string]any{
+		"input_type": inputType, "bound_case": ctx.Sub.BoundCase(), "conn_id": ctx.ConnID,
+	})
+	models.SendMsg(ctx.WS, models.OutMessage{
+		Type: "ssh_input_rejected", CaseID: msg.CaseID, Message: "会话不属于当前连接，输入未送达远端",
+	})
+}
+
 // handleConnect 建立一条到节点的 SSH 会话，并把连接级状态（活跃键、认证快照、
 // 工单归属）一并挂到这条 WebSocket 上。
 func handleConnect(ctx *wsctx.Context, msg models.InMessage, deps SessionDeps) {
+	if err := validateConnectTarget(ctx.SensitiveRestricted, msg.Host, msg.Port); err != nil {
+		atomic.AddUint64(&metrics.PromMetrics.SshConnectionErrors, 1)
+		obslog.Emit("WARN", "ssh_connect.target_rejected", "SSH 目标未通过安全校验", msg.TraceID, msg.CaseID, msg.NodeIP, ctx.CUI, map[string]any{
+			"host": msg.Host, "port": msg.Port, "error": err.Error(), "conn_id": ctx.ConnID,
+		})
+		models.SendMsg(ctx.WS, models.OutMessage{
+			Type: "ssh_error", CaseID: msg.CaseID, Message: "SSH 目标未通过安全校验", Detail: err.Error(),
+		})
+		return
+	}
 	connectCtx, connectSpan := telemetry.StartClient(
 		obslog.ContextFromMessage(msg), "terminal_bridge.ssh.connect",
 		telemetry.String("case.id", msg.CaseID), telemetry.String("server.Address", msg.Host),
@@ -149,6 +242,10 @@ func handleInput(ctx *wsctx.Context, msg models.InMessage) {
 		}
 		return
 	}
+	if !restrictedSessionAllowed(ctx, msg, key, s) {
+		rejectRestrictedSession(ctx, msg, "ssh_input")
+		return
+	}
 	if key != session.SessionKey(msg.CaseID, "") && key != session.SessionKey(msg.CaseID, msg.NodeIP) {
 		log.Printf("[Bridge] ssh_input 兜底命中会话: case=%s key=%s active=%s", msg.CaseID, key, ctx.ActiveKey)
 	}
@@ -188,6 +285,10 @@ func handleResize(ctx *wsctx.Context, msg models.InMessage) {
 		})
 		return
 	}
+	if !restrictedSessionAllowed(ctx, msg, key, s) {
+		rejectRestrictedSession(ctx, msg, "ssh_resize")
+		return
+	}
 
 	atomic.AddUint64(&metrics.PromMetrics.SshResizeTotal, 1)
 	if err := s.Resize(msg.Cols, msg.Rows); err != nil {
@@ -206,6 +307,15 @@ func handleResize(ctx *wsctx.Context, msg models.InMessage) {
 }
 
 func handleInjectCommand(ctx *wsctx.Context, msg models.InMessage) {
+	if err := validateInjectedCommand(ctx.SensitiveRestricted, msg.Command); err != nil {
+		obslog.Emit("WARN", "ssh_inject_command.rejected", "SSH 命令注入被拒绝", msg.TraceID, msg.CaseID, msg.NodeIP, ctx.CUI, map[string]any{
+			"error": err.Error(), "command_len": len(msg.Command), "conn_id": ctx.ConnID,
+		})
+		models.SendMsg(ctx.WS, models.OutMessage{
+			Type: "ssh_input_rejected", CaseID: msg.CaseID, Message: "命令未送达远端：" + err.Error(),
+		})
+		return
+	}
 	s, key := ctx.Hub.ResolveInput(msg, ctx.ActiveKey, ctx.Owned)
 	if s == nil {
 		if ctx.LastInputRejectAt.IsZero() || time.Since(ctx.LastInputRejectAt) >= wsctx.InputRejectNoticeInterval {
@@ -222,6 +332,10 @@ func handleInjectCommand(ctx *wsctx.Context, msg models.InMessage) {
 		}
 		return
 	}
+	if !restrictedSessionAllowed(ctx, msg, key, s) {
+		rejectRestrictedSession(ctx, msg, "ssh_inject_command")
+		return
+	}
 	if key != session.SessionKey(msg.CaseID, "") && key != session.SessionKey(msg.CaseID, msg.NodeIP) {
 		log.Printf("[Bridge] ssh_inject_command 兜底命中会话: case=%s key=%s active=%s", msg.CaseID, key, ctx.ActiveKey)
 	}
@@ -229,6 +343,14 @@ func handleInjectCommand(ctx *wsctx.Context, msg models.InMessage) {
 }
 
 func handleResume(ctx *wsctx.Context, msg models.InMessage) {
+	// SRC-2026-6673：resume 会绑定日志回放归属；不能让同一条连接随意换工单，
+	// 否则攻击者可借别人已登录的连接读取另一工单的历史证据。
+	if bound := ctx.Sub.BoundCase(); bound != "" && msg.CaseID != "" && bound != msg.CaseID {
+		obslog.Emit("WARN", "resume.case_mismatch", "拒绝跨工单 resume", msg.TraceID, msg.CaseID, msg.NodeIP, ctx.CUI, map[string]any{
+			"bound_case": bound, "conn_id": ctx.ConnID,
+		})
+		return
+	}
 	// P0-2: 浏览器重连时触发历史日志回放
 	if msg.CaseID != "" {
 		ctx.Sub.BindCase(msg.CaseID)

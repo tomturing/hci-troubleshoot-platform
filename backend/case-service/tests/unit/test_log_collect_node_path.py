@@ -142,7 +142,11 @@ async def test_list_tasks_returns_trusted_path_only_with_evidence(monkeypatch):
     """无证据时字段必须为空，且平台对象 key 绝不能冒充节点路径。"""
     from app.routes import log_collect as routes
 
-    monkeypatch.setattr(routes, "verify_case_exists", AsyncMock())
+    monkeypatch.setattr(
+        routes,
+        "require_case_data_access",
+        AsyncMock(return_value={"is_active_client": False, "data_access": True}),
+    )
     session = SimpleNamespace(execute=AsyncMock())
     session.execute.return_value = SimpleNamespace(first=lambda: (1,))
     item = _task_response()
@@ -162,7 +166,11 @@ async def test_list_tasks_returns_trusted_path_only_with_evidence(monkeypatch):
 async def test_list_tasks_returns_none_without_node_evidence(monkeypatch):
     from app.routes import log_collect as routes
 
-    monkeypatch.setattr(routes, "verify_case_exists", AsyncMock())
+    monkeypatch.setattr(
+        routes,
+        "require_case_data_access",
+        AsyncMock(return_value={"is_active_client": False, "data_access": True}),
+    )
     session = SimpleNamespace(execute=AsyncMock())
     session.execute.return_value = SimpleNamespace(first=lambda: None)
     item = _task_response()

@@ -129,62 +129,47 @@ try:
 except OSError:  # pragma: no cover - 只在文件系统异常时发生
     _BUILD_ID = 'unknown'
 
-# 上传鉴权 Token（P3 安全项）。
-# 仅当显式设置 ACLI_UPLOAD_TOKEN 时启用鉴权；未设置则保持向后兼容（无鉴权）。
-# 启用后前端页面会自动注入该 token，所有上传/状态接口需携带
-# Authorization: Bearer <token> 或 ?token=<token>。
+# 全局读口令（服务端读口）：只由运维通过环境变量注入，绝不写进页面/日志/测试固定值。
+# 与上传票据完全分离：写口（precheck/init_upload/upload_chunk/upload_status）只认
+# 平台签发的 p1.v1. 票据，全局口令拿到也打不开写口。
 AUTH_TOKEN = os.environ.get('ACLI_UPLOAD_TOKEN', '')
 
 # ── P1 直传票据（2026-11-03）───────────────────────────────────────────────
-# 为什么需要它：节点 acli 直传时不会带任何认证头，只认 `-u` 给的地址；
-# 5888 启用 ACLI_UPLOAD_TOKEN 后 P1 全量 401（现场 Q2026110300278）。
-# acli 1.0.0 起支持 `-L|--url-header`，可由 bridge 注入请求头，因此 P1 只需
-# 一个"平台签发、本服务验签"的短期凭据即可恢复，不必改 acli。
-#
 # 设计边界：
 # - 只验签、不回查平台：回查会把"5888 能否访问平台"变成新的单点故障；
 # - 票据绑定产物名：init_upload 阶段即校验，防止拿 A 工单的票据传 B 的包；
-# - 与全局 ACLI_UPLOAD_TOKEN 并存：P2 代传与手工上传页继续用旧通道。
+# - 票据自描述权限/通道/任务号/期望摘要（2026-12-09，SRC-2026-6674）：
+#   写口的一切来源判定都从票据派生，客户端表单字段只当"声明"被校验。
 # 与平台侧 backend/case-service/app/services/p1_ticket.py 必须逐字节一致。
 P1_TICKET_SECRET = os.environ.get('ACLI_P1_TICKET_SECRET', '').strip()
 P1_TICKET_PREFIX = 'p1.v1.'
 P1_TICKET_CLOCK_SKEW = 300  # 平台与本机时钟未强制对齐，留 5 分钟宽限
 
-# ── P1 直传鉴权开关（两阶段，2026-11-06）──────────────────────────────────
-#
-# 背景（源码审查 + 黑盒实测相互印证）：
-#   acli 的 remote_transfer.py 中 http_transfer / TransferToSangfor.upload_init /
-#   chunk_upload 把 headers={} 硬编码、未接 auth=；-u 只认 3 个 sangfor 域名并
-#   硬编码 /init_upload。实测 -H / -L / -U / -P / 自定义 path 全部无效：create
-#   会解析这些参数，但真正发请求的传输层不带任何认证信息。因此只要 5888 要求
-#   凭据，P1 直传就 100% 在 /init_upload 被 401 打回并降级 P2。
-#
-# 阶段一（当前，ACLI_P1_REQUIRE_AUTH=0）：
-#   允许"完全无认证头"的直传请求命中上传链路白名单，保证 P1 可用。
-#   票据验签、全局 Bearer 校验的代码全部保留且继续生效：P2 代传与页面人工
-#   上传仍走 Bearer；若哪个 acli 版本能带出票据，会优先命中票据通道。
-#
-# 阶段二（acli 修好 headers/auth 并分发后，ACLI_P1_REQUIRE_AUTH=1）：
-#   恢复强制鉴权，匿名直传一律 401。无需改代码，一条命令切换：
-#     sudo /acli/switch_p1_auth.sh on    # 写 drop-in + 重启
-#     sudo /acli/switch_p1_auth.sh off   # 回退
-#
-# 放宽期间的兜底：产物名格式/大小/分片校验仍由各上传端点执行；每次匿名放行
-# 都记审计日志（工单号 + 来源 IP）；会话清理不变。另注意首页 HTML 本来就内联
-# 全局 token，这层鉴权本质只挡"不读页面的扫描脚本"，放宽的安全损失有限。
-P1_REQUIRE_AUTH = os.environ.get('ACLI_P1_REQUIRE_AUTH', '0').strip() == '1'
-P1_ANONYMOUS_EXACT = frozenset({'/precheck', '/init_upload', '/upload_chunk'})
-P1_ANONYMOUS_PREFIX = ('/upload_status/',)
+# ── 严格鉴权（2026-12-09，SRC-2026-6674）────────────────────────────────────
+# 第一性原理：只有"改变 5888 持久状态"的请求才需要写权限；写权限的唯一可信
+# 来源是平台签发的 per-task 票据。读口不改变状态，允许票据或全局 Bearer。
+# 已删除的历史后门（对抗性审查逐条攻击后确认不可用）：
+#   1. 首页内联全局 token（页面 = 公开，等于把口令发给所有人）；
+#   2. ?token=<token> query 凭据（会进 access log / Referer / 浏览器历史）；
+#   3. ACLI_P1_REQUIRE_AUTH=0 阶段的"完全无认证头即匿名放行"；
+#   4. "AUTH_TOKEN 为空即 open"——密钥缺失必须 fail-closed，绝不放行。
+PUBLIC_EXACT_PATHS = frozenset({'/', '/healthz'})
+WRITE_EXACT_PATHS = frozenset({'/precheck', '/init_upload', '/upload_chunk'})
+WRITE_PATH_PREFIXES = ('/upload_status/',)
+BATCH_PATH = '/cases/status/batch'
+# 旧票据（无 perm）视为仅 upload：兼容滚动升级，但绝不隐式获得 force/覆盖能力。
+DEFAULT_TICKET_PERMISSIONS = ('upload',)
 
 
-def _p1_anonymous_allowed(path):
-    """仅上传链路可匿名；/archive_status 等核验/管理接口保持鉴权。"""
-    return path in P1_ANONYMOUS_EXACT or path.startswith(P1_ANONYMOUS_PREFIX)
+def _is_public_path(path):
+    return path in PUBLIC_EXACT_PATHS or path.startswith('/static/')
 
 
-app.logger.info(
-    f"[P1] 鉴权模式: {'strict(强制凭据)' if P1_REQUIRE_AUTH else 'relaxed(临时匿名直传放行)'}"
-)
+def _is_write_path(path):
+    return path in WRITE_EXACT_PATHS or path.startswith(WRITE_PATH_PREFIXES)
+
+
+app.logger.info('[AUTH] 写口严格票据模式：匿名放行 / query token / fail-open 均已停用')
 
 
 def _p1_b64url_decode(text):
@@ -234,11 +219,33 @@ def verify_p1_ticket(token, filename=None, now=None):
         return None, 'malformed'
     if filename is not None and ticket_filename != filename:
         return None, 'filename_mismatch'
+    # 增量 claims（SRC-2026-6674）：全部可选，旧票据走默认值。
+    # perm 缺省 = 仅 upload、无 force；伪造 perm 改不了签名（HMAC 覆盖整个载荷）。
+    raw_perms = payload.get('perm')
+    if raw_perms is None:
+        permissions = list(DEFAULT_TICKET_PERMISSIONS)
+    elif isinstance(raw_perms, (list, tuple)):
+        permissions = []
+        for item in raw_perms:
+            value = str(item).strip()
+            if value and value not in permissions:
+                permissions.append(value)
+    else:
+        permissions = list(DEFAULT_TICKET_PERMISSIONS)
+
+    def _optional(key):
+        value = str(payload.get(key) or '').strip()
+        return value or None
+
     return {
         'case_id': case_id,
         'filename': ticket_filename,
         'exp': expires_at,
         'jti': str(payload.get('jti') or ''),
+        'permissions': permissions,
+        'task_id': _optional('tid'),
+        'channel': _optional('chn'),
+        'expected_sha256': _optional('sha'),
     }, ''
 
 
@@ -827,26 +834,13 @@ def delete_upload_chunks(upload_id):
 # 原实现会在每个 gunicorn worker 内各起一个线程重复扫描同一目录。
 # 请求路径内的即时清理由 delete_upload_chunks() 负责。
 
-@app.before_request
-def _require_auth():
-    """上传接口鉴权：P1 票据优先，全局 token 兼容。
+def _extract_credential():
+    """只从 Authorization 头取凭据；``?token=`` 一律不接受。
 
-    两条通道并存是刻意的：
-    - P1（节点 acli 直传）无法携带全局 token，只能由平台签发 per-task 票据；
-    - P2（平台代传）与手工上传页继续用 ACLI_UPLOAD_TOKEN，不改既有行为。
-
-    判定顺序按"哪个更具体"来：有 p1.v1. 前缀的必须是合法票据，
-    绝不能因为"格式不像"就退化到全局 token 比较后放行。
+    query 凭据会进 access log / Referer / 浏览器历史，等于把口令复制到多个
+    不受控的地方。Basic 仅为兼容旧客户端保留，密码同样走恒定时间比较。
     """
-    if not AUTH_TOKEN and not P1_TICKET_SECRET:
-        g.auth_source = 'open'
-        return
-    if request.path == '/' or request.path.startswith('/static/') or request.path == '/healthz':
-        g.auth_source = 'public'
-        return
     auth = request.headers.get('Authorization', '')
-    # 认证方式必须可观测：acli 的 -H / -L 已被证明不会出现在上传请求上，
-    # 只有把 scheme 与"头是否存在"记进日志，才能判断 -U / -P 是否真的生效。
     scheme = 'none'
     basic_user = ''
     token = ''
@@ -861,75 +855,123 @@ def _require_auth():
             token = password
         except Exception:
             token = ''
-    if not token:
-        query_token = request.args.get('token')
-        if query_token:
-            scheme = 'query'
-            token = query_token
-    token = (token or '').strip()
+    return auth, scheme, basic_user, (token or '').strip()
+
+
+def _log_auth_denial(reason, *, jti='-', case_id='-', **extra):
+    """拒绝路径统一结构化留痕：唯一调用链 + jti/case_id + reason。
+
+    绝不记录 token 明文——票据与全局口令都是可重放凭据，写进日志等于二次泄露。
+    """
+    parts = ' '.join(f'{k}={v}' for k, v in extra.items())
+    app.logger.warning(
+        f'[GUARD] auth_denied trace={_trace_id()} path={request.path} '
+        f'ip={request.remote_addr} case={case_id} jti={jti} reason={reason} '
+        f'{parts} metric=auth_reject_total'
+    )
+
+
+def _session_ticket_error(session_data, *, upload_id='-'):
+    """校验当前票据与上传会话一致；通过返回空串，否则返回稳定拒绝原因。
+
+    写口三步（init/chunk/status）必须复用同一张票据：jti 唯一标识这次授权，
+    case/filename 一致则堵住"拿 A 工单的票据灌 B 工单的 upload_id"。
+    历史会话没有这些字段时按写侧严格口径拒收（读侧仍容忍历史归档）。
+    """
+    claims = getattr(g, 'p1_claims', None)
+    if not claims:
+        _log_auth_denial('ticket_required', upload_id=upload_id)
+        return 'ticket_required'
+    for session_key, claim_key in (
+        ('auth_jti', 'jti'),
+        ('auth_case_id', 'case_id'),
+        ('auth_filename', 'filename'),
+    ):
+        if str(session_data.get(session_key) or '') != str(claims.get(claim_key) or ''):
+            _log_auth_denial(
+                'ticket_session_mismatch',
+                jti=claims.get('jti') or '-',
+                case_id=claims.get('case_id') or '-',
+                upload_id=upload_id,
+                field=session_key,
+            )
+            return 'ticket_session_mismatch'
+    return ''
+
+
+@app.before_request
+def _require_auth():
+    """严格鉴权：公开路径免鉴权；写口只认 p1.v1. 票据；读口票据或全局 Bearer。
+
+    判定按"凭据越具体越优先"：带 p1.v1. 前缀的必须是合法票据，绝不能因为
+    "格式不像"就退化到全局口令比较；非票据凭据打写口一律 403，不因口令正确
+    而放行。密钥缺失时 fail-closed 并告警，绝不静默回到匿名开放。
+    """
+    path = request.path
+    if _is_public_path(path):
+        g.auth_source = 'public'
+        return
+
+    auth, scheme, basic_user, token = _extract_credential()
+    is_write = _is_write_path(path)
+
+    if not P1_TICKET_SECRET:
+        # fail-closed：没有验签密钥就不存在"可信票据"，写口直接 503、读口 401。
+        _log_auth_denial('p1_ticket_secret_missing')
+        if is_write:
+            return jsonify({'error': 'Service Unavailable',
+                            'reason': 'p1_ticket_secret_missing'}), 503
+        if AUTH_TOKEN and token and hmac.compare_digest(token, AUTH_TOKEN):
+            g.auth_source = 'global_bearer'
+            return
+        return jsonify({'error': 'Unauthorized', 'reason': 'p1_ticket_secret_missing'}), 401
 
     if token.startswith(P1_TICKET_PREFIX):
-        # 批量查询接口面向平台后台对账，严禁单工单 P1 票据访问
-        if request.path == '/cases/status/batch':
-            app.logger.warning(
-                f"[P1] 拒绝票据访问批量接口: path={request.path} from {request.remote_addr}"
-            )
+        # 批量查询面向平台后台对账，严禁单工单 P1 票据访问。
+        if path == BATCH_PATH:
+            _log_auth_denial('batch_requires_global_token')
             return jsonify({'error': 'Forbidden', 'reason': 'batch_requires_global_token'}), 403
         filename = _p1_request_filename()
         claims, error_code = verify_p1_ticket(token, filename=filename)
         if claims is None:
-            # 审计到工单粒度：P1 失败必须能回答"哪个工单、哪个产物、为什么"。
-            app.logger.warning(
-                f"[P1] 票据拒绝: reason={error_code} path={request.path} "
-                f"filename={filename or '-'} from {request.remote_addr}")
+            _log_auth_denial(error_code, filename=filename or '-')
             return jsonify({'error': 'Unauthorized', 'reason': error_code}), 401
+        # 写口必须有 upload 权限（旧票据默认含 upload，但永远不含 force）。
+        if is_write and 'upload' not in claims.get('permissions', []):
+            _log_auth_denial(
+                'upload_not_permitted', jti=claims['jti'], case_id=claims['case_id']
+            )
+            return jsonify({'error': 'Forbidden', 'reason': 'upload_not_permitted'}), 403
         g.p1_claims = claims
         g.auth_source = 'p1_ticket'
         app.logger.info(
             f"[P1] 票据通过: case={claims['case_id']} jti={claims['jti']} "
-            f"path={request.path} filename={filename or '-'} from {request.remote_addr}")
+            f"chn={claims.get('channel') or '-'} tid={claims.get('task_id') or '-'} "
+            f"path={path} filename={filename or '-'} from {request.remote_addr}")
         return
 
-    # 全局 token 通道（P2 平台代传 + 页面人工上传）
-    if AUTH_TOKEN and hmac.compare_digest(token, AUTH_TOKEN):
+    # 非票据凭据：写口一律拒绝。全局口令是"服务端读口令"，不赋予改状态的能力。
+    if is_write:
+        _log_auth_denial('p1_ticket_required', scheme=scheme,
+                         header='yes' if auth else 'no')
+        return jsonify({'error': 'Forbidden', 'reason': 'p1_ticket_required'}), 403
+
+    if AUTH_TOKEN and token and hmac.compare_digest(token, AUTH_TOKEN):
         g.auth_source = 'global_bearer'
         return
 
-    # ── 阶段一：acli 匿名直传临时放行（见文件头 P1_REQUIRE_AUTH 说明）──
-    # 条件刻意收紧，避免"随便发个错头就绕过鉴权"：
-    #  1) 开关关闭；2) 完全没有任何认证信息（带错头/错 query token 一律拒绝）；
-    #  3) 仅上传链路白名单；4) 产物名/大小校验仍由各端点自己做。
-    no_credentials = not auth and not request.args.get('token')
-    if (not P1_REQUIRE_AUTH and no_credentials
-            and _p1_anonymous_allowed(request.path)):
-        g.auth_source = 'p1_anonymous'
-        filename = _p1_request_filename() or '-'
-        # init 是每次上传的关键事件，用 WARNING 便于在日志里快速定位；
-        # 分片请求量大，降为 INFO，避免刷屏。
-        log = app.logger.warning if request.path == '/init_upload' else app.logger.info
-        log(f"[P1] 匿名直传放行(临时): path={request.path} filename={filename} "
-            f"from {request.remote_addr} mode=relaxed")
-        return
-
-    # 全局 token 未启用时，非票据请求保持放行（历史行为）。
-    if not AUTH_TOKEN:
-        g.auth_source = 'open'
-        return
-
-    # scheme 与 header 是否存在是排障关键：只有它们能区分
-    # "acli 根本没发头"与"发了但值不对"。
-    app.logger.warning(
-        f"鉴权失败: {request.path} from {request.remote_addr} "
-        f"scheme={scheme} header={'yes' if auth else 'no'}"
-        + (f" user={basic_user}" if basic_user else ""))
+    _log_auth_denial(
+        'invalid_credentials', scheme=scheme, header='yes' if auth else 'no',
+        **({'user': basic_user} if basic_user else {}),
+    )
     return jsonify({'error': 'Unauthorized'}), 401
 
 
 @app.route('/')
 def index():
-    """文件上传页面"""
+    """文件上传页面（公开）：不再注入任何全局 token。"""
     log_operation('PageAccess', 'Accessed upload page')
-    return render_template('upload.html', upload_token=AUTH_TOKEN)
+    return render_template('upload.html')
 
 @app.route('/static/<path:path>')
 def send_static(path):
@@ -960,6 +1002,19 @@ def precheck_archive():
         _log_guard('case_id_rejected', file=filename, mode=case_mode,
                    reason=case_reason, metric='case_reject_total')
         return jsonify({'error': 'Invalid case id', 'reason': case_reason}), 400
+    # precheck 属于写口：票据必须与本次产物名逐字节一致（不只验签通过）。
+    # before_request 已按 _p1_request_filename 绑定过一次，这里再显式核一次，
+    # 防止将来有人改动取 filename 的顺序而悄悄放宽。
+    claims = getattr(g, 'p1_claims', None)
+    if not claims:
+        _log_auth_denial('ticket_required', filename=filename)
+        return jsonify({'error': 'Forbidden', 'reason': 'ticket_required'}), 403
+    if claims.get('filename') != filename or claims.get('case_id') != case_id_of(filename):
+        _log_auth_denial(
+            'ticket_filename_mismatch', jti=claims.get('jti') or '-',
+            case_id=claims.get('case_id') or '-', filename=filename,
+        )
+        return jsonify({'error': 'Forbidden', 'reason': 'ticket_filename_mismatch'}), 403
     if declared and not re.fullmatch(r'[0-9a-f]{64}', declared):
         return jsonify({'error': 'Invalid sha256'}), 400
     try:
@@ -1027,16 +1082,17 @@ def precheck_archive():
 
 
 def _resolve_upload_source():
-    """根据鉴权通道与表单白名单字段推导可信上传来源。"""
-    auth_source = getattr(g, 'auth_source', '')
-    if auth_source == 'p1_ticket':
+    """上传来源完全由票据 claims 的通道派生（SRC-2026-6674）。
+
+    表单 ``upload_source`` 是客户端自报，不能作为判定依据：攻击者只要填
+    ``web_manual`` 就能把一次自动化灌包伪装成人工上传。取值集合保持不变
+    （p1_ticket/acli_direct/p2_relay/web_manual/unknown），只改判定方。
+    """
+    claims = getattr(g, 'p1_claims', None)
+    channel = (claims or {}).get('channel')
+    if channel == 'p1_ticket':
         return 'p1_ticket'
-    declared = (request.form.get('upload_source') or '').strip().lower()
-    if declared in ALLOWED_UPLOAD_SOURCES and declared != 'unknown':
-        return declared
-    if auth_source == 'p1_anonymous':
-        return 'acli_direct'
-    if auth_source == 'global_bearer':
+    if channel == 'p2_relay':
         return 'p2_relay'
     return 'unknown'
 
@@ -1049,6 +1105,25 @@ def _sanitize_task_id(raw_value):
     if re.fullmatch(TASK_ID_PATTERN, text):
         return text
     return None
+
+
+def _bind_session_auth(session_data, claims, declared_sha256, permissions):
+    """把票据授权事实写进会话，供 chunk/status 一致性与合片完整性校验。
+
+    这些字段只能由服务端从验签后的 claims 写入，客户端表单无法影响。
+    """
+    session_data['auth_jti'] = str(claims.get('jti') or '')
+    session_data['auth_case_id'] = str(claims.get('case_id') or '')
+    session_data['auth_filename'] = str(claims.get('filename') or '')
+    session_data['declared_sha256'] = declared_sha256
+    # 覆盖能力 = 票据是否显式授予 force，与 force 权限严格一致。
+    session_data['allow_replace'] = 'force' in permissions
+    # 旧非 zip 容器要同时满足：运维显式开启环境变量 + 票据显式授权。
+    session_data['allow_legacy_container'] = bool(
+        os.environ.get('ACLI_ALLOW_LEGACY_NON_ZIP', '').strip() == '1'
+        and 'legacy_container' in permissions
+    )
+    return session_data
 
 
 @app.route('/init_upload', methods=['POST'])
@@ -1100,10 +1175,48 @@ def init_upload():
         # 内容判重（2026-11-06）：客户端带 sha256 时先看目录里有没有同一份。
         # 现场到 5888 的上行实测只有 ~170KB/s，545MB 要传近一小时；而本地算一次
         # sha256 只要几十秒——差别不是"多传一次"，是四十分钟的带宽。
-        # force=1 表示"我知道内容一样，仍要留一份新归档"（比如需要刷 mtime），
-        # 走原有流程，不拦。
-        declared_sha256 = (request.form.get('sha256') or '').strip().lower()
-        force = (request.form.get('force') or '').strip().lower() in ('1', 'true', 'yes')
+        # force 只在票据 perm 显式授予时才允许（见下方权限门禁）。
+        claims = getattr(g, 'p1_claims', None)
+        if not claims:
+            _log_auth_denial('ticket_required', filename=filename)
+            return jsonify({'error': 'Forbidden', 'reason': 'ticket_required'}), 403
+        # 票据与文件名/工单号必须逐字节一致：before_request 只按"请求里取得到的
+        # filename"绑过一次，init 这里用已通过白名单校验的 filename 再核一道。
+        if claims.get('filename') != filename or claims.get('case_id') != case_id_of(filename):
+            _log_auth_denial(
+                'ticket_filename_mismatch', jti=claims.get('jti') or '-',
+                case_id=claims.get('case_id') or '-', filename=filename,
+            )
+            return jsonify({'error': 'Forbidden', 'reason': 'ticket_filename_mismatch'}), 403
+
+        permissions = claims.get('permissions') or []
+        allow_replace = 'force' in permissions
+        force_requested = (request.form.get('force') or '').strip().lower() in ('1', 'true', 'yes')
+        if force_requested and not allow_replace:
+            # 表单 force=1 是客户端自报，票据没授 force 就绝不认；否则任何人
+            # 都能绕过判重、把同工单规范名覆盖掉。
+            _log_auth_denial(
+                'force_not_permitted', jti=claims.get('jti') or '-',
+                case_id=claims.get('case_id') or '-', filename=filename,
+            )
+            return jsonify({'error': 'Forbidden', 'reason': 'force_not_permitted'}), 403
+        force = force_requested and allow_replace
+
+        # 摘要服务端强制：票据里签发的期望摘要（HMAC 保护）优先，表单声明只作
+        # 兜底；两者冲突即拒。绝不生成"没有摘要可校验"的会话，否则合片后
+        # 无法判断落盘字节是否被换过。
+        form_sha256 = (request.form.get('sha256') or '').strip().lower()
+        expected_sha256 = (claims.get('expected_sha256') or '').strip().lower() or None
+        declared_sha256 = expected_sha256 or form_sha256
+        if expected_sha256 and form_sha256 and form_sha256 != expected_sha256:
+            _log_auth_denial(
+                'sha256_mismatch', jti=claims.get('jti') or '-',
+                case_id=claims.get('case_id') or '-', filename=filename,
+            )
+            return jsonify({'error': 'Forbidden', 'reason': 'sha256_mismatch'}), 403
+        if not declared_sha256 or not re.fullmatch(r'[0-9a-f]{64}', declared_sha256):
+            _log_guard('sha256_required', file=filename, metric='sha256_reject_total')
+            return jsonify({'error': 'sha256_required'}), 400
 
         # 客户端结构预检结论（2026-12-01）：上传页在传输前先看 zip 尾部是否闭合，
         # 本服务才是权威判据（收尾 verify_zip_archive）。这里只做留痕，不据此放行
@@ -1165,11 +1278,18 @@ def init_upload():
             existing = None if force else find_resumable_session(
                 filename, file_size, client_mtime)
 
+            # upload_source 与 task_id 完全由票据 claims 派生：表单里的同名字段
+            # 一律忽略，杜绝"填 web_manual / 假 task_id"伪造来源与任务归属。
             upload_source = _resolve_upload_source()
-            task_id = _sanitize_task_id(request.form.get('task_id'))
+            task_id = _sanitize_task_id(claims.get('task_id'))
             req_trace_id = _trace_id()
 
             if existing is not None:
+                # 续传同样必须用同一张票据：否则 A 工单的票据能接着灌 B 工单
+                # 已建好的会话，绕过 init 阶段的文件名绑定。
+                mismatch = _session_ticket_error(existing, upload_id=existing['upload_id'])
+                if mismatch:
+                    return jsonify({'error': 'Forbidden', 'reason': mismatch}), 403
                 # 复用已有会话：补齐字段后原样返回，前端据此只补缺失分片
                 existing['client_mtime'] = existing.get('client_mtime') or client_mtime
                 existing['chunk_total'] = _chunk_total_for(file_size)
@@ -1179,6 +1299,7 @@ def init_upload():
                 if not existing.get('task_id') and task_id:
                     existing['task_id'] = task_id
                 existing['trace_id'] = existing.get('trace_id') or (req_trace_id if req_trace_id != '-' else None)
+                _bind_session_auth(existing, claims, declared_sha256, permissions)
                 save_upload_session(existing['upload_id'], existing)
                 payload = resume_payload(existing)
                 log_operation(
@@ -1242,6 +1363,7 @@ def init_upload():
                 'start_time': start_time,
                 'last_updated': datetime.now().isoformat()
             }
+            _bind_session_auth(session_data, claims, declared_sha256, permissions)
 
             # 保存会话
             if not save_upload_session(upload_id, session_data):
@@ -1314,6 +1436,10 @@ def upload_chunk():
         if not session_data:
             app.logger.warning(f"Invalid or expired upload ID: {upload_id}")
             return jsonify({'error': 'Invalid or expired upload ID'}), 400
+        # 票据必须与建会话时那张完全一致：堵住"拿别的工单票据灌 upload_id"。
+        mismatch = _session_ticket_error(session_data, upload_id=upload_id)
+        if mismatch:
+            return jsonify({'error': 'Forbidden', 'reason': mismatch}), 403
 
         # 终态会话拒绝继续收分片（2026-10-31）：done 之后重复收片会再次派发合片、
         # 产出第二份归档；failed/pending 同理。这是"不删会话"带来的必要约束。
@@ -1445,6 +1571,9 @@ def get_upload_status(upload_id):
         if not session_data:
             app.logger.warning(f"Invalid or expired upload ID for status check: {upload_id}")
             return jsonify({'error': 'Invalid or expired upload ID'}), 404
+        mismatch = _session_ticket_error(session_data, upload_id=upload_id)
+        if mismatch:
+            return jsonify({'error': 'Forbidden', 'reason': mismatch}), 403
 
         progress = (session_data['uploaded_size'] / session_data['file_size']) * 100
 

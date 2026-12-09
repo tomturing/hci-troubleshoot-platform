@@ -13,7 +13,7 @@ import (
 	"golang.org/x/net/websocket"
 )
 
-func handle(b *app.Bridge, ws *websocket.Conn, customUI string) {
+func handle(b *app.Bridge, ws *websocket.Conn, customUI string, auth app.WSAuthInfo) {
 	cui := app.CustomUIHost(customUI)
 	// connID 是本连接的唯一标识：没有它，connected/disconnected 与业务消息无法配对，
 	// 现场只能看到"19 次连、17 次断"却不知道哪次断掉了哪条会话。
@@ -96,6 +96,7 @@ func handle(b *app.Bridge, ws *websocket.Conn, customUI string) {
 	ctx := &app.WSContext{
 		Hub: b.Hub, Life: b, WS: ws, CUI: cui, ConnID: connID, Role: role,
 		Sub: sub, Owned: ownedSessions,
+		PairingVerified: auth.PairingVerified, SensitiveRestricted: auth.SensitiveRestricted,
 	}
 
 	for {
@@ -127,6 +128,24 @@ func handle(b *app.Bridge, ws *websocket.Conn, customUI string) {
 			})
 		}
 
+		// SRC-2026-6673：桌面直连的一条连接只服务一个工单。一旦绑定，
+		// 任何带别的 case_id 的消息都在派发入口丢弃，避免 exec / 截图 / 采集
+		// 这些能执行命令的路由各自漏判，形成“注入命令被挡、exec 仍能打”的旁路。
+		if ctx.SensitiveRestricted {
+			if bound := ctx.Sub.BoundCase(); bound != "" && msg.CaseID != "" && msg.CaseID != bound {
+				obslog.Emit("WARN", "ws.case_mismatch", "拒绝桌面直连的跨工单消息", msg.TraceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+					"msg_type": msg.Type, "bound_case": bound, "conn_id": connID,
+				})
+				continue
+			}
+			// 会话枚举只服务于攻击者踩点，没有合法前端调用；在入口直接丢弃。
+			if msg.Type == "list_sessions" {
+				obslog.Emit("WARN", "ws.sensitive_rejected", "拒绝桌面直连的会话枚举请求", msg.TraceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+					"msg_type": msg.Type, "conn_id": connID, "pairing_verified": ctx.PairingVerified,
+				})
+				continue
+			}
+		}
 		// R0c：注册式路由取代中央 switch；未知类型静默忽略（与旧行为一致）。
 		if h := app.LookupWSRoute(msg.Type); h != nil {
 			h(ctx, msg)

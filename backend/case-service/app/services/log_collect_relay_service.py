@@ -102,10 +102,18 @@ class SangforRelayClient:
         # 两端必须按顺序切换，否则会立刻 401（见事件文档"切换顺序"）。
         self.token = (token or "").strip()
 
-    def _headers(self, *, trace_id: str | None = None) -> dict[str, str]:
+    def _headers(
+        self, *, trace_id: str | None = None, ticket: str | None = None
+    ) -> dict[str, str]:
+        """构造请求头：P1 票据优先于全局 Bearer。
+
+        写口（init/chunk/status）只认 per-task 票据；给出 ``ticket`` 时绝不退回
+        全局 token，否则"票据没配好就静默用全局口令"会让越权判定重新变得模糊。
+        """
         headers: dict[str, str] = {}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+        credential = (ticket or "").strip() or self.token
+        if credential:
+            headers["Authorization"] = f"Bearer {credential}"
         if trace_id:
             headers["X-Request-ID"] = trace_id
         return headers
@@ -119,6 +127,8 @@ class SangforRelayClient:
         upload_source: str | None = None,
         task_id: str | None = None,
         trace_id: str | None = None,
+        ticket: str | None = None,
+        sha256: str | None = None,
     ) -> tuple[str, int]:
         files: dict[str, tuple[None, str]] = {
             "filename": (None, filename),
@@ -128,10 +138,12 @@ class SangforRelayClient:
             files["upload_source"] = (None, upload_source)
         if task_id:
             files["task_id"] = (None, task_id)
+        if sha256:
+            files["sha256"] = (None, sha256)
         response = await client.post(
             f"{self.base_url}/init_upload",
             files=files,
-            headers=self._headers(trace_id=trace_id),
+            headers=self._headers(trace_id=trace_id, ticket=ticket),
         )
         response.raise_for_status()
         data = response.json()
@@ -150,6 +162,7 @@ class SangforRelayClient:
         chunk_total: int,
         filename: str,
         payload: bytes,
+        ticket: str | None = None,
     ) -> str:
         """返回服务端 status；`complete` 表示收齐（不代表归档完成）。"""
 
@@ -161,16 +174,25 @@ class SangforRelayClient:
                 "chunk_total": (None, str(chunk_total)),
                 "chunk": (filename, payload, ""),
             },
-            headers=self._headers(),
+            headers=self._headers(ticket=ticket),
             timeout=self.chunk_timeout,
         )
         response.raise_for_status()
         return str(response.json().get("status") or "")
 
-    async def upload_status(self, client: httpx.AsyncClient, upload_id: str) -> dict[str, Any] | None:
+    async def upload_status(
+        self,
+        client: httpx.AsyncClient,
+        upload_id: str,
+        *,
+        ticket: str | None = None,
+    ) -> dict[str, Any] | None:
         """返回 None 表示会话已不存在：已归档完成或超过 24h 过期。"""
 
-        response = await client.get(f"{self.base_url}/upload_status/{upload_id}", headers=self._headers())
+        response = await client.get(
+            f"{self.base_url}/upload_status/{upload_id}",
+            headers=self._headers(ticket=ticket),
+        )
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -325,10 +347,14 @@ class LogCollectRelayService:
         retry_max_delay: float = 30.0,
         stale_after: float | None = None,
         heartbeat_interval: float | None = None,
+        ticket_service: Any | None = None,
     ):
         self.session_factory = session_factory
         self.storage = storage
         self.client = client
+        # P2 现签 per-task 票据的签发器（duck typing，避免服务层反向依赖路由层）。
+        # 为空/未启用时退回既有全局 Bearer 通道，保证滚动升级与测试环境不中断。
+        self.ticket_service = ticket_service
         self.poll_interval = poll_interval
         self.archive_timeout = archive_timeout
         # 瞬时错误重试：采集已在节点侧成功（包已生成），中继/5888 仅因网络抖动或
@@ -653,10 +679,20 @@ class LogCollectRelayService:
                     f"平台副本摘要与落库不一致：落库 {expected_digest}，实际 {actual_digest}",
                     "LC-TRANSFER-002",
                 )
+            upload_digest = expected_digest
+        else:
+            # 5888 写口强制声明摘要：落库没有 object_sha256 时，仍按本次
+            # 真正出站的副本算出一张，供票据与 init_upload 绑定内容完整性。
+            upload_digest = await asyncio.to_thread(self._file_sha256, path)
 
         # 归档名必须由**工单号**构造，不能用平台内部的 task_id（UUID）：
         # 5888 会直接 400 Invalid filename，而那个错误对排障毫无指向性。
         archive_name = self.archive_filename(task.case_id)
+
+        # P2 上传前现签一张 per-task 票据（SRC-2026-6674）：写口只认 p1.v1.
+        # 票据，不再依赖 5888 首页内联的全局 token。票据绑定工单、产物名、
+        # 任务号、通道与平台副本摘要，泄露一张也换不到别的工单/别的字节。
+        relay_ticket = self._issue_relay_ticket(task, task_id, archive_name, upload_digest)
 
         # 5888 的 before_request 会复用上游 X-Request-ID，并写进日志与响应头。
         # 在此注入任务 trace_id，P2 代传的每个分片、状态查询与归档确认就都挂在
@@ -667,6 +703,8 @@ class LogCollectRelayService:
             # 但绝不能因为缺属性把一次正常代传打成失败。
             headers={"X-Request-ID": str(getattr(task, "trace_id", "") or "")},
         ) as client:
+            # 只在真的有票据时附加关键字：无票据（旧配置/测试替身）保持原协议。
+            ticket_kwargs = {"ticket": relay_ticket} if relay_ticket else {}
             upload_id = (task.relay_upload_id or "").strip()
             chunk_size = int(task.relay_chunk_size or 0)
             chunk_total = int(task.relay_chunk_total or 0)
@@ -676,7 +714,9 @@ class LogCollectRelayService:
             # 尝试复用旧会话：只有服务端仍持有时才能续传。
             already_done = False
             if upload_id and chunk_size > 0 and chunk_total > 0:
-                status = await self.client.upload_status(client, upload_id)
+                status = await self.client.upload_status(
+                    client, upload_id, **ticket_kwargs
+                )
                 if status is None:
                     upload_id = ""
                 elif str(status.get("status") or "") == "failed":
@@ -694,7 +734,12 @@ class LogCollectRelayService:
                     start_index = int(task.relay_chunk_index or -1) + 1
 
             if not upload_id:
-                upload_id, chunk_size = await self.client.init_upload(client, archive_name, size)
+                init_kwargs = dict(ticket_kwargs)
+                if upload_digest:
+                    init_kwargs["sha256"] = upload_digest
+                upload_id, chunk_size = await self.client.init_upload(
+                    client, archive_name, size, **init_kwargs
+                )
                 chunk_total = max(1, math.ceil(size / chunk_size))
                 start_index = 0
                 restarts += 1
@@ -725,18 +770,56 @@ class LogCollectRelayService:
                         chunk_total=chunk_total,
                         filename=archive_name,
                         payload=payload,
+                        **ticket_kwargs,
                     )
                     # 每块成功后立即持久化：进程崩溃时从这里继续，不重传已完成分片。
                     await self._save(task_id, upload_id=upload_id, chunk_index=index)
                     if status == "complete":
                         break
 
-            await self._await_archive(client, upload_id, expected_digest)
+            await self._await_archive(
+                client, upload_id, expected_digest, **ticket_kwargs
+            )
             # 链尾判据必须是 5888 的落盘事实，不能只信 relay success / 会话 done。
             # sent_size 必须传"本次真正推上去的字节数"：它是链路上唯一由平台自己
             # 数出来、不依赖节点观测 / 前端上报的体积，落盘件比它小就是截断。
-            confirmation = await self._confirm_archive(task, client, archive_name, sent_size=size)
+            confirmation = await self._confirm_archive(
+                task, client, archive_name, sent_size=size, **ticket_kwargs
+            )
             await self._finish(task_id, "success", archive_confirmation=confirmation)
+
+    def _issue_relay_ticket(
+        self,
+        task,
+        task_id: UUID,
+        archive_name: str,
+        upload_digest: str,
+    ) -> str | None:
+        """为本次代传现签一张 per-task 票据；不可用时返回 None 由既有通道兜底。"""
+        svc = self.ticket_service
+        if svc is None or not getattr(svc, "enabled", False):
+            return None
+        try:
+            return svc.issue(
+                task.case_id,
+                archive_name,
+                task_id=str(task_id),
+                channel="p2_relay",
+                # 平台是归档的权威写入方：重采/补传需要替换同名规范名，
+                # 因此显式授予 force。票据仍绑定 case/filename/task/sha，
+                # 拿到它也无法覆盖别的工单或别的字节。
+                permissions=["upload", "force"],
+                expected_sha256=upload_digest or None,
+            )
+        except Exception as exc:  # noqa: BLE001 - 票据不可用不能把已采集的包判死
+            logger.warning(
+                "P2 per-task 票据签发失败，退回既有通道 task=%s case=%s trace_id=%s reason=%s",
+                task_id,
+                task.case_id,
+                getattr(task, "trace_id", "") or "-",
+                exc,
+            )
+            return None
 
     @staticmethod
     def archive_filename(case_id: str | None) -> str:
@@ -772,6 +855,8 @@ class LogCollectRelayService:
         client: httpx.AsyncClient,
         upload_id: str,
         expected_digest: str = "",
+        *,
+        ticket: str | None = None,
     ) -> None:
         """确认归档落地，并尽量核对服务端落盘摘要。
 
@@ -781,8 +866,10 @@ class LogCollectRelayService:
         """
 
         deadline = time.monotonic() + self.archive_timeout
+        # 仅在真的有票据时附加关键字：既有测试替身/旧客户端只认位置参数。
+        ticket_kwargs = {"ticket": ticket} if ticket else {}
         while time.monotonic() < deadline:
-            status = await self.client.upload_status(client, upload_id)
+            status = await self.client.upload_status(client, upload_id, **ticket_kwargs)
             if status is None:
                 # 旧版 5888：处理完成即删会话，读不到摘要，只能按"进程跑完"算成功。
                 return
@@ -829,6 +916,7 @@ class LogCollectRelayService:
         archive_name: str,
         *,
         sent_size: int | None = None,
+        ticket: str | None = None,
     ) -> dict[str, Any]:
         """用 5888 的权威 /archive_status 做链尾确认，返回可落库的快照。
 
@@ -871,7 +959,10 @@ class LogCollectRelayService:
                 await asyncio.sleep(delay)
             snapshot["attempts"] = attempt
             try:
-                archive = await self.client.archive_status(client, archive_name)
+                archive_kwargs = {"ticket": ticket} if ticket else {}
+                archive = await self.client.archive_status(
+                    client, archive_name, **archive_kwargs
+                )
             except Exception as exc:  # noqa: BLE001 - 探测不可靠不能改写 relay 结果
                 snapshot["reason"] = "probe_error"
                 snapshot["error"] = str(exc)[:300]

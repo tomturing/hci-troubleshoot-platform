@@ -21,10 +21,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import app.security.auth as auth_module
 import app.services.case_service as case_service_module
 import pytest
 from app.models.case import Case, CaseStatus
 from app.services.case_service import CaseService
+from fastapi import HTTPException
 from shared.security.case_access import resolve_data_access
 
 
@@ -134,6 +136,48 @@ class TestDataAccess:
         access = await resolve_data_access(session, "Q1", "me")
 
         assert access["data_access"] is False
+
+
+class TestCaseDataAccessGate:
+    async def test_active_client_can_read_all_tasks(self, monkeypatch):
+        """跨端接管登记的 active client 可读本工单全部任务/产物。"""
+        monkeypatch.setattr(
+            auth_module,
+            "resolve_data_access",
+            AsyncMock(return_value={"exists": True, "data_access": False}),
+        )
+        monkeypatch.setattr(auth_module, "_is_active_client", AsyncMock(return_value=True))
+
+        access = await auth_module.require_case_data_access("Q1", "new-client", FakeSession(None))
+
+        assert access == {"is_active_client": True, "data_access": False}
+
+    async def test_foreign_business_case_is_404(self, monkeypatch):
+        """SRC-2026-6672：猜中真实业务工单号也不能读探针记录。"""
+        monkeypatch.setattr(
+            auth_module,
+            "resolve_data_access",
+            AsyncMock(return_value={"exists": True, "data_access": False}),
+        )
+        monkeypatch.setattr(auth_module, "_is_active_client", AsyncMock(return_value=False))
+
+        with pytest.raises(HTTPException) as excinfo:
+            await auth_module.require_case_data_access("Q1", "attacker", FakeSession(None))
+        assert excinfo.value.status_code == 404
+        assert excinfo.value.detail == "Case not found"
+
+    async def test_missing_case_is_indistinguishable_from_unauthorized(self, monkeypatch):
+        monkeypatch.setattr(
+            auth_module,
+            "resolve_data_access",
+            AsyncMock(return_value={"exists": False, "data_access": False}),
+        )
+        monkeypatch.setattr(auth_module, "_is_active_client", AsyncMock(return_value=False))
+
+        with pytest.raises(HTTPException) as excinfo:
+            await auth_module.require_case_data_access("Q1", "attacker", FakeSession(None))
+        assert excinfo.value.status_code == 404
+        assert excinfo.value.detail == "Case not found"
 
 
 class TestClaim:

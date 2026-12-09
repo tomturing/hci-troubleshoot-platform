@@ -29,6 +29,51 @@ declare global {
 // 桌面模式端口探测结果缓存：记住“上一次确认存活的 Bridge 地址”，
 // 让后续连接与错误文案复用同一端口，避免每次双端口探测。cluster（有注入配置）不写缓存。
 let bridgeUrlCache: string | null = null
+// 桌面桥每次启动生成随机配对令牌，只经本机 /status 交给合法来源页面。
+// 按 WS 地址缓存，避免每次探测/建连都多打一次 HTTP。
+const bridgeTokenCache = new Map<string, string>()
+
+function desktopStatusUrl(wsUrl: string): string {
+  const url = new URL(wsUrl)
+  url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:'
+  url.pathname = '/status'
+  url.search = ''
+  url.hash = ''
+  return url.toString()
+}
+
+/** 只给桌面地址补令牌；cluster 由同源网关鉴权，不引入额外查询参数。 */
+function withBridgePairingToken(wsUrl: string): string {
+  if (readConfiguredBridgeUrl()) return wsUrl
+  const token = bridgeTokenCache.get(wsUrl)
+  if (!token) return wsUrl
+  const url = new URL(wsUrl)
+  url.searchParams.set('token', token)
+  return url.toString()
+}
+
+async function ensureBridgePairingToken(wsUrl: string): Promise<void> {
+  if (readConfiguredBridgeUrl() || bridgeTokenCache.has(wsUrl)) return
+  // 单测用假时钟模拟 WebSocket，不能在这里打真实本机 HTTP；配对流程由
+  // Go 侧握手测试与真浏览器验收覆盖。
+  if (import.meta.env.MODE === 'test' || typeof fetch !== 'function') return
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), 500) : null
+  try {
+    const response = await fetch(desktopStatusUrl(wsUrl), {
+      cache: 'no-store',
+      signal: controller?.signal,
+    })
+    if (!response.ok) return
+    const status = await response.json() as { pairing_token?: unknown }
+    const token = typeof status?.pairing_token === 'string' ? status.pairing_token.trim() : ''
+    if (token) bridgeTokenCache.set(wsUrl, token)
+  } catch {
+    // 旧版桥没有 /status 令牌：保持无 token 握手，让版本提示走既有能力探测。
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
 
 function readConfiguredBridgeUrl(): string {
   if (typeof window === 'undefined') return ''
@@ -67,6 +112,8 @@ export function getBridgeUrl(): string {
 /** 清除桌面探测缓存（连接确认失效或需要重新发现端口时调用）。 */
 export function resetBridgeUrlCache(): void {
   bridgeUrlCache = null
+  // 桥重启会换新的随机令牌，旧缓存必须一起失效，否则会表现为"探测活但握手 403"。
+  bridgeTokenCache.clear()
 }
 
 /** 从 WebSocket 消息中解析 type 字段（非 JSON 或缺字段返回空串）。 */
@@ -86,12 +133,12 @@ function parseBridgeMessageType(data: unknown): string {
  * 必须收到 Bridge 可识别的回包（连接即下发的 bridge_hello，或 ping/pong/bridge_ready）
  * 才判定为存活 Bridge。任何超时/错误/关闭均视为非存活。
  */
-function probeLiveBridge(url: string, timeoutMs: number): Promise<boolean> {
+function probeLiveBridgeOnce(wsUrl: string, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false
     let ws: WebSocket
     try {
-      ws = new WebSocket(url)
+      ws = new WebSocket(wsUrl)
     } catch {
       resolve(false)
       return
@@ -115,6 +162,16 @@ function probeLiveBridge(url: string, timeoutMs: number): Promise<boolean> {
     ws.onerror = () => finish(false)
     ws.onclose = () => finish(false)
   })
+}
+
+async function probeLiveBridge(url: string, timeoutMs: number): Promise<boolean> {
+  // 先按旧协议探测：旧桥没有令牌也能秒回 bridge_hello，避免为兼容路径多打一次 HTTP。
+  if (await probeLiveBridgeOnce(url, timeoutMs)) return true
+  // 新桥会直接拒绝无令牌握手；这时才去 /status 取一次性令牌并重试。
+  await ensureBridgePairingToken(url)
+  const tokenUrl = withBridgePairingToken(url)
+  if (tokenUrl === url) return false
+  return probeLiveBridgeOnce(tokenUrl, timeoutMs)
 }
 
 /**
@@ -451,7 +508,7 @@ export async function checkBridgeBeforeOpen(timeoutMs = 3000): Promise<'running'
  * 创建 Bridge WebSocket 连接
  */
 export function createBridgeSocket(): WebSocket {
-  return new WebSocket(getBridgeUrl())
+  return new WebSocket(withBridgePairingToken(getBridgeUrl()))
 }
 
 /**

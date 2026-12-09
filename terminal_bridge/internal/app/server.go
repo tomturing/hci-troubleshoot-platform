@@ -11,12 +11,27 @@ import (
 	"sync/atomic"
 	"terminal_bridge/internal/shared/metrics"
 	"terminal_bridge/internal/shared/obslog"
+	bruntime "terminal_bridge/internal/shared/runtime"
 )
 
 func (b *Bridge) corsWebSocketHandler(config runtimeConfig) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if !config.OriginAllowed(origin, r.Host) {
+		// 第一层：Host 必须是本机回环（桌面）或非空同源 Host（集群），否则 DNS rebinding
+		// 可以把任意域名指向 127.0.0.1，让浏览器的同源策略替攻击者背书。
+		if !config.HostAllowed(r.Host) {
+			obslog.Emit("WARNING", "websocket.host_rejected", "拒绝非授权 Host 的 WebSocket 请求", "", "", "", CustomUIHost(origin), map[string]any{
+				"origin": origin,
+				"host":   r.Host,
+				"mode":   config.Mode,
+			})
+			http.Error(w, "host not allowed", http.StatusForbidden)
+			return
+		}
+		// 第二层：显式 Origin 白名单；回显值必须来自白名单规范化结果，
+		// 不能把请求里的任意字符串或 "*" 原样写回响应。
+		responseOrigin, allowed := config.AllowedOrigin(origin, r.Host)
+		if !allowed {
 			obslog.Emit("WARNING", "websocket.origin_rejected", "拒绝非授权 Origin 的 WebSocket 请求", "", "", "", CustomUIHost(origin), map[string]any{
 				"origin": origin,
 				"host":   r.Host,
@@ -25,25 +40,40 @@ func (b *Bridge) corsWebSocketHandler(config runtimeConfig) http.Handler {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
-		responseOrigin := origin
-		if responseOrigin == "" {
-			responseOrigin = "*"
+		// 第三层：配对令牌。桌面每次启动生成随机值；集群仅在显式配置时要求，
+		// 避免给既有同源管理台增加无谓的部署开关。
+		pairingVerified := false
+		if config.PairingToken != "" {
+			candidate := r.URL.Query().Get("token")
+			if candidate == "" {
+				candidate = r.Header.Get("X-HCI-Bridge-Token")
+			}
+			pairingVerified = config.PairingTokenValid(candidate)
+			if !pairingVerified {
+				obslog.Emit("WARNING", "websocket.pairing_rejected", "拒绝配对令牌缺失或错误的 WebSocket 请求", "", "", "", CustomUIHost(responseOrigin), map[string]any{
+					"host": r.Host, "mode": config.Mode, "source": config.PairingTokenSource,
+				})
+				http.Error(w, "pairing token required", http.StatusForbidden)
+				return
+			}
 		}
 		w.Header().Set("Access-Control-Allow-Origin", responseOrigin)
 		w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-HCI-Bridge-Token")
 		if r.Method == "OPTIONS" {
-			log.Printf("[Bridge] CORS 预检请求: origin=%s path=%s", origin, r.URL.Path)
+			log.Printf("[Bridge] CORS 预检请求: origin=%s path=%s", responseOrigin, r.URL.Path)
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		log.Printf("[Bridge] WebSocket 请求: origin=%s method=%s", origin, r.Method)
-		// 每个浏览器连接按 Origin 自动归属 custom_ui（本地 hci.local / 线上 acli.sangfor.com.cn:4443 等）
+		log.Printf("[Bridge] WebSocket 请求: origin=%s method=%s", responseOrigin, r.Method)
 		wsHandler := websocket.Handler(func(ws *websocket.Conn) {
 			atomic.AddInt64(&activeWebSockets, 1)
 			defer atomic.AddInt64(&activeWebSockets, -1)
-			WSHandlerFunc(b, ws, origin)
+			WSHandlerFunc(b, ws, responseOrigin, WSAuthInfo{
+				PairingVerified:     pairingVerified,
+				SensitiveRestricted: config.Mode == bruntime.DesktopMode,
+			})
 		})
 		wsHandler.ServeHTTP(w, r)
 	})
@@ -203,9 +233,16 @@ type serviceStatus struct {
 	// obslog.LogUpload 暴露日志直传状态：现场第一句话往往是"到底有没有直传"，
 	// 没有这个字段就只能靠猜（浏览器关掉后是否还有日志进来）。
 	LogUpload map[string]any `json:"log_upload"`
+	// PairingToken 只在桌面模式的 /status 返回：页面据此建立本机 WS，
+	// health/metrics 永远不携带它，避免令牌被探测脚本批量捞走。
+	PairingToken string `json:"pairing_token,omitempty"`
 }
 
 func buildServiceStatus(bridge *Bridge, config runtimeConfig) serviceStatus {
+	pairingToken := ""
+	if config.Mode == bruntime.DesktopMode {
+		pairingToken = config.PairingToken
+	}
 	return serviceStatus{
 		Status:        "ok",
 		Service:       "terminal_bridge",
@@ -218,6 +255,7 @@ func buildServiceStatus(bridge *Bridge, config runtimeConfig) serviceStatus {
 		Bridge:        bridge.status(),
 		Logs:          obslog.DefaultHub.Status(),
 		LogUpload:     obslog.LogUploadStats(),
+		PairingToken:  pairingToken,
 	}
 }
 
@@ -237,7 +275,16 @@ func NewHTTPHandler(bridge *Bridge, config runtimeConfig) http.Handler {
 	readyHandler := func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	}
-	statusHandler := func(w http.ResponseWriter, _ *http.Request) {
+	statusHandler := func(w http.ResponseWriter, r *http.Request) {
+		// /status 是桌面配对令牌的唯一出口：必须限制 Host，并且只把 CORS
+		// 回给白名单 Origin；否则任意页面都能读走令牌，握手鉴权将形同虚设。
+		if !config.HostAllowed(r.Host) {
+			http.Error(w, "host not allowed", http.StatusForbidden)
+			return
+		}
+		if responseOrigin, ok := config.AllowedOrigin(r.Header.Get("Origin"), r.Host); ok {
+			w.Header().Set("Access-Control-Allow-Origin", responseOrigin)
+		}
 		writeJSON(w, http.StatusOK, buildServiceStatus(bridge, config))
 	}
 	metricsHandler := func(w http.ResponseWriter, _ *http.Request) {

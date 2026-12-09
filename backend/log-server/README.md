@@ -482,16 +482,18 @@ python3 /acli/lifecycle_clean.py chunks
 
 ### P3 安全与工程卫生
 
-- **`debug=True` RCE 风险**：✅ 已修复。`app.run(..., debug=False)`；并新增 `ACLI_UPLOAD_TOKEN` 鉴权（见下文）。
-- **上传接口无鉴权**：✅ 已加 token 鉴权。默认不启用（向后兼容）；设置 `ACLI_UPLOAD_TOKEN` 后，`/init_upload`、`/upload_chunk`、`/upload_status` 需携带 `Authorization: Bearer <token>`（或 `?token=`），前端页面自动注入并携带。
+- **`debug=True` RCE 风险**：✅ 已修复。`app.run(..., debug=False)`；上传写口现由平台票据严格鉴权。
+- **上传接口无鉴权**：✅ 2026-12-09 按 SRC-2026-6674 收口。写口只认平台签发的 `p1.v1.` 票据；首页不再内联 token，`?token=` 与匿名放行均已删除；全局 `ACLI_UPLOAD_TOKEN` 仅为服务端读口令。详见 `README_P1_AUTH.md`。
 - **日志噪音**：✅ 已修复。文件/控制台/根 logger 均由 `DEBUG` 降为 `INFO`，每分片参数日志由 INFO 降为 DEBUG，仅保留关键节点 INFO。
 - **历史备份文件散落**：✅ 已清理。散落的 `app.py_bk`、`app.py_bk_before_B`、`app.py_bk1~4`、`upload.html_bak1` 已删除；保留基线归档于 `/acli/backups/`（`app.py.bak_20260910_baseline` 为改造前基线，`app.py.bak_20260911_pre_concurrent` 为本轮改动前快照）。
 
-### 本轮新增配置项（环境变量，均向后兼容）
+### 配置项（环境变量）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `ACLI_UPLOAD_TOKEN` | 空（不鉴权） | 设置后启用上传接口 Bearer token 鉴权 |
+| `ACLI_UPLOAD_TOKEN` | 空 | 服务端**只读**口令；不再赋予写权限，上线后须轮换 |
+| `ACLI_P1_TICKET_SECRET` | 空 | 票据 HMAC 密钥；与 case-service 必须一致，缺失时 fail-closed |
+| `ACLI_ALLOW_LEGACY_NON_ZIP` | `0` | 仅配合票据 `legacy_container` 权限才允许旧非 zip 容器 |
 | `ACLI_UPLOAD_FOLDER` | `/sf/log` | 归档目录（测试/多实例可用） |
 | `ACLI_TEMP_FOLDER` | `/tmp/acli_upload_chunks` | 分片临时目录 |
 | `ACLI_SESSION_STORE` | `/tmp/acli_upload_sessions` | 会话 JSON 目录 |
@@ -514,7 +516,7 @@ uv run pytest backend/log-server/tests/unit/ -n0 -v
 
 ### 11.2 历史常规集成脚本 `backend/log-server/tests/legacy/test_upload.py`
 
-覆盖五项（T1~T5）：默认无鉴权上传+合片一致、3 并发合片、高并发竞态压力（30 片 / 并发 12 / 3 轮，验证不丢片、恰好一个 `complete`）、重复分片不重复累加 `uploaded_size`、鉴权开关（无 token 401 / 有 token 200 / 首页免鉴权且注入 token）。
+历史脚本覆盖五项（T1~T5）：默认无鉴权上传+合片一致、3 并发合片、高并发竞态压力、重复分片不重复累加、旧鉴权开关。**其中匿名/首页 token 场景属于 2026-12-09 前旧模型，已不适用于严格模式**；新模型以 `backend/log-server/tests/unit/` 的票据负向用例为准。
 
 ```bash
 /acli/.venv/bin/python backend/log-server/tests/legacy/test_upload.py
