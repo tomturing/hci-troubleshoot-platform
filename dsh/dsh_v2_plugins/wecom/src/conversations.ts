@@ -996,7 +996,12 @@ export class ConversationManager {
     if (texts.length === 0 && images.length === 0) {
       return { text: '处理完成，但没有生成可发送的内容。', images, ...(plan === undefined ? {} : { plan }) }
     }
-    const text = texts.join('\n\n')
+    let text = texts.join('\n\n')
+    // 计划复述与报告常混在同一条消息：截取四章节报告正文，避免把"供对照"的计划段一并发出
+    if (containsReportSections(text)) {
+      const reportStart = firstReportChapterIndex(text)
+      if (reportStart > 0) text = text.slice(reportStart).trim()
+    }
     return { text: formalReport ? normalizeReportSections(text) : text, images, ...(plan === undefined ? {} : { plan }) }
   }
 }
@@ -1071,8 +1076,20 @@ function isPlanMessage(event: SessionEvent): boolean {
 
 function isPlanDraftMessage(event: SessionEvent): boolean {
   const text = assistantText(event)
+  // 报告消息顶部常附带"初始排查计划（供对照）"段；只要含四章节报告正文，就不能整条按计划草稿丢弃
+  if (containsReportSections(text)) return false
   return /^#{1,4}\s*(?:初始排查计划|排查计划|诊断起点)(?:\s|$)/mu.test(text)
     || /^###\s*诊断起点(?:\s|$)/mu.test(text)
+}
+
+/** 消息是否含四章节报告正文（至少出现"一、"与"二、"两个二级标题）。 */
+function containsReportSections(text: string): boolean {
+  return /^##\s*一、\s*\S/mu.test(text) && /^##\s*二、\s*\S/mu.test(text)
+}
+
+/** 四章节报告正文的起始偏移（第一条"## 一、"标题）；未命中返回 -1。 */
+function firstReportChapterIndex(text: string): number {
+  return /^##\s*一、\s*\S/mu.exec(text)?.index ?? -1
 }
 
 function hasSuccessfulFormalEvidence(events: readonly SessionEvent[]): boolean {

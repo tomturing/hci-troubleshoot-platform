@@ -162,6 +162,49 @@ test('Windows 回显事件投递账本在 ACK 前后保持幂等', () => {
   } finally { core.db.close() }
 })
 
+test('返修会话带 R 编号并支持按编号补充、结束与历史查询', async () => {
+  const calls = []
+  const core = new HciCaseCore(':memory:', async input => {
+    calls.push(input)
+    return { status: 'accepted', sessionId: 'windows-session-no' }
+  })
+  try {
+    const created = await core.forwardRepair({
+      sessionId: 'wecom-v2-group-a', ticket: 'Q2026120400060', actor: '张工', requestId: 'm-1',
+      message: '返修 Q2026120400060', signal: new AbortController().signal, create: true,
+    })
+    assert.match(created.repairNo, /^R[A-Z0-9]{4}$/u)
+    const found = core.findRepairSession({ sessionId: 'wecom-v2-group-a', repairNo: created.repairNo })
+    assert.equal(found.ticket, 'Q2026120400060')
+    assert.equal(found.endedAt, null)
+    const list = core.listRepairSessions('wecom-v2-group-a')
+    assert.equal(list[0].repairNo, created.repairNo)
+    assert.equal(list[0].actor, '张工')
+
+    const ended = core.endRepairSession({ sessionId: 'wecom-v2-group-a', repairNo: created.repairNo })
+    assert.equal(ended.status, 'ended')
+    assert.equal(typeof ended.endedAt, 'number')
+    const afterEnd = await core.repairStatus({ sessionId: 'wecom-v2-group-a', ticket: 'Q2026120400060', signal: new AbortController().signal })
+    assert.equal(afterEnd.status, 'ended')
+    assert.equal(afterEnd.repairNo, created.repairNo)
+
+    const blocked = await core.forwardRepair({
+      sessionId: 'wecom-v2-group-a', ticket: 'Q2026120400060', actor: '张工', requestId: 'm-2',
+      message: '补充材料', signal: new AbortController().signal,
+    })
+    assert.equal(blocked.status, 'ended')
+    assert.equal(calls.length, 1)
+
+    const reopened = await core.forwardRepair({
+      sessionId: 'wecom-v2-group-a', ticket: 'Q2026120400060', actor: '张工', requestId: 'm-3',
+      message: '返修 Q2026120400060', signal: new AbortController().signal, create: true,
+    })
+    assert.equal(reopened.status, 'accepted')
+    assert.equal(reopened.repairNo, created.repairNo)
+    assert.equal(core.findRepairSession({ sessionId: 'wecom-v2-group-a', ticket: 'Q2026120400060' }).endedAt, null)
+  } finally { core.db.close() }
+})
+
 test('企微 requestId 复用但正文或工单不一致时拒绝静默幂等', async () => {
   const calls = []
   const core = new HciCaseCore(':memory:', async input => {

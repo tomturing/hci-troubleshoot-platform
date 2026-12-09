@@ -20,6 +20,21 @@ export function chatTarget(message: Pick<BaseMessage, 'chattype' | 'chatid' | 'f
   return target
 }
 
+/**
+ * 企微对外消息只展示业务名称，不暴露内部检索产品名（WeKnora）、运行时名（Harness）和模型品牌（DeepSeek）。
+ * 模型可能把系统提示里的产品名带进计划正文，必须在发送边界兜底，不能只靠提示词约束。
+ */
+export function sanitizeWeComText(text: string): string {
+  return text
+    .replace(/[（(][ \t\u3000]*(?:harness|weknora)[ \t\u3000]*[）)]/giu, '')
+    .replace(/(?:harness|weknora)[ \t\u3000]*(排查思路检索|初步推测)/giu, (_match, word: string) =>
+      word === '初步推测' ? '云小服 初步推测' : '排查思路检索')
+    .replace(/deepseek[ \t\u3000-]*harness/giu, '平台')
+    .replace(/[ \t\u3000]*weknora[ \t\u3000]*/giu, '')
+    .replace(/[ \t\u3000]*deepseek[ \t\u3000]*/giu, '平台')
+    .replace(/[ \t\u3000]*harness[ \t\u3000]*/giu, '平台')
+}
+
 /** Bound UTF-8 text to a WeCom byte limit without splitting a code point. */
 export function truncateUtf8(text: string, maxBytes: number, suffix = '\n\n[回复已截断]'): string {
   const normalized = text.trim()
