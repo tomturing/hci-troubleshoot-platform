@@ -60,6 +60,16 @@
         ["pnpm", "run", "test"],
         ["pnpm", "run", "build"]
       ]
+    },
+    "remote-ssh-router": {
+      "source": "dsh/dsh_v2_plugins/remote-ssh-router",
+      "runtimePath": "common/remote-ssh-router",
+      "packageName": "remote-ssh-router",
+      "commands": [
+        ["pnpm", "install", "--frozen-lockfile"],
+        ["pnpm", "run", "check"],
+        ["pnpm", "run", "test"]
+      ]
     }
   }
 }

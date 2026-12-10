@@ -75,6 +75,17 @@ RUN mkdir -p /opt/dsh-ssh-runtime \
         "@deepseek-ai/dsh-sandbox-ssh@${DSH_VERSION}" \
     && npm cache clean --force
 
+# 当 /tmp/dsh-ssh/config 存在且未显式传入 -F 时，自动为 @deepseek-ai/dsh-ssh 注入 -F /tmp/dsh-ssh/config
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'if [ -f /tmp/dsh-ssh/config ]; then' \
+    '  has_f=false' \
+    '  for a in "$@"; do case "$a" in -F|-F*) has_f=true; break ;; esac; done' \
+    '  if [ "$has_f" = "false" ]; then exec /usr/bin/ssh -F /tmp/dsh-ssh/config "$@"; fi' \
+    'fi' \
+    'exec /usr/bin/ssh "$@"' \
+    > /usr/local/bin/ssh && chmod 755 /usr/local/bin/ssh
+
 # 预建可写目录；运行时由 emptyDir / PVC 覆盖挂载
 RUN mkdir -p /work /home/dsh /run/dsh \
     && chown -R node:node /work /home/dsh /run/dsh

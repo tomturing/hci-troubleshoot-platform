@@ -1,0 +1,17 @@
+# 混合执行路由器补丁：仅在 DSH_MY_REMOTE_ENABLED=true 时由 entrypoint 装配进 profile。
+# 接管本地/远端执行服务：本地工作区继续使用官方 dsh-fs-sandbox / dsh-subprocess-local /
+# dsh-sandbox-local；马来远端工作区（DSH_MY_MOUNT_ROOT）透明路由至 @deepseek-ai/dsh-*-ssh。
+
+- id: subprocess
+  disabled: true
+
+- id: sandbox
+  disabled: true
+
+- id: fs-sandbox
+  disabled: true
+
+- insert:
+    - id: remote-ssh-router
+      name: remote-ssh-router
+      config: {}
