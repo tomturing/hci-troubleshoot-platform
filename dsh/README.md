@@ -9,6 +9,7 @@ DSH 普通实例和 DSH-V2 实例直接安装固定目录中的插件，不再�
 |---|---|---|
 | 普通 DSH | `dsh_v1_plugins/deepSeek-harness-wecom` | `/opt/dsh-plugins/v1/deepseek-harness-wecom` |
 | 普通与 DSH-V2 共用 | `dsh_v2_plugins/ip-redactor` | `/opt/dsh-plugins/common/ip-redactor` |
+| 按开关条件装配 | `dsh_v2_plugins/remote-ssh-router` | `/opt/dsh-plugins/common/remote-ssh-router` |
 | DSH-V2 | `dsh_v2_plugins/wecom` | `/opt/dsh-plugins/v2/wecom` |
 | DSH-V2 | `dsh_v2_plugins/session-bi` | `/opt/dsh-plugins/v2/session-bi` |
 | DSH-V2 | `dsh_v2_plugins/hci-weknora-diagnosis` | `/opt/dsh-plugins/v2/hci-weknora-diagnosis` |

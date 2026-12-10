@@ -1,0 +1,31 @@
+{
+  "name": "remote-ssh-router",
+  "version": "0.1.0",
+  "description": "Mixed local/remote SSH execution router for DSH (routes /home/dsh/remote-mounts/my/tickets to MY node via @deepseek-ai/dsh-*-ssh)",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/*.js",
+    "cordis.patch.yml",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check lib/execution-router.js && node --check lib/mixed-runtime.js",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "license": "MIT"
+}

@@ -101,6 +101,18 @@ fi
 # 持久化 profile 在重启/滚动时通常已经装好同一批制品；此时不要再调用
 # `dsh plugin add`：它会重新向 npm registry 解析整棵依赖树，在受限网络下
 # 每个请求都可能超时，最终把启动探针拖到失败。先核对清单，全部满足则跳过。
+# 按特性开关条件装配/清理混合执行路由器（默认关闭，确保深圳现网零侵入）
+REMOTE_ROUTER_PKG="/opt/dsh-plugins/common/remote-ssh-router"
+if [ "${DSH_MY_REMOTE_ENABLED:-false}" = "true" ] && [ -d "$REMOTE_ROUTER_PKG" ]; then
+    case " ${DSH_PLUGIN_PACKAGES:-} " in
+        *" file:${REMOTE_ROUTER_PKG} "*) ;;
+        *) DSH_PLUGIN_PACKAGES="${DSH_PLUGIN_PACKAGES:+${DSH_PLUGIN_PACKAGES} }file:${REMOTE_ROUTER_PKG}" ;;
+    esac
+elif [ -f "${PROFILE_DIR}/package.json" ] && grep -q '"remote-ssh-router"' "${PROFILE_DIR}/package.json" 2>/dev/null; then
+    echo "[dsh-entrypoint] DSH_MY_REMOTE_ENABLED 未开启，移除持久化 profile 中的 remote-ssh-router"
+    dsh plugin --profile "$DSH_PROFILE" remove remote-ssh-router || true
+fi
+
 if [ -n "${DSH_PLUGIN_PACKAGES:-}" ]; then
     PENDING_PACKAGES="$(PROFILE_DIR="$PROFILE_DIR" DSH_PLUGIN_PACKAGES="$DSH_PLUGIN_PACKAGES" node <<'NODE'
 const fs = require("fs");
