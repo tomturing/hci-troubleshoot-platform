@@ -11,7 +11,7 @@
   },
   "files": [
     "index.js",
-    "lib/*.js",
+    "src/*.js",
     "cordis.patch.yml",
     "LICENSE"
   ],
@@ -21,7 +21,7 @@
     }
   },
   "scripts": {
-    "check": "node --check index.js && node --check lib/execution-router.js && node --check lib/mixed-runtime.js",
+    "check": "node --check index.js && node --check src/execution-router.js && node --check src/mixed-runtime.js",
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {

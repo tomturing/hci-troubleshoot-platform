@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { isUnder, normalizePath } from '../lib/execution-router.js'
+import { isUnder, normalizePath } from '../src/execution-router.js'
 import { Config } from '../index.js'
 
 describe('remote-ssh-router 基础契约', () => {

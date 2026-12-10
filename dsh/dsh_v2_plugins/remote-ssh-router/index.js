@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { createRequire } from 'node:module'
 import z from '@deepseek-ai/schemastery'
-import { ExecutionRouter, isUnder, normalizePath } from './lib/execution-router.js'
+import { ExecutionRouter, isUnder, normalizePath } from './src/execution-router.js'
 
 const DEFAULT_RUNTIME_DIR = '/usr/local/lib/node_modules/@deepseek-ai/dsh'
 const DEFAULT_SSH_PROFILE_DIR = '/opt/dsh-ssh-runtime'
