@@ -82,7 +82,7 @@ class UnrarPreferenceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_prefers_unrar_binary_when_available(self) -> None:
         with (
-            patch.object(extractor.shutil, "which", return_value="/usr/bin/unrar"),
+            patch.object(extractor, "_TOOL_UNRAR", "/usr/bin/unrar"),
             patch.object(extractor, "_unrar_binary", new=AsyncMock()) as binary,
             patch.object(extractor, "_seven_zip", new=AsyncMock()) as fallback,
         ):
@@ -93,7 +93,7 @@ class UnrarPreferenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_falls_back_to_7z_when_unrar_fails(self) -> None:
         """两者覆盖的方法集合不同：unrar 失败不代表 7z 也失败。"""
         with (
-            patch.object(extractor.shutil, "which", return_value="/usr/bin/unrar"),
+            patch.object(extractor, "_TOOL_UNRAR", "/usr/bin/unrar"),
             patch.object(
                 extractor,
                 "_unrar_binary",
@@ -109,7 +109,7 @@ class UnrarPreferenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_bad_password_does_not_waste_a_second_tool(self) -> None:
         """密码错是归档本身的问题，换工具没有意义，应立即上抛。"""
         with (
-            patch.object(extractor.shutil, "which", return_value="/usr/bin/unrar"),
+            patch.object(extractor, "_TOOL_UNRAR", "/usr/bin/unrar"),
             patch.object(
                 extractor,
                 "_unrar_binary",
