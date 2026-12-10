@@ -77,3 +77,12 @@ Session BI 规则包原始内容位于 `dsh/dsh_cockpit-rules/`，它与 DSH 插
 `DSH_DEFAULT_RULE_ROOT` 指定。会话创建时把该规则包顶层条目逐项软链接到会话工作区，规则源保持只读；Offline
 实例继续使用 Session BI 版本化规则包目录，并把选定版本目录的全部顶层条目逐项软链接到会话工作区。旧会话保留其持久化
 header 中的原 cwd，重启恢复不依赖新目录迁移。
+
+## 跨区域远端 SSH 日志分析（马来节点）
+
+深圳单脑（DSH小智 / DSH小服）支持按需通过共享 OpenSSH 长连接分析马来节点本地解压后的 `/sf/tickets/<工单号>/`（日志不出马来，LLM、WeKnora 与企微连接均留在深圳）。
+
+- **默认关闭，零影响现网**：`DSH_MY_REMOTE_ENABLED` 默认为 `false`（对应 Helm Chart `remoteSsh.enabled: false`）；启用后可通过 `DSH_MY_GROUP_ALLOWLIST` 仅对灰度测试群生效。
+- **路由口径**：两地同时存在同一工单时默认走深圳本地；深圳缺失时自动探测马来；也支持在企微群消息中显式指定 `区域：马来；目录：<工单号>；问题：…`。
+- **防拉黑与可观测性**：复用单一 `ControlMaster` 免密长连接，探测失败自动进入 60s 退避熔断（`DSH_MY_FAILURE_BACKOFF_MS`），所有跨区路由与探测日志均携带唯一 `trace_id`。
+- **镜像预装**：`dsh/Dockerfile` 已内置 `openssh-client` 并将官方 `@deepseek-ai/dsh-{ssh,fs-ssh,subprocess-ssh,sandbox-ssh}` 预装至 `/opt/dsh-ssh-runtime`，满足只读根文件系统容器零联网启动要求。

@@ -92,6 +92,23 @@ spec:
             # 技能管理服务端口：与 dsh-proxy 的 /__internal/skills/ 必须一致。
             - name: DSH_SKILL_ADMIN_PORT
               value: {{ .Values.dsh.skills.adminPort | quote }}
+            {{- if .Values.remoteSsh.enabled }}
+            # 跨区域远端 SSH 分析开关与熔断参数（默认关闭，不影响深圳现网）
+            - name: DSH_MY_REMOTE_ENABLED
+              value: "true"
+            - name: DSH_MY_SSH_ALIAS
+              value: {{ .Values.remoteSsh.sshAlias | quote }}
+            - name: DSH_MY_MOUNT_ROOT
+              value: {{ .Values.remoteSsh.mountRoot | quote }}
+            - name: DSH_MY_REMOTE_TICKETS_ROOT
+              value: {{ .Values.remoteSsh.remoteTicketsRoot | quote }}
+            - name: DSH_MY_GROUP_ALLOWLIST
+              value: {{ .Values.remoteSsh.groupAllowlist | quote }}
+            - name: DSH_MY_FAILURE_BACKOFF_MS
+              value: {{ .Values.remoteSsh.failureBackoffMs | quote }}
+            - name: DSH_MY_PROBE_TIMEOUT_MS
+              value: {{ .Values.remoteSsh.probeTimeoutMs | quote }}
+            {{- end }}
             {{- if or .Values.dsh.llm.enabled (gt (len .Values.dsh.plugins.entries) 0) }}
             - name: DSH_PROFILE_PATCH_SOURCE
               value: /seed/cordis.patch.yml
@@ -171,6 +188,12 @@ spec:
             {{- if or .Values.dsh.llm.enabled (gt (len .Values.dsh.plugins.entries) 0) }}
             - name: llm-config
               mountPath: /seed
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.remoteSsh.enabled .Values.remoteSsh.secretName }}
+            # 马来远端 SSH 密钥与配置（只读 0600，BatchMode 免密复用长连接）
+            - name: remote-ssh-config
+              mountPath: /home/dsh/.ssh
               readOnly: true
             {{- end }}
 
@@ -256,4 +279,10 @@ spec:
         - name: llm-config
           configMap:
             name: {{ include "dsh.llmConfigName" . }}
+        {{- end }}
+        {{- if and .Values.remoteSsh.enabled .Values.remoteSsh.secretName }}
+        - name: remote-ssh-config
+          secret:
+            secretName: {{ .Values.remoteSsh.secretName }}
+            defaultMode: 0600
         {{- end }}

@@ -1,6 +1,18 @@
+import { randomUUID } from 'node:crypto'
 import { readdir, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import {
+  isRemoteRegionEnabledForChat,
+  loadRemoteRegionConfig,
+  parseTicketRegion,
+  recordLocalRouteHit,
+  recordRemoteRouteHit,
+  resolveRemoteTicketDirectory,
+  type RemoteRegionConfig,
+  type RemoteTicketProber,
+  type TicketRegion,
+} from './remote-region.js'
 
 /** One validated group log-analysis task rooted below the shared workspace. */
 export interface GroupTaskBinding {
@@ -8,6 +20,12 @@ export interface GroupTaskBinding {
   relativeDirectory: string
   /** Canonical absolute directory used in model instructions. */
   absoluteDirectory: string
+  /** 工单所在区域：sz（深圳本地）或 my（马来远端）。 */
+  region?: TicketRegion
+  /** 马来远端真实绝对路径（仅 region='my' 时存在）。 */
+  remoteDirectory?: string
+  /** 本次路由的唯一调用链 ID。 */
+  traceId?: string
   /** Optional exact rule package key selected for this new task. */
   rulePackage?: string
   responsiblePerson?: string
@@ -19,10 +37,21 @@ export interface GroupTaskBinding {
 export interface GroupTaskRequest {
   directory: string
   question: string
+  /** 可选显式指定分析区域（深圳 / 马来）。 */
+  region?: TicketRegion
   rulePackage?: string
   responsiblePerson?: string
   responsibleGroup?: string
   weknoraInvestigationKbSearch?: boolean
+}
+
+/** 目录解析扩展选项（用于跨区域路由与灰度白名单）。 */
+export interface ResolveGroupTaskOptions {
+  readonly requestedRegion?: TicketRegion
+  readonly chatId?: string
+  readonly traceId?: string
+  readonly remoteConfig?: RemoteRegionConfig
+  readonly remoteProber?: RemoteTicketProber
 }
 
 /** Result of recognizing the optional structured group-task envelope. */
@@ -34,8 +63,8 @@ export type GroupTaskParseResult =
 /** User-facing routing failure that the bridge returns without invoking the model. */
 export class GroupTaskRoutingError extends Error {}
 
-const TASK_PREFIX = /^\s*(?:责任人\s*[:：]|责任人小组\s*[:：]|责任小组\s*[:：]|目录\s*[:：]|规则包\s*[:：]|weknora排查思路是否检索\s*[:：])/iu
-const TASK_FIELD = /^\s*(责任人|责任人小组|责任小组|目录|规则包|weknora排查思路是否检索)\s*[:：]\s*([^；;\r\n]+)\s*$/iu
+const TASK_PREFIX = /^\s*(?:责任人\s*[:：]|责任人小组\s*[:：]|责任小组\s*[:：]|区域\s*[:：]|目录\s*[:：]|规则包\s*[:：]|weknora排查思路是否检索\s*[:：])/iu
+const TASK_FIELD = /^\s*(责任人|责任人小组|责任小组|区域|目录|规则包|weknora排查思路是否检索)\s*[:：]\s*([^；;\r\n]+)\s*$/iu
 const TASK_PROBLEM = /(?:^|[；;])\s*问题(?:描述)?\s*[:：]\s*/iu
 const SEARCH_SETTING = /^(?:开启|关闭|true|false|yes|no|on|off|是|否|开|关|1|0)$/iu
 const TASK_USAGE = '请使用完整格式：目录：{工单号}；问题：{需要分析的问题}。目录是日志目录下已同步的工单日志目录名。'
@@ -50,8 +79,11 @@ export function stripLeadingBotMention(text: string): string {
 
 /** Model-visible durable marker for one group's canonical log directory. */
 export function groupTaskMessagePrefix(task: GroupTaskBinding): string {
+  const regionPart = task.region === 'my' && task.remoteDirectory
+    ? `; region: "my"; remote path: ${JSON.stringify(task.remoteDirectory)}`
+    : ''
   return `[WeCom log task directory: ${JSON.stringify(task.relativeDirectory)}; `
-    + `absolute path: ${JSON.stringify(task.absoluteDirectory)}]`
+    + `absolute path: ${JSON.stringify(task.absoluteDirectory)}${regionPart}]`
 }
 
 function eventText(event: SessionEvent): string[] {
@@ -105,6 +137,11 @@ export function parseGroupTaskEnvelope(text: string | undefined): GroupTaskParse
   }
   const responsiblePerson = fields.get('责任人')
   const responsibleGroup = fields.get('责任小组')
+  const rawRegion = fields.get('区域')
+  const region = rawRegion === undefined ? undefined : parseTicketRegion(rawRegion)
+  if (rawRegion !== undefined && region === undefined) {
+    return { kind: 'invalid', message: `不支持的区域取值 ${JSON.stringify(rawRegion)}，可选值：深圳、马来。${TASK_USAGE}` }
+  }
   const directory = fields.get('目录') ?? ''
   const rulePackage = fields.get('规则包')
   const searchSetting = fields.get('weknora排查思路是否检索')?.toLowerCase()
@@ -112,6 +149,7 @@ export function parseGroupTaskEnvelope(text: string | undefined): GroupTaskParse
   return { kind: 'task', task: {
     directory,
     question,
+    ...(region === undefined ? {} : { region }),
     ...(rulePackage === undefined ? {} : { rulePackage }),
     ...(responsiblePerson === undefined ? {} : { responsiblePerson }),
     ...(responsibleGroup === undefined ? {} : { responsibleGroup }),
@@ -157,21 +195,76 @@ function unavailable(message: string): GroupTaskRoutingError {
 export async function resolveGroupTaskDirectory(
   workspaceRoot: string,
   requestedDirectory: string,
+  options: ResolveGroupTaskOptions = {},
 ): Promise<GroupTaskBinding> {
   if (isAbsolute(requestedDirectory)) throw unavailable('只能填写公共 workspace 下的相对目录')
+  const traceId = options.traceId ?? randomUUID()
+  const remoteConfig = options.remoteConfig ?? loadRemoteRegionConfig()
+  const remoteEnabled = isRemoteRegionEnabledForChat(remoteConfig, options.chatId)
+
+  // 显式指定马来区域：跳过深圳本地，直接探测马来节点（未启用时明确报错）
+  if (options.requestedRegion === 'my') {
+    if (!remoteEnabled) {
+      throw unavailable(`当前群未开启马来节点分析能力（trace_id=${traceId}）`)
+    }
+    const remote = await resolveRemoteTicketDirectory(requestedDirectory, {
+      config: remoteConfig,
+      ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
+      traceId,
+      ...(options.remoteProber === undefined ? {} : { prober: options.remoteProber }),
+    })
+    if (remote.kind === 'found' && remote.relativeDirectory && remote.absoluteDirectory) {
+      recordRemoteRouteHit(remote.relativeDirectory, traceId)
+      return {
+        relativeDirectory: remote.relativeDirectory,
+        absoluteDirectory: remote.absoluteDirectory,
+        region: 'my',
+        ...(remote.remoteDirectory === undefined ? {} : { remoteDirectory: remote.remoteDirectory }),
+        traceId,
+      }
+    }
+    if (remote.kind === 'unavailable') {
+      throw unavailable(remote.reason ?? `马来分析节点暂不可用（trace_id=${traceId}）`)
+    }
+    throw unavailable(`马来节点未找到目录 ${JSON.stringify(requestedDirectory)}（trace_id=${traceId}）`)
+  }
+
+  // 默认优先检查深圳本地目录（两地同时存在时默认走深圳）
   let root: string
   try {
     root = await realpath(workspaceRoot)
   } catch {
     throw unavailable(`公共 workspace 不存在：${JSON.stringify(workspaceRoot)}`)
   }
-  let target: string
+  let target: string | undefined
   try {
     target = await realpath(resolve(root, requestedDirectory))
   } catch (error) {
     const code = errorCode(error)
     if (code === 'EACCES' || code === 'EPERM') {
       throw unavailable(`无权限读取 ${JSON.stringify(requestedDirectory)}`)
+    }
+    // 深圳未找到且未显式限定深圳，自动回落探测马来节点
+    if (options.requestedRegion !== 'sz' && remoteEnabled) {
+      const remote = await resolveRemoteTicketDirectory(requestedDirectory, {
+        config: remoteConfig,
+        ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
+        traceId,
+        ...(options.remoteProber === undefined ? {} : { prober: options.remoteProber }),
+      })
+      if (remote.kind === 'found' && remote.relativeDirectory && remote.absoluteDirectory) {
+        recordRemoteRouteHit(remote.relativeDirectory, traceId)
+        return {
+          relativeDirectory: remote.relativeDirectory,
+          absoluteDirectory: remote.absoluteDirectory,
+          region: 'my',
+          ...(remote.remoteDirectory === undefined ? {} : { remoteDirectory: remote.remoteDirectory }),
+          traceId,
+        }
+      }
+      if (remote.kind === 'unavailable') {
+        throw unavailable(remote.reason ?? `马来分析节点暂不可用（trace_id=${traceId}）`)
+      }
     }
     const available = await availableTaskDirectories(root)
     const hint = available.length > 0
@@ -194,8 +287,10 @@ export async function resolveGroupTaskDirectory(
     )
   }
   if (!info.isDirectory()) throw unavailable(`${JSON.stringify(requestedDirectory)} 不是目录`)
+  const relativeDirectory = relative(root, target)
+  recordLocalRouteHit(relativeDirectory, traceId)
   return {
-    relativeDirectory: relative(root, target),
+    relativeDirectory,
     absoluteDirectory: target,
   }
 }

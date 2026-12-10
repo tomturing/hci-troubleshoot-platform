@@ -528,7 +528,10 @@ export class WeComHarnessBridge {
       }
       const task = parsedTask.kind === 'task'
         ? {
-            ...await resolveGroupTaskDirectory(this.config.cwd, parsedTask.task.directory),
+            ...await resolveGroupTaskDirectory(this.config.cwd, parsedTask.task.directory, {
+              ...(parsedTask.task.region === undefined ? {} : { requestedRegion: parsedTask.task.region }),
+              chatId: chatTarget(message),
+            }),
             ...(parsedTask.task.rulePackage === undefined ? {} : { rulePackage: parsedTask.task.rulePackage }),
             ...(parsedTask.task.responsiblePerson === undefined ? {} : { responsiblePerson: parsedTask.task.responsiblePerson }),
             ...(parsedTask.task.responsibleGroup === undefined ? {} : { responsibleGroup: parsedTask.task.responsibleGroup }),

@@ -41,6 +41,7 @@ declare module '@deepseek-ai/dsh-session' {
   interface SessionHeader {
     /** Shared-workspace-relative log directory permanently assigned to one WeCom group. */
     readonly wecomTaskDirectory?: string
+    readonly wecomTaskRegion?: 'sz' | 'my'
     /** Canonical absolute task directory captured when the group was bound. */
     readonly wecomTaskAbsoluteDirectory?: string
     /** Session BI's rule-materialized analysis workspace for this task. */
@@ -516,7 +517,9 @@ export class ConversationManager {
     const inspected = await inspectPersistedSession(this.ctx.sessionPersistence, SessionId(id))
     const relativeDirectory = inspected.meta.wecomTaskDirectory ?? recoverGroupTaskDirectory(inspected.events)
     if (relativeDirectory === undefined) return undefined
-    const task = await resolveGroupTaskDirectory(this.config.cwd, relativeDirectory)
+    const task = await resolveGroupTaskDirectory(this.config.cwd, relativeDirectory, {
+      ...(inspected.meta.wecomTaskRegion === undefined ? {} : { requestedRegion: inspected.meta.wecomTaskRegion }),
+    })
     this.groupTasks.set(id, task)
     return task
   }
@@ -538,12 +541,21 @@ export class ConversationManager {
 
   private async prepareSessionWorkspace(id: string, requestedTask?: GroupTaskBinding): Promise<void> {
     if (this.sessionWorkspaces.has(id)) return
+    // 马来远端工单直接使用本地镜像占位目录作为 cwd，由混合执行路由器透明路由至马来 SSH 世界
+    if (requestedTask?.region === 'my') {
+      this.sessionWorkspaces.set(id, requestedTask.absoluteDirectory)
+      return
+    }
     const root = this.config.sessionWorkspaceRoot?.trim()
     if (!root) {
       this.sessionWorkspaces.set(id, this.config.cwd)
       return
     }
     const task = requestedTask ?? await this.taskForSession(id)
+    if (task?.region === 'my') {
+      this.sessionWorkspaces.set(id, task.absoluteDirectory)
+      return
+    }
     const rule = this.ruleBindings.get(id)?.materializedPath
     const path = await prepareSessionWorkspace({
       root,
@@ -795,7 +807,9 @@ export class ConversationManager {
       if (inspected.meta.wecomTaskDirectory !== undefined && !this.groupTasks.has(id)) {
         this.groupTasks.set(
           id,
-          await resolveGroupTaskDirectory(this.config.cwd, inspected.meta.wecomTaskDirectory),
+          await resolveGroupTaskDirectory(this.config.cwd, inspected.meta.wecomTaskDirectory, {
+            ...(inspected.meta.wecomTaskRegion === undefined ? {} : { requestedRegion: inspected.meta.wecomTaskRegion }),
+          }),
         )
       }
       const agentPreset = resolveRecordedAgentPreset(inspected.meta, inspected.events)
@@ -822,6 +836,10 @@ export class ConversationManager {
         meta: {
           cwd: this.sessionWorkspaces.get(id) ?? this.config.cwd,
           agentPreset,
+          ...(task?.region === 'my' ? {
+            wecomTaskDirectory: task.relativeDirectory,
+            wecomTaskRegion: 'my' as const,
+          } : {}),
         },
         agentOptions,
         setup: agentCtx => this.setupAgent(agentCtx, agentPreset, id),

@@ -255,3 +255,23 @@ home:
   # 因为 DSH_HOME=$HOME/.dsh。消费方 caseService.dshSessions.hostPath 必须多写
   # .dsh 这一层——少写会挂到空目录，页面只显示「没有诊断记录」而不报错。
   hostPath: ""
+
+# ======================== 跨区域远端 SSH 日志分析（马来节点） =================
+# 默认关闭，保持深圳现网零变化。启用后通过共享 OpenSSH 长连接按需分析马来节点
+# /sf/tickets/<工单号>/ 中的已解压日志（日志不出马来，LLM 与企微留在深圳）。
+remoteSsh:
+  enabled: false
+  # 预创建的 K8s Secret 名称，需包含 config、id_ed25519、known_hosts（以 0600 只读挂载到 /home/dsh/.ssh）
+  secretName: ""
+  # ~/.ssh/config 中配置的马来主机别名
+  sshAlias: "my-acli"
+  # 容器内本地镜像占位根目录（供混合执行路由器按路径前缀分派至马来 SSH 世界）
+  mountRoot: "/home/dsh/remote-mounts/my/tickets"
+  # 马来主机已解压工单目录根
+  remoteTicketsRoot: "/sf/tickets"
+  # 灰度测试群 ID 白名单（逗号分隔）；留空则对所有群开放，非空仅对白名单群生效
+  groupAllowlist: ""
+  # 远端探测失败后的熔断退避时间（毫秒），防止频繁建连触发安全设备拉黑
+  failureBackoffMs: 60000
+  # 单次远端探测超时（毫秒）
+  probeTimeoutMs: 8000
