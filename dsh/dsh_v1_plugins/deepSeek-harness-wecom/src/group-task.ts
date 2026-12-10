@@ -1,6 +1,18 @@
+import { randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import {
+  isRemoteRegionEnabledForChat,
+  loadRemoteRegionConfig,
+  parseTicketRegion,
+  recordLocalRouteHit,
+  recordRemoteRouteHit,
+  resolveRemoteTicketDirectory,
+  type RemoteRegionConfig,
+  type RemoteTicketProber,
+  type TicketRegion,
+} from './remote-region.js'
 
 /** One validated group log-analysis task rooted below the shared workspace. */
 export interface GroupTaskBinding {
@@ -8,6 +20,12 @@ export interface GroupTaskBinding {
   relativeDirectory: string
   /** Canonical absolute directory used in model instructions. */
   absoluteDirectory: string
+  /** 工单所在区域：sz（深圳本地）或 my（马来远端）。 */
+  region?: TicketRegion
+  /** 马来远端真实绝对路径（仅 region='my' 时存在）。 */
+  remoteDirectory?: string
+  /** 本次路由的唯一调用链 ID。 */
+  traceId?: string
   /** Optional exact rule package key selected for this new task. */
   rulePackage?: string
   responsiblePerson?: string
@@ -19,9 +37,20 @@ export interface GroupTaskBinding {
 export interface GroupTaskRequest {
   directory: string
   question: string
+  /** 可选显式指定分析区域（深圳 / 马来）。 */
+  region?: TicketRegion
   rulePackage?: string
   responsiblePerson?: string
   responsibleGroup?: string
+}
+
+/** 目录解析扩展选项（用于跨区域路由与灰度白名单）。 */
+export interface ResolveGroupTaskOptions {
+  readonly requestedRegion?: TicketRegion
+  readonly chatId?: string
+  readonly traceId?: string
+  readonly remoteConfig?: RemoteRegionConfig
+  readonly remoteProber?: RemoteTicketProber
 }
 
 /** Result of recognizing the optional structured group-task envelope. */
@@ -33,8 +62,8 @@ export type GroupTaskParseResult =
 /** User-facing routing failure that the bridge returns without invoking the model. */
 export class GroupTaskRoutingError extends Error {}
 
-const TASK_PREFIX = /^\s*(?:责任人\s*[:：]|目录\s*[:：])/u
-const TASK_ENVELOPE = /^\s*(?:责任人\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?(?:责任人小组\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?目录\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*(?:规则包\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?问题(?:描述)?\s*[:：]\s*([\s\S]*\S)\s*$/u
+const TASK_PREFIX = /^\s*(?:责任人\s*[:：]|区域\s*[:：]|目录\s*[:：])/u
+const TASK_ENVELOPE = /^\s*(?:责任人\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?(?:责任人小组\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?(?:区域\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?目录\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*(?:规则包\s*[:：]\s*([^；;\r\n]+?)\s*[；;]\s*)?问题(?:描述)?\s*[:：]\s*([\s\S]*\S)\s*$/u
 const TASK_USAGE = '请使用格式：目录：Q2026010100001；问题：请描述需要分析的问题。如需指定版本，可追加规则包：hci-diagnosis@1.0.0；。'
 
 /** Remove the display-name mention that WeCom group clients may retain in text content. */
@@ -44,8 +73,11 @@ export function stripLeadingBotMention(text: string): string {
 
 /** Model-visible durable marker for one group's canonical log directory. */
 export function groupTaskMessagePrefix(task: GroupTaskBinding): string {
+  const regionPart = task.region === 'my' && task.remoteDirectory
+    ? `; region: "my"; remote path: ${JSON.stringify(task.remoteDirectory)}`
+    : ''
   return `[WeCom log task directory: ${JSON.stringify(task.relativeDirectory)}; `
-    + `absolute path: ${JSON.stringify(task.absoluteDirectory)}]`
+    + `absolute path: ${JSON.stringify(task.absoluteDirectory)}${regionPart}]`
 }
 
 function eventText(event: SessionEvent): string[] {
@@ -85,13 +117,19 @@ export function parseGroupTaskEnvelope(text: string | undefined): GroupTaskParse
   if (match === null) return { kind: 'invalid', message: `任务格式不正确。${TASK_USAGE}` }
   const responsiblePerson = match[1]?.trim() || undefined
   const responsibleGroup = match[2]?.trim() || undefined
-  const directory = match[3]?.trim() ?? ''
-  const rulePackage = match[4]?.trim() || undefined
-  const question = match[5]?.trim() ?? ''
+  const rawRegion = match[3]?.trim() || undefined
+  const region = rawRegion === undefined ? undefined : parseTicketRegion(rawRegion)
+  if (rawRegion !== undefined && region === undefined) {
+    return { kind: 'invalid', message: `不支持的区域取值 ${JSON.stringify(rawRegion)}，可选值：深圳、马来。${TASK_USAGE}` }
+  }
+  const directory = match[4]?.trim() ?? ''
+  const rulePackage = match[5]?.trim() || undefined
+  const question = match[6]?.trim() ?? ''
   if (!directory || !question) return { kind: 'invalid', message: `目录和问题都不能为空。${TASK_USAGE}` }
   return { kind: 'task', task: {
     directory,
     question,
+    ...(region === undefined ? {} : { region }),
     ...(rulePackage === undefined ? {} : { rulePackage }),
     ...(responsiblePerson === undefined ? {} : { responsiblePerson }),
     ...(responsibleGroup === undefined ? {} : { responsibleGroup }),
@@ -110,18 +148,70 @@ function unavailable(message: string): GroupTaskRoutingError {
 export async function resolveGroupTaskDirectory(
   workspaceRoot: string,
   requestedDirectory: string,
+  options: ResolveGroupTaskOptions = {},
 ): Promise<GroupTaskBinding> {
   if (isAbsolute(requestedDirectory)) throw unavailable('只能填写公共 workspace 下的相对目录')
+  const traceId = options.traceId ?? randomUUID()
+  const remoteConfig = options.remoteConfig ?? loadRemoteRegionConfig()
+  const remoteEnabled = isRemoteRegionEnabledForChat(remoteConfig, options.chatId)
+
+  if (options.requestedRegion === 'my') {
+    if (!remoteEnabled) {
+      throw unavailable(`当前群未开启马来节点分析能力（trace_id=${traceId}）`)
+    }
+    const remote = await resolveRemoteTicketDirectory(requestedDirectory, {
+      config: remoteConfig,
+      ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
+      traceId,
+      ...(options.remoteProber === undefined ? {} : { prober: options.remoteProber }),
+    })
+    if (remote.kind === 'found' && remote.relativeDirectory && remote.absoluteDirectory) {
+      recordRemoteRouteHit(remote.relativeDirectory, traceId)
+      return {
+        relativeDirectory: remote.relativeDirectory,
+        absoluteDirectory: remote.absoluteDirectory,
+        region: 'my',
+        ...(remote.remoteDirectory === undefined ? {} : { remoteDirectory: remote.remoteDirectory }),
+        traceId,
+      }
+    }
+    if (remote.kind === 'unavailable') {
+      throw unavailable(remote.reason ?? `马来分析节点暂不可用（trace_id=${traceId}）`)
+    }
+    throw unavailable(`马来节点未找到目录 ${JSON.stringify(requestedDirectory)}（trace_id=${traceId}）`)
+  }
+
   let root: string
   try {
     root = await realpath(workspaceRoot)
   } catch {
     throw unavailable(`公共 workspace 不存在：${JSON.stringify(workspaceRoot)}`)
   }
-  let target: string
+  let target: string | undefined
   try {
     target = await realpath(resolve(root, requestedDirectory))
   } catch {
+    if (options.requestedRegion !== 'sz' && remoteEnabled) {
+      const remote = await resolveRemoteTicketDirectory(requestedDirectory, {
+        config: remoteConfig,
+        ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
+        traceId,
+        ...(options.remoteProber === undefined ? {} : { prober: options.remoteProber }),
+      })
+      if (remote.kind === 'found' && remote.relativeDirectory && remote.absoluteDirectory) {
+        recordRemoteRouteHit(remote.relativeDirectory, traceId)
+        return {
+          relativeDirectory: remote.relativeDirectory,
+          absoluteDirectory: remote.absoluteDirectory,
+          region: 'my',
+          ...(remote.remoteDirectory === undefined ? {} : { remoteDirectory: remote.remoteDirectory }),
+          traceId,
+        }
+      }
+      if (remote.kind === 'unavailable') {
+        throw unavailable(remote.reason ?? `马来分析节点暂不可用（trace_id=${traceId}）`)
+      }
+    }
     throw unavailable(`找不到 ${JSON.stringify(requestedDirectory)}`)
   }
   if (target === root || !inside(root, target)) {
@@ -134,8 +224,10 @@ export async function resolveGroupTaskDirectory(
     throw unavailable(`无法读取 ${JSON.stringify(requestedDirectory)}`)
   }
   if (!info.isDirectory()) throw unavailable(`${JSON.stringify(requestedDirectory)} 不是目录`)
+  const relativeDirectory = relative(root, target)
+  recordLocalRouteHit(relativeDirectory, traceId)
   return {
-    relativeDirectory: relative(root, target),
+    relativeDirectory,
     absoluteDirectory: target,
   }
 }

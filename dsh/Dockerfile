@@ -58,11 +58,22 @@ RUN npm install -g --registry="${NPM_REGISTRY}" "pnpm@${PNPM_VERSION}" \
     && npm cache clean --force
 
 # ai-troubleshoot 技能的脚本只用 python3 标准库，不装 pip 包；flock 来自基础镜像自带的 util-linux。
+# openssh-client 供官方 @deepseek-ai/dsh-ssh 跨区长连接复用使用（默认不启用）。
 # 单独成层放在 pnpm 之后，DSH 与 pnpm 版本不变时技能依赖调整不会重装上面两层。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 \
+    && apt-get install -y --no-install-recommends python3 openssh-client \
     && rm -rf /var/lib/apt/lists/* \
-    && python3 --version
+    && python3 --version \
+    && ssh -V
+
+# 预装官方 SSH 远端执行插件家族（与 DSH_VERSION 精确对齐），保证只读容器运行期零联网下载。
+RUN mkdir -p /opt/dsh-ssh-runtime \
+    && npm install --prefix /opt/dsh-ssh-runtime --registry="${NPM_REGISTRY}" --no-audit --no-fund --omit=dev \
+        "@deepseek-ai/dsh-ssh@${DSH_VERSION}" \
+        "@deepseek-ai/dsh-fs-ssh@${DSH_VERSION}" \
+        "@deepseek-ai/dsh-subprocess-ssh@${DSH_VERSION}" \
+        "@deepseek-ai/dsh-sandbox-ssh@${DSH_VERSION}" \
+    && npm cache clean --force
 
 # 预建可写目录；运行时由 emptyDir / PVC 覆盖挂载
 RUN mkdir -p /work /home/dsh /run/dsh \

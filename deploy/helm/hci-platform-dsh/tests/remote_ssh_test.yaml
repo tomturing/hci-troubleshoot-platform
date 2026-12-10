@@ -1,0 +1,49 @@
+suite: DSH 跨区域远端 SSH 配置测试
+templates:
+  - deployment.yaml
+  - configmap.yaml
+  - configmap-llm.yaml
+tests:
+  - it: 默认关闭 remoteSsh 时不渲染 SSH 环境变量和密钥卷（保证深圳现网零变化）
+    template: deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DSH_MY_REMOTE_ENABLED
+            value: "true"
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: remote-ssh-config
+  - it: 开启 remoteSsh 并指定 secretName 时以 0600 只读挂载 /home/dsh/.ssh 并注入开关变量
+    template: deployment.yaml
+    set:
+      remoteSsh.enabled: true
+      remoteSsh.secretName: dsh-my-ssh-secret
+      remoteSsh.sshAlias: my-acli
+      remoteSsh.groupAllowlist: canary-group-1
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DSH_MY_REMOTE_ENABLED
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: DSH_MY_GROUP_ALLOWLIST
+            value: "canary-group-1"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: remote-ssh-config
+            mountPath: /home/dsh/.ssh
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: remote-ssh-config
+            secret:
+              secretName: dsh-my-ssh-secret
+              defaultMode: 384
