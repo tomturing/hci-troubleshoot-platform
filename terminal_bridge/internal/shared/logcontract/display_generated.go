@@ -39,9 +39,9 @@ var contractErrors = map[string]contractError{
 		Stage:     "S4",
 	},
 	"LC-COLLECT-003": {
-		Title:     "压缩包未能生成",
-		Problem:   "采集已完成，但打包压缩包时写入失败（节点写盘空间不足），压缩包没有生成",
-		Action:    "本次没有可交付的压缩包；请先精简所选专项（少选几个模块）再重新收集一次",
+		Title:     "打包命令未成功结束",
+		Problem:   "采集已完成，但打包命令未正常结束（退出码非 0）；是否已生成可交付的压缩包，以任务详情中的产物状态为准",
+		Action:    "先在任务详情查看「产物状态」：若显示压缩包已生成且可读，无需重新采集，请按交付环节的提示处理；若确实没有产物，再精简所选专项后重新收集",
 		Layer:     "COLLECT",
 		Component: "acli",
 		Stage:     "S4",

@@ -325,7 +325,7 @@ def assess_artifact(
         # 后者是事实错误——平台并没有「还没探测」，而是已经查清没有包
         # （2026-12-03 Q2026120301306 / 20a94352，source 还被写成 deleted_after_delivery）。
         # 已交付的任务不走这条：字节到了说明包存在过，自报交付优先。
-        if not delivered and _package_failed_on_node(detail):
+        if not delivered and _package_failed_on_node(task, manifest=manifest):
             return "invalid", "missing", "size_inference"
         # P1 直传：平台不留副本，节点插件成功后自删压缩包。只要走到归档核验
         # （p1_archive_check 已落快照）或已交付，体积缺失都是正常现象；
@@ -665,18 +665,68 @@ def build_network_view(probes: Iterable[Mapping[str, Any]] | None, upload_mode: 
     return _network_payload(probes, str(upload_mode or "") or None)
 
 
-def _package_failed_on_node(detail: Mapping[str, Any]) -> bool:
+def _package_failed_on_node(task: Any, *, manifest: Mapping[str, Any] | None = None) -> bool:
     """节点侧是否已证明「压缩包没生成」。
 
-    只认采集告警里的 LC-COLLECT-003（打包命令非零退出），它来自节点自己的
-    collection_log.log，是「本次没有产物」的强证据。不用 node_zip 的 missing：
-    P1 上传成功后插件自删包，missing 在那条路径上是正常的。
+    两条硬约束，缺一不可：
+
+    1. **产物证据优先**：只要平台已看到包（体积非空、内容清单可读），打包告警
+       就退化为"过程有异常"，不能再判"没有产物"。Q2026121000717 的 zip 被
+       1000 秒超时杀掉（143），但包随后落盘 25 GB、19 条目可读——若只认告警，
+       页面会报"节点写盘空间不足、请重采"，把真正的客户机磁盘满/断连掩盖掉。
+       历史工单的 detail 告警不会被抽取层重算清除，这层兜底尤其关键。
+    2. **只认真写盘失败**：告警带 ``interrupted=True``（SIGTERM/SIGKILL/SIGINT）
+       时只是命令被中断，不等于产物不存在；缺字段的历史行仍按失败处理，保守。
+
+    不用 node_zip 的 missing 反推：P1 上传成功后插件自删包，missing 正常。
     """
+    if archive_bytes(task) is not None:
+        return False
+    detail = _detail(task)
+    for candidate in (manifest, detail.get("artifact_manifest")):
+        if isinstance(candidate, Mapping) and candidate and (
+            candidate.get("received") is True
+            or candidate.get("readable") is True
+            or _normalize_quality(candidate.get("quality")) == "ok"
+        ):
+            return False
+    if str(detail.get("artifact_quality") or "") == "ok":
+        return False
     alerts = detail.get("collect_alerts")
     if not isinstance(alerts, list):
         return False
     return any(
-        isinstance(item, Mapping) and str(item.get("code") or "") == "LC-COLLECT-003"
+        isinstance(item, Mapping)
+        and str(item.get("code") or "") == "LC-COLLECT-003"
+        and item.get("interrupted") is not True
+        for item in alerts
+    )
+
+
+def _collect_interrupted_on_node(task: Any, *, detail: Mapping[str, Any] | None = None) -> bool:
+    """节点只证明「打包被中断」，且**没有产物证据**时返回 True。
+
+    与 `_package_failed_on_node` 的区别：后者是"没有产物"的强证据，可以给
+    S4 判 failed；这里只是温和地压掉 `status=completed` 的盲目乐观——超时
+    不证明写盘失败，但也不能把"插件跑完"当成"打包成功"。已有产物时必须
+    放行，否则 Q2026121000717 这种"zip 超时但 25 GB 包完好"的任务会被
+    错标成 S4 unknown。
+    """
+    if archive_bytes(task) is not None:
+        return False
+    if str(_get(task, "artifact_quality") or "") == "ok":
+        return False
+    source = detail if detail is not None else _detail(task)
+    manifest = source.get("artifact_manifest")
+    if isinstance(manifest, Mapping) and (
+        manifest.get("received") is True or manifest.get("readable") is True
+    ):
+        return False
+    alerts = source.get("collect_alerts")
+    if not isinstance(alerts, list):
+        return False
+    return any(
+        isinstance(item, Mapping) and item.get("interrupted") is True
         for item in alerts
     )
 
@@ -711,7 +761,7 @@ def archive_verify_state(task: Any, *, now: datetime) -> str:
     # 「日志服务器未发布归档件」，把处置方向从重采甩给管理员核对 5888。
     # 只认 collect_alerts 里的 LC-COLLECT-003：node_zip 的 missing 不可用——
     # P1 上传成功后插件会自删压缩包，那时 missing 是正常现象（Q2026102701193）。
-    if _package_failed_on_node(detail):
+    if _package_failed_on_node(task):
         return "none"
     # 窗口锚点必须是「第一次看到这个否定结论」的时刻，不能是最近一次核验时刻。
     # 前端对账每 5~15 秒自动调一次 verify-archive，每次都会刷新 checked_at：
@@ -813,7 +863,7 @@ def _build_stages(
     signals: list[tuple[str, str, bool]] = []
     # 节点侧打包失败是 S4 的强事实，优先于任何下游（S5/S6）信号：
     # 没有产物，就不该继续讨论"为什么没上传/为什么没发布归档名"。
-    package_failed = _package_failed_on_node(detail)
+    package_failed = _package_failed_on_node(task, manifest=manifest)
     if package_failed:
         signals.append(("S4", "LC-COLLECT-003", True))
     if archive_state == "waiting":
@@ -884,6 +934,10 @@ def _build_stages(
         statuses["S4"] = "failed"
     elif status == "failed" and archive_bytes(task) is None:
         statuses["S4"] = "failed"
+    elif _collect_interrupted_on_node(task, detail=detail):
+        # zip 被超时/信号中断且没有产物证据：既不能说成功，也没有证据
+        # 断言写盘失败。留在 unknown，让产物/交付证据决定结论。
+        statuses["S4"] = "unknown"
     elif archive_bytes(task) is not None or status == "completed":
         statuses["S4"] = "success"
     else:
