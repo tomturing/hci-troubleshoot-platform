@@ -21,7 +21,7 @@ interface FileShape {
   records: SessionOpsRecord[]
 }
 
-export interface QueryOptions {
+export interface FilterOptions {
   readonly sessionType?: SessionType
   readonly query?: string
   readonly owner?: string
@@ -32,6 +32,9 @@ export interface QueryOptions {
   readonly tag?: string
   readonly from?: number
   readonly to?: number
+}
+
+export interface QueryOptions extends FilterOptions {
   readonly limit: number
   readonly offset: number
 }
@@ -331,6 +334,23 @@ export class SessionOpsStore {
     return cloneRecord(record)
   }
 
+  /**
+   * 按筛选条件取全量记录（无分页），供 Excel 导出使用。
+   * 排序与 query 一致：最近活动倒序，同一时间按写入顺序倒序。
+   */
+  list(options: FilterOptions): SessionOpsRecord[] {
+    const q = options.query?.trim().toLocaleLowerCase()
+    const rows: { record: MutableSessionOpsRecord; order: number }[] = []
+    let order = 0
+    for (const record of this.allRecords()) {
+      if (!matches(record, options, q)) continue
+      rows.push({ record, order: order++ })
+    }
+    return rows
+      .sort((a, b) => b.record.updatedAt - a.record.updatedAt || b.order - a.order)
+      .map(row => cloneRecord(row.record))
+  }
+
   query(options: QueryOptions): QueryResult {
     const q = options.query?.trim().toLocaleLowerCase()
     const self = this
@@ -539,7 +559,7 @@ function buildAnalytics(records: Iterable<MutableSessionOpsRecord>): QueryResult
   }
 }
 
-function matches(record: SessionOpsRecord, options: QueryOptions, q: string | undefined): boolean {
+function matches(record: SessionOpsRecord, options: FilterOptions, q: string | undefined): boolean {
   if (options.ticketId !== undefined) {
     const ticket = record.directory?.split(/[\\/]/u).at(-1)?.toLocaleLowerCase() ?? ''
     if (!ticket.includes(options.ticketId.trim().toLocaleLowerCase())) return false
