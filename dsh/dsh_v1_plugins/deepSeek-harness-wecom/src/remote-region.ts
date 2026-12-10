@@ -15,6 +15,7 @@ export interface RemoteRegionConfig {
   readonly mountRoot: string
   readonly remoteTicketsRoot: string
   readonly sshAlias: string
+  readonly sshConfigPath: string
   readonly groupAllowlist: ReadonlySet<string>
   readonly cacheTtlMs: number
   readonly failureBackoffMs: number
@@ -50,6 +51,7 @@ export interface RemoteRegionMetrics {
 const DEFAULT_MOUNT_ROOT = '/home/dsh/remote-mounts/my/tickets'
 const DEFAULT_REMOTE_TICKETS_ROOT = '/sf/tickets'
 const DEFAULT_SSH_ALIAS = 'my-acli'
+const DEFAULT_SSH_CONFIG_PATH = '/tmp/dsh-ssh/config'
 const DEFAULT_CACHE_TTL_MS = 30_000
 const DEFAULT_FAILURE_BACKOFF_MS = 60_000
 const DEFAULT_PROBE_TIMEOUT_MS = 8_000
@@ -82,6 +84,7 @@ export function loadRemoteRegionConfig(env: NodeJS.ProcessEnv = process.env): Re
   const remoteTicketsRoot = (env.DSH_MY_REMOTE_TICKETS_ROOT ?? DEFAULT_REMOTE_TICKETS_ROOT).trim()
     || DEFAULT_REMOTE_TICKETS_ROOT
   const sshAlias = (env.DSH_MY_SSH_ALIAS ?? DEFAULT_SSH_ALIAS).trim() || DEFAULT_SSH_ALIAS
+  const sshConfigPath = (env.DSH_MY_SSH_CONFIG ?? DEFAULT_SSH_CONFIG_PATH).trim() || DEFAULT_SSH_CONFIG_PATH
   const allowlistRaw = (env.DSH_MY_GROUP_ALLOWLIST ?? '').trim()
   const groupAllowlist = new Set(
     allowlistRaw
@@ -93,6 +96,7 @@ export function loadRemoteRegionConfig(env: NodeJS.ProcessEnv = process.env): Re
     mountRoot,
     remoteTicketsRoot,
     sshAlias,
+    sshConfigPath,
     groupAllowlist,
     cacheTtlMs: parsePositiveInt(env.DSH_MY_CACHE_TTL_MS, DEFAULT_CACHE_TTL_MS),
     failureBackoffMs: parsePositiveInt(env.DSH_MY_FAILURE_BACKOFF_MS, DEFAULT_FAILURE_BACKOFF_MS),
@@ -146,6 +150,7 @@ export const defaultRemoteTicketProber: RemoteTicketProber = async (
     const { stdout } = await execFileAsync(
       'ssh',
       [
+        '-F', config.sshConfigPath,
         '-o', 'BatchMode=yes',
         '-o', 'ControlMaster=auto',
         '-o', 'ControlPersist=10m',

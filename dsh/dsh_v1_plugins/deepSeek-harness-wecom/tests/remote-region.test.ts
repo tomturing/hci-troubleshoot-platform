@@ -38,6 +38,7 @@ describe('DSH小智跨区域（深圳/马来）工单目录路由', () => {
       mountRoot,
       remoteTicketsRoot: '/sf/tickets',
       sshAlias: 'my-acli',
+      sshConfigPath: '/tmp/dsh-ssh/config',
       groupAllowlist: new Set<string>(),
       cacheTtlMs: 30_000,
       failureBackoffMs: 60_000,

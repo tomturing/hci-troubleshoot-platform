@@ -252,6 +252,21 @@ if [ -n "${DSH_PROFILE_PATCH_SOURCE:-}" ]; then
 fi
 
 mkdir -p "$TOKEN_DIR"
+
+# ---- 跨区域远端 SSH 密钥准备 ----
+# K8s Secret 在无 fsGroup 时属主为 root，uid=1000 无法读取 0600 文件；
+# 因此以 0444 挂载至 /run/dsh-ssh-secret，启动时复制为 uid=1000 专有的 0600 文件。
+if [ -d /run/dsh-ssh-secret ] && [ -f /run/dsh-ssh-secret/id_ed25519 ]; then
+    mkdir -p /tmp/dsh-ssh
+    chmod 700 /tmp/dsh-ssh
+    cp /run/dsh-ssh-secret/id_ed25519 /tmp/dsh-ssh/id_ed25519
+    [ -f /run/dsh-ssh-secret/known_hosts ] && cp /run/dsh-ssh-secret/known_hosts /tmp/dsh-ssh/known_hosts
+    if [ -f /run/dsh-ssh-secret/config ]; then
+        sed 's|/home/dsh/\.ssh/|/tmp/dsh-ssh/|g' /run/dsh-ssh-secret/config > /tmp/dsh-ssh/config
+    fi
+    chmod 600 /tmp/dsh-ssh/*
+    echo "[dsh-entrypoint] 已准备远端 SSH 运行时凭据: /tmp/dsh-ssh"
+fi
 # token 卷会跨容器重建保留；必须先清掉上一进程的凭据，避免新进程尚未就绪时
 # api-gateway 继续下发旧 token，浏览器随后收到 DSH 的 404（一次性 token 已失效）。
 rm -f "$TOKEN_FILE" "${TOKEN_FILE}.tmp" "${TOKEN_DIR}/heap-snapshot-ready"

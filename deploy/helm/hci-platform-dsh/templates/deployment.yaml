@@ -191,9 +191,9 @@ spec:
               readOnly: true
             {{- end }}
             {{- if and .Values.remoteSsh.enabled .Values.remoteSsh.secretName }}
-            # 马来远端 SSH 密钥与配置（只读 0600，BatchMode 免密复用长连接）
+            # 马来远端 SSH 密钥与配置（无 fsGroup 场景下以 0444 挂载，由 entrypoint 复制为 uid=1000 0600）
             - name: remote-ssh-config
-              mountPath: /home/dsh/.ssh
+              mountPath: /run/dsh-ssh-secret
               readOnly: true
             {{- end }}
 
@@ -284,5 +284,5 @@ spec:
         - name: remote-ssh-config
           secret:
             secretName: {{ .Values.remoteSsh.secretName }}
-            defaultMode: 0600
+            defaultMode: 0444
         {{- end }}
