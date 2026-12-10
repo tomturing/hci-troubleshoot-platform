@@ -12,7 +12,8 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 import { API_PATH, Config, LEGACY_DATA_FILE, type Config as SessionBiConfig } from './config.js'
 import { RulePackageStore, type PreparedRulePackage, type SessionOpsRuntime } from './rules.js'
-import { SessionOpsStore, type QueryOptions } from './store.js'
+import { SessionOpsStore, type FilterOptions, type QueryOptions } from './store.js'
+import { buildSessionLedgerXlsx } from './export-xlsx.js'
 import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
 import { shouldPrepareWebTask } from './parser.js'
 import { TicketOwnerClient } from './ticket-owner.js'
@@ -149,6 +150,8 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
   const route = createRecordsRoute(store, API_PATH)
   const disposer = ctx.connection.fetch.register(route)
   ctx.effect(() => disposer, `${name}: records API`)
+  const exportDisposer = ctx.connection.fetch.register(createRecordsExportRoute(store))
+  ctx.effect(() => exportDisposer, `${name}: records export API`)
   const conversationDisposer = ctx.connection.fetch.register(createConversationRoute(persistence, '/api/session-bi/conversation'))
   ctx.effect(() => conversationDisposer, `${name}: conversation API`)
   const rulesDisposer = ctx.connection.fetch.register({
@@ -266,16 +269,7 @@ function createRecordsRoute(store: SessionOpsStore, path: string) {
     fetch: async (request: Request): Promise<Response> => {
       const url = new URL(request.url)
       const result = store.query({
-        query: optionalParam(url, 'q'),
-        owner: optionalParam(url, 'owner'),
-        group: optionalParam(url, 'group'),
-        directory: optionalParam(url, 'directory'),
-        ticketId: optionalParam(url, 'ticketId'),
-        sessionType: url.searchParams.get('sessionType') === 'repair' ? 'repair' : 'log_analysis',
-        status: optionalParam(url, 'status'),
-        tag: optionalParam(url, 'tag'),
-        from: numberParam(url, 'from'),
-        to: numberParam(url, 'to'),
+        ...recordFilterOptions(url),
         limit: boundedInt(url.searchParams.get('limit'), 100, 1, 500),
         offset: boundedInt(url.searchParams.get('offset'), 0, 0, 100_000),
       } satisfies QueryOptions)
@@ -284,6 +278,56 @@ function createRecordsRoute(store: SessionOpsStore, path: string) {
       })
     },
   }
+}
+
+/** 台账与导出共用同一套筛选参数解析，避免面板上与导出的过滤口径漂移。 */
+function recordFilterOptions(url: URL): FilterOptions {
+  return {
+    query: optionalParam(url, 'q'),
+    owner: optionalParam(url, 'owner'),
+    group: optionalParam(url, 'group'),
+    directory: optionalParam(url, 'directory'),
+    ticketId: optionalParam(url, 'ticketId'),
+    sessionType: url.searchParams.get('sessionType') === 'repair' ? 'repair' : 'log_analysis',
+    status: optionalParam(url, 'status'),
+    tag: optionalParam(url, 'tag'),
+    from: numberParam(url, 'from'),
+    to: numberParam(url, 'to'),
+  }
+}
+
+/** 单次导出上限：防止误触发导出把内存和响应体撑爆，超出部分按当前排序截断。 */
+export const EXPORT_ROW_LIMIT = 20_000
+
+export function createRecordsExportRoute(store: SessionOpsStore, path = `${API_PATH}/export`) {
+  return {
+    path,
+    methods: ['GET'] as const,
+    requestBody: 'buffered' as const,
+    fetch: async (request: Request): Promise<Response> => {
+      const url = new URL(request.url)
+      const filters = recordFilterOptions(url)
+      const records = store.list(filters).slice(0, EXPORT_ROW_LIMIT)
+      const archive = buildSessionLedgerXlsx(records, filters.sessionType === 'repair' ? '返修会话' : '日志分析会话')
+      const scope = filters.sessionType === 'repair' ? 'repair' : 'log-analysis'
+      const filename = `session-bi-${scope}-${exportTimestamp(Date.now())}.xlsx`
+      return new Response(archive as unknown as BodyInit, {
+        headers: {
+          'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'content-disposition': `attachment; filename="${filename}"`,
+          'content-length': String(archive.byteLength),
+          'cache-control': 'no-store',
+        },
+      })
+    },
+  }
+}
+
+function exportTimestamp(value: number): string {
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  }).format(new Date(value)).replaceAll(/[-: ]/gu, '').replace('T', '')
 }
 
 async function hydratePersistedSessions(store: SessionOpsStore, persistence: SessionPersistenceCompat): Promise<{ hydrated: number; skipped: number }> {

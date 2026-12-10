@@ -48,7 +48,7 @@ export function SessionBiApp() {
   const [view, setView] = useState<'overview' | 'ledger' | 'repair' | 'cases' | 'teams' | 'efficiency' | 'rules' | 'tags' | 'metrics'>('overview')
   const [query, setQuery] = useState(''); const [ticketId, setTicketId] = useState(''); const [group, setGroup] = useState(''); const [status, setStatus] = useState(''); const [tag, setTag] = useState(''); const [fromDate, setFromDate] = useState(''); const [toDate, setToDate] = useState('')
   const [page, setPage] = useState(0); const [response, setResponse] = useState<QueryResponse | undefined>(); const [selected, setSelected] = useState<RecordRow | undefined>()
-  const [loading, setLoading] = useState(true); const [error, setError] = useState<string | undefined>(); const [refresh, setRefresh] = useState(0)
+  const [loading, setLoading] = useState(true); const [error, setError] = useState<string | undefined>(); const [refresh, setRefresh] = useState(0); const [exporting, setExporting] = useState(false)
   const [rules, setRules] = useState<RulePackageSummary[]>([]); const [ruleError, setRuleError] = useState<string | undefined>(); const [labels, setLabels] = useState<IssueLabelDefinition[]>([])
   const [cases, setCases] = useState<HciCaseRow[]>([]); const [caseError, setCaseError] = useState<string | undefined>()
   const rootRef = useRef<HTMLDivElement>(null)
@@ -56,6 +56,14 @@ export function SessionBiApp() {
   // 拉取签名（筛选条件 + 页码）：用于区分用户主动变更与 5 秒后台轮询
   const fetchKey = [view, query, ticketId, group, status, tag, fromDate, toDate, page].join('\u0000')
   const lastFetchKeyRef = useRef<string | null>(null)
+  // 台账查询与 Excel 导出共用同一套筛选参数，避免导出结果与面板筛选口径不一致。
+  const buildFilterParams = (): URLSearchParams => {
+    const params = new URLSearchParams()
+    if (query.trim()) params.set('q', query.trim()); if (ticketId.trim()) params.set('ticketId', ticketId.trim()); if (group) params.set('group', group); if (status) params.set('status', status); if (tag) params.set('tag', tag)
+    if (fromDate) params.set('from', String(new Date(`${fromDate}T00:00:00`).getTime())); if (toDate) params.set('to', String(new Date(`${toDate}T23:59:59.999`).getTime() + 1))
+    params.set('sessionType', view === 'repair' ? 'repair' : 'log_analysis')
+    return params
+  }
   useEffect(() => { setPage(0); rootRef.current?.scrollTo({ top: 0, behavior: 'auto' }) }, [view, query, ticketId, group, status, tag, fromDate, toDate])
   useEffect(() => {
     fetch('/api/session-bi/rules', { credentials: 'same-origin', cache: 'no-store' })
@@ -70,10 +78,7 @@ export function SessionBiApp() {
       .then(value => { setCases(value); setCaseError(undefined) }).catch(reason => setCaseError(String(reason.message ?? reason)))
   }, [refresh])
   useEffect(() => {
-    const controller = new AbortController(); const params = new URLSearchParams()
-    if (query.trim()) params.set('q', query.trim()); if (ticketId.trim()) params.set('ticketId', ticketId.trim()); if (group) params.set('group', group); if (status) params.set('status', status); if (tag) params.set('tag', tag)
-    if (fromDate) params.set('from', String(new Date(`${fromDate}T00:00:00`).getTime())); if (toDate) params.set('to', String(new Date(`${toDate}T23:59:59.999`).getTime() + 1))
-    params.set('sessionType', view === 'repair' ? 'repair' : 'log_analysis')
+    const controller = new AbortController(); const params = buildFilterParams()
     params.set('limit', String(pageSize)); params.set('offset', String(page * pageSize))
     // 后台轮询（fetchKey 未变）不进入加载态：沿用旧数据渲染，表格不塌缩，滚动位置不受影响
     if (lastFetchKeyRef.current !== fetchKey) setLoading(true)
@@ -93,6 +98,23 @@ export function SessionBiApp() {
   const groups = useMemo(() => analytics.teams.map(team => team.name), [analytics])
   const totalPages = Math.max(1, Math.ceil((response?.total ?? 0) / pageSize))
   const clearFilters = () => { setQuery(''); setTicketId(''); setGroup(''); setStatus(''); setTag(''); setFromDate(''); setToDate('') }
+  // 导出当前筛选条件下的全部会话（不受分页限制），由服务端生成 xlsx。
+  const exportExcel = async () => {
+    setExporting(true)
+    try {
+      const result = await fetch(`/api/session-bi/records/export?${buildFilterParams().toString()}`, { credentials: 'same-origin', cache: 'no-store' })
+      if (!result.ok) throw new Error(`导出失败（HTTP ${result.status}）`)
+      const blob = await result.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `日志分析会话-${new Date().toLocaleDateString('sv-SE')}.xlsx`
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (reason) {
+      window.alert(String(reason instanceof Error ? reason.message : reason))
+    } finally { setExporting(false) }
+  }
   const openSession = (sessionId: string) => {
     window.localStorage.setItem('dsh.sessions.current', JSON.stringify({ sessionId }))
     window.location.reload()
@@ -107,7 +129,7 @@ export function SessionBiApp() {
     {view === 'cases' && <Cases rows={cases} error={caseError} onOpenSession={openSession} />}
     {view === 'tags' && <Tags labels={labels} counts={analytics.labelCounts} />}
     {view === 'metrics' && <Metrics />}
-    {(view === 'overview' || view === 'ledger' || view === 'repair') && <section style={{ background: '#fff', border: `1px solid ${colors.line}`, borderRadius: 13, overflow: 'hidden', boxShadow: '0 12px 30px rgba(31,47,79,.06)', marginTop: 18 }}><div style={{ padding: 16, borderBottom: `1px solid ${colors.line}`, display: 'flex', gap: 9, flexWrap: 'wrap', alignItems: 'center' }}><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索 KB案例ID或 Session ID" style={inputStyle(250)} /><input value={ticketId} onChange={event => setTicketId(event.target.value)} placeholder="按工单ID筛选" style={inputStyle(180)} /><select value={group} onChange={event => setGroup(event.target.value)} style={inputStyle(170)}><option value="">全部责任人小组</option>{groups.map(value => <option key={value} value={value}>{value}</option>)}</select><select value={status} onChange={event => setStatus(event.target.value)} style={inputStyle(130)}><option value="">全部状态</option><option value="active">进行中</option><option value="completed">已完成</option><option value="cancelled">已取消</option><option value="error">异常</option></select><select value={tag} onChange={event => setTag(event.target.value)} style={inputStyle(150)}><option value="">全部问题标签</option>{labels.map(label => <option key={label.key} value={label.key}>{label.name}</option>)}</select><label style={{ color: colors.muted, fontSize: 11 }}>开始 <input type="date" value={fromDate} onChange={event => setFromDate(event.target.value)} style={{ ...inputStyle(140), marginLeft: 4 }} /></label><label style={{ color: colors.muted, fontSize: 11 }}>结束 <input type="date" value={toDate} onChange={event => setToDate(event.target.value)} style={{ ...inputStyle(140), marginLeft: 4 }} /></label><button onClick={clearFilters} style={{ ...buttonStyle(false), marginLeft: 'auto' }}>清空筛选</button></div>{error !== undefined && <div style={{ padding: 16, color: colors.red }}>无法读取会话运营数据：{error}</div>}{view === 'repair' && <div style={{ padding: '10px 16px', color: colors.amber, background: '#fff8e8', borderBottom: `1px solid ${colors.line}` }}>返修会话独立展示；实际返修单数量及业务结果以 Windows DSH 原回显为准。</div>}{view === 'repair' ? <RepairLedger records={response?.records ?? []} total={response?.total ?? 0} loading={loading} onSelect={setSelected} page={page} totalPages={totalPages} setPage={setPage} /> : <Ledger records={response?.records ?? []} total={response?.total ?? 0} loading={loading} onSelect={setSelected} onOpenSession={openSession} page={page} totalPages={totalPages} setPage={setPage} />}</section>}
+    {(view === 'overview' || view === 'ledger' || view === 'repair') && <section style={{ background: '#fff', border: `1px solid ${colors.line}`, borderRadius: 13, overflow: 'hidden', boxShadow: '0 12px 30px rgba(31,47,79,.06)', marginTop: 18 }}><div style={{ padding: 16, borderBottom: `1px solid ${colors.line}`, display: 'flex', gap: 9, flexWrap: 'wrap', alignItems: 'center' }}><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索 KB案例ID或 Session ID" style={inputStyle(250)} /><input value={ticketId} onChange={event => setTicketId(event.target.value)} placeholder="按工单ID筛选" style={inputStyle(180)} /><select value={group} onChange={event => setGroup(event.target.value)} style={inputStyle(170)}><option value="">全部责任人小组</option>{groups.map(value => <option key={value} value={value}>{value}</option>)}</select><select value={status} onChange={event => setStatus(event.target.value)} style={inputStyle(130)}><option value="">全部状态</option><option value="active">进行中</option><option value="completed">已完成</option><option value="cancelled">已取消</option><option value="error">异常</option></select><select value={tag} onChange={event => setTag(event.target.value)} style={inputStyle(150)}><option value="">全部问题标签</option>{labels.map(label => <option key={label.key} value={label.key}>{label.name}</option>)}</select><label style={{ color: colors.muted, fontSize: 11 }}>开始 <input type="date" value={fromDate} onChange={event => setFromDate(event.target.value)} style={{ ...inputStyle(140), marginLeft: 4 }} /></label><label style={{ color: colors.muted, fontSize: 11 }}>结束 <input type="date" value={toDate} onChange={event => setToDate(event.target.value)} style={{ ...inputStyle(140), marginLeft: 4 }} /></label><button onClick={clearFilters} style={{ ...buttonStyle(false), marginLeft: 'auto' }}>清空筛选</button>{view === 'ledger' && <button onClick={() => void exportExcel()} disabled={exporting} title="按当前筛选条件导出全部日志分析会话（不受分页限制）" style={{ ...buttonStyle(true), opacity: exporting ? .6 : 1, cursor: exporting ? 'default' : 'pointer' }}>{exporting ? '导出中…' : '⇩ 导出 Excel'}</button>}</div>{error !== undefined && <div style={{ padding: 16, color: colors.red }}>无法读取会话运营数据：{error}</div>}{view === 'repair' && <div style={{ padding: '10px 16px', color: colors.amber, background: '#fff8e8', borderBottom: `1px solid ${colors.line}` }}>返修会话独立展示；实际返修单数量及业务结果以 Windows DSH 原回显为准。</div>}{view === 'repair' ? <RepairLedger records={response?.records ?? []} total={response?.total ?? 0} loading={loading} onSelect={setSelected} page={page} totalPages={totalPages} setPage={setPage} /> : <Ledger records={response?.records ?? []} total={response?.total ?? 0} loading={loading} onSelect={setSelected} onOpenSession={openSession} page={page} totalPages={totalPages} setPage={setPage} />}</section>}
     {selected !== undefined && (selected.sessionType === 'repair'
       ? <RepairDetail key={selected.sessionId} record={selected} onClose={() => setSelected(undefined)} />
       : <Detail key={selected.sessionId} record={selected} labels={labels} onSaved={record => { setSelected(record); setRefresh(value => value + 1) }} onClose={() => setSelected(undefined)} />)}
