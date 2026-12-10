@@ -16,7 +16,7 @@ tests:
           path: spec.template.spec.volumes
           content:
             name: remote-ssh-config
-  - it: 开启 remoteSsh 并指定 secretName 时以 0600 只读挂载 /home/dsh/.ssh 并注入开关变量
+  - it: 开启 remoteSsh 并指定 secretName 时以 0444 只读挂载 /run/dsh-ssh-secret 并注入开关变量
     template: deployment.yaml
     set:
       remoteSsh.enabled: true
@@ -38,7 +38,7 @@ tests:
           path: spec.template.spec.containers[0].volumeMounts
           content:
             name: remote-ssh-config
-            mountPath: /home/dsh/.ssh
+            mountPath: /run/dsh-ssh-secret
             readOnly: true
       - contains:
           path: spec.template.spec.volumes
@@ -46,4 +46,4 @@ tests:
             name: remote-ssh-config
             secret:
               secretName: dsh-my-ssh-secret
-              defaultMode: 384
+              defaultMode: 292
