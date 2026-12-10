@@ -63,11 +63,21 @@ _ZIP_MISSING_RE = re.compile(
 #   14 ZE_WRITE  写目标文件失败（磁盘满/配额/只读）
 #   15 ZE_CREAT  无法创建目标文件（父目录缺失/无权限）
 #   18 ZE_READ   读源文件失败
+#   130/137/143 是 shell 收到信号后的通用退出码（128+signal），不是 zip 自己的
+#   错误码：143=SIGTERM（插件的 1000 秒超时就是发这个）、137=SIGKILL、130=SIGINT。
+#   这类退出只说明"命令被中断"，**不证明产物不存在**——Q2026121000717 的
+#   zip 143 之后包照样落盘 25 GB 且可读。把它们当写盘失败会让页面误报
+#   "节点写盘空间不足、请重采"，掩盖真正的交付故障（客户机磁盘满/节点断连）。
 _ZIP_EXIT_HINTS = {
     14: "ZE_WRITE 写目标失败（常见：磁盘空间不足、配额、只读挂载）",
     15: "ZE_CREAT 无法创建目标文件（常见：父目录缺失或无写权限）",
     18: "ZE_READ 读取源文件失败",
+    130: "SIGINT 中断（128+2），命令被外部终止，不代表产物不存在",
+    137: "SIGKILL 强杀（128+9），命令被外部终止，不代表产物不存在",
+    143: "SIGTERM 超时终止（128+15），常见为插件 zip 超时，不代表产物不存在",
 }
+# 信号类退出码：只记录中断事实，不据此判定"包未生成"。
+_INTERRUPTED_ZIP_CODES = frozenset({130, 137, 143})
 
 
 def _zip_evidence_line(raw: str, code: int, reason: str | None) -> str:
@@ -108,6 +118,7 @@ def extract_collect_alerts(
     at = collected_at or datetime.now(UTC).isoformat()
     alerts: list[dict[str, Any]] = []
     package_failed = False
+    interrupted_zip = False
     for raw in str(content).splitlines():
         # ── 打包阶段：包压根没生成 ─────────────────────────────────────
         # 这是比"个别文件没加进去"更严重的事实：没有产物，必须重采。
@@ -116,7 +127,13 @@ def extract_collect_alerts(
             code = int(zip_match.group("code"))
             # code=0 是正常打包，只有非零才代表失败。
             if code != 0:
-                package_failed = True
+                interrupted = code in _INTERRUPTED_ZIP_CODES
+                # 信号类退出（超时/被杀）不判"包未生成"：命令被中断与产物是否
+                # 落盘是两件事，必须留给平台侧 archive_bytes/清单去裁定。
+                if interrupted:
+                    interrupted_zip = True
+                else:
+                    package_failed = True
                 alerts.append(
                     {
                         "code": CODE_PACKAGE_FAILED,
@@ -127,6 +144,9 @@ def extract_collect_alerts(
                         # 否则事后只能看到"失败了"却不知道为什么（Q2026120301306）。
                         "line": _zip_evidence_line(raw, code, zip_match.group("reason")),
                         "exit_code": code,
+                        # 供派生层区分"写盘失败"与"中断待核"，历史行缺字段时
+                        # 仍按写盘失败处理（保守，避免把真失败放行）。
+                        "interrupted": interrupted,
                         "collected_at": at,
                         "trace_id": trace_id,
                     }
@@ -136,7 +156,10 @@ def extract_collect_alerts(
         if missing:
             # chmod 报 cannot access 只作补充证据：若上面已有打包失败行，
             # 它会命中同一个 (code, file) 去重键；否则单独成一条。
-            package_failed = True
+            # 超时场景里插件在 zip 被杀后立刻 chmod，此刻包尚未写完/落盘，
+            # 这条只能算中断的中间快照，不能再当"包没生成"的独立证据。
+            if not interrupted_zip:
+                package_failed = True
             alerts.append(
                 {
                     "code": CODE_PACKAGE_FAILED,

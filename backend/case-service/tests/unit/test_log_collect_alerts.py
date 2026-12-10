@@ -190,6 +190,62 @@ def test_zip_failure_suppresses_partial_file_alert():
     assert CODE_PARTIAL not in [a["code"] for a in alerts]
 
 
+# ── 打包超时被误判为写盘失败（Q2026121000717）──────────────────────────────
+# 真实日志：zip 跑满插件的 1000 秒超时被 SIGTERM 杀掉（code 143），
+# 插件紧接着 chmod 报 cannot access，但包在 5 秒后照样落盘 25 GB、可读。
+TIMEOUT_ZIP_LOG = "\n".join(
+    [
+        "2026-12-10 14:02:31,380 - sfd_main.py[line:603] - INFO: merge cluster collect list have been executed",
+        "2026-12-10 14:19:11,384 - common.py[line:283] - ERROR: Command "
+        "'zip -rmjP*** /sf/data/local/acli/tmp/data/log_collect/Q2026121000717.zip "
+        "/sf/data/local/acli/tmp/data/log_collect/Q2026121000717' timed out after 1000 seconds",
+        "2026-12-10 14:19:11,384 - sfd_main.py[line:698] - INFO: use zip compress dir: "
+        "/sf/data/local/acli/tmp/data/log_collect/Q2026121000717, code: 143, error: timeout terminated",
+        "2026-12-10 14:19:13,790 - sfd_main.py[line:859] - INFO: change result permission, "
+        "cmd: chmod 777 '/sf/data/local/acli/tmp/data/log_collect/Q2026121000717.zip', "
+        "code: 1, out: , error: chmod: cannot access "
+        "`/sf/data/local/acli/tmp/data/log_collect/Q2026121000717.zip': No such file or directory",
+        "2026-12-10 14:19:14,023 - sfd_main.py[line:884] - INFO: cluster task collect success!",
+    ]
+)
+
+
+def test_zip_timeout_is_not_treated_as_package_failure():
+    """超时/信号退出只记录中断事实，不能据此断言"包未生成"。
+
+    Q2026121000717 的 zip 143 之后包照样落盘并可读；把它判成"写盘空间
+    不足、请重采"会掩盖真正的交付故障（客户机磁盘满、节点断连）。
+    """
+    alerts = extract_collect_alerts(PATH, TIMEOUT_ZIP_LOG, trace_id=TRACE, node_ip="172.16.9.39")
+    zip_alerts = [a for a in alerts if a.get("exit_code") is not None]
+    assert len(zip_alerts) == 1
+    assert zip_alerts[0]["code"] == CODE_PACKAGE_FAILED
+    assert zip_alerts[0]["exit_code"] == 143
+    assert zip_alerts[0]["interrupted"] is True
+    assert "SIGTERM" in zip_alerts[0]["line"]
+
+
+def test_zip_timeout_does_not_suppress_partial_alert():
+    """超时不证明零产物，逐文件告警不能被当成"包没生成"一起清掉。"""
+    content = (
+        "2026-12-10 14:01:00,000 - single_collect.py[line:265] - ERROR: "
+        "failed add /sf/etc/halt.d/K25filebeat to tar, error: file: "
+        "/sf/etc/halt.d/K25filebeat -> /sf/etc/init.d/filebeat not exists\n" + TIMEOUT_ZIP_LOG
+    )
+    alerts = extract_collect_alerts(PATH, content)
+    assert CODE_PARTIAL in [a["code"] for a in alerts]
+
+
+def test_zip_write_failure_still_marked_as_package_failure():
+    """对抗审查：放宽超时码不能把真正的写盘失败（14）一起放行。"""
+    alerts = extract_collect_alerts(PATH, ZIP_FAILURE_LOG)
+    zip_alerts = [a for a in alerts if a.get("exit_code") is not None]
+    assert len(zip_alerts) == 1
+    assert zip_alerts[0]["exit_code"] == 14
+    assert zip_alerts[0]["interrupted"] is False
+    assert CODE_PARTIAL not in [a["code"] for a in alerts]
+
+
 def test_successful_zip_is_not_an_alert():
     ok = "\n".join(
         [

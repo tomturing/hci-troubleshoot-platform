@@ -535,6 +535,80 @@ class TestScopeComponentAttribution:
         # 不再停留在"核验中"
         assert display["phase"] != "verifying"
 
+    def test_timeout_alert_with_existing_artifact_does_not_break_s4(self):
+        """Q2026121000717：zip 143 超时但包已落盘，S4 不能被判失败。
+
+        节点日志的超时告警是历史快照，抽取层重算不会回头清除它；派生层必须
+        以产物证据为准，否则页面会报"写盘空间不足、请重采"，掩盖真正的
+        交付故障（客户机临时目录 38 MiB / nodeIP 为空导致重连失败）。
+        """
+        task = make_task(
+            detail={
+                "artifact_manifest": {
+                    "received": True,
+                    "readable": True,
+                    "quality": "ok",
+                    "entry_count": 19,
+                },
+                "collect_alerts": [
+                    {
+                        "code": "LC-COLLECT-003",
+                        "source": "/sf/log/today/acli/plugins/log_collect/collection_log.log",
+                        "node_ip": "172.16.9.39",
+                        "file": "/sf/data/local/acli/tmp/data/log_collect/Q2026121000717",
+                        "line": "use zip compress dir: ..., code: 143, error: timeout terminated",
+                        "exit_code": 143,
+                        "interrupted": True,
+                    }
+                ],
+            }
+        )
+        display = derive(task, now=NOW)["display"]
+        assert next(s for s in display["stages"] if s["key"] == "S4")["status"] == "success"
+        attribution = display["fault_attribution"]
+        assert attribution is None or attribution["code"] != "LC-COLLECT-003"
+
+    def test_timeout_alert_without_artifact_is_not_package_failure(self):
+        """超时且确无产物：不能判"包未生成"，但也绝不能显示 S4 成功。"""
+        task = make_task(
+            detail={
+                "collect_alerts": [
+                    {
+                        "code": "LC-COLLECT-003",
+                        "exit_code": 143,
+                        "interrupted": True,
+                    }
+                ]
+            }
+        )
+        display = derive(task, now=NOW)["display"]
+        assert next(s for s in display["stages"] if s["key"] == "S4")["status"] == "unknown"
+        attribution = display["fault_attribution"]
+        assert attribution is None or attribution["code"] != "LC-COLLECT-003"
+
+    def test_legacy_write_failure_alert_without_flag_still_fails(self):
+        """对抗审查：历史 14 号告警没有 interrupted 字段，必须继续按失败处理。"""
+        task = make_task(
+            detail={
+                "p1_archive_check": {
+                    "verified": False,
+                    "reason": "archive_missing",
+                    "checked_at": NOW.isoformat(),
+                    "first_checked_at": NOW.isoformat(),
+                },
+                "collect_alerts": [
+                    {
+                        "code": "LC-COLLECT-003",
+                        "line": "use zip compress dir: /sf/data/x/Q1, code: 14",
+                        "exit_code": 14,
+                    }
+                ],
+            }
+        )
+        display = derive(task, now=NOW)["display"]
+        assert display["fault_attribution"]["code"] == "LC-COLLECT-003"
+        assert next(s for s in display["stages"] if s["key"] == "S4")["status"] == "failed"
+
     def test_delivered_flips_waiting_to_delivered_conclusion(self):
         """核验通过后同一任务必须自动刷新结论，不能停在等待态。"""
         assert derive(self.waiting_task(), now=NOW)["display"]["conclusion"] == "pending"

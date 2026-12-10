@@ -1013,12 +1013,12 @@
       "code": "LC-COLLECT-003",
       "layer": "COLLECT",
       "stage": "package",
-      "title_zh": "压缩包未能生成",
+      "title_zh": "打包命令未成功结束",
       "owner": "customer",
       "retryable": "manual",
       "http_status": 200,
-      "user_hint": "本次没有可交付的压缩包；请先精简所选专项（少选几个模块）再重新收集一次",
-      "ops_hint": "节点 collection_log.log 出现 `use zip compress dir: <dir>, code: <n>, error:` 且 code 非 0：打包阶段写文件失败（Info-ZIP 14=ZE_WRITE 写目标失败，如磁盘满/配额/只读；15=ZE_CREAT 无法创建目标；18=ZE_READ 读源失败）。紧随其后的 `chmod ... <case>.zip` 报 `cannot access ... No such file or directory` 是同一事实的第二处证据——包确实不存在。注意：插件随后仍会打印 `cluster task collect success!`，因为完成信号早于打包/上传（2026-12-03 Q2026120301306 即此形态，平台据此写成 completed/100% 却没有产物）。证据原文见 log_collect_process_log.content_gz 的 collection_log.log 终态快照。"
+      "user_hint": "先在任务详情查看「产物状态」：若显示压缩包已生成且可读，无需重新采集，请按交付环节的提示处理；若确实没有产物，再精简所选专项后重新收集",
+      "ops_hint": "节点 collection_log.log 出现 `use zip compress dir: <dir>, code: <n>, error:` 且 code 非 0，须按退出码分流：① 写盘类 14=ZE_WRITE（磁盘满/配额/只读）、15=ZE_CREAT（父目录缺失或权限）、18=ZE_READ（读源失败），紧随的 `chmod ... <case>.zip` 报 cannot access 是第二处证据，此时确实没有产物（2026-12-03 Q2026120301306）；② 信号类 143=SIGTERM（插件 zip 1000 秒超时）、137=SIGKILL、130=SIGINT，只是命令被中断，**不代表包未生成**——Q2026121000717 的 zip 143 之后包照样落盘 25 GB、19 条目可读，真正卡点在客户机临时目录仅余 38 MiB（需 24.4 GiB）与 nodeIP 为空导致重连失败。判定产物是否存在一律以 archive_bytes / artifact_manifest 为准，不得仅凭退出码。证据原文见 log_collect_process_log.content_gz 的 collection_log.log 终态快照。"
     }
   ]
 }
