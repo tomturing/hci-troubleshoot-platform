@@ -210,7 +210,8 @@ class ZstdArchiveTest(unittest.IsolatedAsyncioTestCase):
         """工具缺失是环境问题，不能把一个附件的缺失放大成整单失败。"""
         archive = self._ticket_zip(self._zstd_bytes())
 
-        with patch.object(extractor.shutil, "which", return_value=None):
+        # 工具在模块加载时已固定为绝对路径；模拟缺失须 patch 缓存常量。
+        with patch.object(extractor, "_TOOL_ZSTD", "zstd"):
             stats = await extractor.extract(
                 TICKET_ID, archive, self.work_dir, self.cfg, "job-zstd-no-tool"
             )
@@ -218,6 +219,82 @@ class ZstdArchiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats.unreadable_archives, 1)
         self.assertTrue((self.work_dir / "16.tar.zst").is_file())
         self.assertFalse((self.work_dir / "16" / "sf" / "log" / "kubelet").exists())
+
+
+class SymlinkEscapeTest(unittest.TestCase):
+    """SRC-2026-6775：归档内符号链接不得把解压目标导向工作目录之外。"""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="ticket-sync-symlink-"))
+        self.work_dir = self.root / "work"
+        self.work_dir.mkdir()
+        # 模拟服务账号可写、且在 PATH 首位的目标目录。
+        self.outside = self.root / "local-bin"
+        self.outside.mkdir()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_target_for_rejects_symlink_directory(self) -> None:
+        """归档同名目标是逃逸符号链接时，必须退让到 .d 而非跟随。"""
+        archive = self.work_dir / "b1.zip"
+        archive.write_bytes(b"not-a-real-zip")
+        (self.work_dir / "b1").symlink_to(self.outside, target_is_directory=True)
+
+        target = extractor._target_for(archive)
+
+        self.assertEqual(target.name, "b1.d")
+        self.assertNotEqual(target.resolve(), self.outside.resolve())
+
+    def test_target_for_rejects_symlink_candidate(self) -> None:
+        """退让的 .d 目录本身是符号链接时，继续编号，不跟随。"""
+        archive = self.work_dir / "b1.zip"
+        archive.write_bytes(b"not-a-real-zip")
+        # b1 被同名文件占用才会触发 .d 退让；.d 又是逃逸链接，须继续编号。
+        (self.work_dir / "b1").write_bytes(b"placeholder")
+        (self.work_dir / "b1.d").symlink_to(self.outside, target_is_directory=True)
+
+        target = extractor._target_for(archive)
+
+        self.assertEqual(target.name, "b1.d2")
+
+    def test_assert_safe_target_rejects_escape(self) -> None:
+        """realpath 逃逸出归档父目录时直接拒绝。"""
+        archive = self.work_dir / "a1.zip"
+        archive.write_bytes(b"x")
+        link = self.work_dir / "evil"
+        link.symlink_to(self.outside, target_is_directory=True)
+
+        with self.assertRaises(Exception):
+            extractor._assert_safe_target(self.work_dir, link / "unzip")
+
+    def test_assert_safe_target_rejects_parent_symlink(self) -> None:
+        """target 自身不是链接、但父链含符号链接时同样拒绝。"""
+        archive = self.work_dir / "a1.zip"
+        archive.write_bytes(b"x")
+        sub = self.work_dir / "sub"
+        sub.symlink_to(self.outside, target_is_directory=True)
+
+        with self.assertRaises(Exception):
+            extractor._assert_safe_target(self.work_dir, sub)
+
+    def test_assert_safe_target_allows_normal_directory(self) -> None:
+        """正常子目录必须通过，避免误伤合法归档。"""
+        archive = self.work_dir / "a1.zip"
+        archive.write_bytes(b"x")
+        normal = self.work_dir / "a1"
+
+        extractor._assert_safe_target(self.work_dir, normal)
+
+
+class ToolPathPinningTest(unittest.TestCase):
+    """SRC-2026-6775：外部命令在启动时固定为绝对路径，不受同轮写入影响。"""
+
+    def test_tools_are_absolute_paths(self) -> None:
+        # 宿主装有这些工具；缓存值必须是绝对路径，不能是裸名。
+        for name in ("_TOOL_UNZIP", "_TOOL_TAR", "_TOOL_7Z"):
+            value = getattr(extractor, name)
+            self.assertTrue(os.path.isabs(value), f"{name}={value} 不是绝对路径")
 
 
 if __name__ == "__main__":

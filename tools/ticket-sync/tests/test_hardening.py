@@ -125,7 +125,8 @@ class UnrarPreferenceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_unrar_falls_back_to_7z(self) -> None:
         with (
-            patch.object(extractor.shutil, "which", return_value=None),
+            # 工具在模块加载时已固定；模拟缺失须 patch 缓存常量为裸名。
+            patch.object(extractor, "_TOOL_UNRAR", "unrar"),
             patch.object(extractor, "_seven_zip", new=AsyncMock()) as fallback,
         ):
             await extractor._unrar(Path("/tmp/x.rar"), Path("/tmp/out"), "")

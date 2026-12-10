@@ -75,6 +75,29 @@ _TAR_MAGIC_OFFSET = 257
 _TAR_MAGIC = b"ustar"
 
 
+def _resolve_tool(name: str) -> str:
+    """在模块加载时把外部命令固定为绝对路径（SRC-2026-6775）。
+
+    漏洞根因：解压命令用裸名调用，PATH 首位是服务账号可写的 ~/.local/bin。
+    归档内的符号链接可把文件写到该目录并覆盖 `unzip`，同轮下一次解压就会
+    执行它。启动时解析一次并缓存，后续在 PATH 里新增/替换的同名脚本不会
+    再被选中——这是不依赖"禁止用户目录上 PATH"的纵深防御（unrar 本来就
+    合法地放在 ~/.local/bin，不能一刀切禁用）。
+
+    启动阶段找不到工具时保留裸名，维持既有"缺工具时由子进程报明确错误"的
+    行为，不在导入期就把服务打挂。
+    """
+    return shutil.which(name) or name
+
+
+# 服务进程启动后不再变化；避免同轮解压写入的脚本在下一轮被重新解析执行。
+_TOOL_UNZIP = _resolve_tool("unzip")
+_TOOL_UNRAR = _resolve_tool("unrar")
+_TOOL_7Z = _resolve_tool("7z")
+_TOOL_TAR = _resolve_tool("tar")
+_TOOL_ZSTD = _resolve_tool("zstd")
+
+
 def _format_from_suffix(path: Path) -> str | None:
     name = path.name.lower()
     for suffix, fmt in _SUFFIX_FORMAT.items():
@@ -157,7 +180,8 @@ async def extract(
     before = _tree_stats(work_dir, staged)[1]
     try:
         await _extract_any(
-            archive, work_dir, cfg.archive_password, ticket_id=ticket_id, job_id=job_id
+            archive, work_dir, cfg.archive_password, ticket_id=ticket_id, job_id=job_id,
+            root=work_dir,
         )
     except TicketError as error:
         if not error.degradable:
@@ -237,7 +261,8 @@ async def extract(
             _notify_archive(on_archive, relative)
             try:
                 await _extract_any(
-                    nested, target, cfg.archive_password, ticket_id=ticket_id, job_id=job_id
+                    nested, target, cfg.archive_password, ticket_id=ticket_id, job_id=job_id,
+                    root=work_dir,
                 )
             except TicketError as error:
                 if error.degradable:
@@ -405,6 +430,48 @@ def _drop_placeholders(
     return kept
 
 
+def _assert_safe_target(root: Path, target: Path) -> None:
+    """校验解压目标没有逃逸到工单工作目录之外（SRC-2026-6775）。
+
+    两层判定缺一不可：
+    1. realpath 包含性：target 解析后的真实路径必须在 archive 父目录之内，
+       杜绝 `../` 与绝对符号链接的逃逸；
+    2. 路径组件逐段无符号链接：即便 realpath 暂时落在目录内，链上的任一
+       符号链接都可能在同轮后续归档解压时被改写并指向外部，因此一律拒绝。
+
+    不修改文件系统，只做判定；失败抛 TicketError 直接终止该工单，避免
+    "写入到外部目录后再清理"这种先污染后补救的顺序。
+    """
+    root_real = root.resolve()
+    try:
+        resolved = target.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:  # 循环符号链接会抛 RuntimeError
+        raise TicketError(
+            ErrorCode.EXTRACT_FAILED,
+            "解压目标路径无法解析",
+            f"root={root} target={target} error={exc}",
+        ) from exc
+    if resolved != root_real and root_real not in resolved.parents:
+        raise TicketError(
+            ErrorCode.EXTRACT_FAILED,
+            "解压目标逃逸出工作目录",
+            f"target={target} resolved={resolved} root={root_real}",
+        )
+
+    # target 可能尚不存在，逐段检查到 root 为止的已有组件。
+    cursor = target
+    while True:
+        if cursor.is_symlink():
+            raise TicketError(
+                ErrorCode.EXTRACT_FAILED,
+                "解压目标包含符号链接",
+                f"path={cursor}",
+            )
+        if cursor == root or cursor == cursor.parent:
+            break
+        cursor = cursor.parent
+
+
 def _target_for(archive: Path) -> Path:
     """归档解压到与它同名的目录，去掉归档后缀。
 
@@ -423,16 +490,26 @@ def _target_for(archive: Path) -> Path:
             base = archive.with_name(name[: -len(suffix)])
             break
 
-    if not base.exists() or base.is_dir():
+    # SRC-2026-6775：归档内可携带指向工作目录之外的符号链接（例如
+    # `b1 -> a1/t1 -> /home/node/.local/bin`）。若 base 本身是符号链接，
+    # `is_dir()` 会跟随到链接目标，`unzip -d base` 就会把成员写到工作目录
+    # 之外；若目标恰好是服务 PATH 里的可写目录，下一次裸名命令调用即被执行。
+    # 这里用 lstat 语义判定：符号链接一律视为"目标已被占用"，退让到 .d 目录，
+    # 绝不把链接本身当解压目标。
+    if base.is_symlink():
+        logger.warning("归档目标为符号链接，拒绝跟随并改用 .d 目录 path=%s", base)
+    elif not base.exists() or base.is_dir():
         return base
 
-    # base 已被同名文件占用：加 .d 后缀。若 .d 也被文件占用则继续编号。
+    # base 已被同名文件（或符号链接）占用：加 .d 后缀。
+    # 候选也必须排除符号链接：攻击者可预置 `b1.d -> /home/node/.local/bin`
+    # 让退让路径同样落到工作目录之外。lstat 语义下"存在即占用"，不做跟随。
     candidate = base.with_name(base.name + ".d")
     index = 2
-    while candidate.exists() and not candidate.is_dir():
+    while candidate.exists() or candidate.is_symlink():
         candidate = base.with_name(f"{base.name}.d{index}")
         index += 1
-    logger.warning("归档目录与已有文件同名，改用 %s", candidate.name)
+    logger.warning("归档目录与已有文件（或符号链接）同名，改用 %s", candidate.name)
     return candidate
 
 
@@ -442,7 +519,13 @@ async def _extract_any(
     password: str,
     ticket_id: str = "",
     job_id: str = "",
+    root: Path | None = None,
 ) -> None:
+    # SRC-2026-6775：解压目标必须是工单工作目录内的真实目录，不能是符号链接
+    # 或指向目录之外的路径。这是 _target_for 之外的最后一道保险——调用方
+    # 即使传了被污染的目标，也不能把成员写到工作目录之外（尤其是服务 PATH
+    # 里的可写目录，那会让下一次裸名命令调用变成任意代码执行）。
+    _assert_safe_target(root if root is not None else archive.parent, target)
     try:
         target.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -496,7 +579,7 @@ async def _unzip(archive: Path, target: Path, password: str) -> None:
     # -o 覆盖已存在文件：同名归档在多层中出现时不应中断整个任务。
     # -q 抑制每个文件的输出，进度由我们自己统计。
     proc = await asyncio.create_subprocess_exec(
-        "unzip",
+        _TOOL_UNZIP,
         "-P",
         password,
         "-q",
@@ -535,7 +618,7 @@ async def _unrar(archive: Path, target: Path, password: str) -> None:
     而 unrar 7.23 能正常读。所以 unrar 失败时仍给 7z 一次机会；
     只有密码错才直接放弃——那是归档本身的问题，换工具没用。
     """
-    unrar = shutil.which("unrar")
+    unrar = _TOOL_UNRAR if os.path.isabs(_TOOL_UNRAR) else None
     if unrar:
         try:
             await _unrar_binary(unrar, archive, target, password)
@@ -592,7 +675,7 @@ async def _seven_zip(archive: Path, target: Path, password: str) -> None:
     注意 -o 与路径之间不能有空格，-p 同理；密码走 argv 的既有风险与 unzip 一致。
     """
     # -bb0 只关掉逐文件输出，错误信息必须保留，否则无法分类失败原因。
-    cmd = ["7z", "x", "-y", "-bb0", f"-o{target}"]
+    cmd = [_TOOL_7Z, "x", "-y", "-bb0", f"-o{target}"]
     if password:
         cmd.append(f"-p{password}")
     cmd.append(str(archive))
@@ -648,17 +731,21 @@ async def _untar(archive: Path, target: Path, fmt: str = "tar.gz") -> None:
     （实测 Q2026102800262 的 .zip 其实是未压缩 tar），而 `-xf` 对 gzip 流
     依赖 tar 版本自动识别压缩，不做假设。
     """
-    if fmt == "tar.zst" and shutil.which("zstd") is None:
+    if fmt == "tar.zst" and not os.path.isabs(_TOOL_ZSTD):
         raise TicketError(
             ErrorCode.EXTRACT_FAILED,
             "宿主缺少 zstd 工具，无法解压 tar.zst",
             f"archive={archive.name} tool=zstd PATH={os.environ.get('PATH', '')}",
         )
+    # zstd 走绝对路径，避免 tar 在 PATH 里解析到同轮写入的恶意同名命令。
+    tar_mode = _TAR_MODE.get(fmt, ("-xf",))
+    if fmt == "tar.zst":
+        tar_mode = (f"--use-compress-program={_TOOL_ZSTD}", "-xf")
     # --no-same-owner / --no-same-permissions：非 root 用户下避免 chown 失败。
     # GNU tar 默认拒绝 ../ 路径，但我们仍在解压后做一次符号链接审查，双保险。
     proc = await asyncio.create_subprocess_exec(
-        "tar",
-        *_TAR_MODE.get(fmt, ("-xf",)),
+        _TOOL_TAR,
+        *tar_mode,
         str(archive),
         "-C",
         str(target),
