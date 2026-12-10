@@ -495,6 +495,7 @@ services:
       # 本地直接安装已由 make dsh-plugins-build 编译的源码目录；固定路径与生产镜像一致。
       - ../../dsh/dsh_v1_plugins/deepSeek-harness-wecom:/opt/dsh-plugins/v1/deepseek-harness-wecom:ro
       - ../../dsh/dsh_v2_plugins/ip-redactor:/opt/dsh-plugins/common/ip-redactor:ro
+      - ../../dsh/dsh_v2_plugins/remote-ssh-router:/opt/dsh-plugins/common/remote-ssh-router:ro
       - ../../dsh/dsh_cockpit-rules/dsh_v1_cockpit-rule:/opt/dsh-rules/v1:ro
       - ${DSH_CUSTOMER_LOGS_PATH:-../../dsh/data/customer-logs}:/data/customer-logs:ro
       - ${DSH_TICKETS_PATH:-../../dsh/data/tickets}:/data/tickets:ro
@@ -601,6 +602,7 @@ services:
       # Offline 插件直接使用已编译源码目录，公共 IP 脱敏插件保持独立固定路径。
       - ../../dsh/dsh_v2_plugins:/opt/dsh-plugins/v2:ro
       - ../../dsh/dsh_v2_plugins/ip-redactor:/opt/dsh-plugins/common/ip-redactor:ro
+      - ../../dsh/dsh_v2_plugins/remote-ssh-router:/opt/dsh-plugins/common/remote-ssh-router:ro
       # 客户日志是宿主机路径，容器内固定为只读 /data/customer-logs。
       - ${DSH_OFFLINE_CUSTOMER_LOGS_PATH:-../../dsh/data/customer-logs}:/data/customer-logs:ro
       # 工单宿主机路径挂载到 WECOM_WORKSPACE_ROOT；两者必须保持同一容器路径。
