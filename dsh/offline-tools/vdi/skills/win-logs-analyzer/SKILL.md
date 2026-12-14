@@ -182,13 +182,13 @@ Get-ChildItem -Path $workDir -Recurse -Directory -Filter "windebug" -ErrorAction
 
 **模式 A — 单时间点**（默认 ±10 分钟）：
 ```bash
-PYTHONIOENCODING=utf-8 python "VDI-Auto-Remediation/skills/win-logs-analyzer/scripts/evtx_trimmer_ai.py" \
+PYTHONIOENCODING=utf-8 python "VDI-Auto-Remediation/skills/win-logs-analyzer/dsh/offline-tools/vdi/skills/win-logs-analyzer/scripts/evtx_trimmer_ai.py" \
   --cli --dir "<日志目录>" --time "<问题时间点>" --window <分钟数>
 ```
 
 **模式 B — 时间范围**：
 ```bash
-PYTHONIOENCODING=utf-8 python "VDI-Auto-Remediation/skills/win-logs-analyzer/scripts/evtx_trimmer_ai.py" \
+PYTHONIOENCODING=utf-8 python "VDI-Auto-Remediation/skills/win-logs-analyzer/dsh/offline-tools/vdi/skills/win-logs-analyzer/scripts/evtx_trimmer_ai.py" \
   --cli --dir "<日志目录>" --start "YYYY-MM-DD HH:MM:SS" --end "YYYY-MM-DD HH:MM:SS"
 ```
 
@@ -451,7 +451,7 @@ MD 文件中"来源信息"行包含 `进程: PID:TID`：同 PID = 同源进程�
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| 裁剪脚本 | `scripts/evtx_trimmer_ai.py` | 已随 skill 分发 |
+| 裁剪脚本 | `dsh/offline-tools/vdi/skills/win-logs-analyzer/scripts/evtx_trimmer_ai.py` | 已随 skill 分发 |
 | 时间窗口 | ±10 分钟 | 重启场景可扩至 ±1 天 |
 | Bash 超时 | 300000ms (5分钟) | 大文件处理需要时间 |
 | 压缩包临时目录 | `VDI-Auto-Remediation/output/<case_id>/tmp_evtx_work/` | 分析后清理 |

@@ -9,7 +9,7 @@
 
 用法::
 
-    python3 scripts/analyze.py --context <ctx.md> \\
+    python3 dsh/offline-tools/vdi/skills/vdc-admin-analyzer/scripts/analyze.py --context <ctx.md> \\
         --terminal-type <windows客户端|android8瘦终端|...> \\
         [--cause-id 01,03|all] [--time 15:30]
 """

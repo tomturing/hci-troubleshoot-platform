@@ -1,6 +1,6 @@
 # vdesk-diskmap（§5.10）候选根因目录
 
-与 `scripts/analyze.py` 的 `CAUSES` **一一对应**：改动任一侧必须同步另一侧，并跑
+与 `dsh/offline-tools/vdi/skills/vdi-vdesk-diskmap-analyzer/scripts/analyze.py` 的 `CAUSES` **一一对应**：改动任一侧必须同步另一侧，并跑
 `test/test_analyze.py`。正则对日志行做大小写不敏感匹配。
 
 ### 01 SRAPDiskService 没起（完全无盘）

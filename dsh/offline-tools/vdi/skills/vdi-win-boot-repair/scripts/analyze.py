@@ -12,12 +12,12 @@
 
 用法::
 
-    python3 scripts/analyze.py --context <ctx.md> \\
+    python3 dsh/offline-tools/vdi/skills/vdi-win-boot-repair/scripts/analyze.py --context <ctx.md> \\
         --terminal-type windows \\
         [--cause-id 01,08|all] [--time 15:30]
 
     # 只解析日志种类 -> 真实文件路径，不跑候选根因
-    python3 scripts/analyze.py --context <ctx.md> --terminal-type windows \\
+    python3 dsh/offline-tools/vdi/skills/vdi-win-boot-repair/scripts/analyze.py --context <ctx.md> --terminal-type windows \\
         --module guest_log --locate
 """
 

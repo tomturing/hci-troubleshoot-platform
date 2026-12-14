@@ -10,7 +10,7 @@ description: >
   **可定位的根因范围**（11 条候选，示例）：CAS 登录需要验证码；CAS 请求中密码参数加密；已导入 VDC 的用户未勾选第三方认证；短信接口需要多参数拼接 MD5 / base64 / 其它算法。
   **首要易误判**：把「验证码/密码加密/多参数 MD5」当故障排查。
   用于：现象命中上述症状时，按业务链路逐段比对平台侧日志锚点，定位最后一个确认正常的
-  节点，用 `scripts/analyze.py` 对 11 条候选根因给出 verified/degraded 结论（每条结论附
+  节点，用 `dsh/offline-tools/vdi/skills/vdc-authproxy-analyzer/scripts/analyze.py` 对 11 条候选根因给出 verified/degraded 结论（每条结论附
   日志原文或 KBS 案例号）。
 
   业务面：VDC 平台侧（与终端品牌/形态无关）。以日志与 KBS 历史案例为依据，无依据的现象只列为待验证假设。
@@ -66,7 +66,7 @@ description: >
 2. **跑脚本（脚本先行）**：对全部候选执行一次，得到 `verified` / `degraded` 结论：
 
 ```bash
-python3 scripts/analyze.py --context <ctx.md> --terminal-type <端> --cause-id all
+python3 dsh/offline-tools/vdi/skills/vdc-authproxy-analyzer/scripts/analyze.py --context <ctx.md> --terminal-type <端> --cause-id all
 ```
 
    **本步先行**：脚本输出就是后续步骤的分流依据（`verified`/`degraded` 决定
@@ -92,7 +92,7 @@ python3 scripts/analyze.py --context <ctx.md> --terminal-type <端> --cause-id a
    `--cause-id` 重跑，未补到不得把它当“已排除”。
 8. **未命中托底**：全部候选无一条 `verified=true` 时，输出里的 `no_match` 块
     （见输出契约节）就是本步结论：把 `excluded` / `insufficient` 逐条复述进
-    报告，把 `pending_confirmations`（skill 级待确认项，见 `scripts/analyze.py`
+    报告，把 `pending_confirmations`（skill 级待确认项，见 `dsh/offline-tools/vdi/skills/vdc-authproxy-analyzer/scripts/analyze.py`
     的 `PENDING_CHECKS`）与 `missing_log_kinds` 合并列为**待确认项**，把
     `next_user_actions` 作为**下一步需要用户执行的操作**原样给出；不得在这时
     臆断某个候选为真。
@@ -165,6 +165,6 @@ python3 scripts/analyze.py --context <ctx.md> --terminal-type <端> --cause-id a
 **`no_match` 托底块**：所有候选均无 `verified=true` 时自动附加，五个字段——
 `excluded`（被日志证据排除的候选及首条证据行）、`insufficient`（证据不足的
 degraded 项）、`missing_log_kinds`（缺失日志类型及其 context 字段）、
-`pending_confirmations`（本 skill 级待确认项，见 `scripts/analyze.py` 的
+`pending_confirmations`（本 skill 级待确认项，见 `dsh/offline-tools/vdi/skills/vdc-authproxy-analyzer/scripts/analyze.py` 的
 `PENDING_CHECKS`）、`next_user_actions`（下一步需要用户执行的操作）。
 工作流「未命中托底」步的结论以此块为准。

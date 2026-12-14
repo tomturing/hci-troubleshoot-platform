@@ -1,13 +1,13 @@
 # vdi-win-boot-repair 候选根因目录（24 条）
 
-与 `scripts/analyze.py` 的 `CAUSES` **一一对应**：改动任一侧必须同步另一侧，并跑
+与 `dsh/offline-tools/vdi/skills/vdi-win-boot-repair/scripts/analyze.py` 的 `CAUSES` **一一对应**：改动任一侧必须同步另一侧，并跑
 `test/test_analyze.py`。正则对日志行做**大小写不敏感**匹配；「依赖日志」为本候选取证所需的日志种类
 （解析不到即 `degraded`，**不得**当作已排除）。
 
 **分组**：一 = 平台/固件/引导结构；二 = 更新事务；三 = 存储驱动（0x7B 系）；四 = 第三方驱动/安全软件；
 五 = 系统文件与注册表；六 = 平台配置兼容；七 = 登录/Shell/显示（**不属引导修复，只做转交与排除**）。
 
-日志种类取值见 `scripts/common.py` 的 `LOG_KINDS`：`guest_log`（客机采集包：`Sfp2v/`、`sfreport/`、
+日志种类取值见 `dsh/offline-tools/vdi/skills/vdi-win-boot-repair/scripts/common.py` 的 `LOG_KINDS`：`guest_log`（客机采集包：`Sfp2v/`、`sfreport/`、
 `setupapi`、dump、事件日志文本导出）、`platform_log`（HCI/VDI 平台侧：kvm/qemu、`sfvt_*`、vn-manager、
 告警与任务日志）。
 

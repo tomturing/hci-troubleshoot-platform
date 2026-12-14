@@ -131,7 +131,7 @@ windows::SangforCSClient 选盘 -> windows::RVLSession disk 通道 -> qemu::spic
 
 1. **看现象特征**：把用户描述与本端「一、本端实现流程」的阶段对号（例如卡在连接？卡在解码？画面糊？）。
 2. **取日志锚点**：用本端「三、关键日志」里的关键字在日志中检索，命中哪条规则就是哪条候选
-   （也可直接跑 `scripts/analyze.py`，它按 `CAUSES` 的 `patterns` 给出 `verified=true` 的候选）。
+   （也可直接跑 `dsh/offline-tools/vdi/skills/vdi-vdesk-diskmap-analyzer/scripts/analyze.py`，它按 `CAUSES` 的 `patterns` 给出 `verified=true` 的候选）。
 3. **执行该候选的操作流程**：打开 `references/vdesk-diskmap-cause-catalog.md`，找到对应候选编号，按其中
    **「操作流程（本候选专有，按序执行）」** 表逐条执行——那里的命令、预期、失败分支是本问题专属的。
 

@@ -2,7 +2,7 @@
 
 > 本文件由 `diskmap-srap-analyzer`（已合并删除）的内置知识库沉淀而来，作为
 > `vdi-vdesk-diskmap-analyzer` 的**集中速查补充**：候选根因与锚点的逐条拆解见
-> `vdesk-diskmap-cause-catalog.md`（与 `scripts/analyze.py` 一一对应），本文件只保留
+> `vdesk-diskmap-cause-catalog.md`（与 `dsh/offline-tools/vdi/skills/vdi-vdesk-diskmap-analyzer/scripts/analyze.py` 一一对应），本文件只保留
 > 便于快速定位的**汇总表**与**红线规则**，两者互补不重复。
 >
 > 分析时先按现象定层（终端策略层 / 通道层 / 服务端三层 / IO 回传），再查对应速查表。

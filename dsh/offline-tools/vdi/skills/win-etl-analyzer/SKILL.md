@@ -34,7 +34,7 @@ ETL 抓不到的维度，本 SKILL **明确返回 degraded**，不会把「没�
 
 ```bash
 python3 -m pip install etl-parser
-python3 scripts/analyze.py --check     # 确认可用
+python3 dsh/offline-tools/vdi/skills/win-etl-analyzer/scripts/analyze.py --check     # 确认可用
 ```
 
 `etl-parser` 为纯 Python 实现（import 名是 `etl`，不是 `etl_parser`），
@@ -44,10 +44,10 @@ python3 scripts/analyze.py --check     # 确认可用
 
 ```bash
 # 人读摘要（默认）
-python3 scripts/analyze.py /path/to/trace.etl
+python3 dsh/offline-tools/vdi/skills/win-etl-analyzer/scripts/analyze.py /path/to/trace.etl
 
 # 结构化 JSON，供上层 agent 取证据
-python3 scripts/analyze.py /path/to/trace.etl --json
+python3 dsh/offline-tools/vdi/skills/win-etl-analyzer/scripts/analyze.py /path/to/trace.etl --json
 ```
 
 退出码：`0` 正常（无论是否发现异常）；`2` 文件不存在或依赖缺失。
@@ -94,7 +94,7 @@ python3 scripts/analyze.py /path/to/trace.etl --json
 ```
 
 `evidence` 里的每个数字都直接来自跟踪文件，可直接引到报告里；`status` 语义见
-`skills/_shared/SKILL-conventions.md`。
+`dsh/offline-tools/vdi/skills/README.md`。
 
 ## 资源归因：消耗落在谁身上
 

@@ -328,7 +328,7 @@ VDC 使用 Trace-ID 串联多个服务的日志，实现全链路追踪。
 
 VDC 文本日志统一在 `sf/log/<service>/<service>.log`，标准 Linux 日志格式 `<时间> [pid/tid] <级别> <TAG>: <内容>` 或 `<时间> <TAG>: <动作>, key=value, ...`。
 
-**按时间范围搜索**（参考 `scripts/search_by_time.sh` 思路）：
+**按时间范围搜索**（参考 `dsh/offline-tools/vdi/skills/vdi-log-analyzer/scripts/search_by_time.sh` 思路）：
 ```bash
 # 在所有服务日志中按时间范围 grep（时间字段在行首）
 find /sf/log -name "*.log" -type f | while read f; do
@@ -339,14 +339,14 @@ done
 grep -nE "ERROR|FAIL|exception" /sf/log/<service>/<service>.log | grep "2026-08-28 10:5"
 ```
 
-**按用户名搜索**（参考 `scripts/search_user.sh` 思路）：
+**按用户名搜索**（参考 `dsh/offline-tools/vdi/skills/vdi-log-analyzer/scripts/search_user.sh` 思路）：
 ```bash
 find /sf/log -name "*.log" -type f | while read f; do
   grep -n "<username>" "$f" | head -50
 done
 ```
 
-**错误日志提取**（参考 `scripts/analyze_errors.sh` 思路）：
+**错误日志提取**（参考 `dsh/offline-tools/vdi/skills/vdi-log-analyzer/scripts/analyze_errors.sh` 思路）：
 ```bash
 KEYWORDS="error|warning|fail|异常|错误|ERROR|WARNING|FAIL|exception|Exception"
 find /sf/log -name "*.log" -type f -exec grep -ihEn "$KEYWORDS" {} \; | head -200

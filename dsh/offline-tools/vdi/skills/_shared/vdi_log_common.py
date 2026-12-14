@@ -3,10 +3,10 @@
 """vdi_log_common.py — 共享日志/上下文解析库。
 
 所有 VDI 排障专项 SKILL（vdc-* / vdi-pc / vdi-vdesk-diskmap / vdi-win-boot-repair 等）
-的 ``scripts/common.py`` 都是本库的薄封装：它们只声明本业务特有的
+的 ``dsh/offline-tools/vdi/skills/_shared/scripts/common.py`` 都是本库的薄封装：它们只声明本业务特有的
 ``LOG_KINDS`` / ``LOG_KIND_FILENAMES`` / ``LOG_KIND_TO_PLATFORM`` 等数据，
 然后 ``globals().update(build_api(config))`` 注入共享 API，供
-``scripts/analyze.py`` 与 ``tests/`` 使用。
+``dsh/offline-tools/vdi/skills/_shared/scripts/analyze.py`` 与 ``tests/`` 使用。
 
 本库只依赖标准库，不依赖任何第三方包。
 """

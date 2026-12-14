@@ -1,6 +1,6 @@
 # vdc-addomain（§7.5）候选根因目录
 
-与 `scripts/analyze.py` 的 `CAUSES` **一一对应**：改动任一侧必须同步另一侧，并跑
+与 `dsh/offline-tools/vdi/skills/vdc-addomain-analyzer/scripts/analyze.py` 的 `CAUSES` **一一对应**：改动任一侧必须同步另一侧，并跑
 `test/test_analyze.py`。正则对日志行做大小写不敏感匹配。
 
 ### 01 认证服务器未启用 / 协议或类型配置错误

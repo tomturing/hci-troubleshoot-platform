@@ -4,7 +4,7 @@ description: >
   深信服 VDI「VDC 管理面配置」业务专项排障分析器。
 
   **平台侧管理面业务，覆盖 139 用户/140 角色组/141 策略组/142 资源/146 池模式个人盘/147 AD-LB/149 远程应用服务器/150 终端/151 文件服务器/152 打印机/153 TCI 模板/154 TCI 客户机/158 负载均衡/183 其它；按管理面机理归纳 10 条候选，不按菜单逐条。**
-  
+
   管理员在 VDC 控制台/接口提交配置 → 前端字段校验与后端接口接收 → 写入管理面数据库（用户/角色/策略/资源/终端/模板关系）→ 按对象绑定与策略优先级计算生效配置 → 下发到 VDC 服务/终端/远程应用服务器/文件服务器/AD 等执行方 → 异步任务回写状态 → 页面/报表展示最终结果。
 
   **典型症状**：VDC 上配置保存后不生效、策略组关联后仍走默认策略；用户/角色/资源组/终端在页面缺失、重复、乱码或查询报错；AD 域用户导入失败、检索不到或提示认证服务器不一致；远程应用服务器脱机、Agent 协议不匹配或授权异常；终端在线却显示离线、型号不显示、客户机删除失败。
@@ -12,7 +12,7 @@ description: >
   **可定位的根因范围**（示例）：配置保存失败或前后端参数不匹配；对象绑定/关联/继承异常；策略冲突/优先级/生效条件未满足；管理面数据库异常/脏数据/乱码/容量上限。
   **首要易误判**：把「保存成功」当「已生效」。
   用于：现象命中上述症状时，按业务链路逐段比对平台侧日志锚点，定位最后一个确认正常的
-  节点，用 `scripts/analyze.py` 对 10 条候选根因给出 verified/degraded 结论（每条结论附
+  节点，用 `dsh/offline-tools/vdi/skills/vdc-admin-analyzer/scripts/analyze.py` 对 10 条候选根因给出 verified/degraded 结论（每条结论附
   日志原文或 KBS 案例号）。
 
   业务面：VDC 平台侧（与终端品牌/形态无关）。以日志与 KBS 历史案例为依据，无依据的现象只列为待验证假设。
@@ -83,7 +83,7 @@ description: >
    不得凭想象推断代码行为。**6. **跑脚本**：对全部候选执行一次，得到 `verified` / `degraded` 结论：
 
 ```bash
-python3 scripts/analyze.py --context <ctx.md> --terminal-type <端> --cause-id all
+python3 dsh/offline-tools/vdi/skills/vdc-admin-analyzer/scripts/analyze.py --context <ctx.md> --terminal-type <端> --cause-id all
 ```
 
 7. **补采集**：`degraded` 项按 `missing_log_kinds` 列为待补日志；补到后按

@@ -134,7 +134,7 @@ JSON 合同见 [report.schema.json](report.schema.json)。顶层包含 `schema_v
 
 ## 7. 部署、构建与运维
 
-联网构建：`scripts/fetch_tools.py` 按 `tools.lock.json` 取固定包并校验 SHA256。Dockerfile 使用固定 digest 的 Python 3.12.12 slim bookworm 基础镜像，安装 vendor wheel 并从官方 tar 提取可执行文件；构建不调用不受控的远程 installer。生成的镜像可用 `docker save` 搬入隔离环境，并通过 `docker load` 恢复。离线运行必须使用 `compose.offline.yaml`，其 `pull_policy: never` 且无 build 配置。
+联网构建：`dsh/offline-tools/windump-linux/scripts/fetch_tools.py` 按 `tools.lock.json` 取固定包并校验 SHA256。Dockerfile 使用固定 digest 的 Python 3.12.12 slim bookworm 基础镜像，安装 vendor wheel 并从官方 tar 提取可执行文件；构建不调用不受控的远程 installer。生成的镜像可用 `docker save` 搬入隔离环境，并通过 `docker load` 恢复。离线运行必须使用 `compose.offline.yaml`，其 `pull_policy: never` 且无 build 配置。
 
 运行目录：
 

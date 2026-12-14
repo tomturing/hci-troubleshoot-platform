@@ -11,7 +11,7 @@ description: >
   **可定位的根因范围**（6 条候选，示例）：抓图服务未运行导致黑屏；抓图/编码异常致花屏、模糊；输入法状态不同步 / 中文无法输入；音频播放无声。
   **首要易误判**：把抓图服务未运行当编码问题。
   用于：现象命中上述症状时，按业务链路逐段比对分端日志锚点，定位最后一个确认正常的
-  节点，用 `scripts/analyze.py` 对 6 条候选根因给出 verified/degraded 结论（每条结论附
+  节点，用 `dsh/offline-tools/vdi/skills/vdi-pc-analyzer/scripts/analyze.py` 对 6 条候选根因给出 verified/degraded 结论（每条结论附
   日志原文或 KBS 案例号）。
 
   覆盖支持端 windows。以日志与 KBS 历史案例为依据，无依据的现象只列为待验证假设。
@@ -72,7 +72,7 @@ description: >
    不得凭想象推断代码行为。**6. **跑脚本**：对全部候选执行一次，得到 `verified` / `degraded` 结论：
 
 ```bash
-python3 scripts/analyze.py --context <ctx.md> --terminal-type <端> --cause-id all
+python3 dsh/offline-tools/vdi/skills/vdi-pc-analyzer/scripts/analyze.py --context <ctx.md> --terminal-type <端> --cause-id all
 ```
 
 7. **补采集**：`degraded` 项按 `missing_log_kinds` 列为待补日志；补到后按

@@ -14,7 +14,7 @@ description: >
 
   **首要易误判**：把「平台没拉起」当「Windows 引导坏」；把「黑屏」当根因；一上来跑 CHKDSK/SFC/DISM。
   用于：现象命中上述症状时，按启动段位逐段比对客机/平台日志锚点，定位**最后一个确认正常的段位**，
-  用 `scripts/analyze.py` 对 24 条候选根因给出 verified/degraded 结论（每条结论附日志原文或 KBS 案例号）；
+  用 `dsh/offline-tools/vdi/skills/vdi-win-boot-repair/scripts/analyze.py` 对 24 条候选根因给出 verified/degraded 结论（每条结论附日志原文或 KBS 案例号）；
   `--locate` 可解析日志种类的真实文件路径。
 
   **处置优先用 AUtoFix.bat**（Win10XPE 离线 PE 修复工具，KB 55554）：定位到根因后**先给对应菜单项**
@@ -92,7 +92,7 @@ Ping/RDP 是否通、Logo 出没出、是否仅在登录后**来区分段位。
    先跑这一步再决定要不要深读某个日志：
 
 ```bash
-python3 scripts/analyze.py --context <ctx.md> --terminal-type windows \
+python3 dsh/offline-tools/vdi/skills/vdi-win-boot-repair/scripts/analyze.py --context <ctx.md> --terminal-type windows \
   --module guest_log --locate      # 或 --module platform_log
 ```
 
@@ -105,7 +105,7 @@ python3 scripts/analyze.py --context <ctx.md> --terminal-type windows \
 8. **跑脚本**：对全部候选执行一次，得到 `verified` / `degraded` 结论：
 
 ```bash
-python3 scripts/analyze.py --context <ctx.md> --terminal-type windows --cause-id all
+python3 dsh/offline-tools/vdi/skills/vdi-win-boot-repair/scripts/analyze.py --context <ctx.md> --terminal-type windows --cause-id all
 ```
 
    只想验证某段位时用 `--cause-id` 精确重跑（如 `--cause-id 03,04,05`）。
@@ -184,7 +184,7 @@ python3 scripts/analyze.py --context <ctx.md> --terminal-type windows --cause-id
 | 23 | 阶段三 PreBoot · 安装期 | 安装阶段卡住（新装卡 Windows 图标，非已装系统损坏） | platform_log |
 | 24 | 取证前提 | 无法从客机侧取证（日志未开启 / 采集包不含引导与 dump） | guest_log |
 
-## 8. 日志种类说明（`scripts/common.py` 的 `LOG_KINDS`）
+## 8. 日志种类说明（`dsh/offline-tools/vdi/skills/vdi-win-boot-repair/scripts/common.py` 的 `LOG_KINDS`）
 
 | 日志种类 | 覆盖范围 | 解析方式 |
 |---|---|---|

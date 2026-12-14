@@ -239,9 +239,9 @@ VDC 控制台导出的终端包命名 `<账号>_<ip>_<版本>_<sn>.zip`，sn 前
 
 ## 兼容旧能力：外部日志 URL / 本地包预处理
 
-历史版本曾用 `scripts/normalize_logs.py` 处理「下载 URL / 本地压缩包 / 已解压目录」三类输入，并将日志按 `log_type`（终端日志/agent日志/qemu日志/vdc日志/aspace日志/IOM日志）解压到 6 类目录。**该 6 类结构已废弃，统一为九大类。**
+历史版本曾用 `dsh/offline-tools/vdi/skills/vdi-log-normalizer/scripts/normalize_logs.py` 处理「下载 URL / 本地压缩包 / 已解压目录」三类输入，并将日志按 `log_type`（终端日志/agent日志/qemu日志/vdc日志/aspace日志/IOM日志）解压到 6 类目录。**该 6 类结构已废弃，统一为九大类。**
 
-- 若仍需处理"URL 下载 + 按类型选包"的场景，`normalize_logs.py` 的 `log_type → subdir` 映射已对齐九大类（见 `scripts/normalize_logs.py` 的 `TYPE_TO_SUBDIR`）。
+- 若仍需处理"URL 下载 + 按类型选包"的场景，`normalize_logs.py` 的 `log_type → subdir` 映射已对齐九大类（见 `dsh/offline-tools/vdi/skills/vdi-log-normalizer/scripts/normalize_logs.py` 的 `TYPE_TO_SUBDIR`）。
 - 但在主流程（前端传 Q 包）中，**优先用 `extract_case.py`**，它同时处理下载件已落地到 `data/incoming/` 的情况。
 
 ## 关键日志定位（下游分析用）

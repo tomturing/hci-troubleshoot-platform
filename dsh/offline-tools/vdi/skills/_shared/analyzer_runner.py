@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """analyzer_runner.py — 共享候选根因验证循环与 CLI 入口。
 
-所有 VDI 专项 SKILL 的 ``scripts/analyze.py`` 都复用本模块：
+所有 VDI 专项 SKILL 的 ``dsh/offline-tools/vdi/skills/_shared/scripts/analyze.py`` 都复用本模块：
 
 * ``verify_cause(cause, ctx, terminal, common)`` — 单条候选根因验证
 * ``run(command_name, causes, supported_terminals, common, argv, pending_checks=None)``

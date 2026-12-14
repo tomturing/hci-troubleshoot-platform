@@ -1,6 +1,6 @@
 # Third-party code
 
-ntoseye is MIT licensed (see [LICENSE](LICENSE)). Third-party code and its license notices are listed below.
+ntoseye is MIT licensed (see [ntoseye-LICENSE](ntoseye-LICENSE)). Third-party code and its license notices are listed below.
 
 ## kdmp-parser
 

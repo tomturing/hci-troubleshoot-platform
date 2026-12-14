@@ -4,10 +4,10 @@
 etl-analyzer CLI：分析 Windows WPR / xperf 抓取的 .etl 跟踪文件。
 
 用法：
-    python3 scripts/analyze.py <trace.etl>
-    python3 scripts/analyze.py <trace.etl> --json          # 只输出 JSON
-    python3 scripts/analyze.py <trace.etl> --summary       # 人读摘要
-    python3 scripts/analyze.py --check                     # 检查 etl-parser 是否可用
+    python3 dsh/offline-tools/vdi/skills/win-etl-analyzer/scripts/analyze.py <trace.etl>
+    python3 dsh/offline-tools/vdi/skills/win-etl-analyzer/scripts/analyze.py <trace.etl> --json          # 只输出 JSON
+    python3 dsh/offline-tools/vdi/skills/win-etl-analyzer/scripts/analyze.py <trace.etl> --summary       # 人读摘要
+    python3 dsh/offline-tools/vdi/skills/win-etl-analyzer/scripts/analyze.py --check                     # 检查 etl-parser 是否可用
 
 退出码：0 = 正常（无论是否发现异常）；2 = 文件/依赖问题。
 """
