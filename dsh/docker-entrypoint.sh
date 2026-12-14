@@ -14,7 +14,11 @@
 #   DSH_TRUSTED_HOST  上游 Host/Origin 白名单，形如 acli.sangfor.com.cn
 #   DSH_PROFILE       profile 名，默认 web
 #   DSH_PROFILE_PATCH_SOURCE
-#                     可选的只读 patch 文件；启动前复制到 profile 家目录
+#                     可选的只读插件 patch 文件；与 LLM patch 合并后作为 --patch
+#   DSH_LLM_ENABLED   true 或存在任一 DSH_LLM_* 配置时，从下列变量生成 LLM patch
+#   DSH_LLM_PROVIDER_ID / DSH_LLM_API / DSH_LLM_BASE_URL / DSH_LLM_MODEL
+#   DSH_LLM_API_KEY_ENV / DSH_LLM_DISABLE_THINKING
+#                     LLM patch 参数，来自 dsh-llm-credentials Secret
 #   DSH_PLUGIN_PACKAGES
 #                     以空格分隔的 npm bundle 包（可带版本），启动前通过
 #                     `dsh plugin --profile web add` 安装到 profile
@@ -253,9 +257,72 @@ if [ "${DSH_SEED_GLOBAL_INSTRUCTIONS:-false}" = "true" ]; then
     echo "[dsh-entrypoint] 已写入全局指令: ${DSH_HOME}/AGENTS.md"
 fi
 
+# ---- LLM patch：来自 dsh-llm-credentials 注入的 DSH_LLM_* 环境变量 ----
+# 与 Compose 入口同源；密钥只通过 apiKeyEnv 引用，不写入 patch 文件。
+# Compose 已自行生成 DSH_RUNTIME_PATCH（含 workflow 段）时不重复生成。
+LLM_PATCH_FILE=""
+if [ -z "${DSH_RUNTIME_PATCH:-}" ] && { [ "${DSH_LLM_ENABLED:-false}" = "true" ] || [ -n "${DSH_LLM_PROVIDER_ID:-${DSH_LLM_MODEL:-${DSH_LLM_BASE_URL:-}}}" ]; }; then
+    LLM_PATCH_FILE="${TMPDIR:-/tmp}/cordis.llm.patch.$$.yml"
+    PROVIDER="${DSH_LLM_PROVIDER_ID:-aliyun-maas}"
+    API="${DSH_LLM_API:-openai-completions}"
+    BASE_URL="${DSH_LLM_BASE_URL:-https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}"
+    MODEL="${DSH_LLM_MODEL:-qwen3.8-flash}"
+    API_KEY_ENV="${DSH_LLM_API_KEY_ENV:-DSH_API_KEY}"
+    DISABLE_THINKING="${DSH_LLM_DISABLE_THINKING:-true}"
+
+    # YAML 双引号字符串：转义反斜杠与双引号，避免端点/名称中的特殊字符破坏结构。
+    yaml_quote() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+    Q_PROVIDER="$(yaml_quote "$PROVIDER")"
+    Q_API="$(yaml_quote "$API")"
+    Q_BASE_URL="$(yaml_quote "$BASE_URL")"
+    Q_MODEL="$(yaml_quote "$MODEL")"
+    Q_API_KEY_ENV="$(yaml_quote "$API_KEY_ENV")"
+
+    cat > "$LLM_PATCH_FILE" <<EOF
+- id: llm-pi-ai
+  config:
+    providers:
+      "${Q_PROVIDER}":
+        apiKeyEnv: ${Q_API_KEY_ENV}
+        api: "${Q_API}"
+        baseURL: "${Q_BASE_URL}"
+        compat:
+          supportsDeveloperRole: false
+EOF
+    if [ "$DISABLE_THINKING" = "true" ]; then
+        cat >> "$LLM_PATCH_FILE" <<EOF
+          thinkingFormat: qwen
+        reasoning: 'off'
+        models:
+          - id: "${Q_MODEL}"
+            # pi-ai 要求 reasoningEfforts 至少提供一个 'off' 之外的档位
+            reasoningEfforts:
+              'off':
+              'high': 'high'
+EOF
+    else
+        cat >> "$LLM_PATCH_FILE" <<EOF
+        models:
+          - id: "${Q_MODEL}"
+EOF
+    fi
+    cat >> "$LLM_PATCH_FILE" <<EOF
+- id: agent-default-model
+  config:
+    provider: "${Q_PROVIDER}"
+    model: "${Q_MODEL}"
+EOF
+fi
+
 # ConfigMap/bind mount 只读，部署基线作为 launcher 的 --patch invocation layer
 # 传给 DSH；不能直接写 profile cordis.patch.yml，否则 Web 设置页保存时会覆盖部署基线。
-if [ -n "${DSH_PROFILE_PATCH_SOURCE:-}" ]; then
+# 插件 patch 追加到 LLM patch 之后，两者合成一个 --patch 文件。
+if [ -n "$LLM_PATCH_FILE" ]; then
+    if [ -n "${DSH_PROFILE_PATCH_SOURCE:-}" ] && [ -f "$DSH_PROFILE_PATCH_SOURCE" ]; then
+        cat "$DSH_PROFILE_PATCH_SOURCE" >> "$LLM_PATCH_FILE"
+    fi
+    DSH_RUNTIME_PATCH="$LLM_PATCH_FILE"
+elif [ -n "${DSH_PROFILE_PATCH_SOURCE:-}" ]; then
     if [ ! -f "$DSH_PROFILE_PATCH_SOURCE" ]; then
         echo "[dsh-entrypoint] ERROR: profile patch not found: ${DSH_PROFILE_PATCH_SOURCE}" >&2
         exit 1

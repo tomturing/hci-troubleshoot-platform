@@ -1,6 +1,7 @@
 #!/bin/sh
 # Docker Compose 专用启动包装：把 .env 中的 LLM 配置生成成 DSH profile patch，
-# 随后复用生产镜像的统一入口。生产 Helm 由 ConfigMap 提供同等 patch。
+# 随后复用生产镜像的统一入口。生产 Helm 由 dsh-llm-credentials Secret 提供
+# 同等 DSH_LLM_* 变量，入口脚本据此生成相同结构的 patch。
 set -eu
 
 PROFILE="${DSH_PROFILE:-web}"
@@ -11,19 +12,24 @@ PROVIDER="${DSH_LLM_PROVIDER_ID:-aliyun-maas}"
 API="${DSH_LLM_API:-openai-completions}"
 BASE_URL="${DSH_LLM_BASE_URL:-https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}"
 MODEL="${DSH_LLM_MODEL:-qwen3.8-flash}"
+API_KEY_ENV="${DSH_LLM_API_KEY_ENV:-DSH_API_KEY}"
+DISABLE_THINKING="${DSH_LLM_DISABLE_THINKING:-true}"
 
-# 这些值来自本地 .env，均作为 YAML 双引号字符串写入；API Key 只通过
-# apiKeyEnv 引用，不把密钥写进 profile 文件。
+# 这些值来自本地 .env/Secret 注入的同名变量，作为 YAML 双引号字符串写入；
+# API Key 只通过 apiKeyEnv 引用，不把密钥写进 profile 文件。
 cat > "$PATCH_FILE" <<EOF
 - id: llm-pi-ai
   config:
     providers:
       "${PROVIDER}":
-        apiKeyEnv: DSH_QWEN_API_KEY
+        apiKeyEnv: ${API_KEY_ENV}
         api: "${API}"
         baseURL: "${BASE_URL}"
         compat:
           supportsDeveloperRole: false
+EOF
+if [ "$DISABLE_THINKING" = "true" ]; then
+    cat >> "$PATCH_FILE" <<EOF
           thinkingFormat: qwen
         reasoning: 'off'
         models:
@@ -31,6 +37,14 @@ cat > "$PATCH_FILE" <<EOF
             reasoningEfforts:
               'off':
               'high': 'high'
+EOF
+else
+    cat >> "$PATCH_FILE" <<EOF
+        models:
+          - id: "${MODEL}"
+EOF
+fi
+cat >> "$PATCH_FILE" <<EOF
 - id: agent-default-model
   config:
     provider: "${PROVIDER}"

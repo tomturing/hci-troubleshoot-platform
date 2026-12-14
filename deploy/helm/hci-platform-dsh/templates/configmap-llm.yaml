@@ -1,17 +1,10 @@
 {{/*
-DSH 的 LLM 提供商配置，渲染为 $DSH_HOME/profiles/web/cordis.patch.yml。
-
-三个 compat 取值均来自对目标端点的实测，不是经验推荐：
-- api=openai-completions：端点是 /compatible-mode/v1；
-- supportsDeveloperRole=false：端点实测拒绝 developer 角色
-  （400: developer is not one of [system, assistant, user, tool, function]），
-  而 pi-ai 对声明了推理能力的模型默认用 developer 角色承载系统提示词；
-- thinkingFormat=qwen：DSH 内置的 qwen 思维链格式，off 下发 enable_thinking=false。
-
-注意 'off' 必须加引号：YAML 1.1 会把裸 off 解析成布尔 false，
-而这里需要的是字符串键名。
+DSH 插件用的 Cordis profile patch，渲染为 $DSH_HOME/profiles/web/cordis.patch.yml
+的插件补充段。LLM 配置不再由此模板渲染：它来自 dsh-llm-credentials Secret
+的 DSH_LLM_* 环境变量，由镜像入口生成同名 patch 文件（见 docker-entrypoint.sh）。
+入口会把本 ConfigMap 的插件段追加到 LLM patch 之后，两者合成一个 --patch。
 */}}
-{{- if or .Values.dsh.llm.enabled (gt (len .Values.dsh.plugins.entries) 0) }}
+{{- if gt (len .Values.dsh.plugins.entries) 0 }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -22,54 +15,7 @@ metadata:
 data:
   cordis.patch.yml: |
     # 由 Helm 渲染，请勿在集群内直接修改。
-    # 真实来源：deploy/helm/hci-platform-dsh/values.yaml 的 dsh.llm
-    {{- if .Values.dsh.llm.enabled }}
-    - id: llm-pi-ai
-      config:
-        providers:
-          {{ .Values.dsh.llm.providerId }}:
-            apiKeyEnv: {{ .Values.dsh.llm.apiKeyEnv }}
-            api: {{ .Values.dsh.llm.api }}
-            baseURL: {{ .Values.dsh.llm.baseUrl }}
-            compat:
-              supportsDeveloperRole: false
-              {{- if .Values.dsh.llm.disableThinking }}
-              thinkingFormat: qwen
-              {{- end }}
-            {{- if .Values.dsh.llm.disableThinking }}
-            reasoning: 'off'
-            {{- end }}
-            models:
-              - id: {{ .Values.dsh.llm.model }}
-                {{- if .Values.dsh.llm.disableThinking }}
-                # ⚠️ 只声明 'off' 会让整条路由不可用：dsh-llm-pi-ai 要求
-                # reasoningEfforts 至少提供一个 'off' 之外的档位
-                # （否则 "offers no level beyond off"），失败信息还会被
-                # compat 校验覆盖成「supportsDeveloperRole 没有模型支持」，
-                # 极难定位。这里声明一个可选档位以满足契约，
-                # 默认仍由 provider 级 reasoning: 'off' 关闭思维链。
-                reasoningEfforts:
-                  'off':
-                  'high': 'high'
-                {{- end }}
-    {{- if and .Values.dsh.llm.enabled .Values.dsh.llm.providerId .Values.dsh.llm.model }}
-    # 新会话的默认模型路由。
-    #
-    # 上游 @deepseek-ai/dsh-base 把 agent-default-model 固定为
-    # provider=deepseek-official / model=deepseek-flash，该路由要求凭据服务里
-    # 存在 DEEPSEEK_API_KEY。本部署只提供上面声明的 aliyun-maas 路由，
-    # 不覆盖此行会让每个新建会话直接以
-    # `llm-deepseek: no API key for provider route "deepseek-official"` 失败——
-    # 且该失败发生在首轮，与「用户选了哪个模型」无关，极易被误判成 LLM 密钥没配。
-    #
-    # ⚠️ patch 是「整段替换 config」而非深合并（见 dsh-base README），
-    # 因此 provider / model 必须成对重述，不能只写其中一个。
-    - id: agent-default-model
-      config:
-        provider: {{ .Values.dsh.llm.providerId }}
-        model: {{ .Values.dsh.llm.model }}
-    {{- end }}
-    {{- end }}
+    # 真实来源：deploy/helm/hci-platform-dsh/values.yaml 的 dsh.plugins.entries
     {{- with .Values.dsh.plugins.entries }}
     # 额外的 Cordis profile patch。每个 entry 必须包含 id/name；config 按
     # 上游插件契约填写，patch 会替换同 id 行的完整 config。
