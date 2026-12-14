@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { zstdCompressSync } from 'node:zlib'
+import { spawn } from 'node:child_process'
 import {
   archiveInventory, archiveRead, archiveSearch, definitions, inventory, read,
   resolveAssetRoots, resolveEvidenceRoots, resolveRuleRoots, search, sqliteQuery, sqliteSchema,
 } from '../integration/evidence-tools.mjs'
+import { REMOTE_PYTHON_SCRIPT, resetRemoteEvidenceStateForTest } from '../integration/remote-evidence.mjs'
 
 function tar(entries) {
   const blocks = []
@@ -416,4 +418,122 @@ test('column pagination does not replace a split UTF-16 surrogate pair', async (
     const second = await read(roots, { path: 'unicode.log', column_start: 1, max_chars: 1 })
     assert.equal(first.lines[0].text + second.lines[0].text, '😀')
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('MY remote session resolves virtual mount root and executes inventory/search/read/archive/sqlite via remote python', async () => {
+  const remoteRoot = await mkdtemp(resolve(tmpdir(), 'hci-my-remote-'))
+  const szWorkspace = await mkdtemp(resolve(tmpdir(), 'hci-sz-ws-'))
+  const prevEnv = {
+    DSH_MY_REMOTE_ENABLED: process.env.DSH_MY_REMOTE_ENABLED,
+    DSH_MY_MOUNT_ROOT: process.env.DSH_MY_MOUNT_ROOT,
+    DSH_MY_REMOTE_TICKETS_ROOT: process.env.DSH_MY_REMOTE_TICKETS_ROOT,
+  }
+  const localPythonExecutor = (_roots, payload) => new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn('python3', ['-c', REMOTE_PYTHON_SCRIPT], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const out = []
+    const err = []
+    child.stdout.on('data', c => out.push(c))
+    child.stderr.on('data', c => err.push(c))
+    child.on('error', rejectPromise)
+    child.on('close', code => {
+      if (code !== 0) return rejectPromise(new Error(Buffer.concat(err).toString('utf8')))
+      resolvePromise(JSON.parse(Buffer.concat(out).toString('utf8')))
+    })
+    child.stdin.write(JSON.stringify(payload))
+    child.stdin.end()
+  })
+
+  try {
+    await mkdir(resolve(remoteRoot, 'Q2026113000136/sp_10.10.21.102'), { recursive: true })
+    await writeFile(resolve(remoteRoot, 'Q2026113000136/sp_10.10.21.102/ha.log'), '2026-12-13 17:25:01 ERROR ha_agent failed for nxvms-n1-a\n2026-12-13 17:25:02 INFO retry\n')
+    await writeFile(resolve(remoteRoot, 'Q2026113000136/bundle.tar'), tar([['inner/test.log', 'tar-line-1\ntar-needle\n']]))
+    const db = new DatabaseSync(resolve(remoteRoot, 'Q2026113000136/events.db'))
+    db.exec("CREATE TABLE events (id INTEGER PRIMARY KEY, msg TEXT); INSERT INTO events (msg) VALUES ('ha-fail');")
+    db.close()
+
+    process.env.DSH_MY_REMOTE_ENABLED = 'true'
+    process.env.DSH_MY_MOUNT_ROOT = '/home/dsh/remote-mounts/my/tickets'
+    process.env.DSH_MY_REMOTE_TICKETS_ROOT = await realpath(remoteRoot)
+    resetRemoteEvidenceStateForTest()
+
+    const agent = {
+      id: 'wecom-v2-group-test',
+      session: {
+        header: {
+          cwd: '/home/dsh/remote-mounts/my/tickets/Q2026113000136',
+          wecomTaskDirectory: 'Q2026113000136',
+          wecomTaskRegion: 'my',
+        },
+      },
+    }
+    const roots = await resolveEvidenceRoots(agent, {
+      workspaceRoot: szWorkspace,
+      remoteExecutor: localPythonExecutor,
+    })
+    assert.equal(roots.isRemote, true)
+    assert.equal(roots.root, '/home/dsh/remote-mounts/my/tickets/Q2026113000136')
+    assert.equal(roots.remoteRoot, resolve(process.env.DSH_MY_REMOTE_TICKETS_ROOT, 'Q2026113000136'))
+
+    const inv = await inventory(roots, {})
+    assert.deepEqual(inv.files, ['bundle.tar', 'events.db', 'sp_10.10.21.102/ha.log'])
+
+    const hit = await search(roots, { query: 'nxvms-n1-a' })
+    assert.equal(hit.matches.length, 1)
+    assert.equal(hit.matches[0].path, 'sp_10.10.21.102/ha.log')
+    assert.equal(hit.matches[0].line, 1)
+
+    const doc = await read(roots, { path: 'sp_10.10.21.102/ha.log', start_line: 1, line_count: 10 })
+    assert.match(doc.citation_id, /^E:/)
+    assert.equal(doc.lines[0].text, '2026-12-13 17:25:01 ERROR ha_agent failed for nxvms-n1-a')
+
+    const archInv = await archiveInventory(roots, { path: 'bundle.tar' })
+    assert.equal(archInv.members[0].path, 'inner/test.log')
+    const archSearch = await archiveSearch(roots, { path: 'bundle.tar', query: 'tar-needle' })
+    assert.equal(archSearch.matches[0].line, 2)
+    const archRead = await archiveRead(roots, { path: 'bundle.tar', member: 'inner/test.log', start_line: 1, line_count: 5 })
+    assert.match(archRead.citation_id, /^E:/)
+    assert.equal(archRead.lines[1].text, 'tar-needle')
+
+    const schema = await sqliteSchema(roots, { path: 'events.db' })
+    assert.equal(schema.objects[0].name, 'events')
+    const queryRes = await sqliteQuery(roots, { path: 'events.db', sql: 'SELECT id, msg FROM events' })
+    assert.equal(queryRes.rows[0].msg, 'ha-fail')
+    assert.match(queryRes.citation_id, /^E:/)
+
+    // 深圳本地会话必须依然严格校验 workspaceRoot，不走远程分支
+    const szAgent = { session: { header: { wecomTaskDirectory: 'missing-sz' } } }
+    await assert.rejects(resolveEvidenceRoots(szAgent, { workspaceRoot: szWorkspace }), /does not exist/)
+  } finally {
+    resetRemoteEvidenceStateForTest()
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    await rm(remoteRoot, { recursive: true, force: true })
+    await rm(szWorkspace, { recursive: true, force: true })
+  }
+})
+
+test('MY remote SSH transport error opens 60s circuit breaker', async () => {
+  const prevEnabled = process.env.DSH_MY_REMOTE_ENABLED
+  process.env.DSH_MY_REMOTE_ENABLED = 'true'
+  resetRemoteEvidenceStateForTest()
+  let calls = 0
+  try {
+    const roots = await resolveEvidenceRoots({
+      session: { header: { wecomTaskDirectory: 'Q2026113000136', wecomTaskRegion: 'my' } },
+    }, {
+      remoteExecutor: async () => {
+        calls += 1
+        throw new Error('Remote SSH exited with code 255: Connection refused')
+      },
+    })
+    await assert.rejects(inventory(roots, {}), /Connection refused/)
+    await assert.rejects(inventory(roots, {}), /circuit breaker open/)
+    assert.equal(calls, 1)
+  } finally {
+    resetRemoteEvidenceStateForTest()
+    if (prevEnabled === undefined) delete process.env.DSH_MY_REMOTE_ENABLED
+    else process.env.DSH_MY_REMOTE_ENABLED = prevEnabled
+  }
 })
