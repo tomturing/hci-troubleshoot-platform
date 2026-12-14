@@ -87,6 +87,20 @@ class SangforRelayError(Exception):
         self.code = code
 
 
+class ArchiveAlreadyExistsError(Exception):
+    """init_upload 返回 409 duplicate_archive：同 sha256 的规范名归档已落盘。
+
+    携带服务端响应的 size/reason/stored_name，供 service 层严格校验后决定
+    「直接链尾确认」而非重传。它不是失败，不能写 failed/错误码。
+    """
+
+    def __init__(self, size: int, reason: str, stored_name: str):
+        super().__init__(f"归档已存在（reason={reason} size={size}）")
+        self.size = size
+        self.reason = reason
+        self.stored_name = stored_name
+
+
 class SangforRelayClient:
     """5888 日志服务器协议客户端。
 
@@ -102,9 +116,7 @@ class SangforRelayClient:
         # 两端必须按顺序切换，否则会立刻 401（见事件文档"切换顺序"）。
         self.token = (token or "").strip()
 
-    def _headers(
-        self, *, trace_id: str | None = None, ticket: str | None = None
-    ) -> dict[str, str]:
+    def _headers(self, *, trace_id: str | None = None, ticket: str | None = None) -> dict[str, str]:
         """构造请求头：P1 票据优先于全局 Bearer。
 
         写口（init/chunk/status）只认 per-task 票据；给出 ``ticket`` 时绝不退回
@@ -145,6 +157,20 @@ class SangforRelayClient:
             files=files,
             headers=self._headers(trace_id=trace_id, ticket=ticket),
         )
+        # 409 duplicate_archive 不是失败：规范名归档已由同 sha256 的内容落盘
+        # （人工上传或上一轮 relay 完成）。转成结构化异常，由 service 层严格
+        # 校验后走链尾确认，避免无谓重传 453 片同字节内容。
+        if response.status_code == 409:
+            try:
+                body = response.json()
+            except Exception:  # noqa: BLE001 - 非 JSON 的 409 按普通 HTTP 错误处理
+                body = {}
+            if body.get("error") == "duplicate_archive":
+                raise ArchiveAlreadyExistsError(
+                    size=int(body.get("size") or 0),
+                    reason=str(body.get("reason") or ""),
+                    stored_name=str(body.get("stored_name") or ""),
+                )
         response.raise_for_status()
         data = response.json()
         upload_id = str(data.get("upload_id") or "")
@@ -713,10 +739,12 @@ class LogCollectRelayService:
 
             # 尝试复用旧会话：只有服务端仍持有时才能续传。
             already_done = False
+            # 同 sha256 的规范名归档已落盘（5888 对 init_upload 返回 409
+            # duplicate_archive）：无需再建会话、传分片或轮询会话终态，但仍必须
+            # 走 _confirm_archive 的权威落盘核验才能置 success。
+            archive_already_present = False
             if upload_id and chunk_size > 0 and chunk_total > 0:
-                status = await self.client.upload_status(
-                    client, upload_id, **ticket_kwargs
-                )
+                status = await self.client.upload_status(client, upload_id, **ticket_kwargs)
                 if status is None:
                     upload_id = ""
                 elif str(status.get("status") or "") == "failed":
@@ -737,20 +765,36 @@ class LogCollectRelayService:
                 init_kwargs = dict(ticket_kwargs)
                 if upload_digest:
                     init_kwargs["sha256"] = upload_digest
-                upload_id, chunk_size = await self.client.init_upload(
-                    client, archive_name, size, **init_kwargs
-                )
-                chunk_total = max(1, math.ceil(size / chunk_size))
-                start_index = 0
-                restarts += 1
-                await self._save(
-                    task_id,
-                    upload_id=upload_id,
-                    chunk_size=chunk_size,
-                    chunk_total=chunk_total,
-                    chunk_index=-1,
-                    restarts=restarts,
-                )
+                try:
+                    upload_id, chunk_size = await self.client.init_upload(client, archive_name, size, **init_kwargs)
+                except ArchiveAlreadyExistsError as dup:
+                    # 只认「同 sha256 命中」且「落盘体积与本次要发的字节一致」，
+                    # 两个条件缺一就当失败：同名不同内容的包绝不能被当成交付成功。
+                    if dup.reason != "sha256_matched" or dup.size != size:
+                        raise SangforRelayError(
+                            f"归档已存在但无法确认是本次内容：reason={dup.reason} 落盘={dup.size} 本次={size}",
+                            "LC-TRANSFER-003",
+                        ) from dup
+                    archive_already_present = True
+                    already_done = True
+                    logger.info(
+                        "规范名归档已由同 sha256 内容落盘，跳过重传直接链尾确认 task=%s size=%s stored_name=%s",
+                        task_id,
+                        dup.size,
+                        dup.stored_name,
+                    )
+                else:
+                    chunk_total = max(1, math.ceil(size / chunk_size))
+                    start_index = 0
+                    restarts += 1
+                    await self._save(
+                        task_id,
+                        upload_id=upload_id,
+                        chunk_size=chunk_size,
+                        chunk_total=chunk_total,
+                        chunk_index=-1,
+                        restarts=restarts,
+                    )
 
             if already_done:
                 logger.info("代传会话已在服务端收齐，跳过上传直接做链尾确认 task=%s", task_id)
@@ -777,15 +821,14 @@ class LogCollectRelayService:
                     if status == "complete":
                         break
 
-            await self._await_archive(
-                client, upload_id, expected_digest, **ticket_kwargs
-            )
+            if not archive_already_present:
+                # duplicate 场景没有本次会话，不能拿空 upload_id 去轮询；落盘事实
+                # 完全由下面的 _confirm_archive（archive_status）权威判定。
+                await self._await_archive(client, upload_id, expected_digest, **ticket_kwargs)
             # 链尾判据必须是 5888 的落盘事实，不能只信 relay success / 会话 done。
             # sent_size 必须传"本次真正推上去的字节数"：它是链路上唯一由平台自己
             # 数出来、不依赖节点观测 / 前端上报的体积，落盘件比它小就是截断。
-            confirmation = await self._confirm_archive(
-                task, client, archive_name, sent_size=size, **ticket_kwargs
-            )
+            confirmation = await self._confirm_archive(task, client, archive_name, sent_size=size, **ticket_kwargs)
             await self._finish(task_id, "success", archive_confirmation=confirmation)
 
     def _issue_relay_ticket(
@@ -960,9 +1003,7 @@ class LogCollectRelayService:
             snapshot["attempts"] = attempt
             try:
                 archive_kwargs = {"ticket": ticket} if ticket else {}
-                archive = await self.client.archive_status(
-                    client, archive_name, **archive_kwargs
-                )
+                archive = await self.client.archive_status(client, archive_name, **archive_kwargs)
             except Exception as exc:  # noqa: BLE001 - 探测不可靠不能改写 relay 结果
                 snapshot["reason"] = "probe_error"
                 snapshot["error"] = str(exc)[:300]

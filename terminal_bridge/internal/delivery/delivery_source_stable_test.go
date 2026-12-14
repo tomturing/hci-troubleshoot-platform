@@ -56,3 +56,38 @@ func TestFatalErrorCarriesDeliveryCode(t *testing.T) {
 		t.Fatalf("无码 fatal 不应产生错误码，实际 %q", got)
 	}
 }
+
+// Q2026121400485：源包被并发采集改写时，fatal 必须带规范码 LC-TRANSFER-010。
+// 否则平台任务表落不到 error_code，显示层只能拿探测快照 log_server_reachable=false
+// 兜底成「5888 不可达」，用户据此反复点上传却每次都撞同一个 fatal。
+func TestSourceDivergenceFatalCarriesCode(t *testing.T) {
+	err := sourceSizeGuard(3795960556, 6849742296)
+	if err == nil || !isDeliveryFatalError(err) {
+		t.Fatal("源包变化必须是 fatal：重试只会追一个移动的目标")
+	}
+	if got := deliveryErrorCode(err); got != logcontract.ErrTransferSourceStillWriting {
+		t.Fatalf("源包变化必须映射成 %s，实际 %q", logcontract.ErrTransferSourceStillWriting, got)
+	}
+}
+
+// 拉取完整性失败（源包被同名覆盖/截断）同样是可统计的结构化归因。
+func TestPulledIntegrityFatalCarriesCode(t *testing.T) {
+	shaA := strings.Repeat("a", 64)
+	shaB := strings.Repeat("b", 64)
+	cases := []struct {
+		name string
+		err  error
+		code string
+	}{
+		{"字节数不符", verifyPulledIntegrity("", "", "", "", 99, 100), logcontract.ErrTransferSourceStillWriting},
+		{"sha 不符", verifyPulledIntegrity(shaA, "", shaB, "", 100, 100), logcontract.ErrTransferSourceStillWriting},
+	}
+	for _, tc := range cases {
+		if tc.err == nil || !isDeliveryFatalError(tc.err) {
+			t.Fatalf("%s 必须是 fatal", tc.name)
+		}
+		if got := deliveryErrorCode(tc.err); got != tc.code {
+			t.Fatalf("%s 必须映射成 %s，实际 %q", tc.name, tc.code, got)
+		}
+	}
+}

@@ -716,6 +716,26 @@ class TestOperationalSignals:
         assert display["fault_attribution"]["code"] == "LC-HTP-004"
         assert "无需处理" in display["fault_attribution"]["customer_text"]
 
+    def test_source_divergence_code_beats_stale_probe_unreachable(self):
+        """Q2026121400485：源包变化的规范码必须盖过过期的探测快照「5888 不可达」。
+
+        bridge 把源包被并发改写归因成 LC-TRANSFER-010（S4 强事实）。即便 snapshot
+        里 log_server_reachable=false（P2 拓扑下本就预期不通），归因也应选 S4 的
+        010——告诉用户「等包稳定/重新采集」，而不是误导去查 5888 网络、反复点上传。
+        """
+        task = make_task(
+            status="completed",
+            delivery_status="queued",
+            error_code="LC-TRANSFER-010",
+            error_message="源包已变化（提交上传时 3795960556 字节，当前 6849742296 字节）",
+            created_at=NOW - timedelta(hours=1),
+            detail={"probe": {"log_server_reachable": False, "acli_installed": True}},
+        )
+        display = derive(task, now=NOW)["display"]
+        assert display["fault_attribution"]["code"] == "LC-TRANSFER-010"
+        assert "包大小不再变化" in display["fault_attribution"]["customer_text"]
+        assert "5888 网络" not in (display["fault_attribution"]["customer_text"] or "")
+
 
 class TestCollectAlertConditions:
     """打包失败与"漏收几个文件"必须分开表达（Q2026120301306）。

@@ -1050,12 +1050,15 @@ func sourceSizeGuard(submitted, current int64) error {
 	if submitted <= 0 || current <= 0 || submitted == current {
 		return nil
 	}
-	return &deliveryFatalError{reason: fmt.Sprintf(
-		"源包已变化（提交上传时 %d 字节，当前 %d 字节），本次上传已作废："+
-			"平台上传会话仍按提交时的大小校验，继续上传只会每片都失败。"+
-			"请重新点击「上传到平台」；若要交付最新内容，请先重新采集",
-		submitted, current,
-	)}
+	return &deliveryFatalError{
+		code: logcontract.ErrTransferSourceStillWriting,
+		reason: fmt.Sprintf(
+			"源包已变化（提交上传时 %d 字节，当前 %d 字节），本次上传已作废："+
+				"平台上传会话仍按提交时的大小校验，继续上传只会每片都失败。"+
+				"请重新点击「上传到平台」；若要交付最新内容，请先重新采集",
+			submitted, current,
+		),
+	}
 }
 
 // deliveryTokenStaleError 表示「上传令牌对本任务已失效」，需要重新签发会话后才能继续。
