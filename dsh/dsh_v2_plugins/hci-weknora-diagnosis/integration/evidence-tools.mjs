@@ -5,6 +5,7 @@ import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createGunzip, createZstdDecompress } from 'node:zlib'
 import { caseAgent } from './case-agent.mjs'
+import { remoteInventoryPaths, resolveRemoteEvidenceContext, runRemoteOp } from './remote-evidence.mjs'
 
 export const name = 'hci-weknora-evidence-tools'
 export const inject = ['tools']
@@ -59,10 +60,20 @@ export async function resolveEvidenceRoots(agent, config = {}) {
   const relativeDirectory = owner?.session?.header?.wecomTaskDirectory ?? (bound ? basename(bound.directory) : recordedDirectory)
   const absoluteDirectory = owner?.session?.header?.wecomTaskAbsoluteDirectory ?? bound?.directory
   if (typeof relativeDirectory === 'string' && relativeDirectory.trim()) {
+    if (isAbsolute(relativeDirectory)) throw new Error('WeCom task directory must be relative to its workspace')
+    const remoteContext = resolveRemoteEvidenceContext(owner, relativeDirectory, absoluteDirectory)
+    if (remoteContext) {
+      const sourceRoot = typeof bound?.materializedPath === 'string' && bound.materializedPath.trim()
+        ? await checkedDirectory(bound.materializedPath, 'HCI rule workspace root') : undefined
+      return {
+        ...remoteContext,
+        sourceRoot,
+        ...(typeof config.remoteExecutor === 'function' ? { remoteExecutor: config.remoteExecutor } : {}),
+      }
+    }
     if (typeof config.workspaceRoot !== 'string' || !config.workspaceRoot.trim()) {
       throw new Error('WECOM_WORKSPACE_ROOT is required for a WeCom-bound diagnosis session')
     }
-    if (isAbsolute(relativeDirectory)) throw new Error('WeCom task directory must be relative to its workspace')
     const workspace = await checkedDirectory(config.workspaceRoot, 'WeCom workspace root')
     const target = await checkedDirectory(
       typeof absoluteDirectory === 'string' && absoluteDirectory.trim()
@@ -391,6 +402,12 @@ export async function archiveInventory(roots, args = {}) {
   const offset = bounded(args.offset, 0, 0, MAX_ARCHIVE_ENTRIES, 'offset')
   const limit = bounded(args.limit, 100, 1, 200, 'limit')
   const maxTimeMs = bounded(args.max_time_ms, DEFAULT_ARCHIVE_TIME_MS, 1000, 60000, 'max_time_ms')
+  if (roots.isRemote) {
+    const data = await runRemoteOp(roots, 'archive_inventory', {
+      path: relativePath(args.path), member_pattern: pattern, offset, limit, max_time_ms: maxTimeMs,
+    }, { remoteExecutor: roots.remoteExecutor })
+    return { ...scope(roots), ...data }
+  }
   const matched = []
   const walked = await walkTar(roots, args.path, entry => {
     if (matcher.test(entry.path)) matched.push({ path: entry.path, size: entry.size })
@@ -502,6 +519,18 @@ export async function archiveRead(roots, args = {}) {
   const lineCount = bounded(args.line_count, 120, 1, 400, 'line_count')
   const maxChars = bounded(args.max_chars, 32000, 1, 64000, 'max_chars')
   const maxTimeMs = bounded(args.max_time_ms, DEFAULT_ARCHIVE_TIME_MS, 1000, 60000, 'max_time_ms')
+  if (roots.isRemote) {
+    const data = await runRemoteOp(roots, 'archive_read', {
+      path: relativePath(args.path), member, start_line: startLine, line_count: lineCount, max_chars: maxChars, max_time_ms: maxTimeMs,
+    }, { remoteExecutor: roots.remoteExecutor })
+    const currentScope = scope(roots)
+    const { identity, ...rest } = data
+    return {
+      ...currentScope,
+      ...rest,
+      citation_id: `E:${currentScope.scope_id}:${hash(data.archive_path).slice(0, 12)}:${String(identity).slice(0, 16)}:L${startLine}-${data.end_line}`,
+    }
+  }
   let selected
   const walked = await walkTar(roots, args.path, entry => {
     if (entry.path !== member) return undefined
@@ -536,6 +565,16 @@ export async function archiveSearch(roots, args = {}) {
   const limit = bounded(args.limit, 30, 1, 100, 'limit')
   const maxTimeMs = bounded(args.max_time_ms, DEFAULT_ARCHIVE_TIME_MS, 1000, 60000, 'max_time_ms')
   const matchMode = args.match_mode === 'all' ? 'all' : 'any'
+  if (roots.isRemote) {
+    const data = await runRemoteOp(roots, 'archive_search', {
+      path: relativePath(args.path), member_pattern: args.member_pattern ?? '*', queries, match_mode: matchMode, limit, max_time_ms: maxTimeMs,
+    }, { remoteExecutor: roots.remoteExecutor })
+    return {
+      ...scope(roots),
+      ...data,
+      interpretation: 'Archive hits are navigation; call support_archive_read before citing. No hit is not exclusion unless archive_complete is true.',
+    }
+  }
   const matches = []
   const collectors = []
   const walked = await walkTar(roots, args.path, entry => {
@@ -569,6 +608,10 @@ function sqliteValue(value) {
 }
 
 export async function sqliteSchema(roots, args = {}) {
+  if (roots.isRemote) {
+    const data = await runRemoteOp(roots, 'sqlite_schema', { path: relativePath(args.path) }, { remoteExecutor: roots.remoteExecutor })
+    return { ...scope(roots), ...data }
+  }
   const source = await resolveSourceFile(roots, args.path)
   const db = new DatabaseSync(source.target, { readOnly: true })
   try {
@@ -579,6 +622,22 @@ export async function sqliteSchema(roots, args = {}) {
 }
 
 export async function sqliteQuery(roots, args = {}) {
+  if (roots.isRemote) {
+    const sql = typeof args.sql === 'string' ? args.sql.trim().replace(/;\s*$/u, '') : ''
+    if (!/^(?:SELECT|WITH)\b/iu.test(sql) || sql.includes(';')) throw new Error('Only one read-only SELECT/WITH statement is allowed')
+    const limit = bounded(args.limit, 100, 1, 500, 'limit')
+    const params = Array.isArray(args.params) ? args.params : []
+    const data = await runRemoteOp(roots, 'sqlite_query', {
+      path: relativePath(args.path), sql, params, limit,
+    }, { remoteExecutor: roots.remoteExecutor })
+    const currentScope = scope(roots)
+    const { identity, ...rest } = data
+    return {
+      ...currentScope,
+      ...rest,
+      citation_id: `E:${currentScope.scope_id}:${hash(data.path).slice(0, 12)}:${String(identity).slice(0, 16)}:L1-${data.lines.length}`,
+    }
+  }
   const source = await resolveSourceFile(roots, args.path)
   const sql = typeof args.sql === 'string' ? args.sql.trim().replace(/;\s*$/u, '') : ''
   if (!/^(?:SELECT|WITH)\b/iu.test(sql) || sql.includes(';')) throw new Error('Only one read-only SELECT/WITH statement is allowed')
@@ -620,8 +679,11 @@ export async function inventory(roots, args = {}) {
   const limit = bounded(args.limit, 100, 1, 200, 'limit')
   const directory = args.directory ? relativePath(args.directory) : ''
   const afterPath = args.after_path ? relativePath(args.after_path) : ''
-  const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true, directory, afterPath,
-    bounded(args.entry_limit, MAX_FILES, 1, MAX_FILES, 'entry_limit'))
+  const found = roots.isRemote
+    ? await remoteInventoryPaths(roots, path => matcher.test(path), args.refresh === true, directory, afterPath,
+      bounded(args.entry_limit, MAX_FILES, 1, MAX_FILES, 'entry_limit'), { remoteExecutor: roots.remoteExecutor })
+    : await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true, directory, afterPath,
+      bounded(args.entry_limit, MAX_FILES, 1, MAX_FILES, 'entry_limit'))
   const matches = found.files.filter(path => !afterPath || path > afterPath)
   const files = matches.slice(offset, offset + limit)
   return {
@@ -643,6 +705,22 @@ export async function read(roots, args = {}) {
   const lineCount = bounded(args.line_count, 120, 1, 400, 'line_count')
   const columnStart = bounded(args.column_start, 0, 0, 10000000, 'column_start')
   const maxChars = bounded(args.max_chars, 32000, 1, 64000, 'max_chars')
+  if (roots.isRemote) {
+    const data = await runRemoteOp(roots, 'read', {
+      path: relativePath(args.path),
+      start_line: startLine,
+      line_count: lineCount,
+      column_start: columnStart,
+      max_chars: maxChars,
+    }, { remoteExecutor: roots.remoteExecutor })
+    const currentScope = scope(roots)
+    const digestHex = data.source_sha256 || data.source_fingerprint
+    return {
+      ...currentScope,
+      ...data,
+      citation_id: `E:${currentScope.scope_id}:${hash(data.path).slice(0, 12)}:${String(digestHex).slice(0, 16)}:L${startLine}-${data.end_line}`,
+    }
+  }
   const resolved = await resolveSourceFile(roots, args.path)
   if (resolved.info.size > MAX_SOURCE_BYTES) {
     const collector = lineCollector({ startLine, lineCount, maxChars, columnStart })
@@ -757,6 +835,25 @@ export async function search(roots, args = {}) {
   const directory = args.directory ? relativePath(args.directory) : ''
   if (queries.length === 0 || queries.length > 20 || queries.some(item => item.length > 1000)) {
     throw new Error('Expected 1-20 literal queries (1-1000 characters each)')
+  }
+  if (roots.isRemote) {
+    const data = await runRemoteOp(roots, 'search', {
+      queries,
+      match_mode: matchMode,
+      pattern,
+      limit,
+      after_path: afterPath ?? null,
+      after_byte: afterByte,
+      after_line: afterLine,
+      directory,
+      entry_limit: bounded(args.entry_limit, MAX_FILES, 1, MAX_FILES, 'entry_limit'),
+    }, { remoteExecutor: roots.remoteExecutor })
+    return {
+      ...scope(roots),
+      ...(queries.length === 1 ? { query: queries[0] } : {}),
+      ...data,
+      interpretation: 'Search hits are navigation; read context before citing. No hit is not exclusion.',
+    }
   }
   const matcher = globRegex(pattern)
   const found = await inventoryPaths(roots.root, roots.sourceRoot, path => matcher.test(path), args.refresh === true, directory, afterPath ?? '',
