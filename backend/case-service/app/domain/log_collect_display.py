@@ -530,11 +530,18 @@ def _transfer_payload(
     metrics: Mapping[str, Any] | None,
     *,
     now: datetime,
+    settled: bool = False,
 ) -> dict[str, Any] | None:
     """传输样本：优先服务端窄表最新样本，其次 detail 快照。
 
     老 bridge 不上报时返回 None —— 界面显示「桥接端版本较旧，暂无该数据」，
     绝不能拿 0 或 100 顶替（那正是历史假进度的来源）。
+
+    ``settled=True`` 表示任务已终结，此时必须丢弃样本里的 stalled：停滞的语义是
+    「还在传，但一段时间没有新进展」，任务一旦终结，"还在传"这个前提就不存在。
+    样本只是最后一帧历史快照，桥在交付成功那一刻常把它写成 ``stalled=true``
+    （Q2026121400485 已 completed、已交付、已归档核验通过，面板却显示
+    「传输已停滞 7727 秒」，秒数还随 ``now`` 单调增长），结论与条件自相矛盾。
     """
     source: Mapping[str, Any] | None = metrics if isinstance(metrics, Mapping) else None
     if source is None:
@@ -551,7 +558,7 @@ def _transfer_payload(
     if percent is None and bytes_done is not None and bytes_total:
         percent = bytes_done * 100.0 / bytes_total
 
-    stalled = bool(source.get("stalled"))
+    stalled = bool(source.get("stalled")) and not settled
     stalled_seconds = _as_int(source.get("stalled_seconds"))
     if stalled and stalled_seconds is None:
         created = _sample_time(source)
@@ -1186,7 +1193,7 @@ def derive(
     effective_manifest = _evidence_manifest(manifest, detail)
     artifact = _artifact_payload(task, effective_manifest, allow_size_inference=phase == "settled")
     quality = artifact["quality"]
-    transfer = _transfer_payload(task, metrics, now=now)
+    transfer = _transfer_payload(task, metrics, now=now, settled=phase == "settled")
     # 客户面板轮询只拿任务行；证据写侧会把「每目标最新探测」落进 detail，
     # 这里读快照即可，避免每次轮询多查两张窄表。管理端显式传 probes 时优先用真表。
     effective_probes = probes
