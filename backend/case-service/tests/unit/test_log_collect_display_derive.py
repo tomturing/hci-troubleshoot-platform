@@ -346,6 +346,31 @@ class TestTransferAndNetwork:
         assert "stalled" in key_list(payload)
         assert payload["transfer"]["stalled_seconds"] == 180
 
+    def test_settled_task_drops_residual_stalled_snapshot(self):
+        """Q2026121400485：已交付+已核验的任务不得因残留快照继续报「传输已停滞」。
+
+        终态任务的最后一帧传输样本常带 stalled=true（交付成功那一刻写入），
+        若照抄进展示，就会出现「结论=已交付」与「传输已停滞 7727 秒」自相矛盾，
+        且秒数随 now 单调增长。
+        """
+        stale = {"stage": "uploading", "percent": 100.0, "stalled": True, "created_at": NOW - timedelta(hours=2)}
+        payload = derive(
+            make_task(
+                status="completed",
+                delivery_status="delivered",
+                relay_status="success",
+                archive_size=3_795_960_556,
+                object_size=3_795_960_556,
+            ),
+            metrics=stale,
+            now=NOW,
+        )
+
+        assert payload["display"]["phase"] == "settled"
+        assert "stalled" not in key_list(payload)
+        assert payload["transfer"]["stalled"] is False
+        assert payload["transfer"]["stalled_seconds"] is None
+
 
 @pytest.fixture
 def service() -> LogCollectService:
