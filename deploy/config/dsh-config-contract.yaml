@@ -100,12 +100,12 @@ mappings:
     comparison: host_from_url
 
   - id: offline.llm_api_key
-    compose_env: DSH_OFFLINE_QWEN_API_KEY
+    compose_env: DSH_OFFLINE_API_KEY
     compose_service: dsh-offline
     helm_chart: deploy/helm/hci-platform-dsh
     helm_values: [secrets.dshLlmApiKey]
     helm_name_path: dsh.llm.apiKeyEnv
-    rendered_env: [DSH_QWEN_API_KEY]
+    rendered_env: [DSH_API_KEY]
     template_selector: dsh.llm.apiKeyEnv
     comparison: identity
     sensitive: true
@@ -129,6 +129,8 @@ mappings:
     compose_service: dsh-offline
     helm_chart: deploy/helm/hci-platform-dsh
     helm_values: [dsh.llm.providerId]
+    # Helm 侧值写入 dsh-llm-credentials，容器环境变量由入口读取
+    rendered_env: [DSH_LLM_PROVIDER_ID]
     comparison: identity
 
   - id: offline.llm_api
@@ -136,6 +138,7 @@ mappings:
     compose_service: dsh-offline
     helm_chart: deploy/helm/hci-platform-dsh
     helm_values: [dsh.llm.api]
+    rendered_env: [DSH_LLM_API]
     comparison: identity
 
   - id: offline.llm_base_url
@@ -143,6 +146,7 @@ mappings:
     compose_service: dsh-offline
     helm_chart: deploy/helm/hci-platform-dsh
     helm_values: [dsh.llm.baseUrl]
+    rendered_env: [DSH_LLM_BASE_URL]
     comparison: identity
 
   - id: offline.llm_model
@@ -150,6 +154,23 @@ mappings:
     compose_service: dsh-offline
     helm_chart: deploy/helm/hci-platform-dsh
     helm_values: [dsh.llm.model]
+    rendered_env: [DSH_LLM_MODEL]
+    comparison: identity
+
+  - id: offline.llm_api_key_env
+    compose_env: DSH_OFFLINE_LLM_API_KEY_ENV
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.llm.apiKeyEnv]
+    rendered_env: [DSH_LLM_API_KEY_ENV]
+    comparison: identity
+
+  - id: offline.llm_disable_thinking
+    compose_env: DSH_OFFLINE_LLM_DISABLE_THINKING
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.llm.disableThinking]
+    rendered_env: [DSH_LLM_DISABLE_THINKING]
     comparison: identity
 
   - id: offline.plugins

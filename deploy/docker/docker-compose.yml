@@ -473,11 +473,13 @@ services:
       DSH_PROFILE: ${DSH_PROFILE:-web}
       DSH_PUBLIC_URL: ${DSH_PUBLIC_URL:-http://localhost:3002/dsh/}
       DSH_TRUSTED_HOST: ${DSH_TRUSTED_HOST:-localhost}
-      DSH_QWEN_API_KEY: ${DSH_QWEN_API_KEY:-}
+      DSH_API_KEY: ${DSH_API_KEY:-}
       DSH_LLM_PROVIDER_ID: ${DSH_LLM_PROVIDER_ID:-aliyun-maas}
       DSH_LLM_API: ${DSH_LLM_API:-openai-completions}
       DSH_LLM_BASE_URL: ${DSH_LLM_BASE_URL:-https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}
       DSH_LLM_MODEL: ${DSH_LLM_MODEL:-qwen3.8-flash}
+      DSH_LLM_API_KEY_ENV: ${DSH_LLM_API_KEY_ENV:-DSH_API_KEY}
+      DSH_LLM_DISABLE_THINKING: ${DSH_LLM_DISABLE_THINKING:-true}
       # 普通 DSH 新会话默认使用完全权限；可在 .env 中改回 workspace-write。
       DSH_PERMISSION_MODE: ${DSH_PERMISSION_MODE:-danger-full-access}
       DSH_COMPOSE_WORKFLOW_ENABLED: "true"
@@ -558,11 +560,13 @@ services:
       DSH_PROFILE: ${DSH_OFFLINE_PROFILE:-web}
       DSH_PUBLIC_URL: ${DSH_OFFLINE_PUBLIC_URL:-http://localhost:3002/dsh-offline/}
       DSH_TRUSTED_HOST: ${DSH_OFFLINE_TRUSTED_HOST:-localhost}
-      DSH_QWEN_API_KEY: ${DSH_OFFLINE_QWEN_API_KEY:-}
+      DSH_API_KEY: ${DSH_OFFLINE_API_KEY:-}
       DSH_LLM_PROVIDER_ID: ${DSH_OFFLINE_LLM_PROVIDER_ID:-aliyun-maas}
       DSH_LLM_API: ${DSH_OFFLINE_LLM_API:-openai-completions}
       DSH_LLM_BASE_URL: ${DSH_OFFLINE_LLM_BASE_URL:-https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}
       DSH_LLM_MODEL: ${DSH_OFFLINE_LLM_MODEL:-qwen3.8-flash}
+      DSH_LLM_API_KEY_ENV: ${DSH_OFFLINE_LLM_API_KEY_ENV:-DSH_API_KEY}
+      DSH_LLM_DISABLE_THINKING: ${DSH_OFFLINE_LLM_DISABLE_THINKING:-true}
       DSH_PERMISSION_MODE: ${DSH_OFFLINE_PERMISSION_MODE:-danger-full-access}
       DSH_COMPOSE_WORKFLOW_ENABLED: "true"
       DSH_PLUGIN_PACKAGES: ${DSH_OFFLINE_PLUGIN_PACKAGES:-file:/opt/dsh-plugins/v2/wecom file:/opt/dsh-plugins/v2/session-bi file:/opt/dsh-plugins/v2/hci-weknora-diagnosis file:/opt/dsh-plugins/common/ip-redactor}

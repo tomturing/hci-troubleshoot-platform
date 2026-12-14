@@ -22,11 +22,12 @@ spec:
       labels:
         {{- include "hci.podLabels" (dict "name" "dsh" "Release" .Release "Chart" .Chart) | nindent 8 }}
       annotations:
-        # 两个 ConfigMap 都只被读取一次（nginx.conf 走 subPath、LLM 配置由 initContainer 拷入），
+        # 两个 ConfigMap 都只被读取一次（nginx.conf 走 subPath、插件 patch 由入口合并），
         # kubelet 不会把变更送进运行中的容器。把内容哈希挂在 Pod 模板上，
         # 配置改动才能触发滚动重启，否则会出现"PR 合了、ArgoCD 同步了、行为没变"。
+        # LLM 配置来自 Secret，Secret 内容变化由 envFrom 的 pod 重启语义驱动，不在此处哈希。
         checksum/proxy-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/llm-config: {{ include (print $.Template.BasePath "/configmap-llm.yaml") . | sha256sum }}
+        checksum/plugin-config: {{ include (print $.Template.BasePath "/configmap-llm.yaml") . | sha256sum }}
     spec:
       {{- with .Values.dsh.nodeSelector }}
       nodeSelector:
@@ -109,21 +110,21 @@ spec:
             - name: DSH_MY_PROBE_TIMEOUT_MS
               value: {{ .Values.remoteSsh.probeTimeoutMs | quote }}
             {{- end }}
-            {{- if or .Values.dsh.llm.enabled (gt (len .Values.dsh.plugins.entries) 0) }}
+            {{- if gt (len .Values.dsh.plugins.entries) 0 }}
+            # 插件 patch 来源；LLM patch 由入口从 DSH_LLM_* 环境变量生成后与之合并。
             - name: DSH_PROFILE_PATCH_SOURCE
               value: /seed/cordis.patch.yml
             {{- end }}
-          {{- if or (and .Values.dsh.llm.enabled .Values.secrets.dshLlmApiKey) .Values.dsh.llmSecretName .Values.dsh.pluginSecretName .Values.secrets.dshPluginEnv }}
+          {{- if or .Values.dsh.llmSecretName (and .Values.dsh.llm.enabled .Values.secrets.dshLlmApiKey) .Values.dsh.pluginSecretName .Values.secrets.dshPluginEnv }}
           envFrom:
-          {{- if and .Values.dsh.llm.enabled .Values.secrets.dshLlmApiKey }}
-          # LLM 凭证：Secret 的键名即 dsh.llm.apiKeyEnv，
-          # cordis.patch.yml 通过 apiKeyEnv 引用它，密钥本身不进入配置文件。
-            - secretRef:
-                name: dsh-llm-credentials
-          {{- else if .Values.dsh.llmSecretName }}
-          # 预建的外部 LLM 凭证 Secret（本 Chart 不内置任何凭据）
+          {{- if .Values.dsh.llmSecretName }}
+          # 预建的外部 LLM 全量配置 Secret（含 DSH_LLM_* 与 API Key 键）
             - secretRef:
                 name: {{ .Values.dsh.llmSecretName }}
+          {{- else if and .Values.dsh.llm.enabled .Values.secrets.dshLlmApiKey }}
+          # Chart 自渲染回退：dsh-llm-credentials 的键名即 dsh.llm.apiKeyEnv
+            - secretRef:
+                name: dsh-llm-credentials
           {{- end }}
           {{- if .Values.dsh.pluginSecretName }}
             - secretRef:
@@ -185,7 +186,7 @@ spec:
               mountPath: /run/dsh
             - name: tmp
               mountPath: /tmp
-            {{- if or .Values.dsh.llm.enabled (gt (len .Values.dsh.plugins.entries) 0) }}
+            {{- if gt (len .Values.dsh.plugins.entries) 0 }}
             - name: llm-config
               mountPath: /seed
               readOnly: true
@@ -273,9 +274,8 @@ spec:
         - name: proxy-config
           configMap:
             name: {{ include "dsh.proxyName" . }}
-        {{- if or .Values.dsh.llm.enabled (gt (len .Values.dsh.plugins.entries) 0) }}
-        # 入口脚本把只读 patch 复制到可写 profile 目录；DSH 设置页仍可更新它
-        #，Pod 重建后再回到 GitOps 基线。
+        {{- if gt (len .Values.dsh.plugins.entries) 0 }}
+        # 插件 patch（只读）；入口脚本把它追加到 LLM patch 后合并成单一 --patch。
         - name: llm-config
           configMap:
             name: {{ include "dsh.llmConfigName" . }}

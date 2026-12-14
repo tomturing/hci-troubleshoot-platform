@@ -11,9 +11,9 @@
 #     既有受控 Secret 复制/派生，绝不把值写入仓库、日志或命令行回显。
 #   - 幂等且保护存量：目标键已存在时保持原样；补键用 merge patch，不重建
 #     Secret，避免抹掉 lease-hmac-key / ssh_host_key 等历史状态。
-#   - DSH 的 LLM baseURL 是内部 oneapi，与平台通用 llm.baseUrl 不同源；
-#     未提供专用凭证时只能用通用 key 满足「进程可启动」这一层契约，
-#     分析调用仍需 --dsh-api-key-file provision 专用凭证。
+#   - DSH 的 LLM 全量配置（provider/api/baseURL/model/思维链开关）与 API Key
+#     都放在 dsh-llm-credentials，与平台通用 llm.baseUrl 不同源；环境变量
+#     DSH_LLM_* 可覆盖下列默认值，便于按环境 provision 而不改 GitOps values。
 #
 # 唯一调用链：每次执行生成 bootstrap-dev-parity-<时间戳>-<pid>，所有日志
 # 带该 trace_id，可把「凭据注入 → Pod 启动 → 冒烟验收」串成完整链路。
@@ -33,6 +33,15 @@ SIM_DB_USER="${SIM_DB_USER:-hci_sim_runtime}"
 DSH_KEY_FILE=""
 TRACE_ID="bootstrap-dev-parity-$(date +%Y%m%d%H%M%S)-$$"
 
+# DSH LLM 配置默认值：与既有内部 oneapi 端点一致，可被同名环境变量覆盖。
+DSH_LLM_ENABLED="${DSH_LLM_ENABLED:-true}"
+DSH_LLM_PROVIDER_ID="${DSH_LLM_PROVIDER_ID:-it}"
+DSH_LLM_API="${DSH_LLM_API:-openai-completions}"
+DSH_LLM_BASE_URL="${DSH_LLM_BASE_URL:-http://it-oneapi.sangfor.com:33380/v1/}"
+DSH_LLM_MODEL="${DSH_LLM_MODEL:-deepseek-flash}"
+DSH_LLM_DISABLE_THINKING="${DSH_LLM_DISABLE_THINKING:-true}"
+DSH_LLM_API_KEY_ENV="${DSH_LLM_API_KEY_ENV:-DSH_API_KEY}"
+
 log() {
   printf '[trace_id=%s] %s\n' "$TRACE_ID" "$*" >&2
 }
@@ -44,6 +53,10 @@ usage() {
 --dsh-api-key-file  可选，指向受控的 DSH 专用 LLM 凭证文件（内容即 key 原文）。
                     未提供时回退到 hci-dev/hci-secrets.LLM_API_KEY 作为启动占位。
 --pg-host-port      可选，hci_sim 数据库地址，默认 postgres.hci-dev.svc.cluster.local:5432。
+
+以下环境变量可覆盖写入 dsh-llm-credentials 的 LLM 配置（均有默认值）：
+  DSH_LLM_ENABLED / DSH_LLM_PROVIDER_ID / DSH_LLM_API / DSH_LLM_BASE_URL
+  DSH_LLM_MODEL / DSH_LLM_DISABLE_THINKING / DSH_LLM_API_KEY_ENV
 USAGE
 }
 
@@ -125,7 +138,16 @@ else
   log "⚠️ 未提供 --dsh-api-key-file，使用平台通用 LLM_API_KEY 作为启动占位"
   log "   DSH 分析走内部 oneapi，需另行 provision 专用凭证才能执行真实诊断"
 fi
-ensure_key "$DSH_NS" dsh-llm-credentials DSH_QWEN_API_KEY "$DSH_KEY"
+ensure_key "$DSH_NS" dsh-llm-credentials "$DSH_LLM_API_KEY_ENV" "$DSH_KEY"
+
+# LLM 全量配置与 API Key 同 Secret 存放；入口脚本按这些键生成 cordis.patch.yml。
+ensure_key "$DSH_NS" dsh-llm-credentials DSH_LLM_ENABLED "$DSH_LLM_ENABLED"
+ensure_key "$DSH_NS" dsh-llm-credentials DSH_LLM_PROVIDER_ID "$DSH_LLM_PROVIDER_ID"
+ensure_key "$DSH_NS" dsh-llm-credentials DSH_LLM_API "$DSH_LLM_API"
+ensure_key "$DSH_NS" dsh-llm-credentials DSH_LLM_BASE_URL "$DSH_LLM_BASE_URL"
+ensure_key "$DSH_NS" dsh-llm-credentials DSH_LLM_MODEL "$DSH_LLM_MODEL"
+ensure_key "$DSH_NS" dsh-llm-credentials DSH_LLM_DISABLE_THINKING "$DSH_LLM_DISABLE_THINKING"
+ensure_key "$DSH_NS" dsh-llm-credentials DSH_LLM_API_KEY_ENV "$DSH_LLM_API_KEY_ENV"
 
 # 5) 插件凭据 Secret：dev 使用离线 bundle，允许空 Secret 满足 envFrom 契约。
 if kubectl -n "$DSH_NS" get secret dsh-plugin-credentials -o name >/dev/null 2>&1; then
