@@ -38,6 +38,7 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         # 本用例验证的是任务生命周期，不是磁盘水位：宿主机余量不该决定测试结果
         # （默认硬阈值 250 GiB，小盘/CI 机器必然低于它而让任务在入口就被熔断）。
         os.environ["TICKET_MIN_FREE_BYTES"] = "0"
+        os.environ["TICKET_LEASE_TOKEN"] = "test-lease-token"
 
         # 手动驱动 lifespan：httpx 的 ASGITransport 不会替我们执行 startup/shutdown。
         self._lifespan = app.router.lifespan_context(app)
@@ -48,7 +49,7 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self.client.aclose()
         await self._lifespan.__aexit__(None, None, None)
-        for key in ("TICKET_ROOT", "TICKET_ARCHIVE_PASSWORD", "TICKET_MIN_FREE_BYTES"):
+        for key in ("TICKET_ROOT", "TICKET_ARCHIVE_PASSWORD", "TICKET_MIN_FREE_BYTES", "TICKET_LEASE_TOKEN"):
             os.environ.pop(key, None)
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -68,7 +69,23 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         body = response.text
         self.assertIn("ticket_sync_disk_free_bytes", body)
         self.assertIn("ticket_sync_active_jobs", body)
+        self.assertIn("ticket_sync_analysis_lease_tickets", body)
         self.assertIn("ticket_sync_maintenance_duration_seconds", body)
+
+    async def test_analysis_lease_requires_token_and_protects_ticket(self) -> None:
+        ticket = "Q2026010100007"
+        (Path(self.root) / ticket / "hci").mkdir(parents=True)
+        payload = {"leaseId": "session-one", "ttlSeconds": 600}
+        denied = await self.client.put(f"/materials/{ticket}/analysis-lease", json=payload)
+        self.assertEqual(denied.status_code, 403)
+
+        accepted = await self.client.put(
+            f"/materials/{ticket}/analysis-lease",
+            json=payload,
+            headers={"x-ticket-lease-token": "test-lease-token"},
+        )
+        self.assertEqual(accepted.status_code, 200)
+        self.assertIn(ticket, app.state.registry.store.active_analysis_tickets(time.time()))
 
     async def test_list_artifacts_returns_local_ticket_directory(self) -> None:
         ticket_dir = Path(self.root) / "Q2026010100001"
@@ -210,7 +227,7 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         从未发生过的同步时刻。
         """
         ticket = "Q2026010100010"
-        (Path(self.root) / ticket).mkdir()
+        (Path(self.root) / ticket / "hci").mkdir(parents=True)
         completed = time.time() - 3600
         app.state.registry.store.upsert_artifact(ticket, 123456, 7, True, completed, completed)
 

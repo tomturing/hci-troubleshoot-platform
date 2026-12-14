@@ -88,7 +88,7 @@ describe('group task routing', () => {
   it('shows the minimal first-task template', () => {
     const message = groupTaskRequiredMessage()
     expect(message).toContain('目录：{工单号}；问题：{需要分析的问题}')
-    expect(message).toContain('目录是日志目录下已同步的工单日志目录名')
+    expect(message).toContain('目录是日志目录下已有 HCI 或 VDI 资料的工单目录名')
   })
 
   it('accepts only real directories contained by the shared workspace', async () => {
@@ -108,6 +108,18 @@ describe('group task routing', () => {
     await expect(resolveGroupTaskDirectory(workspace, '../outside')).rejects.toBeInstanceOf(GroupTaskRoutingError)
     await expect(resolveGroupTaskDirectory(workspace, 'escape')).rejects.toBeInstanceOf(GroupTaskRoutingError)
     await expect(resolveGroupTaskDirectory(workspace, 'not-a-directory')).rejects.toBeInstanceOf(GroupTaskRoutingError)
+  })
+
+  it('binds a VDI-only ticket without an HCI sync artifact', async () => {
+    const workspace = await temporaryDirectory()
+    const ticket = join(workspace, 'Q2026010100002')
+    await mkdir(join(ticket, 'vdi', 'VDC日志'), { recursive: true })
+    await writeFile(join(ticket, 'vdi', 'VDC日志', 'vdc.log'), 'authentication failed')
+
+    await expect(resolveGroupTaskDirectory(workspace, 'Q2026010100002')).resolves.toMatchObject({
+      relativeDirectory: 'Q2026010100002',
+      absoluteDirectory: await realpath(ticket),
+    })
   })
 
   it('lists synced ticket directories when the requested directory is missing', async () => {
@@ -135,7 +147,7 @@ describe('group task routing', () => {
     const error = await resolveGroupTaskDirectory(workspace, 'Q2026112300730').catch((reason: unknown) => reason)
 
     expect(error).toBeInstanceOf(GroupTaskRoutingError)
-    expect((error as Error).message).toContain('请先同步工单日志后再试')
+    expect((error as Error).message).toContain('请先完成 HCI 同步或 VDI 上传')
     expect((error as Error).message).toContain('{工单号}')
   })
 

@@ -11,6 +11,8 @@ export const TOOL_NAMES = [
   'hci_quick_ask',
   'hci_reasoning_ask',
   'mcp__hci_weknora__support_inventory',
+  'mcp__hci_weknora__support_bundle_map',
+  'mcp__hci_weknora__support_collect_manifest',
   'mcp__hci_weknora__support_read',
   'mcp__hci_weknora__support_search',
   'mcp__hci_weknora__support_archive_inventory',
@@ -18,6 +20,9 @@ export const TOOL_NAMES = [
   'mcp__hci_weknora__support_archive_read',
   'mcp__hci_weknora__support_sqlite_schema',
   'mcp__hci_weknora__support_sqlite_query',
+  'mcp__hci_weknora__support_packet_analyze',
+  'mcp__hci_weknora__support_dump_analyze',
+  'mcp__hci_weknora__support_vdi_check',
   'mcp__hci_weknora__rule_inventory',
   'mcp__hci_weknora__rule_read',
   'mcp__hci_weknora__rule_asset_inventory',
@@ -56,6 +61,10 @@ export function apply(ctx, config = {}) {
     agent.ctx.systemPrompt.section({
       name: 'hci:scoped-judgments', order: 196,
       text: '所有诊断性答复都先调用 hci_evidence_status，复用 evidence_records 中的有效引用；新增材料只重新核验受影响来源。hci_finalize 的 output_kind=answer 用于局部追问，report 用于首次完整报告或有实质变化的报告。非 undetermined 判断须提交 claims：statement 与答复逐字一致，subjects 使用已读原文的稳定主机/VM 标识，逐条列出支持与反对的 evidence_ids、判断层级、时间依据和限制。每项主要判断必须有相邻路径与必要原文。告警巡检、成员检测或采样时间只能证明检测时状态，不能直接当成掉电、卡死的发生时间；两台启动记录不证明四台全部同时掉电。只有处理关键反证后才能提高确认程度，缺证保留未知。不得把门禁通过宣称为因果自动验证。support_inventory/search 使用 directory 先限制节点或子目录；按 next_after_path/next_after_byte/next_after_line 接续，不重扫全包。',
+    })
+    agent.ctx.systemPrompt.section({
+      name: 'hci:specialized-analysis', order: 197,
+      text: 'HCI 与 VDI 日志共用当前工单绑定。需要识别合包目录、VMID 或采集点时先用 support_bundle_map 定向盘点，零字节状态单独记录。HCI 支持包可直接从工单根的 sp_<IP>/ 开始，也可位于 hci/sp_<IP>/；用 rule_read 读取 hci/COLLECTION_MODULES.md，一次 log_collect 可用 -m 选择多个模块，先读取 hci/.collection-tasks.json 中的平台任务参数和有序模块，再逐模块核对 -d、-i；缺任务记录时标明未知，自定义场景的 core 槽位须结合 scenario 快照解释。先用 support_collect_manifest 汇总 log_list.json 的每节点动作结果，重要失败回读 collect_record.txt 与原文；逐包 source.json 的 collectionOrigin 可来自确切人工登记，或与 case-service 的 manual_log_server 补录在归档路径、大小、mtime 上吻合；其余保持未知，不能凭同工单存在任务就认定该包由客户端采集；.sync-meta.json 用于核实已合并归档，同单多次采集按批次另行核对。other 是独立默认专项，最终合并树的一份清单不能代表所有采集批次。纯 HCI 问题直接查平台和同一 hci/ 下的 Guest 材料；桌面问题按 VDC、宿主机、Guest、客户端的实际失败阶段追踪，并用 rule_read 读取 VDI_HCI_CHECK.md，对目标 VM 和故障窗同步做有界 HCI 底座核查。已知对象时两侧只读取证可并行；HCI 材料缺失时记录范围，发现异常时核对因果。先用规则知识按需定位 VDI 业务流；连接、黑屏或掉线时用 rule_read 读取 vdi/CONNECTION_MODES.md，确认默认模式的实际尝试路径或明确的直连、负载均衡代理、VDC 代理，并逐段取证。support_vdi_check 只返回候选，原文由 support_read 核实。需协议层证据时用 rule_read 读取 specialists/network-packet.md，再调用 support_packet_analyze；需 Windows 崩溃证据时读取 specialists/windows-dump.md，再调用 support_dump_analyze。两者独立时可交给有界 workflow 子任务，主 Agent 逐项核对返回结果。报告逐项回读抓包帧或转储字段，保留缺符号、扫描上限及采集点限制。文件名、同窗异常和解析任务完成均只作线索。',
     })
   })
   if (typeof ctx.tools.presentAs === 'function') ctx.tools.presentAs('native')

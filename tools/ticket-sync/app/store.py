@@ -84,6 +84,14 @@ CREATE TABLE IF NOT EXISTS cleanup_events (
     detail TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cleanup_events_time ON cleanup_events(occurred_at);
+CREATE TABLE IF NOT EXISTS analysis_leases (
+    ticket_id TEXT NOT NULL,
+    lease_id TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    trace_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(ticket_id, lease_id)
+);
+CREATE INDEX IF NOT EXISTS idx_analysis_leases_expiry ON analysis_leases(expires_at);
 """
 
 # 清理事件类型。枚举在这里集中定义，避免各处拼字符串导致统计口径分裂。
@@ -146,6 +154,7 @@ class Store:
             # （历史上绝大多数任务由巡检自动入队）；来源只影响执行时是否排队，
             # 不影响任务语义，因此回填错方向的代价仅仅是历史展示不精确。
             self._add_column_if_missing("jobs", "origin", "TEXT NOT NULL DEFAULT 'auto'")
+            self._add_column_if_missing("analysis_leases", "trace_id", "TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
         except sqlite3.Error as exc:
             logger.warning("存储迁移失败 path=%s error=%s", self.path, exc)
@@ -158,6 +167,27 @@ class Store:
 
     def close(self) -> None:
         self._conn.close()
+
+    @_locked
+    def renew_analysis_lease(
+        self, ticket_id: str, lease_id: str, expires_at: float, trace_id: str = ""
+    ) -> None:
+        self._conn.execute(
+            """INSERT INTO analysis_leases(ticket_id,lease_id,expires_at,trace_id) VALUES(?,?,?,?)
+            ON CONFLICT(ticket_id,lease_id) DO UPDATE SET expires_at=excluded.expires_at,
+            trace_id=excluded.trace_id""",
+            (ticket_id, lease_id, expires_at, trace_id),
+        )
+        self._conn.commit()
+
+    @_locked
+    def active_analysis_tickets(self, now: float) -> set[str]:
+        self._conn.execute("DELETE FROM analysis_leases WHERE expires_at<=?", (now,))
+        rows = self._conn.execute(
+            "SELECT DISTINCT ticket_id FROM analysis_leases WHERE expires_at>?", (now,)
+        ).fetchall()
+        self._conn.commit()
+        return {str(row["ticket_id"]) for row in rows}
 
     # ---------------- 任务历史 ----------------
 
@@ -357,9 +387,7 @@ class Store:
     def get_artifact(self, ticket_id: str) -> dict[str, Any] | None:
         """按工单号取单行记账（墓碑需要拿到 synced_at，不能为此全表扫一遍）。"""
         try:
-            row = self._conn.execute(
-                "SELECT * FROM artifacts WHERE ticket_id=?", (ticket_id,)
-            ).fetchone()
+            row = self._conn.execute("SELECT * FROM artifacts WHERE ticket_id=?", (ticket_id,)).fetchone()
         except sqlite3.Error as exc:
             logger.warning("读取单条产物用量失败 ticket=%s error=%s", ticket_id, exc)
             return None
@@ -497,9 +525,7 @@ class Store:
             logger.warning("写入清理流水失败 kind=%s ticket=%s error=%s", kind, ticket_id, exc)
 
     @_locked
-    def list_cleanup_events(
-        self, limit: int = 200, since: float | None = None
-    ) -> list[dict[str, Any]]:
+    def list_cleanup_events(self, limit: int = 200, since: float | None = None) -> list[dict[str, Any]]:
         """按时间倒序返回清理流水，供界面与排障使用。"""
         try:
             if since is None:

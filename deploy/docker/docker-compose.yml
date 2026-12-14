@@ -166,6 +166,8 @@ services:
       args:
         MIRROR_MODE: ${MIRROR_MODE:-on}
     container_name: hci-case-service
+    ports:
+      - "127.0.0.1:18001:8001"
     environment:
       PYTHONPATH: /app
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://hci_admin:dev_password_123@postgres:5432/hci_troubleshoot}
@@ -466,6 +468,9 @@ services:
         DSH_VERSION: ${DSH_VERSION:-0.2.1-rc.3}
         # 本地开发使用国内 npm 镜像；CI 不经过 Compose，Dockerfile 默认走官方源。
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+        # 默认使用官方 Debian 源，避免部分网络环境访问阿里云 bookworm 主索引失败。
+        # 国内环境可在 .env 中显式设置 DSH_DEBIAN_MIRROR=mirrors.aliyun.com。
+        DEBIAN_MIRROR: ${DSH_DEBIAN_MIRROR:-deb.debian.org}
     container_name: hci-dsh
     entrypoint: ["/usr/local/bin/docker-compose-entrypoint.sh"]
     environment:
@@ -551,6 +556,7 @@ services:
       args:
         DSH_VERSION: ${DSH_VERSION:-0.2.1-rc.3}
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+        DEBIAN_MIRROR: ${DSH_DEBIAN_MIRROR:-deb.debian.org}
     container_name: hci-dsh-offline
     entrypoint: ["/usr/local/bin/docker-compose-entrypoint.sh"]
     environment:
@@ -576,6 +582,8 @@ services:
       WECOM_BOT_ID: ${DSH_OFFLINE_WECOM_BOT_ID:-}
       WECOM_BOT_SECRET: ${DSH_OFFLINE_WECOM_BOT_SECRET:-}
       WECOM_WORKSPACE_ROOT: ${DSH_OFFLINE_WECOM_WORKSPACE_ROOT:-/data/tickets}
+      DSH_TICKET_SYNC_LEASE_URL: ${DSH_OFFLINE_TICKET_SYNC_LEASE_URL:-}
+      DSH_TICKET_SYNC_LEASE_TOKEN: ${DSH_OFFLINE_TICKET_SYNC_LEASE_TOKEN:-}
       WECOM_AGENT_PRESET: ${DSH_OFFLINE_WECOM_AGENT_PRESET:-hci-weknora}
       HCI_WINDOWS_SUBAGENT_URL: ${DSH_OFFLINE_WINDOWS_SUBAGENT_URL:-}
       HCI_WINDOWS_SUBAGENT_TOKEN: ${DSH_OFFLINE_WINDOWS_SUBAGENT_TOKEN:-}
@@ -607,6 +615,9 @@ services:
       - ../../dsh/dsh_v2_plugins:/opt/dsh-plugins/v2:ro
       - ../../dsh/dsh_v2_plugins/ip-redactor:/opt/dsh-plugins/common/ip-redactor:ro
       - ../../dsh/dsh_v2_plugins/remote-ssh-router:/opt/dsh-plugins/common/remote-ssh-router:ro
+      - ../../dsh/offline-tools/windump-linux/windump:/opt/dsh-offline-tools/windump-linux/windump:ro
+      - ../../dsh/offline-tools/vdi:/opt/dsh-offline-tools/vdi:ro
+      - ../../dsh/dsh_cockpit-rules/hci-diagnosis-1.5.0:/opt/dsh-rules/v2/hci-diagnosis/1.5.0:ro
       # 客户日志是宿主机路径，容器内固定为只读 /data/customer-logs。
       - ${DSH_OFFLINE_CUSTOMER_LOGS_PATH:-../../dsh/data/customer-logs}:/data/customer-logs:ro
       # 工单宿主机路径挂载到 WECOM_WORKSPACE_ROOT；两者必须保持同一容器路径。

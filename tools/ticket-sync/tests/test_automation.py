@@ -42,8 +42,10 @@ class RetentionTest(unittest.TestCase):
             now = datetime(2026, 10, 29, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
             old = root / "Q2026100100001"
             old.mkdir()
+            (old / "hci").mkdir()
             active = root / "Q2026100100002"
             active.mkdir()
+            (active / "hci").mkdir()
             other = root / "notes"
             other.mkdir()
             old_trash = root / ".trash" / "Q2026100100003-20261001-120000"
@@ -122,6 +124,7 @@ class AutoRegistryTest(unittest.IsolatedAsyncioTestCase):
             root = Path(raw)
             local = root / "Q2026102900001"
             local.mkdir()
+            (local / "hci").mkdir()
             os.environ["TICKET_ROOT"] = raw
             cfg = Config.from_env()
             registry = JobRegistry(cfg)

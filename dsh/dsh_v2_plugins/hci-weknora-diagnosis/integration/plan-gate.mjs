@@ -4,6 +4,8 @@ const PRE_PLAN_LIMITS = new Map([
   ['hci_kb_list_knowledge_bases', 1],
   ['hci_quick_ask', 1],
   ['mcp__hci_weknora__support_inventory', 3],
+  ['mcp__hci_weknora__support_bundle_map', 3],
+  ['mcp__hci_weknora__support_collect_manifest', 1],
   ['mcp__hci_weknora__rule_inventory', 1],
   ['mcp__hci_weknora__rule_read', 3],
   ['mcp__hci_weknora__rule_asset_inventory', 1],

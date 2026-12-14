@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_ENV_FILE = Path("/etc/hci-ticket-sync/ticket-sync.env")
@@ -116,6 +116,9 @@ class Config:
     # 自动任务是否回填"升级前发布"的历史包。默认关闭：盘量代价由运维决定，
     # 打开后每个工单首次被扫到时会补齐该工单目录下的全部历史归档。
     merge_backfill_legacy: bool = DEFAULT_MERGE_BACKFILL_LEGACY
+    lease_token: str = field(default="", repr=False)
+    collection_intents_url: str = ""
+    collection_intents_token: str = field(default="", repr=False)
 
     @property
     def source(self) -> str:
@@ -183,6 +186,9 @@ class Config:
             ),
             max_total_bytes=int(optional("TICKET_MAX_TOTAL_BYTES", str(DEFAULT_MAX_TOTAL_BYTES))),
             min_keep_days=int(optional("TICKET_MIN_KEEP_DAYS", str(DEFAULT_MIN_KEEP_DAYS))),
+            lease_token=optional("TICKET_LEASE_TOKEN", ""),
+            collection_intents_url=optional("TICKET_COLLECTION_INTENTS_URL", ""),
+            collection_intents_token=optional("TICKET_COLLECTION_INTENTS_TOKEN", ""),
         )
         _validate_waterline(cfg)
         return cfg

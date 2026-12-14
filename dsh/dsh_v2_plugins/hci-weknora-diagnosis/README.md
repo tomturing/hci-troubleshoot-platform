@@ -1,6 +1,10 @@
 # HCI 诊断（WeKnora）插件
 
-状态：0.3.4，2026-12-03（源码；部署版本需单独核验）。该目录是当前用于替代旧 `hci-diagnosis/` 实现及其
+2026-12-10 源码增量提供 `support_bundle_map` 合包盘点、`support_vdi_check` 单文件候选检查、`support_packet_analyze` 离线抓包读取和 `support_dump_analyze` 离线转储读取。后两项与现有 E 账本、重启恢复、报告提交时的来源复核及企微正式取证识别共用同一授权范围。工具由主 Agent 按需使用，也可经现有受控 workflow 委派。相关源码、规则包与验收见[融合业务设计](../../hci-diagnosis-design/business-design.md#13-hci-与-vdi-离线日志融合业务设计)及[离线专项源码](../../offline-tools/README.md)。发布镜像需为 Linux amd64。
+
+2026-12-13 增加 `support_collect_manifest`，只读汇总 ticket-sync 直接产物或合包 `hci/` 下的 `log_list.json`。输出按节点列拷贝、命令、脚本动作及失败数，跳过顶层统计字段；它用于定位采集缺口，结论所需原文仍由 `support_read` 回读。两种 HCI 根目录的分类逻辑由 `support_bundle_map` 共用。
+
+状态：工作树 `package.json` 声明 0.3.7，2026-12-10 源码增量；部署版本需单独核验。该目录是当前用于替代旧 `hci-diagnosis/` 实现及其
 `hci-offline-diagnosis-bundle` 的新插件；旧目录不修改、不删除，仅作历史对照。部署时只加载一个 HCI Bundle。
 
 0.3.0 增加工单证据 fail-closed、面向大支持包的 pattern 优先搜索、多关键词覆盖状态、超长行续读、案例精确查找、SQLite 案件/报告/Outbox 持久化，以及已回读案例链接门禁；HCI Preset 不再暴露 Shell 和通用文件工具。

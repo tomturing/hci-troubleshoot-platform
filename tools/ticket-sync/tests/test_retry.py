@@ -89,6 +89,7 @@ class RetryBackoffTest(unittest.IsolatedAsyncioTestCase):
     async def test_success_clears_backoff(self) -> None:
         self.registry._note_failure(self.archive.ticket_id)
         (self.root / self.archive.ticket_id).mkdir()
+        (self.root / self.archive.ticket_id / "hci").mkdir()
 
         job = await self.registry.create_auto(self.archive)
 

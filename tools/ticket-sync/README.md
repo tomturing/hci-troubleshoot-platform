@@ -1,8 +1,10 @@
 # HCI 工单日志同步服务（ticket-sync）
 
 宿主机常驻服务：把日志源服务器上的工单归档（`<工单号>.zip`）通过 SSH 拉回、
-逐层解压，并原子发布到本地目录 `/sf/tickets/<工单号>/`，供 DSH 诊断工作台
+逐层解压，并发布到本地目录 `/sf/tickets/<工单号>/hci/`，供 DSH 诊断工作台
 通过 hostPath 只读挂载使用。
+
+日志服务器上的 HCI 归档既可能由平台“日志收集”客户端上传，也可能由工程师直接运行 `acli log_collect create` 后人工上传。同步只依据远端工单归档和已合并身份，case-service 任务记录不是同步前提。case-service 可能自动补录 `task_source=manual_log_server` 的人工归档，表中的空模块是“参数未知”。仅在补录任务与远端归档的路径、大小、mtime 对应时标记单包来源；否则保持未知，日志仍可用于按实际内容取证。
 
 > 设计文档：`docs/solution/events/2026-10-23-工单日志宿主机同步服务.md`
 > 自动巡检与清理：`docs/task/events/2026-10-29-ticket-sync自动巡检与清理.md`
@@ -35,7 +37,7 @@
       ├─ ① 列出该工单目录内**全部**归档，算出还没合并的那几份
       ├─ ② 逐个 rsync 拉取 → /sf/tickets/.tmp/<工单号>/archives/（失败保留，供续传）
       ├─ ③ 逐个解压到自己的临时目录，再合并进 build/ 树（冲突取最新包）
-      └─ ④ rename 原子发布 → /sf/tickets/<工单号>/
+      └─ ④ 发布 HCI 子目录 → /sf/tickets/<工单号>/hci/
       ▼
 /sf/tickets/<工单号>/  ──hostPath(只读)──►  DSH Pod  /data/tickets/<工单号>/
 ```
@@ -53,7 +55,7 @@
 |---|---|
 | 同一个相对路径在多个包里都有 | 以**最新**那份为准（判据：包 mtime 大者；mtime 相同则规范名优先） |
 | 某个路径只在一部分包里存在 | 全部保留 |
-| 最终产物 | `/sf/tickets/<工单号>/` 下每个路径只出现一次的文件唯一结构 |
+| 最终产物 | `/sf/tickets/<工单号>/hci/` 下每个路径只出现一次的文件唯一结构 |
 
 实现要点：
 
@@ -90,8 +92,10 @@
 
 ```
 /sf/tickets/
-├── <工单号>/                 最终产物（不套额外层级，DSH 直接选这一层）
-│   └── .sync-meta.json       同步事实：completedAt / bytes / files / hasLogs
+├── <工单号>/                 工单容器（DSH 直接选这一层）
+│   ├── hci/                  ticket-sync 解压并合并的 HCI 采集内容
+│   ├── vdi/                  人工合入的 VDI 组件与虚拟机 OS 日志
+│   └── .sync-meta.json       HCI 同步事实：completedAt / bytes / files / hasLogs
 │                             + remoteMtime / remoteSize（这份产物对应的远端版本）
 │                             + mergedArchives（已合并进产物的包）
 │                             + baselineArchives（升级前历史包，未自动回填）
@@ -100,12 +104,31 @@
 └── .ticket-sync.db           SQLite：任务历史 + 产物用量 + 墓碑 + 清理流水
 ```
 
-- 产物不套额外层级，避免用户多点一层。
+- ticket-sync 只写、替换、清理 `hci/` 及根目录同步元数据；`vdi/` 由人工合入，重同步、容量淘汰、过期清理和手动删除均保留它。容量与日志可用性只统计 HCI 内容。替换 HCI 时将旧树暂存到 `.tmp/.publish-backups/<工单号>-hci`，切换失败回滚，进程启动时恢复中断的切换并清理已完成发布的旧树。
+- 升级前平铺在工单根目录的 HCI 产物，在下一次同步时迁入 `hci/`；即使没有新增归档也会迁移。迁移过程中保留 `vdi/`。
+- 多次 HCI 采集的每份归档在 `hci/.collection-batches/<mtime微秒>-<字节数>/` 留存本包的 `log_list.json`、`collect_record.txt` 与 `source.json`。原清单缺失或超过保留上限时，`source.json` 明确记录状态。DSH 默认盘点跳过快照目录，需核对旧批次时按确切路径读取。当前发布树仍以较新归档覆盖同名业务日志。
+- 配置 `TICKET_COLLECTION_INTENTS_URL` 为 case-service 的 `/internal/log-collect/admin/tasks` 基础路径，并配置匹配平台 `INTERNAL_API_TOKEN` 的 `TICKET_COLLECTION_INTENTS_TOKEN` 后，ticket-sync 每次同步向 case-service 查询该工单已保存的任务，写入 `hci/.collection-tasks.json`。本地 Compose 将 case-service 仅映射到宿主回环地址 `127.0.0.1:18001`；K3s 部署填宿主机可达的内部服务地址。任务的 `modules`、`task_source`、日期、节点范围和自定义场景快照保留原始记录；接口暂不可用时保留上次成功取得的记录。任务与具体归档之间未有稳定标识时，关联仍标为待核。
+- 直接运行 `acli log_collect create` 的人工采集可登记原始参数，随后手动同步或自动发现归档时与平台任务一同合入 HCI 工单。示例：`python3 -m app.collection_intents --root /sf/tickets --ticket Q2026010100001 --task-id manual-1 --modules vm_start,network,storage --date-from 2026-12-10 --date-to 2026-12-11 --ips 10.0.0.1 --vm-ids 123 --archive-name Q2026010100001.zip`。在宿主安装目录下使用 `./.venv/bin/python -m app.collection_intents`。未填写归档名时保留任务参数，归档归属待核。平台接口暂不可用时，已取得的平台记录和新增人工记录仍同时保留。
+- DSH 配置 `DSH_TICKET_SYNC_LEASE_URL` 与 `DSH_TICKET_SYNC_LEASE_TOKEN` 后，读取 HCI 工单前向 ticket-sync 申请最长两小时的调查租约。读取时每分钟续租；租约有效期间自动保留期和容量清理跳过该工单。ticket-sync 用 `TICKET_LEASE_TOKEN` 校验请求，两端令牌必须一致。清理与续租串行，以免新租约和删除交错。Compose 的 dsh-offline 提供 URL 与令牌环境变量；Helm 可通过 `dsh.skills.env` 注入相同变量。令牌与 URL 未配置时保持现有离线取证能力，并在上线核对中标明租约保护未启用。
+
+### VDI 人工上传与材料状态
+
+支持工程师将 VDI 资料传到本机普通目录后，使用本机命令提交一个组件批次。例如来源目录内含本次 VDC 日志时执行：
+
+```bash
+python3 -m app.vdi_upload --root /sf/tickets --ticket Q2026010100001 --component VDC日志 --source /path/to/vdc-logs --batch-id vdc-20261213-1
+```
+
+宿主安装后从 `~/.local/share/hci-ticket-sync` 目录执行 `./.venv/bin/python -m app.vdi_upload`，参数相同。
+
+可加 `--collected-at 2026-12-13T10:00:00+08:00`、`--instance vdc-node-1`、`--window-start` 和 `--window-end` 登记来源及故障窗口，时间必须带时区。批次号同工单不可重复。命令先校验来源中的普通文件和符号链接，按默认 250 GiB 剩余空间水位检查，再在 `.tmp/.vdi-staging/` 构建合并树，整批发布到 `工单/vdi/`。成功后输出含文件数、字节数、SHA-256 和上传时刻的 JSON 回执，完整批次保存在 `vdi/.vdi-batches.json`。每批原件通过硬链接保留在 `vdi/.batches/<批次号>/`，供覆盖后按清单中的 `snapshotPath` 回读；首次覆盖未登记的旧文件时原件保留在 `vdi/.batches/_legacy/`。常规盘点隐藏这些快照以免重复计证。复制失败或来源无文件时保持旧版 VDI 目录。提交期间应由该命令独占同工单 VDI 写入，旧式直接复制的文件可被发现，但没有批次回执。不同部署的安全水位可用 `--min-free-bytes` 调整。
+
+`GET /materials` 和 `GET /materials/{ticketId}` 分别返回全部及单工单的 HCI、VDI 来源可用性。VDI 状态区分 `committed`、`unregistered` 和 `absent`。`GET /artifacts` 在原有 HCI 同步字段之外附带 `materials`，供管理端同时展示两侧材料。材料需求由 DSH 按问题判断，来源存在和故障窗覆盖由具体取证确认。
 - `.tmp` 以点开头，文件选择器默认不展示。
 - **不再有 `.trash` 回收站**：旧版本在发布时直接删除。原件始终留在日志源服务器
   `/sf/log` 上并有独立备份，需要旧版本时重新同步一次即可；留一份"可回退"
   只会白占几十 GiB，且这份占用不在容量记账里（2026-11-12 磁盘写满的隐性来源之一）。
-  升级前遗留的 `.trash` 目录会被每轮清理整体清空。
+  升级前遗留的 `.trash` 目录会被每轮清理；若条目中含人工 VDI 资料，则保留并记录日志，供人工恢复。
 - `<工单目录>/.sync-meta.json` 是**清理与容量判断的唯一事实来源**：`completedAt` 决定保留期、
   `bytes` 免去每日全盘统计、`hasLogs` 决定容量淘汰顺序。目录 mtime 只在没有
   meta 的历史目录上兜底——它会被外部写操作改写，不能作为判据。
@@ -171,7 +194,7 @@ ready ──(保留期到期 / 磁盘水位淘汰)──► cleaned
 | `GET` | `/artifacts` | 本地工单目录 + 自动/手动任务 + 已清理工单；响应含 `root`（真实产物根目录）与每单 `extractedBytes`（解压后占用）/ `completedAt`（同步完成时刻，来自记账行而非目录 mtime） |
 | `GET` | `/cleanup-events?limit=100` | 最近清理动作流水（保留期删除 / 水位淘汰 / 幽灵行对账 / 熔断拒绝 / 手动删除 `manual`）+ 近 24h 汇总 + 当前阈值。条目字段**统一为 camelCase**（`ticketId` / `freeBytes` / `occurredAt`），与本服务其它端点一致；`store` 返回的 snake_case 行在端点内完成转换 |
 | `DELETE` | `/jobs/{ticketId}` | 取消任务（已下载归档保留，供下次续传） |
-| `DELETE` | `/artifacts/{ticketId}` | **手动删除本地同步副本**：取消在跑的任务、把产物与工作目录移入 `.trash` 后台清理、删记账行并写 `manual` 墓碑（自动巡检不再拉回）。返回 204 / 400 / 404；日志源服务器原件不受影响。后续 `POST /jobs` 手动同步成功即清墓碑、恢复正常自动同步 |
+| `DELETE` | `/artifacts/{ticketId}` | **手动删除本地 HCI 同步副本**：取消在跑的任务、把 HCI 产物与工作目录移入 `.trash` 后台清理、删记账行并写 `manual` 墓碑（自动巡检不再拉回）。`vdi/` 保留。返回 204 / 400 / 404；日志源服务器原件不受影响。后续 `POST /jobs` 手动同步成功即清墓碑、恢复正常自动同步 |
 | `POST` | `/jobs/{ticketId}/abandon` | **放弃该工单的自动重试**（置终态）：保留产物与历史，手动同步不受影响 |
 | `DELETE` | `/jobs/{ticketId}/abandon` | 恢复自动重试（清掉终态与退避记录） |
 | `POST` | `/maintenance/pause` | 升级用闸门：拒绝新入队（手动/自动），**不影响在跑任务**；内存态，重启即失效 |
@@ -244,10 +267,10 @@ ready ──(保留期到期 / 磁盘水位淘汰)──► cleaned
   1. **幽灵行对账**：删掉"记账有行、磁盘无目录"的 `artifacts` 行（只做 `is_dir()`，
      成本可忽略）。不清的话，程序外删除会让记账虚高——实测 41 行幽灵记账合计 577 GiB
      （DB 说 1467 GiB、磁盘只有 889 GiB），下一轮淘汰会按虚高总量**多删真实产物**。
-  2. **回收站清空**：历史遗留的 `.trash` 整体删除，不再保留。
+  2. **回收站清空**：清理历史遗留的 `.trash` 条目；含人工 VDI 资料的条目保留并记录日志。
   3. **`.tmp` 陈旧回收**：超过 2 小时未更新的半成品（跳过正在同步的工单，否则会
      毁掉 rsync 续传与当前合并树）。
-  4. **保留期删除**：超过 `TICKET_RETENTION_DAYS`（默认 3）天的 `Q\d{13}` 目录，
+  4. **保留期删除**：超过 `TICKET_RETENTION_DAYS`（默认 3）天的 `Q\d{13}/hci` 产物，
      跳过 `.tmp`、非工单目录和正在同步的工单。判据是 `completedAt`。
   5. **容量 / 水位淘汰**：见 1.6.1。
 

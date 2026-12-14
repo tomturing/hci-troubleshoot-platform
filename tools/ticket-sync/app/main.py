@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import shutil
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -27,6 +29,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .collection_intents import combined_collection_intents, fetch_collection_intents, save_collection_intents
 from .config import Config
 from .extractor import extract
 from .fetcher import (
@@ -38,15 +41,22 @@ from .fetcher import (
     list_ticket_archives,
     looks_like_non_log_bundle,
 )
+from .hci_batches import save_collection_batch
 from .maintenance import (
+    HCI_DIR_NAME,
     SYNC_META_NAME,
+    VDI_DIR_NAME,
     CleanupReport,
     has_usable_logs,
+    hci_payload_path,
+    legacy_hci_entries,
     read_sync_meta,
     reconcile_artifacts,
+    remove_legacy_hci_entries,
     run_cleanup_cycle,
     write_sync_meta,
 )
+from .materials import list_materials, ticket_materials
 from .merge import (
     archive_key,
     build_baseline_records,
@@ -73,6 +83,7 @@ from .publisher import (
     make_removable,
     prepare_merge_workspace,
     publish,
+    recover_publish,
 )
 from .store import (
     CLEANUP_EVENT_RETENTION_DAYS,
@@ -87,6 +98,7 @@ logger = logging.getLogger("ticket-sync")
 # 宿主机时区固定为东八区，接口时间统一带偏移量，前端不做时区推断。
 TZ = ZoneInfo("Asia/Shanghai")
 VERSION = "1.0.0"
+LEGACY_HCI_EXCLUDED = frozenset({VDI_DIR_NAME, HCI_DIR_NAME, SYNC_META_NAME})
 
 # 失败退避阶梯（秒）：10min → 30min → 2h → 6h，之后固定 6h。
 # 存在的理由：自动巡检每 30 秒一轮，而"本地目录不存在"会被当成待同步。
@@ -265,6 +277,7 @@ class JobRegistry:
         # 因此升级脚本异常退出也不会把服务永久留在"拒绝同步"状态。
         self._paused = False
         self._lock = asyncio.Lock()
+        self._maintenance_gate = threading.Lock()
         # 退避状态按工单保留，跨任务生命周期，直到该工单成功发布。
         self._retries: dict[str, RetryState] = {}
         # 已同步过、产物已按策略删除的工单。自动扫描靠它区分"没同步过"与
@@ -362,7 +375,9 @@ class JobRegistry:
 
     def set_paused(self, value: bool) -> None:
         self._paused = value
-        logger.info("入队闸门已%s：%s", "关闭" if value else "打开", "暂停接收新任务" if value else "恢复接收新任务")
+        logger.info(
+            "入队闸门已%s：%s", "关闭" if value else "打开", "暂停接收新任务" if value else "恢复接收新任务"
+        )
 
     async def create(self, ticket_id: str, request_id: str = "-") -> Job:
         """手动触发：代表用户当下的显式判断，直接入队并立即开始。"""
@@ -387,7 +402,7 @@ class JobRegistry:
                 return None
 
             final_dir = self.cfg.root / archive.ticket_id
-            if final_dir.is_dir():
+            if hci_payload_path(final_dir) is not None:
                 # 终态优先于一切自动判据。`retries` 里 failures 到上限有两种来源：
                 # 用户点了「放弃自动重试」（#1416），或重试次数真的用尽。两者共用
                 # 同一个标记，因此都必须在这里让路——尤其不能因为"远端换包"就把它
@@ -541,7 +556,7 @@ class JobRegistry:
 
         第一性原理：用户点的是"不再要本地副本"，不是"取消一次同步"。必须同时
         做到三件事，缺一件都会在下一轮 30s 巡检里被推翻：
-        1. 目录消失；2. artifacts 记账行删除（容量统计不再算它）；
+        1. HCI 产物消失；2. artifacts 记账行删除（容量统计不再算它）；
         3. tombstones 写入 manual 墓碑（create_auto 据此跳过）。
         正在跑的任务先取消并等它真正结束，否则它会在删除后把目录重新发布。
 
@@ -555,7 +570,7 @@ class JobRegistry:
                 await self.cancel(ticket_id)
 
             final_dir = self.cfg.root / ticket_id
-            if not final_dir.is_dir() or final_dir.is_symlink():
+            if hci_payload_path(final_dir) is None:
                 return False
 
             row = self._store.get_artifact(ticket_id)
@@ -569,20 +584,33 @@ class JobRegistry:
             # 同一工单可能被连续删除多次，目标带时间戳，避免覆盖回收站上一份。
             stamp = int(_now().timestamp())
             trashed_paths: list[Path] = []
+            moved: list[Path] = []
             try:
-                target = trash_dir / f"{ticket_id}-{stamp}"
-                await asyncio.to_thread(final_dir.rename, target)
+                target = trash_dir / f"{ticket_id}-{stamp}-{uuid.uuid4().hex[:8]}"
+                await asyncio.to_thread(target.mkdir)
+                owned = [final_dir / HCI_DIR_NAME, *legacy_hci_entries(final_dir), final_dir / SYNC_META_NAME]
+                for entry in owned:
+                    if entry.exists() or entry.is_symlink():
+                        await asyncio.to_thread(entry.rename, target / entry.name)
+                        moved.append(entry)
                 trashed_paths.append(target)
-            except FileNotFoundError:
-                return False
+                if not any(final_dir.iterdir()):
+                    await asyncio.to_thread(final_dir.rmdir)
             except OSError as exc:
-                logger.error(
-                    "request_id=%s ticket=%s 移入回收站失败 error=%s", request_id, ticket_id, exc
-                )
+                logger.error("request_id=%s ticket=%s 移入回收站失败 error=%s", request_id, ticket_id, exc)
+                for entry in reversed(moved):
+                    try:
+                        await asyncio.to_thread((target / entry.name).rename, entry)
+                    except OSError as rollback_error:
+                        logger.error(
+                            "ticket=%s 回滚本地产物失败 path=%s error=%s",
+                            ticket_id,
+                            entry,
+                            rollback_error,
+                        )
                 return False
 
-            # 取消的 to_thread 任务可能还在 publish 途中：它从 work_dir/build
-            # rename 出 final_dir。工作目录一并移走，才能堵住"删完又被发布回来"。
+            # 取消的 to_thread 任务可能还在发布途中；工作目录也移走。
             work_dir = self.cfg.tmp_dir() / ticket_id
             if work_dir.is_dir() and not work_dir.is_symlink():
                 try:
@@ -617,9 +645,7 @@ class JobRegistry:
         # 回收站清空只是收尾：状态与墓碑在上锁区间内已经落定。purge 失败最多
         # 留下可回收目录，不会让"已删除"倒退成"仍同步中"。
         for path in trashed_paths:
-            asyncio.create_task(
-                self._purge_trashed(path), name=f"ticket-sync-purge:{ticket_id}:{path.name}"
-            )
+            asyncio.create_task(self._purge_trashed(path), name=f"ticket-sync-purge:{ticket_id}:{path.name}")
         logger.info(
             "request_id=%s ticket=%s 手动删除本地副本 bytes=%d，已写墓碑，自动巡检不再拉取",
             request_id,
@@ -654,22 +680,37 @@ class JobRegistry:
         无人管，直到把共享盘写满、kubelet 把整栈驱逐。
         """
         active = self.active_ticket_ids()
-        return await asyncio.to_thread(
-            run_cleanup_cycle,
-            root=self.cfg.root,
-            tmp_root=self.cfg.tmp_dir(),
-            trash_dir=self.cfg.trash_dir(),
-            now=now,
-            retention_days=self.cfg.retention_days,
-            min_keep_days=self.cfg.min_keep_days,
-            max_total_bytes=self.cfg.max_total_bytes,
-            evict_free_bytes=self.cfg.evict_free_bytes,
-            min_free_bytes=self.cfg.min_free_bytes,
-            stale_tmp_seconds=STALE_WORKSPACE_SECONDS,
-            active_ticket_ids=active,
-            store=self._store,
-            on_removed=self._forget_ticket,
-        )
+        return await asyncio.to_thread(self._run_cleanup_guarded, now, active)
+
+    def _run_cleanup_guarded(self, now: datetime, active: set[str]) -> CleanupReport:
+        with self._maintenance_gate:
+            protected = active | self._store.active_analysis_tickets(now.timestamp())
+            return run_cleanup_cycle(
+                root=self.cfg.root,
+                tmp_root=self.cfg.tmp_dir(),
+                trash_dir=self.cfg.trash_dir(),
+                now=now,
+                retention_days=self.cfg.retention_days,
+                min_keep_days=self.cfg.min_keep_days,
+                max_total_bytes=self.cfg.max_total_bytes,
+                evict_free_bytes=self.cfg.evict_free_bytes,
+                min_free_bytes=self.cfg.min_free_bytes,
+                stale_tmp_seconds=STALE_WORKSPACE_SECONDS,
+                active_ticket_ids=protected,
+                store=self._store,
+                on_removed=self._forget_ticket,
+            )
+
+    def renew_analysis_lease(
+        self, ticket_id: str, lease_id: str, expires_at: float, trace_id: str = ""
+    ) -> bool:
+        """与整轮清理互斥，避免拿到租约后旧产物仍被并发删除。"""
+        with self._maintenance_gate:
+            ticket = self.cfg.root / ticket_id
+            if not ticket.is_dir() or ticket.is_symlink():
+                return False
+            self._store.renew_analysis_lease(ticket_id, lease_id, expires_at, trace_id)
+            return True
 
     async def full_reconcile(self) -> tuple[int, int, int]:
         """重量对账：补写历史目录的 meta、重算体积。低频执行。"""
@@ -699,6 +740,8 @@ class JobRegistry:
             local: dict[str, datetime] = {}
             for entry in self.cfg.root.iterdir():
                 if not entry.is_dir() or entry.is_symlink() or TICKET_RE.fullmatch(entry.name) is None:
+                    continue
+                if hci_payload_path(entry) is None:
                     continue
                 try:
                     local[entry.name] = datetime.fromtimestamp(entry.stat().st_mtime, TZ)
@@ -845,6 +888,9 @@ class JobRegistry:
                     job_id=job.job_id,
                 )
 
+                # 恢复上次中断的 HCI 目录切换，再准备本轮工作区。
+                recover_publish(final_dir / HCI_DIR_NAME)
+
                 # 上次失败留下的 build/extract 必须先清掉，只留已下载归档供 rsync
                 # 续传；半套合并树混进新一次发布，用户看到的就是脏目录。
                 prepare_merge_workspace(work_dir)
@@ -860,7 +906,17 @@ class JobRegistry:
                         f"ticket={ticket_id} root=/sf/log/{ticket_id}",
                     )
 
-                has_final = final_dir.is_dir()
+                intents = await asyncio.to_thread(
+                    fetch_collection_intents,
+                    self.cfg.collection_intents_url,
+                    self.cfg.collection_intents_token,
+                    ticket_id,
+                )
+                intents = combined_collection_intents(self.cfg.root, ticket_id, intents)
+
+                hci_dir = final_dir / HCI_DIR_NAME
+                payload_dir = hci_payload_path(final_dir)
+                has_final = payload_dir is not None
                 meta = read_sync_meta(final_dir) if has_final else {}
                 pending = plan_pending(
                     ticket_id,
@@ -872,6 +928,23 @@ class JobRegistry:
                 )
 
                 if not pending:
+                    if payload_dir == final_dir:
+                        clone_tree(final_dir, build_dir, exclude_root=LEGACY_HCI_EXCLUDED)
+                        publish(build_dir, hci_dir)
+                        try:
+                            remove_legacy_hci_entries(final_dir)
+                        except OSError as error:
+                            logger.warning("ticket=%s 历史平铺目录迁移后清理失败 error=%s", ticket_id, error)
+                        migrated_stats = tree_stats(hci_dir)
+                        meta = {
+                            **meta,
+                            "bytes": migrated_stats.bytes,
+                            "files": migrated_stats.files,
+                            "hasLogs": has_usable_logs(hci_dir),
+                        }
+                        write_sync_meta(final_dir, **meta)
+                    if hci_dir.is_dir():
+                        save_collection_intents(hci_dir, intents)
                     self._complete_without_new_archives(job, final_dir, meta, archives)
                     return
 
@@ -891,6 +964,8 @@ class JobRegistry:
                 else:
                     pending, ignored = await self._filter_non_log_archives(job, pending)
                     if not pending:
+                        if hci_dir.is_dir():
+                            save_collection_intents(hci_dir, intents)
                         self._handle_all_non_log(job, final_dir, meta, archives, ignored)
                         return
 
@@ -903,10 +978,13 @@ class JobRegistry:
 
                 # 以已发布产物为基线做硬链接克隆，只拉新增包合并进去：
                 # 重新下载全部历史包在 65 GiB 量级下不可接受。首次同步则从空树开始。
-                if has_final:
-                    clone_tree(final_dir, build_dir)
+                if payload_dir == final_dir:
+                    clone_tree(final_dir, build_dir, exclude_root=LEGACY_HCI_EXCLUDED)
+                elif payload_dir is not None:
+                    clone_tree(payload_dir, build_dir)
                 else:
                     build_dir.mkdir(parents=True, exist_ok=True)
+                save_collection_intents(build_dir, intents)
 
                 job.total_bytes = sum(archive.size for archive in pending)
                 job.received_bytes = 0
@@ -1001,6 +1079,16 @@ class JobRegistry:
                         )
                         continue
                     self._accumulate_extract_stats(totals, stats)
+                    # 采集端不能占用同步器的批次快照目录，否则会覆盖其他归档的来源记录。
+                    if (archive_extract / ".collection-batches").exists() or (
+                        archive_extract / ticket_id / ".collection-batches"
+                    ).exists():
+                        raise TicketError(
+                            ErrorCode.EXTRACT_FAILED,
+                            "归档包含同步器保留目录，无法安全合并",
+                            f"archive={archive.path}",
+                        )
+                    save_collection_batch(archive_extract, build_dir, archive, intents)
 
                     # 优先级：按 mtime（同 mtime 规范名优先）从旧到新处理，新包覆盖
                     # 旧包。若某个待合并包其实比已合并内容更旧（服务端人工恢复旧包
@@ -1054,9 +1142,15 @@ class JobRegistry:
 
                 # 旧版本直接删除，不进回收站：原件在日志源服务器上可随时重拉，
                 # 留一份"可回退"只会白占几十 GiB 且不计入容量记账。
-                replaced = publish(build_dir, final_dir)
+                final_dir.mkdir(parents=True, exist_ok=True)
+                replaced = publish(build_dir, hci_dir)
+                if payload_dir == final_dir:
+                    try:
+                        remove_legacy_hci_entries(final_dir)
+                    except OSError as error:
+                        logger.warning("ticket=%s 历史平铺目录迁移后清理失败 error=%s", ticket_id, error)
 
-                # 产物已经原子落盘——从这一刻起「本次同步成功」是既成事实。
+                # HCI 新树已经落盘——从这一刻起「本次同步成功」是既成事实。
                 # 后面的元数据、记账都只是辅助事实，任何一步失败都不能把它改判成
                 # failed：用户看到 failed 会点重试，几十 GiB 的包就要再完整拉一遍。
                 # 最终树统计为空但解压统计非空，只可能出现在测试桩/异常降级路径；
@@ -1073,8 +1167,7 @@ class JobRegistry:
                     names = "、".join(item.name for item in corrupt_skipped[:3])
                     rest = f" 等 {len(corrupt_skipped)} 个" if len(corrupt_skipped) > 3 else ""
                     suffix = (
-                        f"归档 {names}{rest} 已损坏、无法解压任何内容，已跳过；"
-                        "这些归档里的日志不在本次产物中"
+                        f"归档 {names}{rest} 已损坏、无法解压任何内容，已跳过；这些归档里的日志不在本次产物中"
                     )
                     job.message = f"{job.message}；{suffix}" if job.message else suffix
 
@@ -1246,7 +1339,7 @@ class JobRegistry:
         """
         job.current_archive = None
         job.updated_at = _now()
-        if not final_dir.is_dir():
+        if hci_payload_path(final_dir) is None:
             job.phase = Phase.FAILED
             job.error_code = ErrorCode.NON_LOG_PAYLOAD
             job.message = "该工单包不是日志包（仅含转储文件），已跳过"
@@ -1552,6 +1645,12 @@ class JobCreatePayload(BaseModel):
     ticket_id: str = Field(alias="ticketId")
 
 
+class AnalysisLeasePayload(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    lease_id: str = Field(alias="leaseId", min_length=1, max_length=128)
+    ttl_seconds: int = Field(alias="ttlSeconds", ge=60, le=7200)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _configure_logging()
@@ -1848,7 +1947,54 @@ async def list_artifacts(request: Request) -> dict[str, Any]:
     """
     registry: JobRegistry = request.app.state.registry
     cfg: Config = request.app.state.cfg
-    return {"items": await registry.list_artifacts(), "root": str(cfg.root)}
+    artifacts, materials = await asyncio.gather(
+        registry.list_artifacts(), asyncio.to_thread(list_materials, cfg.root)
+    )
+    return {"items": artifacts, "materials": materials, "root": str(cfg.root)}
+
+
+@app.get("/materials")
+async def get_materials(request: Request) -> dict[str, Any]:
+    cfg: Config = request.app.state.cfg
+    return {"items": await asyncio.to_thread(list_materials, cfg.root), "root": str(cfg.root)}
+
+
+@app.get("/materials/{ticket_id}")
+async def get_ticket_materials(ticket_id: str, request: Request):
+    cfg: Config = request.app.state.cfg
+    ticket = cfg.root / validate_ticket_id(ticket_id)
+    if not ticket.is_dir() or ticket.is_symlink():
+        return JSONResponse(status_code=404, content={"error": "not-found", "message": "工单目录不存在"})
+    return await asyncio.to_thread(ticket_materials, ticket)
+
+
+@app.put("/materials/{ticket_id}/analysis-lease")
+async def renew_analysis_lease(ticket_id: str, payload: AnalysisLeasePayload, request: Request):
+    cfg: Config = request.app.state.cfg
+    if not cfg.lease_token:
+        return JSONResponse(status_code=503, content={"error": "lease-disabled"})
+    supplied = request.headers.get("x-ticket-lease-token", "")
+    if not hmac.compare_digest(supplied, cfg.lease_token):
+        return JSONResponse(status_code=403, content={"error": "forbidden"})
+    validate_ticket_id(ticket_id)
+    expires_at = _now().timestamp() + payload.ttl_seconds
+    registry: JobRegistry = request.app.state.registry
+    available = await asyncio.to_thread(
+        registry.renew_analysis_lease,
+        ticket_id,
+        payload.lease_id,
+        expires_at,
+        request.headers.get("traceparent", request.state.request_id),
+    )
+    if not available:
+        return JSONResponse(status_code=404, content={"error": "not-found"})
+    logger.info(
+        "request_id=%s ticket=%s 调查租约续期 ttl_seconds=%d",
+        request.state.request_id,
+        ticket_id,
+        payload.ttl_seconds,
+    )
+    return {"ticketId": ticket_id, "expiresAt": datetime.fromtimestamp(expires_at, TZ).isoformat()}
 
 
 @app.delete("/artifacts/{ticket_id}", status_code=204)
@@ -2055,6 +2201,10 @@ async def metrics(request: Request) -> Response:
             "# HELP ticket_sync_active_jobs 正在运行或排队中的任务数",
             "# TYPE ticket_sync_active_jobs gauge",
             f"ticket_sync_active_jobs {registry.active_count()}",
+            "# HELP ticket_sync_analysis_lease_tickets 受调查租约保护的工单数",
+            "# TYPE ticket_sync_analysis_lease_tickets gauge",
+            f"ticket_sync_analysis_lease_tickets "
+            f"{len(registry.store.active_analysis_tickets(_now().timestamp()))}",
             "# HELP ticket_sync_active_jobs_origin 正在运行或排队中的任务数（按来源）",
             "# TYPE ticket_sync_active_jobs_origin gauge",
             f'ticket_sync_active_jobs_origin{{origin="{ORIGIN_AUTO}"}} {running_by_origin[ORIGIN_AUTO]}',
@@ -2151,6 +2301,11 @@ def _prepare_dirs(cfg: Config) -> None:
         raise SystemExit(f"产物根目录不可写: {cfg.root} ({exc})") from exc
     finally:
         probe.unlink(missing_ok=True)
+
+    for ticket in cfg.root.iterdir():
+        if ticket.is_dir() and not ticket.is_symlink() and TICKET_RE.fullmatch(ticket.name):
+            recover_publish(ticket / HCI_DIR_NAME)
+            recover_publish(ticket / VDI_DIR_NAME)
 
     removed = cleanup_stale_workspaces(cfg.tmp_dir(), STALE_WORKSPACE_SECONDS)
     if removed:

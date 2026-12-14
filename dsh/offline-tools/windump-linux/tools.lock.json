@@ -1,0 +1,37 @@
+[
+  {
+    "name": "ntoseye-x86_64-unknown-linux-gnu.tar.xz",
+    "url": "https://github.com/dmaivel/ntoseye/releases/download/v0.53.0/ntoseye-x86_64-unknown-linux-gnu.tar.xz",
+    "sha256": "9d157a0da8c8bdc9ed0d5e572de98bdab9c1d3839bd5bb950bd08e50d6f28aef",
+    "version": "v0.53.0",
+    "repo": "dmaivel/ntoseye"
+  },
+  {
+    "name": "minidump-stackwalk-x86_64-unknown-linux-gnu.tar.xz",
+    "url": "https://github.com/rust-minidump/rust-minidump/releases/download/v0.28.1/minidump-stackwalk-x86_64-unknown-linux-gnu.tar.xz",
+    "sha256": "62711f554c3fb0e4ca553120b64961a0791e6895008f62be9e699929758cabf7",
+    "version": "v0.28.1",
+    "repo": "rust-minidump/rust-minidump"
+  },
+  {
+    "name": "dump_syms-x86_64-unknown-linux-gnu.tar.xz",
+    "url": "https://github.com/mozilla/dump_syms/releases/download/v2.3.9/dump_syms-x86_64-unknown-linux-gnu.tar.xz",
+    "sha256": "0fc852a86b00337407d9d423cc388a24c3b489ccaaedcf92623cad57af5ca8ad",
+    "version": "v2.3.9",
+    "repo": "mozilla/dump_syms"
+  },
+  {
+    "name": "volatility3-2.28.2-py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/8a/26/548439f5192e496fff7f54d41d8762fa8f3712d53c8441b9f57d7c7a8310/volatility3-2.28.2-py3-none-any.whl",
+    "sha256": "0461d6dd71b9ddbaf70c96e079c06efdf174ac65383b3dcf10dd165181fbd3c3",
+    "version": "2.28.2",
+    "repo": "volatility3"
+  },
+  {
+    "name": "pefile-2024.8.26-py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/54/16/12b82f791c7f50ddec566873d5bdd245baa1491bac11d15ffb98aecc8f8b/pefile-2024.8.26-py3-none-any.whl",
+    "sha256": "76f8b485dcd3b1bb8166f1128d395fa3d87af26360c2358fb75b80019b957c6f",
+    "version": "2024.8.26",
+    "repo": "pefile"
+  }
+]

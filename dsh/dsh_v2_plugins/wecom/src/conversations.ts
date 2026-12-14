@@ -1117,6 +1117,8 @@ function hasSuccessfulFormalEvidence(events: readonly SessionEvent[]): boolean {
     'mcp__hci_weknora__support_sqlite_query',
     'mcp__hci_weknora__support_archive_search',
     'mcp__hci_weknora__support_archive_read',
+    'mcp__hci_weknora__support_packet_analyze',
+    'mcp__hci_weknora__support_dump_analyze',
   ])
   const calls = new Map<string, string>()
   for (const event of events) {

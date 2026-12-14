@@ -43,6 +43,7 @@ FROM node:24.9.0-bookworm-slim
 ARG DSH_VERSION
 ARG PNPM_VERSION
 ARG NPM_REGISTRY
+ARG DEBIAN_MIRROR=deb.debian.org
 
 # 使用 Debian/glibc 支持 Linux x86_64/amd64 运行；当前 DSH 版本还包含 ARM64
 # 不完整的原生 binding，生产目标固定为 Linux x86/amd64；npm registry 由 Compose 控制。
@@ -60,11 +61,24 @@ RUN npm install -g --registry="${NPM_REGISTRY}" "pnpm@${PNPM_VERSION}" \
 # ai-troubleshoot 技能的脚本只用 python3 标准库，不装 pip 包；flock 来自基础镜像自带的 util-linux。
 # openssh-client 供官方 @deepseek-ai/dsh-ssh 跨区长连接复用使用（默认不启用）。
 # 单独成层放在 pnpm 之后，DSH 与 pnpm 版本不变时技能依赖调整不会重装上面两层。
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 openssh-client \
+RUN sed -i "s|deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
+    && DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv openssh-client tshark \
     && rm -rf /var/lib/apt/lists/* \
     && python3 --version \
     && ssh -V
+
+# 离线抓包与 Windows 转储使用仓库内固定源码及 vendor 依赖。
+COPY dsh/offline-tools/windump-linux/tools.lock.json /app/tools.lock.json
+COPY dsh/offline-tools/windump-linux/vendor /app/vendor
+COPY dsh/offline-tools/windump-linux/scripts/install_tools.py /app/scripts/install_tools.py
+RUN python3 /app/scripts/install_tools.py \
+    && python3 -m venv /opt/windump-venv \
+    && /opt/windump-venv/bin/pip install --no-index --find-links=/app/vendor volatility3==2.28.2 pefile==2024.8.26 \
+    && rm -rf /app/vendor
+COPY dsh/offline-tools/windump-linux/windump /opt/dsh-offline-tools/windump-linux/windump
+COPY dsh/offline-tools/vdi/skills /opt/dsh-offline-tools/vdi/skills
+COPY dsh/offline-tools/vdi/check_candidate.py /opt/dsh-offline-tools/vdi/check_candidate.py
 
 # 预装官方 SSH 远端执行插件家族（与 DSH_VERSION 精确对齐），保证只读容器运行期零联网下载。
 RUN mkdir -p /opt/dsh-ssh-runtime \
@@ -109,6 +123,7 @@ COPY dsh/skills/admin/server.mjs /opt/dsh-skill-admin/server.mjs
 COPY dsh/agent-instructions /opt/dsh-agent-instructions
 # 普通 DSH 的默认 cockpit 规则包。运行时只读使用，具体会话通过软链接挂入自己的工作区。
 COPY dsh/dsh_cockpit-rules/dsh_v1_cockpit-rule /opt/dsh-rules/v1
+COPY dsh/dsh_cockpit-rules/hci-diagnosis-1.5.0 /opt/dsh-rules/v2/hci-diagnosis/1.5.0
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
 
 # 固定以非 root 身份运行（node 官方镜像自带 node:node = 1000:1000）

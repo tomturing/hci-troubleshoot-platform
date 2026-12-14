@@ -1,0 +1,27 @@
+[
+  {
+    "file": "test.dmp",
+    "url": "https://raw.githubusercontent.com/rust-minidump/rust-minidump/v0.28.1/testdata/test.dmp",
+    "sha256": "24b0ea7794b2d2523c46c9aea72c03ccbb0ab88ad76d8258d3752c7b71d233ff"
+  },
+  {
+    "file": "invalid-parameter.dmp",
+    "url": "https://raw.githubusercontent.com/rust-minidump/rust-minidump/v0.28.1/testdata/invalid-parameter.dmp",
+    "sha256": "5edaec6b6d8e360c8f26c5907d3ccb29d79cfd4c66d617b23005a2f1396aff9b"
+  },
+  {
+    "file": "basic32-min.pdb",
+    "url": "https://raw.githubusercontent.com/mozilla/dump_syms/v2.3.9/test_data/windows/basic32-min.pdb",
+    "sha256": "d8dc7e565cc578513fc9c73d3f7613b5ca2a2b4fc853ef4e7ffd7d21c3ecbc8e"
+  },
+  {
+    "file": "dump_syms_regtest64.exe",
+    "url": "https://raw.githubusercontent.com/mozilla/dump_syms/v2.3.9/test_data/windows/dump_syms_regtest64.exe",
+    "sha256": "46e6bcc478e6903ef08762c3483e1e8b4eba4898011aa9b473ade57c8b0e098c"
+  },
+  {
+    "file": "dump_syms_regtest64.pdb",
+    "url": "https://raw.githubusercontent.com/mozilla/dump_syms/v2.3.9/test_data/windows/dump_syms_regtest64.pdb",
+    "sha256": "d3e8878f893ef945cc0e03fb064e4b76af64de82c92707ed4fc3b62c019949f0"
+  }
+]

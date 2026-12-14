@@ -1,8 +1,8 @@
-"""原子发布：把解压完成的临时目录切换到正式路径。
+"""把解压完成的临时目录切换到正式路径。
 
 唯一约束：work_dir 与 final_dir 必须在同一文件系统。
-两者都在 <root> 下（.tmp/<id> 与 <id>），因此 rename 是原子的，
-且不需要额外空间——这是用户永远看不到半成品目录的根本保证。
+两者都在 <root> 下（.tmp/<id> 与 <id>/hci），因此新树由 rename 一次落位，
+不会暴露半成品目录。旧树先移到同工单隐藏备份，发布失败时恢复。
 
 旧版本不保留回收站：原件始终留在日志源服务器 `/sf/log` 上并有独立备份，
 需要旧版本时重新同步一次即可。留一份"回收站"只会白占几十 GiB，
@@ -21,25 +21,50 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def _backup_path(final_dir: Path) -> Path:
+    branch = final_dir.name if final_dir.name in {"hci", "vdi"} else "ticket"
+    root = final_dir.parent.parent if branch != "ticket" else final_dir.parent
+    ticket_id = final_dir.parent.name if branch != "ticket" else final_dir.name
+    return root / ".tmp" / ".publish-backups" / f"{ticket_id}-{branch}"
+
+
+def recover_publish(final_dir: Path) -> None:
+    """恢复中断的目录切换；新树已落位时清理旧树备份。"""
+    backup = _backup_path(final_dir)
+    if not backup.exists() and not backup.is_symlink():
+        return
+    if not final_dir.exists() and not final_dir.is_symlink():
+        os.rename(backup, final_dir)
+        logger.warning("恢复中断的旧产物 path=%s", final_dir)
+        return
+    make_removable(backup)
+    shutil.rmtree(backup)
+    logger.info("清理已发布的旧产物 path=%s", backup)
+
+
 def publish(work_dir: Path, final_dir: Path, trash_dir: Path | None = None) -> Path | None:
     """把 work_dir 发布为 final_dir，返回被替换的旧版本路径（若存在）。
 
     `trash_dir` 参数只为兼容既有调用与测试保留，**不再使用**：
     旧版本直接删除，不进回收站。
     """
-    replaced: Path | None = None
-
-    if final_dir.exists() or final_dir.is_symlink():
-        # 必须先删干净：目录非空时 rename 会失败（ENOTEMPTY）。
-        # 补权限再删：产物里可能残留 000 权限的条目，直接 rmtree 会中途失败
-        # 并把异常吞掉，结果是"发布失败 + 旧产物还在"，比不删更糟。
-        make_removable(final_dir)
-        shutil.rmtree(final_dir, ignore_errors=False)
-        replaced = final_dir
-        logger.info("旧版本已删除 path=%s", final_dir)
-
-    # 同一文件系统内的 rename：原子替换。
-    os.rename(work_dir, final_dir)
+    recover_publish(final_dir)
+    backup = _backup_path(final_dir)
+    replaced = final_dir if final_dir.exists() or final_dir.is_symlink() else None
+    if replaced is not None:
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(final_dir, backup)
+    try:
+        os.rename(work_dir, final_dir)
+    except OSError:
+        if replaced is not None:
+            os.rename(backup, final_dir)
+        raise
+    if replaced is not None:
+        try:
+            recover_publish(final_dir)
+        except OSError as exc:
+            logger.warning("发布完成但旧产物清理失败 path=%s error=%s", backup, exc)
     logger.info("发布完成 path=%s", final_dir)
     return replaced
 
@@ -55,6 +80,9 @@ def purge_trash(trash_dir: Path) -> int:
 
     removed = 0
     for entry in list(trash_dir.iterdir()):
+        if entry.is_dir() and (entry / "vdi").exists():
+            logger.warning("历史回收目录含人工 VDI 内容，保留待恢复 path=%s", entry)
+            continue
         try:
             if entry.is_dir() and not entry.is_symlink():
                 make_removable(entry)
@@ -174,7 +202,12 @@ def cleanup_stale_workspaces(
     cutoff = time.time() - max_age_seconds
     removed = 0
     for entry in tmp_root.iterdir():
-        if entry.name in protected:
+        if entry.name in protected or entry.name in {
+            ".publish-backups",
+            ".vdi-staging",
+            ".vdi-locks",
+            ".manual-intents",
+        }:
             continue
         try:
             info = entry.stat()

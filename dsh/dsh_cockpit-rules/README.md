@@ -1,5 +1,9 @@
 # DSH 诊断规则包维护说明
 
+## hci-diagnosis 1.5.0
+
+[融合规则](hci-diagnosis-1.5.0/AGENTS.md)包含 HCI 三阶段诊断协议、VDI 业务流/技能参考知识与按需抓包、转储分析入口。统一知识入口位于[knowledge/INDEX.md](hci-diagnosis-1.5.0/knowledge/INDEX.md)，HCI 与 VDI 分别位于 `knowledge/hci/` 和 `knowledge/vdi/`。HCI 的[采集专项与解包目录](hci-diagnosis-1.5.0/knowledge/hci/COLLECTION_MODULES.md)覆盖 ticket-sync 直接产物与人工合包两个入口。其 `manifest.json` 声明 `hci-diagnosis@1.5.0`。DSH 镜像启动时将本版首次播种到 Session BI 规则目录，试点会话显式选择该键。已存在的同版规则由 Session BI 管理。实际工具能力由 DSH 插件和镜像提供。
+
 ## hci-diagnosis 1.3.0
 
 规则源码：[hci-diagnosis-1.3.0](hci-diagnosis-1.3.0/AGENTS.md)。本版基于 1.2.0 的领域知识和取证协议，参考集中阶段稿整合；历史版本保留。新增规则不代表已部署、设为默认或完成真实模型验收。
@@ -70,5 +74,9 @@
 | 日期 | 版本 | 变更 |
 |---|---|---|
 | 2026-12-04 | 1.3.0 | 企微输出将「Harness 初步推测」更名为「云小服 初步推测」；完整报告按根因、下一步与风险、主要依据、验证过程排列 |
+| 2026-12-10 | 1.5.0 | 新增 HCI/VDI 合包导航及受控抓包、转储工具入口。 |
+| 2026-12-11 | 1.5.0 | 将 HCI 知识目录调整为 `knowledge/hci/`，增加双产线入口和 HCI 业务链路索引。 |
+| 2026-12-13 | 1.5.0 | 增加 `log_collect` 模块与 ticket-sync 解包目录规则，支持两种 HCI 根路径。 |
+| 2026-12-13 | 1.5.0 | 补充单次有序多模块动作合并与同单多次采集批次区分。 |
 | 2026-12-01 | 1.3.0 | 阶段一计划补回「诊断起点」小节，与「Harness 初步推测」并列；同步收紧普通/DSH-V2 实例的可见计划守卫与系统提示词 |
 | 2026-12-01 | 1.3.0 | 集中流程并补回取证协议，增加竞争解释、多轮接续和领域诊断方法；保留旧版，提供导入与独立验收说明 |

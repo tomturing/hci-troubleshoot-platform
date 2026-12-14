@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>[Dump 文件名] - 专家级诊断报告</title>
+  <style>
+    :root {
+      --bg-primary: #1a1d23;
+      --bg-secondary: #21252b;
+      --bg-tertiary: #2c313a;
+      --text-primary: #e4e7eb;
+      --text-secondary: #9ca5b3;
+      --accent-red: #e74c3c;
+      --accent-orange: #f39c12;
+      --accent-green: #27ae60;
+      --accent-blue: #3498db;
+      --accent-purple: #9b59b6;
+      --border-color: #3a3f4b;
+      --code-bg: #15171c;
+      --highlight-bg: rgba(231, 76, 60, 0.15);
+      --highlight-border: #e74c3c;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+      background: var(--bg-primary); color: var(--text-primary);
+      line-height: 1.6; font-size: 14px;
+    }
+    header.top-bar {
+      position: fixed; top: 0; left: 0; right: 0; height: 60px;
+      background: var(--bg-secondary); border-bottom: 1px solid var(--border-color);
+      padding: 0 24px; display: flex; align-items: center; z-index: 100;
+    }
+    header.top-bar .title { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+    header.top-bar .meta { margin-left: auto; color: var(--text-secondary); font-size: 12px; }
+    nav.toc {
+      position: fixed; top: 60px; left: 0; bottom: 0; width: 260px;
+      background: var(--bg-secondary); border-right: 1px solid var(--border-color);
+      padding: 24px 16px; overflow-y: auto;
+    }
+    nav.toc a {
+      display: block; padding: 6px 12px; color: var(--text-secondary);
+      text-decoration: none; border-radius: 4px; font-size: 13px;
+    }
+    nav.toc a:hover { background: var(--bg-tertiary); color: var(--text-primary); }
+    nav.toc a.sub { padding-left: 28px; font-size: 12px; }
+    main { margin-left: 260px; margin-top: 60px; padding: 32px 48px; max-width: 1400px; }
+    h1 { font-size: 28px; margin: 24px 0; color: var(--accent-red); border-bottom: 2px solid var(--accent-red); padding-bottom: 12px; }
+    h2 { font-size: 22px; margin: 32px 0 16px; color: var(--accent-blue); border-left: 4px solid var(--accent-blue); padding-left: 12px; }
+    h3 { font-size: 18px; margin: 24px 0 12px; color: var(--accent-orange); }
+    h4 { font-size: 15px; margin: 16px 0 8px; color: var(--accent-green); }
+    p { margin: 8px 0; }
+    table {
+      width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13px;
+      background: var(--bg-secondary); border: 1px solid var(--border-color);
+    }
+    th { background: var(--bg-tertiary); padding: 10px 12px; text-align: left; font-weight: 600; color: var(--text-primary); border-bottom: 2px solid var(--accent-blue); }
+    td { padding: 8px 12px; border-bottom: 1px solid var(--border-color); color: var(--text-primary); vertical-align: top; }
+    tr:hover td { background: var(--bg-tertiary); }
+    pre {
+      background: var(--code-bg); padding: 16px; border-radius: 6px;
+      border: 1px solid var(--border-color); overflow-x: auto;
+      font-family: 'Consolas', 'Courier New', monospace; font-size: 12px;
+      color: #d4d4d4; margin: 12px 0; line-height: 1.5;
+    }
+    code { font-family: 'Consolas', 'Courier New', monospace; }
+    .highlight {
+      background: var(--highlight-bg); border-left: 4px solid var(--highlight-border);
+      padding: 12px 16px; margin: 12px 0; border-radius: 4px;
+    }
+    .highlight strong { color: var(--accent-red); }
+    .correction {
+      background: rgba(243, 156, 18, 0.15); border-left: 4px solid var(--accent-orange);
+      padding: 12px 16px; margin: 12px 0; border-radius: 4px;
+    }
+    .correction strong { color: var(--accent-orange); }
+    .status-badge {
+      display: inline-block; padding: 2px 10px; border-radius: 12px;
+      font-size: 12px; font-weight: 600;
+    }
+    .status-red { background: rgba(231, 76, 60, 0.2); color: var(--accent-red); border: 1px solid var(--accent-red); }
+    .status-green { background: rgba(39, 174, 96, 0.2); color: var(--accent-green); border: 1px solid var(--accent-green); }
+    .status-orange { background: rgba(243, 156, 18, 0.2); color: var(--accent-orange); border: 1px solid var(--accent-orange); }
+    .status-blue { background: rgba(52, 152, 219, 0.2); color: var(--accent-blue); border: 1px solid var(--accent-blue); }
+    details { margin: 8px 0; padding: 8px; background: var(--bg-secondary); border-radius: 4px; }
+    summary { cursor: pointer; color: var(--accent-blue); font-weight: 500; padding: 4px; }
+    .evidence-chain {
+      background: linear-gradient(135deg, rgba(52, 152, 219, 0.1), rgba(155, 89, 182, 0.1));
+      border: 1px solid var(--accent-blue); border-radius: 6px; padding: 16px; margin: 16px 0;
+    }
+    .evidence-chain .step { padding: 8px 0; border-bottom: 1px dashed var(--border-color); }
+    .evidence-chain .step:last-child { border-bottom: none; }
+    .path-highlight {
+      background: rgba(243, 156, 18, 0.15); color: var(--accent-orange);
+      padding: 4px 8px; border-radius: 4px; font-family: monospace; font-weight: 600;
+      border: 1px solid var(--accent-orange); display: inline-block; margin: 4px 0;
+    }
+    .deadlock-node {
+      background: rgba(155, 89, 182, 0.1); border-left: 4px solid var(--accent-purple);
+      padding: 12px 16px; margin: 12px 0; border-radius: 4px;
+    }
+    .deadlock-node strong { color: var(--accent-purple); }
+    .key-finding {
+      background: rgba(231, 76, 60, 0.08); border: 1px solid var(--accent-red); border-radius: 6px;
+      padding: 16px; margin: 16px 0;
+    }
+    .key-finding h4 { color: var(--accent-red); margin-top: 0; }
+    footer {
+      margin-top: 48px; padding: 24px 0; border-top: 1px solid var(--border-color);
+      color: var(--text-secondary); font-size: 12px; text-align: center;
+    }
+    @media (max-width: 1280px) {
+      nav.toc { display: none; }
+      main { margin-left: 0; padding: 80px 16px 32px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="title">🛑 专家级 Dump 诊断报告 — [Dump 文件名]</div>
+    <div class="meta">抓取时间: [时间] | 分析日期: [日期]</div>
+  </header>
+  <nav class="toc">
+    <a href="#section-1">1. 系统环境</a>
+    <a href="#section-2">2. 结论摘要</a>
+    <a href="#section-3">3. BugCheck 真实参数</a>
+    <a href="#section-4">4. 完整调用栈</a>
+    <a href="#section-5">5. 故障指令反汇编</a>
+    <a href="#section-6">6. 厂商识别</a>
+    <a href="#section-7">7. CPU 全景 + DPC + 内存</a>
+    <a href="#section-8">8. 证据链与根因推演</a>
+    <a href="#section-9">9. 修复方案</a>
+    <a href="#section-10">10. 局限说明</a>
+    <a href="#section-summary">📊 摘要</a>
+  </nav>
+  <main>
+    <h1>🛑 专家级 Dump 诊断报告</h1>
+    <p><strong>文件:</strong> <code>[Dump 文件名]</code> | <strong>抓取时间:</strong> [时间] | <strong>分析日期:</strong> [日期]</p>
+
+    <h2 id="section-1">1. 📋 系统环境</h2>
+    <p><em>默认假设: KVM 虚拟化虚拟机采集。如分析过程发现反证(如 Hyper-V hvsocket / VMware vmci 等),则更新为实际平台。</em></p>
+    <table>
+      <tr><th>项目</th><th>值</th></tr>
+      <tr><td>操作系统</td><td>[Windows 版本 + 构建号 + 发布年代]</td></tr>
+      <tr><td>架构</td><td>[x86/x64], [N] CPUs ([Family/Model/Stepping] @ [频率] MHz)</td></tr>
+      <tr><td>物理内存</td><td>[X] GB (可用 [Y] GB,已提交 [Z] GB / [P]%)</td></tr>
+      <tr><td>分页文件</td><td>[有/无,大小]</td></tr>
+      <tr><td>系统运行时长</td><td>[D 天 H:M:S]</td></tr>
+      <tr><td>虚拟化环境</td><td>[KVM / Hyper-V / VMware / 物理机 + 驱动证据]</td></tr>
+      <tr><td>Dump 类型</td><td>[内核 Full / 内核 Small / Live Dump / 进程 Mini / 进程 Full]</td></tr>
+      <tr><td>BugCheck Code</td><td><code>[如: 0x161 LIVE_SYSTEM_DUMP]</code></td></tr>
+      <tr><td>异常代码</td><td><code>[如: 0xC0000005 (Access Violation — Read)]</code> 或 <code>N/A (Live Dump)</code></td></tr>
+      <tr><td>崩溃/卡死进程</td><td><code>[进程名.exe] (PID: [PID])</code></td></tr>
+    </table>
+
+    <h2 id="section-2">2. 🎯 结论摘要</h2>
+    <table>
+      <tr><th>维度</th><th>结论</th></tr>
+      <tr><td>状态徽章</td><td><span class="status-badge status-[red/orange/green/blue]">[🔴 系统蓝屏 / 🟠 系统卡死 / 🟡 软件卡死 / 🟢 软件崩溃]</span></td></tr>
+      <tr><td>BugCheck</td><td>[代码和名称]</td></tr>
+      <tr><td>蓝屏验证</td><td>[PCR 全景扫描结果: 真实蓝屏 / 无蓝屏 + 证据]</td></tr>
+      <tr><td>核心症状</td><td>[一句话症状]</td></tr>
+      <tr><td>主嫌疑根因</td><td>[一句话根因]</td></tr>
+      <tr><td>建议行动</td><td>[简短行动清单]</td></tr>
+    </table>
+
+    <h2 id="section-3">3. 🔍 BugCheck 真实参数 (dqs 扫描实锤)</h2>
+    <p><code>!analyze -v</code> 表面输出:</p>
+    <pre>BUGCHECK_CODE: [代码]
+[!analyze -v 的 Args 列]
+    </pre>
+    <p><strong>真实参数核实</strong> (通过 <code>dqs @rsp L40</code> 扫描栈实锤,不是 Live Dump 表面参数):</p>
+    <pre>[dqs 扫描栈实锤的真实参数 + 蓝屏铁证/无蓝屏证据]
+    </pre>
+    <div class="highlight">
+      <strong>蓝屏铁证扫描结果:</strong> [对每个非 Idle CPU 都做 dqs @rsp L80 扫描,查找 KeBugCheckEx/KeBugCheck2/KiBugCheckDebugBreak/KiDispatchException/HaliHaltSystem。明确写出每 CPU 的扫描结论。]
+    </div>
+
+    <h2 id="section-4">4. 📚 完整调用栈</h2>
+    <p><strong>真实蓝屏 CPU / 持锁线程 完整内核栈:</strong></p>
+    <details>
+      <summary>点击展开调用栈</summary>
+      <pre>[栈帧1]
+[栈帧2]
+...
+      </pre>
+    </details>
+    <p><strong>异常分发链 / 用户态触发链 (如有):</strong></p>
+    <details>
+      <summary>点击展开异常分发链</summary>
+      <pre>[nt!KiDispatchException → ... → 用户态 RIP]
+      </pre>
+    </details>
+
+    <h2 id="section-5">5. 🔬 故障指令反汇编 + 触发条件深查 (§3.6 证据)</h2>
+    <h3>5.1 故障指令字节码</h3>
+    <pre>.cxr <ContextRecord> 后寄存器:
+rax=... rbx=... rcx=... rdx=... rip=...
+rflags=... cs=... ss=... (CPL=0 内核 / CPL=3 用户态)
+    </pre>
+    <pre>故障指令反汇编 (u <故障函数> L30):
+[模块]![函数]+0x[偏移]:
+[地址]  [字节码]  [汇编指令]
+    </pre>
+    <h3>5.2 参数寄存器值</h3>
+    <pre>[如: rdmsr 指令 → ECX = MSR 索引 = 0x1C9]
+[如: cmpxchg → mem 地址 = ...]
+[如: mov → 源/目标地址 = ...]
+    </pre>
+    <h3>5.3 全局变量值 (如适用)</h3>
+    <pre>dd <模块>!<全局变量名> L1
+[输出值]
+    </pre>
+    <h3>5.4 CPU 架构与资源可用性 (内核态分析必含)</h3>
+    <pre>!cpuid 输出:
+[每个 CPU 的 F/M/S + Manufacturer + MHz]
+    </pre>
+    <pre>rdmsr <MSR索引> / in <port> / 验证结果:
+[输出或报错 "no such msr" 实锤根因]
+    </pre>
+    <h3>5.5 综合判定</h3>
+    <table>
+      <tr><th>维度</th><th>判定</th><th>依据</th></tr>
+      <tr><td>故障指令类型</td><td>[特权/普通/原子指令]</td><td>[字节码]</td></tr>
+      <tr><td>故障地址特征</td><td>[NULL/已知模块地址/用户态地址]</td><td>[地址]</td></tr>
+      <tr><td>CPU 环境</td><td>[虚拟化平台 / 物理机]</td><td>[!cpuid + 驱动列表证据]</td></tr>
+      <tr><td>结论</td><td>[硬件/虚拟化兼容性 bug / 软件逻辑 bug / 资源耗尽]</td><td>[综合依据]</td></tr>
+    </table>
+
+    <h2 id="section-6">6. 🏢 厂商识别</h2>
+    <h3>6.1 已实锤厂商</h3>
+    <table>
+      <tr><th>模块名</th><th>类型</th><th>厂商</th><th>实锤方式</th><th>版本</th></tr>
+      <tr><td><code>[模块名]</code></td><td>[用户态/内核驱动]</td><td>[CompanyName]</td><td>[lm v m 资源表 / s-u 内嵌字符串 @地址]</td><td>[FileVersion]</td></tr>
+    </table>
+    <h3>6.2 厂商未实锤模块</h3>
+    <table>
+      <tr><th>模块名</th><th>原因</th><th>当前归属(诚实标注)</th></tr>
+      <tr><td><code>[模块名]</code></td><td>lm v m 资源表空 + s-u 未命中关键字</td><td>厂商未实锤,推测同源 [厂商] 套件(基于命名约定)</td></tr>
+    </table>
+    <div class="highlight">
+      <strong>厂商识别 BLOCKER 校验:</strong> 报告里每个第三方模块都有 §6.3 BLOCKER 表三项条件(A: lm v m 资源表 / B: s-u 内嵌字符串 / C: 厂商未实锤)之一的归属证据。
+    </div>
+
+    <h2 id="section-7">7. 🖥️ CPU 全景 + DPC + 内存</h2>
+    <h3>7.1 CPU 全景 (!running -i)</h3>
+    <pre>System Processors:  (...)
+  Idle Processors:  (...)
+[Prcbs 表格]
+    </pre>
+    <table>
+      <tr><th>CPU</th><th>当前线程</th><th>当前栈摘要</th><th>状态</th></tr>
+      <tr><td>0</td><td><code>[KTHREAD]</code></td><td><code>[栈顶函数]</code></td><td><span class="status-badge status-green">✅ Idle</span> / <span class="status-badge status-orange">🔄 DPC</span></td></tr>
+    </table>
+    <h3>7.2 每个非 Idle CPU 的栈 + dqs 蓝屏铁证扫描</h3>
+    <details>
+      <summary>点击展开 CPU [N] 栈 + dqs @rsp L80</summary>
+      <pre>[.thread /r /p + k L40 输出]
+[dqs @rsp L80 输出]
+[蓝屏铁证扫描结论: 未发现/已发现 KeBugCheck* 系列符号]
+      </pre>
+    </details>
+    <h3>7.3 DPC 队列 (!dpcs)</h3>
+    <pre>[DPC 队列内容,按 CPU 分组]
+    </pre>
+    <h3>7.4 READY 队列 (!ready)</h3>
+    <pre>[READY 队列分布,关注 priority 30 实时线程 / lsass 实时线程排队]
+    </pre>
+    <h3>7.5 内存状态 (!vm)</h3>
+    <table>
+      <tr><th>指标</th><th>值</th><th>状态</th></tr>
+      <tr><td>物理内存</td><td>[页数] (~[GB] GB)</td><td><span class="status-badge status-green">✅</span></td></tr>
+      <tr><td>可用页</td><td>[页数]</td><td><span class="status-badge status-[green/orange/red]">[状态]</span></td></tr>
+      <tr><td>分页文件</td><td>[有/无]</td><td><span class="status-badge status-[green/red]">[状态]</span></td></tr>
+      <tr><td>内核栈 PTE 分配失败</td><td>[次数]</td><td><span class="status-badge status-[green/red]">[状态]</span></td></tr>
+      <tr><td>内核栈增长失败</td><td>[次数]</td><td><span class="status-badge status-[green/red]">[状态]</span></td></tr>
+    </table>
+    <div class="highlight">
+      <strong>关键发现:</strong> [特别关注内核栈失败次数、内存压力、DPC 积压等异常累积信号]
+    </div>
+    <h3>7.6 锁检查 (场景 B 必含,三重保险)</h3>
+    <pre>!locks 全量输出:[列出所有 ERESOURCE + ContentionCount + ExclusiveWaiters]
+!dlk 死锁检测:[Deadlock detected / No deadlocks found]
+!locks 7 争用排序:[争用最多的锁]
+    </pre>
+    <div class="deadlock-node">
+      <strong>持锁者深查:</strong> <code>[KTHREAD]</code> Cid [PID].[TID]<br>
+      <strong>调用栈:</strong>
+      <pre>[.thread /p <持锁KTHREAD>; k L50 输出]
+      </pre>
+      <strong>等待链 / 死锁环:</strong> [节点 A 持锁 X 等锁 Y → 节点 B 持锁 Y 等锁 X]
+    </div>
+
+    <h2 id="section-8">8. 🧠 证据链与根因推演</h2>
+    <div class="evidence-chain">
+      <div class="step"><strong>步骤 1:</strong> [Dump 性质判定 — BugCheck 类型 + Live Dump/真实蓝屏区分]</div>
+      <div class="step"><strong>步骤 2:</strong> [蓝屏铁证扫描结论 — dqs @rsp L80 对每个非 Idle CPU 都做]</div>
+      <div class="step"><strong>步骤 3:</strong> [CPU 全景 — 哪些 Idle,哪些处理 DPC,调度瓶颈在哪]</div>
+      <div class="step"><strong>步骤 4:</strong> [锁检查 — !locks/!dlk/!locks 7 三重保险结果,持锁者,等待链]</div>
+      <div class="step"><strong>步骤 5:</strong> [卡死点反汇编 — §3.6 6 步证据]</div>
+      <div class="step"><strong>步骤 6:</strong> [内存压力 — 内核栈失败次数等累积信号]</div>
+      <div class="step"><strong>步骤 7:</strong> [厂商识别 — 每个第三方模块的实锤证据]</div>
+      <div class="step"><strong>步骤 8:</strong> [综合根因 — 把上述证据串成逻辑链]</div>
+    </div>
+    <h3>根因分析</h3>
+    <p>[严密的逻辑推导,必须基于 WinDbg 证据。区分"直接观察到的证据"vs"基于证据的推测"vs"无法验证的假设"。]</p>
+
+    <h2 id="section-9">9. 🛠️ 修复方案</h2>
+    <table>
+      <tr><th>优先级</th><th>方案</th><th>具体操作</th><th>依据</th></tr>
+      <tr><td><span class="status-badge status-red">P0</span></td><td>[方案]</td><td>[具体操作]</td><td>[引用前面章节的证据]</td></tr>
+      <tr><td><span class="status-badge status-red">P1</span></td><td>[方案]</td><td>[具体操作]</td><td>[依据]</td></tr>
+      <tr><td><span class="status-badge status-orange">P2</span></td><td>[方案]</td><td>[具体操作]</td><td>[依据]</td></tr>
+      <tr><td><span class="status-badge status-blue">P3</span></td><td>[方案]</td><td>[具体操作]</td><td>[依据]</td></tr>
+    </table>
+    <div class="highlight">
+      <strong>禁止章节:</strong> 本报告不含"需追查的 WinDbg 命令"或"如需进一步分析"章节 — 所有必要的 WinDbg 命令已在分析过程中跑完,结果已写入前面章节。若有未跑的检查,在 §10 局限说明中诚实标注。
+    </div>
+
+    <h2 id="section-10">10. ⚠️ 局限说明</h2>
+    <h3>10.1 未实锤事项</h3>
+    <ul>
+      <li>[列出报告里写"未实锤"或"推测"的所有项,说明为什么没实锤]</li>
+    </ul>
+    <h3>10.2 未跑的检查</h3>
+    <ul>
+      <li>[列出因 dump 类型/时间/工具限制未跑的命令,说明如果跑了能补充什么证据 — 不准在本节列"建议用户跑这些",而是说明 AI 本次未跑的原因]</li>
+    </ul>
+    <h3>10.3 需要补充的日志</h3>
+    <ul>
+      <li>[列出关联事件日志(如 Microsoft-Windows-Winlogon/Operational)、第三方产品自身日志路径、注册表项等,需要用户从原机器收集]</li>
+    </ul>
+    <h3>10.4 推测与证据区分</h3>
+    <ul>
+      <li><strong>直接观察到的证据</strong>: [列出 WinDbg 输出的硬证据]</li>
+      <li><strong>基于证据的推测</strong>: [列出因果链推断,标注推测依据]</li>
+      <li><strong>无法验证的假设</strong>: [列出本 dump 无法验证的可能,说明需要什么额外信息才能验证]</li>
+    </ul>
+
+    <h2 id="section-summary">📊 摘要</h2>
+    <table>
+      <tr><th>维度</th><th>结论</th></tr>
+      <tr><td>BugCheck</td><td>[代码和名称]</td></tr>
+      <tr><td>蓝屏验证</td><td>[真实蓝屏 / 无蓝屏 + 证据]</td></tr>
+      <tr><td>直接原因</td><td>[技术原因]</td></tr>
+      <tr><td>触发进程</td><td>[进程名]</td></tr>
+      <tr><td>核心锁/卡死点</td><td><span class="path-highlight">[锁地址 / 卡死函数]</span></td></tr>
+      <tr><td>深层原因</td><td>[根因或"具体根因不明"]</td></tr>
+      <tr><td>建议行动</td><td>[简短行动清单]</td></tr>
+      <tr><td>诚实未明事项</td><td>[列出 §10 局限说明的关键未明项]</td></tr>
+    </table>
+
+    <footer>
+      <p>报告生成: VDI-Auto-Remediation / vdi-windump-analyzer | Dump 文件: <code>[完整路径]</code></p>
+    </footer>
+  </main>
+</body>
+</html>

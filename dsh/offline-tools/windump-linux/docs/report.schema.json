@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WinDump-Linux analysis report v1",
+  "type": "object",
+  "required": ["schema_version", "status", "dump", "route", "engines", "missing_resources", "analysis_limitations"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "status": {"enum": ["metadata_only", "analyzed_partial", "unsupported", "engine_failed"]},
+    "architecture": {"type": "string"},
+    "dump_kind": {"type": "string"},
+    "dump": {"type": "object"},
+    "route": {"type": "array", "items": {"enum": ["summary", "vol-elf", "minidump-stackwalk", "ntoseye", "vol"]}},
+    "engines": {"type": "array", "items": {"type": "object", "required": ["engine", "status"]}},
+    "missing_resources": {"type": "array"},
+    "missing_symbols_ledger": {"const": "manifests/missing-symbols.json"},
+    "missing_symbol_ids": {"type": "array", "items": {"type": "string"}},
+    "failures_ledger": {"const": "manifests/failures.json"},
+    "failure_ids": {"type": "array", "items": {"type": "string"}},
+    "report_files": {"type": "object", "properties": {"json": {"type": "string"}, "markdown": {"type": "string"}}},
+    "analysis_limitations": {"type": "array", "items": {"type": "string"}},
+    "suspected_driver": {"type": "null"},
+    "stack_trace": {"type": "array"},
+    "threads": {"type": "array"},
+    "processes": {"type": "array"},
+    "registers": {"type": "object"},
+    "modules": {"type": "array"}
+  },
+  "additionalProperties": true
+}

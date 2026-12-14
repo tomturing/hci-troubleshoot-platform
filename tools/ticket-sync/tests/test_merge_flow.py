@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import unittest
@@ -154,7 +155,7 @@ class MergeFlowTest(unittest.IsolatedAsyncioTestCase):
         return job
 
     def _read(self, relative: str) -> str:
-        return (self.final_dir / relative).read_text(encoding="utf-8")
+        return (self.final_dir / "hci" / relative).read_text(encoding="utf-8")
 
     async def test_first_sync_merges_every_collected_package(self) -> None:
         """首次同步就要拿到全部采集内容，而不是最后一次。"""
@@ -171,6 +172,78 @@ class MergeFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.remote.fetched), 3)
         meta = read_sync_meta(self.final_dir)
         self.assertEqual(len(meta["mergedArchives"]), 3)
+
+    async def test_manual_log_server_archive_needs_no_platform_task(self) -> None:
+        """人工 acli 上传到日志服务器后，即使平台没有采集任务也能同步。"""
+        archive = self.remote.add(
+            f"{TICKET}.zip",
+            1000.0,
+            {"log_list.json": "{}", "sp_10.0.0.1/host.log": "manual source"},
+        )
+
+        job = await self._run()
+
+        self.assertEqual(job.phase.value, "ready")
+        self.assertEqual(self._read("sp_10.0.0.1/host.log"), "manual source")
+        self.assertFalse((self.final_dir / "hci" / ".collection-tasks.json").exists())
+        snapshot_id = f"{round(archive.mtime * 1_000_000)}-{archive.size}"
+        record = json.loads(
+            (self.final_dir / "hci" / ".collection-batches" / snapshot_id / "source.json").read_text()
+        )
+        self.assertEqual(record["collectionOrigin"], "unknown")
+
+    async def test_vdi_survives_hci_resync(self) -> None:
+        """人工合入的 VDI 日志不能被 HCI 发布替换。"""
+        vdi = self.final_dir / "vdi" / "vdc.log"
+        vdi.parent.mkdir(parents=True)
+        vdi.write_text("人工日志", encoding="utf-8")
+        self.remote.add(f"{TICKET}.zip", 1000.0, {"sp_10.0.0.1/first.log": "first"})
+        await self._run()
+        self.remote.add(f"{TICKET}-20261112120000.zip", 2000.0, {"sp_10.0.0.1/second.log": "second"})
+
+        job = await self._run()
+
+        self.assertEqual(job.phase.value, "ready")
+        self.assertEqual(vdi.read_text(encoding="utf-8"), "人工日志")
+        self.assertEqual(self._read("sp_10.0.0.1/first.log"), "first")
+        self.assertEqual(self._read("sp_10.0.0.1/second.log"), "second")
+        self.assertFalse((self.final_dir / "sp_10.0.0.1").exists())
+
+    async def test_manual_hci_delete_keeps_vdi(self) -> None:
+        vdi = self.final_dir / "vdi" / "vdc.log"
+        vdi.parent.mkdir(parents=True)
+        vdi.write_text("keep", encoding="utf-8")
+        self.remote.add(f"{TICKET}.zip", 1000.0, {"sp_10.0.0.1/log.txt": "hci"})
+        await self._run()
+
+        self.assertTrue(await self.registry.delete_local_artifact(TICKET))
+
+        self.assertEqual(vdi.read_text(encoding="utf-8"), "keep")
+        self.assertFalse((self.final_dir / "hci").exists())
+        self.assertFalse((self.final_dir / ".sync-meta.json").exists())
+
+    async def test_legacy_flat_hci_migrates_without_new_archive(self) -> None:
+        """旧版平铺产物已是最新时，也要归位到 hci/。"""
+        archive = self.remote.add(f"{TICKET}.zip", 1000.0, {"sp_10.0.0.1/log.txt": "old"})
+        self.final_dir.mkdir(parents=True)
+        (self.final_dir / "sp_10.0.0.1").mkdir()
+        (self.final_dir / "sp_10.0.0.1" / "log.txt").write_text("old", encoding="utf-8")
+        (self.final_dir / "vdi").mkdir()
+        (self.final_dir / "vdi" / "vdc.log").write_text("keep", encoding="utf-8")
+        write_sync_meta(
+            self.final_dir,
+            remoteMtime=archive.mtime,
+            remoteSize=archive.size,
+            mergedArchives=[{"mtime": archive.mtime, "size": archive.size, "path": archive.path}],
+        )
+
+        job = await self._run(origin=ORIGIN_MANUAL)
+
+        self.assertEqual(job.phase.value, "ready")
+        self.assertEqual(self._read("sp_10.0.0.1/log.txt"), "old")
+        self.assertFalse((self.final_dir / "sp_10.0.0.1").exists())
+        self.assertEqual((self.final_dir / "vdi" / "vdc.log").read_text(encoding="utf-8"), "keep")
+        self.assertEqual(self.remote.fetched, [])
 
     async def test_newest_package_wins_on_conflict(self) -> None:
         self.remote.add(f"{TICKET}-20261112100000.zip", 1000.0, {"shared.log": "old"})
@@ -297,7 +370,7 @@ class MergeFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.phase.value, "ready")
         self.assertEqual(self.remote.fetched, [])
         self.assertIn("已是最新", job.message or "")
-        self.assertTrue((self.final_dir / "a.log").exists())
+        self.assertTrue((self.final_dir / "hci" / "a.log").exists())
         self.assertEqual(self.final_dir.stat().st_mtime_ns, before)
 
     async def test_no_resync_after_successful_merge(self) -> None:
@@ -322,7 +395,7 @@ class MergeFlowTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(job.phase.value, "failed")
         self.assertEqual(self._read("a.log"), "v1")
-        self.assertFalse((self.final_dir / "b.log").exists())
+        self.assertFalse((self.final_dir / "hci" / "b.log").exists())
         # 下载半成品保留供续传，解压中间态清理掉
         work = self.cfg.tmp_dir() / TICKET
         self.assertTrue((work / MERGE_ARCHIVES_DIR).is_dir())
