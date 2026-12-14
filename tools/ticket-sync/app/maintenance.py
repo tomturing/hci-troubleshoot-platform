@@ -38,6 +38,54 @@ _TICKET_DIR = re.compile(r"^Q\d{13}$")
 
 # 发布时写入的同步元数据。文件名以点开头，DSH 的文件选择器不会展示它。
 SYNC_META_NAME = ".sync-meta.json"
+HCI_DIR_NAME = "hci"
+VDI_DIR_NAME = "vdi"
+_RESERVED_TICKET_ENTRIES = frozenset({HCI_DIR_NAME, VDI_DIR_NAME, SYNC_META_NAME})
+
+
+def legacy_hci_entries(ticket_dir: Path) -> list[Path]:
+    """旧版平铺产物；vdi 由人工维护，绝不归 ticket-sync 所有。"""
+    if not ticket_dir.is_dir() or ticket_dir.is_symlink():
+        return []
+    return [entry for entry in ticket_dir.iterdir() if entry.name not in _RESERVED_TICKET_ENTRIES]
+
+
+def hci_payload_path(ticket_dir: Path) -> Path | None:
+    """返回 HCI 产物根；兼容升级前的平铺工单。"""
+    hci_dir = ticket_dir / HCI_DIR_NAME
+    if hci_dir.is_dir() and not hci_dir.is_symlink():
+        return hci_dir
+    return ticket_dir if legacy_hci_entries(ticket_dir) else None
+
+
+def remove_hci_payload(ticket_dir: Path) -> bool:
+    """只删除同步器所有的内容；保留人工合入的 vdi 及工单容器。"""
+    if not ticket_dir.is_dir() or ticket_dir.is_symlink():
+        return False
+    had_payload = hci_payload_path(ticket_dir) is not None
+    for entry in [ticket_dir / HCI_DIR_NAME, *legacy_hci_entries(ticket_dir)]:
+        if not entry.exists() and not entry.is_symlink():
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            make_removable(entry)
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    (ticket_dir / SYNC_META_NAME).unlink(missing_ok=True)
+    if not any(ticket_dir.iterdir()):
+        ticket_dir.rmdir()
+    return had_payload
+
+
+def remove_legacy_hci_entries(ticket_dir: Path) -> None:
+    """迁移成功后清掉旧版平铺内容，保留 hci、vdi 和同步元数据。"""
+    for entry in legacy_hci_entries(ticket_dir):
+        if entry.is_dir() and not entry.is_symlink():
+            make_removable(entry)
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
 
 # 容量淘汰优先级：数值越小越先删。
 # 非日志载荷（只有转储、没有 log_list.json）留着没有任何诊断价值，
@@ -188,8 +236,7 @@ def _enforce_with_store(
         entry = root / ticket_id
         try:
             # 补权限再删：产物里可能存在 000 权限的条目，直接 rmtree 会中途失败。
-            make_removable(entry)
-            shutil.rmtree(entry)
+            remove_hci_payload(entry)
         except FileNotFoundError:
             # 目录已不在：记账行是脏的，删掉即可，不算淘汰。
             store.delete_artifact(ticket_id)
@@ -257,6 +304,8 @@ def _enforce_by_scanning(
     for entry in root.iterdir():
         if not entry.is_dir() or entry.is_symlink() or _TICKET_DIR.fullmatch(entry.name) is None:
             continue
+        if hci_payload_path(entry) is None:
+            continue
         try:
             mtime = entry.stat().st_mtime
         except OSError:
@@ -286,8 +335,7 @@ def _enforce_by_scanning(
         if total <= max_total_bytes and (evict_free_bytes is None or free + freed >= evict_free_bytes):
             break
         try:
-            make_removable(entry)
-            shutil.rmtree(entry)
+            remove_hci_payload(entry)
         except OSError as exc:
             logger.error("容量淘汰删除失败 ticket=%s error=%s", entry.name, exc)
             continue
@@ -349,6 +397,9 @@ def reconcile_artifacts(
     for entry in root.iterdir():
         if not entry.is_dir() or entry.is_symlink() or _TICKET_DIR.fullmatch(entry.name) is None:
             continue
+        payload = hci_payload_path(entry)
+        if payload is None:
+            continue
         seen.add(entry.name)
         if entry.name in active_ticket_ids:
             # 必须留在 seen 里：本轮跳过不等于"目录已消失"，
@@ -379,11 +430,17 @@ def reconcile_artifacts(
         extra: dict[str, Any] = {}
         size = meta.get("bytes")
         if not isinstance(size, int) or size < 0:
-            size = _tree_bytes(entry)
+            size = _tree_bytes(
+                payload,
+                exclude_root={VDI_DIR_NAME, SYNC_META_NAME} if payload == entry else frozenset(),
+            )
             extra["bytes"] = size
         has_logs = meta.get("hasLogs")
         if not isinstance(has_logs, bool):
-            has_logs = has_usable_logs(entry)
+            has_logs = has_usable_logs(
+                payload,
+                exclude_root={VDI_DIR_NAME} if payload == entry else frozenset(),
+            )
             extra["hasLogs"] = has_logs
         # 历史目录（本改造之前发布的）meta 里没有 completedAt，保留期只能回退
         # 目录 mtime；而 mtime 会被外部写入刷新（DSH 往产物里写报告、人工 touch），
@@ -446,7 +503,7 @@ def reconcile_missing(
     for ticket_id, row in known.items():
         if ticket_id in active_ticket_ids:
             continue
-        if (root / ticket_id).is_dir():
+        if hci_payload_path(root / ticket_id) is not None:
             continue
         size = int(row.get("bytes") or 0)
         store.delete_artifact(ticket_id)
@@ -690,6 +747,8 @@ def cleanup_expired(
     for entry in root.iterdir():
         if not entry.is_dir() or entry.is_symlink() or not _TICKET_DIR.fullmatch(entry.name):
             continue
+        if hci_payload_path(entry) is None:
+            continue
         if entry.name in active_ticket_ids:
             logger.info("保留正在同步的工单目录 ticket=%s", entry.name)
             continue
@@ -705,8 +764,7 @@ def cleanup_expired(
         # 统计要数分钟，而这次统计的唯一用途是给流水记一个数字。
         size = _known_bytes(entry)
         try:
-            make_removable(entry)
-            shutil.rmtree(entry)
+            remove_hci_payload(entry)
         except OSError as exc:
             logger.error("清理过期工单目录失败 ticket=%s error=%s", entry.name, exc)
             continue
@@ -736,7 +794,13 @@ def cleanup_expired(
 LOG_PROBE_MAX_DIRS = 200
 
 
-def has_usable_logs(root: Path, max_depth: int = 3, budget: list[int] | None = None) -> bool:
+def has_usable_logs(
+    root: Path,
+    max_depth: int = 3,
+    budget: list[int] | None = None,
+    *,
+    exclude_root: frozenset[str] | set[str] = frozenset(),
+) -> bool:
     """产物里是否有可用于诊断的日志。
 
     三条判据，按代价从低到高：
@@ -752,7 +816,7 @@ def has_usable_logs(root: Path, max_depth: int = 3, budget: list[int] | None = N
         budget = [LOG_PROBE_MAX_DIRS]
 
     try:
-        entries = list(root.iterdir())
+        entries = [entry for entry in root.iterdir() if entry.name not in exclude_root]
     except OSError:
         return False
 
@@ -825,7 +889,15 @@ def _cached_bytes(ticket_dir: Path) -> int:
     value = read_sync_meta(ticket_dir).get("bytes")
     if isinstance(value, int) and value >= 0:
         return value
-    size = _tree_bytes(ticket_dir)
+    payload = hci_payload_path(ticket_dir)
+    size = (
+        _tree_bytes(
+            payload,
+            exclude_root={VDI_DIR_NAME, SYNC_META_NAME} if payload == ticket_dir else frozenset(),
+        )
+        if payload is not None
+        else 0
+    )
     try:
         info = ticket_dir.stat()
     except OSError:
@@ -839,7 +911,7 @@ def _cached_bytes(ticket_dir: Path) -> int:
     return size
 
 
-def _tree_bytes(root: Path) -> int:
+def _tree_bytes(root: Path, *, exclude_root: frozenset[str] | set[str] = frozenset()) -> int:
     """统计目录真实占用字节数，不跟随符号链接。
 
     用 os.scandir 而非 os.walk + os.lstat：scandir 复用目录项里的类型与尺寸
@@ -852,6 +924,8 @@ def _tree_bytes(root: Path) -> int:
         try:
             with os.scandir(current) as iterator:
                 for entry in iterator:
+                    if current == str(root) and entry.name in exclude_root:
+                        continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)

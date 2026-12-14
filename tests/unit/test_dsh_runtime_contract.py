@@ -129,10 +129,14 @@ CHART_DEPLOYMENT = ROOT / "deploy" / "helm" / "hci-platform-dsh" / "templates" /
 
 
 def test_dsh_image_ships_skill_seed_with_its_only_runtime_dependency() -> None:
-    """技能脚本只依赖 python3 标准库；镜像必须带 python3，并把技能与全局指令放进固定目录。"""
+    """技能脚本只依赖 python3；转储 Worker 依赖只能从仓库 vendor 离线安装。"""
     dockerfile = DOCKERFILE.read_text()
     assert "apt-get install -y --no-install-recommends python3" in dockerfile
-    assert "pip install" not in dockerfile
+    # ai-troubleshoot 技能仍只使用标准库，Windump Worker 的第三方依赖必须
+    # 使用镜像内固定 vendor，不能在构建期访问 PyPI。
+    assert "pip install --no-index --find-links=/app/vendor" in dockerfile
+    assert "pip install --index-url" not in dockerfile
+    assert "python3 -m venv /opt/windump-venv" in dockerfile
     assert "COPY dsh/skills/ai-troubleshoot /opt/dsh-skills/ai-troubleshoot" in dockerfile
     assert "COPY dsh/agent-instructions /opt/dsh-agent-instructions" in dockerfile
     # 组装脚本与说明不进镜像

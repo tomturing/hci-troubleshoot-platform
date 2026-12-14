@@ -65,7 +65,37 @@ export interface SyncArtifact {
 /** /artifacts 的响应：root 是服务端真实产物根目录。 */
 export interface SyncArtifactList {
   items: SyncArtifact[]
+  materials?: TicketMaterials[]
   root: string | null
+}
+
+export interface TicketMaterials {
+  ticketId: string
+  hci: {
+    available: boolean
+    path: string | null
+    completedAt: number | null
+    bytes: number | null
+    collectionTaskCount?: number | null
+    collectionParamsKnownCount?: number | null
+    collectionTasksFetchedAt?: string | null
+  }
+  vdi: {
+    available: boolean
+    path: string | null
+    batchCount: number
+    receiptStatus: 'committed' | 'unregistered' | 'absent'
+    latestBatch: {
+      batchId: string
+      component: string
+      uploadedAt: string
+      fileCount: number
+      bytes: number
+      instance?: string | null
+      windowStart?: string | null
+      windowEnd?: string | null
+    } | null
+  }
 }
 
 /** 一次自动清理动作的流水记录。 */
@@ -243,6 +273,7 @@ export async function fetchSyncArtifacts(): Promise<SyncArtifactList> {
   const res = await client.get('/artifacts')
   return {
     items: (res.data?.items ?? []) as SyncArtifact[],
+    materials: (res.data?.materials ?? []) as TicketMaterials[],
     // root 由服务端回传：界面上的目录路径必须与真实根目录一致，
     // 硬编码路径会把用户引到错误的位置去清理。
     root: (res.data?.root ?? null) as string | null,

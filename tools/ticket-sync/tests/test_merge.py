@@ -73,6 +73,19 @@ class CloneTreeTest(unittest.TestCase):
         self.assertTrue((dst / "link.txt").is_symlink())
         self.assertEqual(os.readlink(dst / "link.txt"), "target.txt")
 
+    def test_legacy_clone_excludes_manual_vdi_and_meta(self) -> None:
+        src = self.root / "final"
+        _write(src, "sp_10.0.0.1/logs/a.log", "hci")
+        _write(src, "vdi/vdc.log", "manual")
+        _write(src, ".sync-meta.json", "{}")
+        dst = self.root / "build"
+
+        clone_tree(src, dst, exclude_root=frozenset({"vdi", ".sync-meta.json"}))
+
+        self.assertTrue((dst / "sp_10.0.0.1/logs/a.log").is_file())
+        self.assertFalse((dst / "vdi").exists())
+        self.assertFalse((dst / ".sync-meta.json").exists())
+
 
 class MergeIntoTest(unittest.TestCase):
     def setUp(self) -> None:

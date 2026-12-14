@@ -63,6 +63,60 @@ test('cached inventory refreshes explicitly and cursor order does not drop sibli
   }
 })
 
+test('VDI-only ticket sees a completed manual addition after cache expiry', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'vdi-inventory-expiry-'))
+  const originalNow = Date.now
+  let now = originalNow()
+  Date.now = () => now
+  try {
+    await mkdir(resolve(root, 'vdi', 'VDC日志'), { recursive: true })
+    await writeFile(resolve(root, 'vdi', 'VDC日志', 'first.log'), 'first\n')
+    const roots = { root: await realpath(root) }
+    assert.deepEqual((await inventory(roots)).files, ['vdi/VDC日志/first.log'])
+    await writeFile(resolve(root, 'vdi', 'VDC日志', 'second.log'), 'second\n')
+    await mkdir(resolve(root, 'vdi', '.batches', 'batch-1'), { recursive: true })
+    await writeFile(resolve(root, 'vdi', '.batches', 'batch-1', 'first.log'), 'first\n')
+    assert.deepEqual((await inventory(roots)).files, ['vdi/VDC日志/first.log'])
+    now += 16_000
+    assert.deepEqual((await inventory(roots)).files, ['vdi/VDC日志/first.log', 'vdi/VDC日志/second.log'])
+  } finally {
+    Date.now = originalNow
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('bound HCI reading renews one authenticated cleanup lease', async () => {
+  const workspace = await mkdtemp(resolve(tmpdir(), 'hci-analysis-lease-'))
+  const root = resolve(workspace, 'Q2026010100001')
+  const previousUrl = process.env.DSH_TICKET_SYNC_LEASE_URL
+  const previousToken = process.env.DSH_TICKET_SYNC_LEASE_TOKEN
+  const previousFetch = globalThis.fetch
+  const calls = []
+  try {
+    await mkdir(resolve(root, 'hci'), { recursive: true })
+    process.env.DSH_TICKET_SYNC_LEASE_URL = 'http://ticket-sync:18080'
+    process.env.DSH_TICKET_SYNC_LEASE_TOKEN = 'local-test-token'
+    globalThis.fetch = async (url, options) => {
+      calls.push({ url, options })
+      return { ok: true, status: 200 }
+    }
+    const agent = { id: 'session-one', session: { header: {} } }
+    const config = { allowFallbackSupportRoot: true, fallbackSupportRoot: root }
+    await resolveEvidenceRoots(agent, config)
+    await resolveEvidenceRoots(agent, config)
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].url, /\/materials\/Q2026010100001\/analysis-lease$/u)
+    assert.equal(calls[0].options.headers['x-ticket-lease-token'], 'local-test-token')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousUrl === undefined) delete process.env.DSH_TICKET_SYNC_LEASE_URL
+    else process.env.DSH_TICKET_SYNC_LEASE_URL = previousUrl
+    if (previousToken === undefined) delete process.env.DSH_TICKET_SYNC_LEASE_TOKEN
+    else process.env.DSH_TICKET_SYNC_LEASE_TOKEN = previousToken
+    await rm(workspace, { recursive: true, force: true })
+  }
+})
+
 test('directory pruning and same-file search continuation preserve every match', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'hci-search-cursor-'))
   try {

@@ -2,6 +2,7 @@ import { caseAgent } from './case-agent.mjs'
 import { caseStateContext, investigationSetting, issueContext } from './diagnosis-context.mjs'
 import { claimSchema, validateClaims } from './claim-validation.mjs'
 import { archiveRead, read, resolveEvidenceRoots, sqliteQuery } from './evidence-tools.mjs'
+import { dumpAnalyze, packetAnalyze } from './specialized-tools.mjs'
 
 export const name = 'hci-weknora-flow-gate'
 export const inject = ['tools']
@@ -128,7 +129,8 @@ function restoreEvents(state, events) {
     const call = calls.get(event.data?.message?.toolCallId)
     if (!call) continue
     const payload = resultJson({ value: event.data.message })
-    if (['mcp__hci_weknora__support_read', 'mcp__hci_weknora__support_archive_read', 'mcp__hci_weknora__support_sqlite_query'].includes(call.name)) {
+    if (['mcp__hci_weknora__support_read', 'mcp__hci_weknora__support_archive_read', 'mcp__hci_weknora__support_sqlite_query',
+      'mcp__hci_weknora__support_packet_analyze', 'mcp__hci_weknora__support_dump_analyze'].includes(call.name)) {
       rememberEvidence(state, payload, call.name, call.arguments)
     }
     if (call.name === 'hci_kb_search') rememberDocumentLabels(state, payload)
@@ -372,7 +374,9 @@ export function apply(ctx, config = {}) {
       || exec.name === 'mcp__hci_weknora__support_search'
       || exec.name === 'mcp__hci_weknora__support_archive_read'
       || exec.name === 'mcp__hci_weknora__support_archive_search'
-      || exec.name === 'mcp__hci_weknora__support_sqlite_query') && !result.isError) {
+      || exec.name === 'mcp__hci_weknora__support_sqlite_query'
+      || exec.name === 'mcp__hci_weknora__support_packet_analyze'
+      || exec.name === 'mcp__hci_weknora__support_dump_analyze') && !result.isError) {
       const payload = resultJson(result)
       const state = ledger(exec.agent)
       if (typeof payload?.citation_id === 'string') {
@@ -487,7 +491,10 @@ export function apply(ctx, config = {}) {
         if (!record?.sourceRoot) continue
         try {
           const roots = await resolveEvidenceRoots(exec.agent, config)
-          const reader = record.tool.endsWith('support_archive_read') ? archiveRead : record.tool.endsWith('support_sqlite_query') ? sqliteQuery : read
+          const reader = record.tool.endsWith('support_archive_read') ? archiveRead
+            : record.tool.endsWith('support_sqlite_query') ? sqliteQuery
+              : record.tool.endsWith('support_packet_analyze') ? packetAnalyze
+                : record.tool.endsWith('support_dump_analyze') ? dumpAnalyze : read
           const current = await reader(roots, record.arguments)
           if (current.citation_id !== id) result.errors.push(`证据 ${id} 来源已变化，请回读并修订受影响判断`)
         } catch (error) { result.errors.push(`证据 ${id} 当前无法核验：${String(error)}`) }

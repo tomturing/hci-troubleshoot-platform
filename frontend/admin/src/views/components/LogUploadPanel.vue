@@ -68,6 +68,7 @@ import {
   type CleanupEvent,
   type CleanupThresholds,
   type SyncArtifact,
+  type TicketMaterials,
 } from '@/api/ticketSync'
 
 const LIST_REFRESH_MS = 10_000
@@ -88,6 +89,10 @@ const progressMap = ref<Record<string, DestinationProgress>>({})
 // 同步解压状态来自宿主机 ticket-sync（/ticket-sync/artifacts），按 case_id
 // 关联。它与任务列表是两个系统：不能从 AdminLogCollectTask 里读这些字段。
 const syncArtifacts = ref<Record<string, SyncArtifact>>({})
+const ticketMaterials = ref<Record<string, TicketMaterials>>({})
+const vdiOnlyTickets = computed(() =>
+  Object.values(ticketMaterials.value).filter(material => material.vdi.available && !material.hci.available),
+)
 let syncSeq = 0
 // 按工单号手动同步：面向「手工上传到日志服务器、任务进展里没有采集任务行」的日志包。
 // 工单号复用顶部筛选框，不另起一个输入框——同一个工单号在页面上只能有一份输入。
@@ -239,6 +244,9 @@ async function loadSyncArtifacts() {
     const next: Record<string, SyncArtifact> = {}
     for (const item of list.items ?? []) next[item.ticketId] = item
     syncArtifacts.value = next
+    const materialMap: Record<string, TicketMaterials> = {}
+    for (const material of list.materials ?? []) materialMap[material.ticketId] = material
+    ticketMaterials.value = materialMap
   } catch {
     // 不弹错误：这是附加列，同步服务故障不能盖掉任务列表本身。
   }
@@ -585,6 +593,27 @@ function syncPhaseLabel(item: SyncArtifact | null): string {
 
 function syncStatusText(row: AdminLogCollectTask): string {
   return syncPhaseLabel(syncOf(row))
+}
+
+function vdiStatusText(row: AdminLogCollectTask): string {
+  const material = ticketMaterials.value[row.case_id]
+  if (!material?.vdi.available) return '未上传'
+  if (material.vdi.receiptStatus === 'unregistered') return '已发现资料 · 缺上传回执'
+  return `已上传 ${material.vdi.batchCount} 批`
+}
+
+function hciTaskRecordText(row: AdminLogCollectTask): string {
+  const hci = ticketMaterials.value[row.case_id]?.hci
+  if (!hci?.available) return ''
+  if (!hci.collectionTaskCount) return '采集参数未登记'
+  const known = hci.collectionParamsKnownCount ?? 0
+  return `采集任务 ${hci.collectionTaskCount} 条 · 参数已知 ${known} 条`
+}
+
+function vdiOnlyStatusText(material: TicketMaterials): string {
+  return material.vdi.receiptStatus === 'committed'
+    ? `已登记 ${material.vdi.batchCount} 批`
+    : '未登记批次'
 }
 
 /**
@@ -1076,6 +1105,12 @@ const summaryCells = computed(() => [
         <div class="upload-sub">传输中 P1 / P2</div>
       </div>
     </div>
+    <div v-if="vdiOnlyTickets.length" class="upload-sub">
+      仅有 VDI 资料的工单：
+      <span v-for="(material, index) in vdiOnlyTickets" :key="material.ticketId">
+        {{ index ? '、' : '' }}{{ material.ticketId }}（{{ vdiOnlyStatusText(material) }}）
+      </span>
+    </div>
     <div v-if="!summaryIdentityOk" class="upload-error">
       统计恒等式异常：五桶合计 {{ bucketSum }}，总数 {{ summary?.total ?? 0 }}；请刷新重试。
     </div>
@@ -1282,6 +1317,8 @@ const summaryCells = computed(() => [
             </div>
             <div v-else class="upload-sub">包内容未探测</div>
             <div class="upload-sub">同步：<span v-if="isManuallyDeleted(row)"><el-tag size="small" type="info">副本已删除</el-tag> 不再自动同步</span><span v-else>{{ syncStatusText(row) }}</span></div>
+            <div class="upload-sub">VDI：{{ vdiStatusText(row) }}</div>
+            <div v-if="hciTaskRecordText(row)" class="upload-sub">HCI：{{ hciTaskRecordText(row) }}</div>
             <!-- 失败原因必须在这里展开：只给「可手动重试」等于把排查成本转给管理员。 -->
             <div v-if="syncFailureOf(row)" class="upload-sub upload-sync-error">
               原因：{{ syncFailureOf(row)!.reason }}

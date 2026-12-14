@@ -1,0 +1,323 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3000" height="1920" viewBox="0 0 3000 1920">
+<defs>
+  <filter id="shadow" x="-20%" y="-30%" width="150%" height="170%"><feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#1b3655" flood-opacity="0.10"/></filter>
+  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#71849b"/></marker>
+  <marker id="tealarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 Z" fill="#0e9188"/></marker>
+</defs>
+<style>
+  text { font-family: 'PingFang SC','Noto Sans CJK SC','Microsoft YaHei','Arial Unicode MS',sans-serif; fill:#152438; }
+  .small { fill:#536479; }
+  .eyebrow { fill:#3e607f; letter-spacing:2px; }
+  .white { fill:#ffffff; }
+</style>
+<rect width="3000" height="1920" fill="#f5f8fc"/>
+<rect x="0" y="0" width="3000" height="15" fill="#0d7777"/>
+
+<text x="92" y="88" text-anchor="start" font-size="58" font-weight="750" fill="#102b42">
+<tspan x="92" dy="0">HCI × VDI 统一离线排障</tspan>
+</text>
+<text x="94" y="133" text-anchor="start" font-size="27" font-weight="400" fill="#5d7087">
+<tspan x="94" dy="0">一张图理解业务闭环、资源依赖与当前技术实现</tspan>
+</text>
+<rect x="2510" y="59" width="392" height="42" rx="21" fill="#e0f3f0" stroke="#e0f3f0" stroke-width="2"/>
+<text x="2706.0" y="88" text-anchor="middle" font-size="20" font-weight="700" fill="#0c766e">
+<tspan x="2706.0" dy="0">2026-12-12 · 设计与源码现状</tspan>
+</text>
+<text x="95" y="184" text-anchor="start" font-size="34" font-weight="700" fill="#0c6d72">
+<tspan x="95" dy="0">01  业务闭环</tspan>
+</text>
+<rect x="90" y="205" width="430" height="260" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="90" y="205" width="430" height="9" rx="4" fill="#0d7777" stroke="#0d7777" stroke-width="2"/>
+<rect x="115" y="231" width="51" height="51" rx="25" fill="#e1f3f0" stroke="#e1f3f0" stroke-width="2"/>
+<text x="140" y="267" text-anchor="middle" font-size="26" font-weight="700" fill="#0b7a72">
+<tspan x="140" dy="0">1</tspan>
+</text>
+<text x="180" y="269" text-anchor="start" font-size="32" font-weight="700" fill="#152438">
+<tspan x="180" dy="0">受理与绑定</tspan>
+</text>
+<text x="118" y="319" text-anchor="start" font-size="24" font-weight="400" fill="#42556b">
+<tspan x="118" dy="0">企微 / Web 接入</tspan>
+<tspan x="118" dy="40">工单 Q… 与材料批次</tspan>
+<tspan x="118" dy="40">保留案件授权边界</tspan>
+</text>
+<line x1="522" y1="335" x2="564" y2="335" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="570" y="205" width="430" height="260" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="570" y="205" width="430" height="9" rx="4" fill="#0d7777" stroke="#0d7777" stroke-width="2"/>
+<rect x="595" y="231" width="51" height="51" rx="25" fill="#e1f3f0" stroke="#e1f3f0" stroke-width="2"/>
+<text x="620" y="267" text-anchor="middle" font-size="26" font-weight="700" fill="#0b7a72">
+<tspan x="620" dy="0">2</tspan>
+</text>
+<text x="660" y="269" text-anchor="start" font-size="32" font-weight="700" fill="#152438">
+<tspan x="660" dy="0">识别主诉</tspan>
+</text>
+<text x="598" y="319" text-anchor="start" font-size="24" font-weight="400" fill="#42556b">
+<tspan x="598" dy="0">HCI 平台故障</tspan>
+<tspan x="598" dy="40">VDI 业务故障</tspan>
+<tspan x="598" dy="40">桌面同步核查 HCI 底座</tspan>
+</text>
+<line x1="1002" y1="335" x2="1044" y2="335" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="1050" y="205" width="430" height="260" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="1050" y="205" width="430" height="9" rx="4" fill="#0d7777" stroke="#0d7777" stroke-width="2"/>
+<rect x="1075" y="231" width="51" height="51" rx="25" fill="#e1f3f0" stroke="#e1f3f0" stroke-width="2"/>
+<text x="1100" y="267" text-anchor="middle" font-size="26" font-weight="700" fill="#0b7a72">
+<tspan x="1100" dy="0">3</tspan>
+</text>
+<text x="1140" y="269" text-anchor="start" font-size="32" font-weight="700" fill="#152438">
+<tspan x="1140" dy="0">计划与取证</tspan>
+</text>
+<text x="1078" y="319" text-anchor="start" font-size="24" font-weight="400" fill="#42556b">
+<tspan x="1078" dy="0">对象、VMID、会话与时窗</tspan>
+<tspan x="1078" dy="40">按实际连接模式选采集点</tspan>
+<tspan x="1078" dy="40">原文回读及覆盖记录</tspan>
+</text>
+<line x1="1482" y1="335" x2="1524" y2="335" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="1530" y="205" width="430" height="260" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="1530" y="205" width="430" height="9" rx="4" fill="#0d7777" stroke="#0d7777" stroke-width="2"/>
+<rect x="1555" y="231" width="51" height="51" rx="25" fill="#e1f3f0" stroke="#e1f3f0" stroke-width="2"/>
+<text x="1580" y="267" text-anchor="middle" font-size="26" font-weight="700" fill="#0b7a72">
+<tspan x="1580" dy="0">4</tspan>
+</text>
+<text x="1620" y="269" text-anchor="start" font-size="32" font-weight="700" fill="#152438">
+<tspan x="1620" dy="0">鉴别与协作</tspan>
+</text>
+<text x="1558" y="319" text-anchor="start" font-size="24" font-weight="400" fill="#42556b">
+<tspan x="1558" dy="0">主 Agent 提出竞争解释</tspan>
+<tspan x="1558" dy="40">受控只读子任务按需并行</tspan>
+<tspan x="1558" dy="40">抓包 / 转储专项调用</tspan>
+</text>
+<line x1="1962" y1="335" x2="2004" y2="335" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="2010" y="205" width="430" height="260" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="2010" y="205" width="430" height="9" rx="4" fill="#0d7777" stroke="#0d7777" stroke-width="2"/>
+<rect x="2035" y="231" width="51" height="51" rx="25" fill="#e1f3f0" stroke="#e1f3f0" stroke-width="2"/>
+<text x="2060" y="267" text-anchor="middle" font-size="26" font-weight="700" fill="#0b7a72">
+<tspan x="2060" dy="0">5</tspan>
+</text>
+<text x="2100" y="269" text-anchor="start" font-size="32" font-weight="700" fill="#152438">
+<tspan x="2100" dy="0">判断与方案</tspan>
+</text>
+<text x="2038" y="319" text-anchor="start" font-size="24" font-weight="400" fill="#42556b">
+<tspan x="2038" dy="0">E 现场证据 + K 知识原文</tspan>
+<tspan x="2038" dy="40">C 判断处理反证</tspan>
+<tspan x="2038" dy="40">S 方案核对适用条件</tspan>
+</text>
+<line x1="2442" y1="335" x2="2484" y2="335" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="2490" y="205" width="430" height="260" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="2490" y="205" width="430" height="9" rx="4" fill="#0d7777" stroke="#0d7777" stroke-width="2"/>
+<rect x="2515" y="231" width="51" height="51" rx="25" fill="#e1f3f0" stroke="#e1f3f0" stroke-width="2"/>
+<text x="2540" y="267" text-anchor="middle" font-size="26" font-weight="700" fill="#0b7a72">
+<tspan x="2540" dy="0">6</tspan>
+</text>
+<text x="2580" y="269" text-anchor="start" font-size="32" font-weight="700" fill="#152438">
+<tspan x="2580" dy="0">交付与接续</tspan>
+</text>
+<text x="2518" y="319" text-anchor="start" font-size="24" font-weight="400" fill="#42556b">
+<tspan x="2518" dy="0">企微摘要 / Web 答复</tspan>
+<tspan x="2518" dy="40">补证后重验受影响判断</tspan>
+<tspan x="2518" dy="40">处置与恢复分别记录</tspan>
+</text>
+<text x="95" y="537" text-anchor="start" font-size="34" font-weight="700" fill="#0c6d72">
+<tspan x="95" dy="0">02  两条产线与关键依赖</tspan>
+</text>
+<rect x="80" y="560" width="1030" height="550" rx="29" fill="#f1f7ff" stroke="#b9d1ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="1150" y="560" width="1770" height="550" rx="29" fill="#f4fbfa" stroke="#b6dbd6" stroke-width="2" filter="url(#shadow)"/>
+<text x="114" y="615" text-anchor="start" font-size="38" font-weight="750" fill="#185584">
+<tspan x="114" dy="0">HCI 超融合平台</tspan>
+</text>
+<text x="114" y="652" text-anchor="start" font-size="23" font-weight="400" fill="#52718e">
+<tspan x="114" dy="0">纯 HCI 主诉可独立调查</tspan>
+</text>
+<rect x="842" y="586" width="220" height="42" rx="21" fill="#dbeaf8" stroke="#dbeaf8" stroke-width="2"/>
+<text x="952.0" y="615" text-anchor="middle" font-size="20" font-weight="700" fill="#185584">
+<tspan x="952.0" dy="0">平台与虚机层</tspan>
+</text>
+<rect x="112" y="682" width="462" height="155" rx="20" fill="#ffffff" stroke="#d6e5f4" stroke-width="2"/>
+<text x="134" y="728" text-anchor="start" font-size="28" font-weight="700" fill="#164f7a">
+<tspan x="134" dy="0">aSV / 虚机</tspan>
+</text>
+<text x="134" y="764" text-anchor="start" font-size="22" font-weight="400" fill="#536479">
+<tspan x="134" dy="0">VMID、任务、QEMU</tspan>
+<tspan x="134" dy="31">启动 / HA / 迁移</tspan>
+</text>
+<rect x="616" y="682" width="462" height="155" rx="20" fill="#ffffff" stroke="#d6e5f4" stroke-width="2"/>
+<text x="638" y="728" text-anchor="start" font-size="28" font-weight="700" fill="#164f7a">
+<tspan x="638" dy="0">aSAN / 存储</tspan>
+</text>
+<text x="638" y="764" text-anchor="start" font-size="22" font-weight="400" fill="#536479">
+<tspan x="638" dy="0">卷、路径、副本、磁盘</tspan>
+<tspan x="638" dy="31">容量与 I/O 延迟</tspan>
+</text>
+<rect x="112" y="865" width="462" height="155" rx="20" fill="#ffffff" stroke="#d6e5f4" stroke-width="2"/>
+<text x="134" y="911" text-anchor="start" font-size="28" font-weight="700" fill="#164f7a">
+<tspan x="134" dy="0">aNET / 网络</tspan>
+</text>
+<text x="134" y="947" text-anchor="start" font-size="22" font-weight="400" fill="#536479">
+<tspan x="134" dy="0">vNIC、vlink、物理口</tspan>
+<tspan x="134" dy="31">VN / SDN 与转发</tspan>
+</text>
+<rect x="616" y="865" width="462" height="155" rx="20" fill="#ffffff" stroke="#d6e5f4" stroke-width="2"/>
+<text x="638" y="911" text-anchor="start" font-size="28" font-weight="700" fill="#164f7a">
+<tspan x="638" dy="0">管理与运行</tspan>
+</text>
+<text x="638" y="947" text-anchor="start" font-size="22" font-weight="400" fill="#536479">
+<tspan x="638" dy="0">集群、API、备份</tspan>
+<tspan x="638" dy="31">宿主机负载与告警</tspan>
+</text>
+<text x="1186" y="615" text-anchor="start" font-size="38" font-weight="750" fill="#147870">
+<tspan x="1186" dy="0">VDI 桌面云业务</tspan>
+</text>
+<text x="1186" y="652" text-anchor="start" font-size="23" font-weight="400" fill="#53756f">
+<tspan x="1186" dy="0">先定位资源类型和连接阶段，再核实实际通道</tspan>
+</text>
+<rect x="2650" y="586" width="220" height="42" rx="21" fill="#def4ee" stroke="#def4ee" stroke-width="2"/>
+<text x="2760.0" y="615" text-anchor="middle" font-size="20" font-weight="700" fill="#11786e">
+<tspan x="2760.0" dy="0">接入与体验层</tspan>
+</text>
+<rect x="1184" y="690" width="260" height="239" rx="20" fill="#ffffff" stroke="#cce6e1" stroke-width="2"/>
+<text x="1204" y="738" text-anchor="start" font-size="27" font-weight="700" fill="#146e68">
+<tspan x="1204" dy="0">客户端</tspan>
+</text>
+<text x="1204" y="778" text-anchor="start" font-size="22" font-weight="400" fill="#536479">
+<tspan x="1204" dy="0">登录 / 取资源</tspan>
+<tspan x="1204" dy="34">会话与显示</tspan>
+</text>
+<rect x="1488" y="690" width="260" height="239" rx="20" fill="#ffffff" stroke="#cce6e1" stroke-width="2"/>
+<text x="1508" y="738" text-anchor="start" font-size="27" font-weight="700" fill="#146e68">
+<tspan x="1508" dy="0">VDC / aSpace</tspan>
+</text>
+<text x="1508" y="778" text-anchor="start" font-size="22" font-weight="400" fill="#536479">
+<tspan x="1508" dy="0">认证与授权</tspan>
+<tspan x="1508" dy="34">AD / LDAP / RADIUS</tspan>
+<tspan x="1508" dy="34">下发资源配置</tspan>
+</text>
+<rect x="1792" y="690" width="445" height="239" rx="20" fill="#ffffff" stroke="#cce6e1" stroke-width="2"/>
+<text x="1812" y="738" text-anchor="start" font-size="27" font-weight="700" fill="#146e68">
+<tspan x="1812" dy="0">资源通道选路</tspan>
+</text>
+<text x="1812" y="778" text-anchor="start" font-size="22" font-weight="400" fill="#536479">
+<tspan x="1812" dy="0">直连 → HCI / SBC</tspan>
+<tspan x="1812" dy="34">负载均衡代理 → 目标</tspan>
+<tspan x="1812" dy="34">VDC 代理 → 目标</tspan>
+<tspan x="1812" dy="34">默认依次尝试以上路径</tspan>
+</text>
+<rect x="2282" y="690" width="595" height="239" rx="20" fill="#ffffff" stroke="#cce6e1" stroke-width="2"/>
+<text x="2302" y="738" text-anchor="start" font-size="27" font-weight="700" fill="#146e68">
+<tspan x="2302" dy="0">实际目标</tspan>
+</text>
+<text x="2302" y="778" text-anchor="start" font-size="22" font-weight="400" fill="#536479">
+<tspan x="2302" dy="0">HCI 上的云桌面 VM</tspan>
+<tspan x="2302" dy="34">SBC 远程应用服务器</tspan>
+<tspan x="2302" dy="34">物理 PC 按实际承载关系</tspan>
+</text>
+<line x1="1449" y1="810" x2="1481" y2="810" stroke="#0e9188" stroke-width="4" marker-end="url(#tealarrow)"/>
+<line x1="1753" y1="810" x2="1785" y2="810" stroke="#0e9188" stroke-width="4" marker-end="url(#tealarrow)"/>
+<line x1="2242" y1="810" x2="2275" y2="810" stroke="#0e9188" stroke-width="4" marker-end="url(#tealarrow)"/>
+<rect x="1192" y="964" width="1682" height="104" rx="18" fill="#def4ee" stroke="#b7ddd5" stroke-width="2"/>
+<text x="1220" y="1003" text-anchor="start" font-size="26" font-weight="700" fill="#116f67">
+<tspan x="1220" dy="0">桌面启动、连接、黑屏、卡慢、掉线</tspan>
+</text>
+<text x="1220" y="1043" text-anchor="start" font-size="24" font-weight="400" fill="#315f60">
+<tspan x="1220" dy="0">同步核查目标 VM 的故障时宿主机、卷、网络及 HA；按 VMID / 时窗核实因果</tspan>
+</text>
+<line x1="1107" y1="1014" x2="1185" y2="1014" stroke="#0e9188" stroke-width="5" marker-end="url(#tealarrow)"/>
+<text x="95" y="1181" text-anchor="start" font-size="34" font-weight="700" fill="#0c6d72">
+<tspan x="95" dy="0">03  技术运行链</tspan>
+</text>
+<rect x="90" y="1210" width="510" height="255" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="90" y="1210" width="510" height="8" rx="4" fill="#276d9e" stroke="#276d9e" stroke-width="2"/>
+<text x="114" y="1271" text-anchor="start" font-size="30" font-weight="700" fill="#154b70">
+<tspan x="114" dy="0">可信入口</tspan>
+</text>
+<text x="114" y="1320" text-anchor="start" font-size="23" font-weight="400" fill="#44566c">
+<tspan x="114" dy="0">企微 / Web</tspan>
+<tspan x="114" dy="38">Q 工单与会话绑定</tspan>
+<tspan x="114" dy="38">权限随当前案件核验</tspan>
+</text>
+<line x1="602" y1="1340" x2="647" y2="1340" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="656" y="1210" width="510" height="255" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="656" y="1210" width="510" height="8" rx="4" fill="#276d9e" stroke="#276d9e" stroke-width="2"/>
+<text x="680" y="1271" text-anchor="start" font-size="30" font-weight="700" fill="#154b70">
+<tspan x="680" dy="0">规则与知识</tspan>
+</text>
+<text x="680" y="1320" text-anchor="start" font-size="23" font-weight="400" fill="#44566c">
+<tspan x="680" dy="0">Session BI 规则包 1.5.0</tspan>
+<tspan x="680" dy="38">knowledge/hci 与 /vdi</tspan>
+<tspan x="680" dy="38">WeKnora 案例 / 方案</tspan>
+</text>
+<line x1="1168" y1="1340" x2="1213" y2="1340" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="1222" y="1210" width="510" height="255" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="1222" y="1210" width="510" height="8" rx="4" fill="#0e9188" stroke="#0e9188" stroke-width="2"/>
+<text x="1246" y="1271" text-anchor="start" font-size="30" font-weight="700" fill="#116f67">
+<tspan x="1246" dy="0">DSH 主 Agent</tspan>
+</text>
+<text x="1246" y="1320" text-anchor="start" font-size="23" font-weight="400" fill="#44566c">
+<tspan x="1246" dy="0">计划 → 定向取证 → 判断</tspan>
+<tspan x="1246" dy="38">有界 workflow 子任务</tspan>
+<tspan x="1246" dy="38">同案追问与补证接续</tspan>
+</text>
+<line x1="1734" y1="1340" x2="1779" y2="1340" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="1788" y="1210" width="510" height="255" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="1788" y="1210" width="510" height="8" rx="4" fill="#0e9188" stroke="#0e9188" stroke-width="2"/>
+<text x="1812" y="1271" text-anchor="start" font-size="30" font-weight="700" fill="#116f67">
+<tspan x="1812" dy="0">受控读取工具</tspan>
+</text>
+<text x="1812" y="1320" text-anchor="start" font-size="23" font-weight="400" fill="#44566c">
+<tspan x="1812" dy="0">bundle_map / search / read</tspan>
+<tspan x="1812" dy="38">VDI 文本候选判据</tspan>
+<tspan x="1812" dy="38">网络包专项 → TShark</tspan>
+<tspan x="1812" dy="38">转储专项 → WinDump</tspan>
+</text>
+<line x1="2300" y1="1340" x2="2345" y2="1340" stroke="#71849b" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="2354" y="1210" width="510" height="255" rx="26" fill="#ffffff" stroke="#dbe4ed" stroke-width="2" filter="url(#shadow)"/>
+<rect x="2354" y="1210" width="510" height="8" rx="4" fill="#0e9188" stroke="#0e9188" stroke-width="2"/>
+<text x="2378" y="1271" text-anchor="start" font-size="30" font-weight="700" fill="#116f67">
+<tspan x="2378" dy="0">证据与交付</tspan>
+</text>
+<text x="2378" y="1320" text-anchor="start" font-size="23" font-weight="400" fill="#44566c">
+<tspan x="2378" dy="0">E 现场 / K 知识</tspan>
+<tspan x="2378" dy="38">C 逐项判断 / S 方案</tspan>
+<tspan x="2378" dy="38">evidence_status → finalize</tspan>
+</text>
+<text x="95" y="1532" text-anchor="start" font-size="34" font-weight="700" fill="#0c6d72">
+<tspan x="95" dy="0">04  材料、能力与证据来源</tspan>
+</text>
+<rect x="90" y="1555" width="888" height="100" rx="18" fill="#eaf1f8" stroke="#cfdeeb" stroke-width="2"/>
+<text x="112" y="1595" text-anchor="start" font-size="27" font-weight="700" fill="#1b587d">
+<tspan x="112" dy="0">HCI 支持包</tspan>
+</text>
+<text x="112" y="1635" text-anchor="start" font-size="22" font-weight="400" fill="#4e6378">
+<tspan x="112" dy="0">Q…/hci/sp_* · windows_&lt;VMID&gt; · linux_&lt;VMID&gt;</tspan>
+</text>
+<rect x="1033" y="1555" width="888" height="100" rx="18" fill="#eaf1f8" stroke="#cfdeeb" stroke-width="2"/>
+<text x="1055" y="1595" text-anchor="start" font-size="27" font-weight="700" fill="#1b587d">
+<tspan x="1055" dy="0">VDI 支持包</tspan>
+</text>
+<text x="1055" y="1635" text-anchor="start" font-size="22" font-weight="400" fill="#4e6378">
+<tspan x="1055" dy="0">Q…/vdi/客户端 · VDC · Guest · SBC · IOM · aSpace</tspan>
+</text>
+<rect x="1976" y="1555" width="888" height="100" rx="18" fill="#eaf1f8" stroke="#cfdeeb" stroke-width="2"/>
+<text x="1998" y="1595" text-anchor="start" font-size="27" font-weight="700" fill="#1b587d">
+<tspan x="1998" dy="0">专项输入</tspan>
+</text>
+<text x="1998" y="1635" text-anchor="start" font-size="22" font-weight="400" fill="#4e6378">
+<tspan x="1998" dy="0">文本日志 · SQLite · PCAP/PCAPNG · DMP/MDMP/HDMP</tspan>
+</text>
+<rect x="90" y="1703" width="1355" height="138" rx="18" fill="#e8f5ee" stroke="#a8d7b6" stroke-width="2"/>
+<rect x="1554" y="1703" width="1355" height="138" rx="18" fill="#fff5e3" stroke="#e5c992" stroke-width="2" stroke-dasharray="11 9"/>
+<text x="120" y="1749" text-anchor="start" font-size="30" font-weight="700" fill="#247045">
+<tspan x="120" dy="0">已接入并完成本地验证</tspan>
+</text>
+<text x="120" y="1791" text-anchor="start" font-size="22" font-weight="400" fill="#466456">
+<tspan x="120" dy="0">合包盘点 · 受控回读 · VDI 部分文本判据</tspan>
+<tspan x="120" dy="32">PCAP/PCAPNG 与 Windows 转储工具 · 会话级 E/K 复核</tspan>
+</text>
+<text x="1584" y="1749" text-anchor="start" font-size="30" font-weight="700" fill="#98631c">
+<tspan x="1584" dy="0">设计目标与待验收</tspan>
+</text>
+<text x="1584" y="1791" text-anchor="start" font-size="22" font-weight="400" fill="#7c6845">
+<tspan x="1584" dy="0">独立任务队列 · 自动跨点配对 · 全量 VDI 格式覆盖</tspan>
+<tspan x="1584" dy="32">跨 Session 案件核心 · 固定报告 · 真实工单盲测</tspan>
+</text>
+<text x="91" y="1880" text-anchor="start" font-size="20" font-weight="400" fill="#687a8d">
+<tspan x="91" dy="0">规则与技术依据：dsh/hci-diagnosis-design · hci-diagnosis@1.5.0    |    当前样例为零字节目录框架，根因正确性需真实材料验收</tspan>
+</text>
+</svg>

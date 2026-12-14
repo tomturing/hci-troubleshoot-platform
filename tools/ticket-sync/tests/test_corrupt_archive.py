@@ -170,8 +170,8 @@ class CorruptArchiveTest(unittest.IsolatedAsyncioTestCase):
         job = await self._run()
 
         self.assertEqual(job.phase.value, "ready")
-        self.assertTrue((self.final_dir / "good/log_list.json").is_file())
-        self.assertEqual((self.final_dir / "good/node.log").read_text(), "ok")
+        self.assertTrue((self.final_dir / "hci/good/log_list.json").is_file())
+        self.assertEqual((self.final_dir / "hci/good/node.log").read_text(), "ok")
         self.assertIn("已损坏", job.message or "")
         meta = read_sync_meta(self.final_dir)
         # 坏包也记进 mergedArchives：下一轮不再重复拉取同一个必然失败的包。
@@ -211,7 +211,7 @@ class CorruptArchiveTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(job.phase.value, "ready")
         self.assertEqual(self.remote.fetched, [f"{TICKET}-20261202100000.zip"])
-        self.assertTrue((self.final_dir / "good/new.log").is_file())
+        self.assertTrue((self.final_dir / "hci/good/new.log").is_file())
 
     async def test_corrupt_archive_does_not_block_newest_overwrite(self) -> None:
         """坏包跳过后，合并顺序与"最新包覆盖"语义不受影响。"""
@@ -222,7 +222,7 @@ class CorruptArchiveTest(unittest.IsolatedAsyncioTestCase):
         job = await self._run()
 
         self.assertEqual(job.phase.value, "ready")
-        self.assertEqual((self.final_dir / "shared.log").read_text(), "new")
+        self.assertEqual((self.final_dir / "hci/shared.log").read_text(), "new")
 
 
 if __name__ == "__main__":

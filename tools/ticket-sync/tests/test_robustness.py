@@ -77,6 +77,29 @@ class SyncMetaRetentionTest(unittest.TestCase):
         self.assertEqual(cleanup_expired(self.root, self.now, 7), 1)
         self.assertFalse(ticket.exists())
 
+    def test_expired_hci_keeps_manual_vdi(self) -> None:
+        ticket = self.root / "Q2026010100001"
+        (ticket / "hci").mkdir(parents=True)
+        (ticket / "hci" / "log.bin").write_bytes(b"hci")
+        (ticket / "vdi").mkdir()
+        (ticket / "vdi" / "vdc.log").write_bytes(b"vdi")
+        write_sync_meta(ticket, completedAt=(self.now - timedelta(days=10)).timestamp(), bytes=3)
+
+        self.assertEqual(cleanup_expired(self.root, self.now, 7), 1)
+        self.assertTrue((ticket / "vdi" / "vdc.log").is_file())
+        self.assertFalse((ticket / "hci").exists())
+        self.assertFalse((ticket / ".sync-meta.json").exists())
+
+    def test_expired_legacy_flat_hci_keeps_manual_vdi(self) -> None:
+        ticket = _make_ticket(self.root, "Q2026010100002", 100, 10, self.now)
+        (ticket / "vdi").mkdir()
+        (ticket / "vdi" / "vdc.log").write_bytes(b"vdi")
+        write_sync_meta(ticket, completedAt=(self.now - timedelta(days=10)).timestamp(), bytes=100)
+
+        self.assertEqual(cleanup_expired(self.root, self.now, 7), 1)
+        self.assertTrue((ticket / "vdi" / "vdc.log").is_file())
+        self.assertFalse((ticket / "log.bin").exists())
+
 
 class CapacityEvictionOrderTest(unittest.TestCase):
     """容量淘汰顺序：非日志载荷先出局。"""
@@ -97,8 +120,8 @@ class CapacityEvictionOrderTest(unittest.TestCase):
         write_sync_meta(dump, hasLogs=False)
         _age(dump, 5, self.now)
 
-        # 每个工单约 118 字节（100 字节载荷 + meta 文件），上限 200 表示只删一个。
-        removed, _ = enforce_capacity(self.root, 200, 3, self.now)
+        # 只计算 HCI 载荷，不把同步元数据计入容量。
+        removed, _ = enforce_capacity(self.root, 150, 3, self.now)
 
         self.assertEqual(removed, 1)
         self.assertFalse(dump.exists())
@@ -112,11 +135,36 @@ class CapacityEvictionOrderTest(unittest.TestCase):
         write_sync_meta(new, hasLogs=True)
         _age(new, 5, self.now)
 
-        removed, _ = enforce_capacity(self.root, 200, 3, self.now)
+        removed, _ = enforce_capacity(self.root, 150, 3, self.now)
 
         self.assertEqual(removed, 1)
         self.assertFalse(old.exists())
         self.assertTrue(new.exists())
+
+    def test_capacity_eviction_keeps_manual_vdi(self) -> None:
+        old = _make_ticket(self.root, "Q2026010100001", 100, 10, self.now)
+        (old / "vdi").mkdir()
+        (old / "vdi" / "vdc.log").write_bytes(b"vdi")
+        _age(old, 10, self.now)
+        new = _make_ticket(self.root, "Q2026010100002", 100, 5, self.now)
+
+        removed, _ = enforce_capacity(self.root, 150, 3, self.now)
+
+        self.assertEqual(removed, 1)
+        self.assertTrue((old / "vdi" / "vdc.log").is_file())
+        self.assertFalse((old / "log.bin").exists())
+        self.assertTrue(new.exists())
+
+    def test_vdi_only_ticket_is_not_counted_as_hci_artifact(self) -> None:
+        ticket = self.root / "Q2026010100001"
+        (ticket / "vdi").mkdir(parents=True)
+        (ticket / "vdi" / "vdc.log").write_bytes(b"vdi" * 100)
+        _age(ticket, 10, self.now)
+
+        removed, freed = enforce_capacity(self.root, 1, 3, self.now)
+
+        self.assertEqual((removed, freed), (0, 0))
+        self.assertTrue((ticket / "vdi" / "vdc.log").is_file())
 
     def test_size_backfill_keeps_original_mtime(self) -> None:
         """回填尺寸会新增 meta 文件；若顺带刷新 mtime，历史目录就永远不过期。"""
@@ -177,14 +225,7 @@ class UsableLogsTest(unittest.TestCase):
 
         旧判据只认顶层 `sf/log`，三层嵌套的完整日志包同样被误报为"仅含转储文件"。
         """
-        node = (
-            self.root
-            / "Q2026010100001"
-            / "vs-20261028-0951"
-            / "80.20.144.53-20261028-0953"
-            / "sf"
-            / "log"
-        )
+        node = self.root / "Q2026010100001" / "vs-20261028-0951" / "80.20.144.53-20261028-0953" / "sf" / "log"
         node.mkdir(parents=True)
         (node / "kblog.log").write_text("x", encoding="utf-8")
         self.assertTrue(has_usable_logs(self.root))

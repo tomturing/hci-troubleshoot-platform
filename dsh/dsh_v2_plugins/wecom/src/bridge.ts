@@ -764,7 +764,7 @@ export class WeComHarnessBridge {
       '/select、/custom、/skip、/submit — 回答并提交群内交互问题',
       `已开放的命令：${harnessCommands}（仅在当前 preset 注册后可用）`,
       ...(this.config.groupTaskRouting
-        ? ['群聊首次任务完整格式：目录：{工单号}；问题：{需要分析的问题}。目录必须是日志目录下已同步的工单日志目录。同一群永久绑定一个目录。']
+        ? ['群聊首次任务完整格式：目录：{工单号}；问题：{需要分析的问题}。目录须是日志目录下已有 HCI 或 VDI 资料的工单目录。同一群永久绑定一个目录。']
         : []),
       '返修用法：返修 Qxxxxxxxx / 补充 Rxxxx 内容 / 返修列表 / 返修状态 Rxxxx / 结束返修 Rxxxx；发送“返修帮助”（或 help 返修、/help 返修）查看完整说明。',
       '其他斜杠命令会被插件拒绝，不会送给模型；普通消息会交给当前默认模型处理。',

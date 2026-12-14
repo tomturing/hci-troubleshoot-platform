@@ -121,7 +121,7 @@ class FinalizeFailureTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(job.error_code)
         self.assertIn("元数据写入失败", job.message or "")
         # 产物必须还在：标 failed 的唯一后果就是诱导用户把那几十 GiB 重拉一遍
-        self.assertTrue((Path(self.root) / TICKET_ID / "log_list.json").exists())
+        self.assertTrue((Path(self.root) / TICKET_ID / "hci" / "log_list.json").exists())
 
     async def test_successful_run_stays_quiet(self) -> None:
         """正常路径不能被这次改动污染成"永远带告警"。"""

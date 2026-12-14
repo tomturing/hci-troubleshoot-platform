@@ -583,9 +583,7 @@ def _archive_is_current(archive: dict[str, Any], task: dict[str, Any]) -> bool:
             return False
     expected = task.get("archive_size")
     actual = archive.get("size")
-    return not (
-        isinstance(expected, int) and expected > 0 and isinstance(actual, int) and actual < expected
-    )
+    return not (isinstance(expected, int) and expected > 0 and isinstance(actual, int) and actual < expected)
 
 
 def _session_matches_generation(data: dict[str, Any], task: dict[str, Any]) -> bool:
@@ -696,7 +694,9 @@ async def destination_progress(task_id: UUID) -> DestinationProgressResponse:
                 # 只对已结束任务做一次只读归档回溯，前端也只在首次加载补查失败行，
                 # 避免把单进程日志服务器变成轮询目标。
                 if payload.state == "no_record" and str(task.get("status") or "") in {
-                    "completed", "failed", "cancelled"
+                    "completed",
+                    "failed",
+                    "cancelled",
                 }:
                     archive = await client.archive_status(http, f"{task['case_id']}.zip")
                     if archive and archive.get("found"):
@@ -787,6 +787,24 @@ async def _latest_probes(task_id: UUID) -> list[dict[str, Any]]:
         """,
         {"task_id": str(task_id)},
     )
+
+
+@admin_router.get("/collection-intents")
+async def collection_intents(case_id: str = Query(..., pattern=r"^Q\d{13}$")) -> dict[str, Any]:
+    """供工单日志同步器读取本工单的采集参数，保留原始模块顺序。"""
+    rows = await _fetch(
+        """SELECT task_id, case_id, modules, date_from, date_to, ips,
+                  origin_node_ip::text AS origin_node_ip, archive_path,
+                  archive_size, archive_sha256, archive_bind_key,
+                  status, task_source, created_at,
+                  detail -> 'scenario' AS scenario,
+                  detail -> 'params_note' AS params_note,
+                  detail -> 'collection_window_unknown' AS collection_window_unknown
+           FROM log_collect_task WHERE case_id=:case_id
+           ORDER BY created_at DESC LIMIT 100""",
+        {"case_id": case_id},
+    )
+    return {"caseId": case_id, "tasks": [dict(row) for row in reversed(rows)], "possiblyTruncated": len(rows) == 100}
 
 
 @admin_router.get("/{task_id}", response_model=AdminLogCollectTaskDetail)

@@ -259,7 +259,7 @@ class MergeStats:
         self.skipped_conflicts += other.skipped_conflicts
 
 
-def clone_tree(src: Path, dst: Path) -> None:
+def clone_tree(src: Path, dst: Path, *, exclude_root: frozenset[str] = frozenset()) -> None:
     """把已发布产物克隆成待发布的新树：文件用硬链接，不复制字节。
 
     约束：src 与 dst 必须在同一文件系统（都在 `<root>` 下，服务已有同样约束）。
@@ -270,14 +270,16 @@ def clone_tree(src: Path, dst: Path) -> None:
         dst.mkdir(parents=True, exist_ok=True)
         return
     dst.mkdir(parents=True, exist_ok=True)
-    _clone_dir(src, dst)
+    _clone_dir(src, dst, exclude_root)
     _copy_dir_stat(src, dst)
 
 
-def _clone_dir(src: Path, dst: Path) -> None:
+def _clone_dir(src: Path, dst: Path, exclude_names: frozenset[str] = frozenset()) -> None:
     with os.scandir(src) as iterator:
         entries = list(iterator)
     for entry in entries:
+        if entry.name in exclude_names:
+            continue
         source = Path(entry.path)
         target = dst / entry.name
         try:

@@ -258,6 +258,27 @@ mappings:
     comparison: identity
     sensitive: true
 
+  - id: offline.ticket_sync_lease_url
+    compose_env: DSH_OFFLINE_TICKET_SYNC_LEASE_URL
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [dsh.pluginEnv.DSH_TICKET_SYNC_LEASE_URL]
+    rendered_env: [DSH_TICKET_SYNC_LEASE_URL]
+    template_selector: dsh.pluginEnv
+    dynamic_values: true
+    comparison: identity
+
+  - id: offline.ticket_sync_lease_token
+    compose_env: DSH_OFFLINE_TICKET_SYNC_LEASE_TOKEN
+    compose_service: dsh-offline
+    helm_chart: deploy/helm/hci-platform-dsh
+    helm_values: [secrets.dshPluginEnv.DSH_TICKET_SYNC_LEASE_TOKEN]
+    rendered_env: [DSH_TICKET_SYNC_LEASE_TOKEN]
+    template_selector: secrets.dshPluginEnv
+    dynamic_values: true
+    comparison: identity
+    sensitive: true
+
   # 工单责任人自动补录：URL 与超时属于非敏感参数，凭据只走 Secret。
   - id: offline.session_bi_ticket_owner_app_store_url
     compose_env: DSH_OFFLINE_SESSION_BI_TICKET_OWNER_APP_STORE_URL

@@ -74,6 +74,9 @@ export function resolvePreset(config = {}) {
           ruleWorkspaceRoot: process.env.WECOM_RULE_WORKSPACE_ROOT || '',
           fallbackSupportRoot: fallbackSupportRoot ? resolve(fallbackSupportRoot) : '',
           allowFallbackSupportRoot,
+          windumpRoot: '/opt/dsh-offline-tools/windump-linux',
+          pythonPath: '/opt/windump-venv/bin/python',
+          vdiRoot: '/opt/dsh-offline-tools/vdi',
         }
       }
       if (entry.id === 'hci-weknora-flow-gate') {

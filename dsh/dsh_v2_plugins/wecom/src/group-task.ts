@@ -67,7 +67,7 @@ const TASK_PREFIX = /^\s*(?:责任人\s*[:：]|责任人小组\s*[:：]|责任�
 const TASK_FIELD = /^\s*(责任人|责任人小组|责任小组|区域|目录|规则包|weknora排查思路是否检索)\s*[:：]\s*([^；;\r\n]+)\s*$/iu
 const TASK_PROBLEM = /(?:^|[；;])\s*问题(?:描述)?\s*[:：]\s*/iu
 const SEARCH_SETTING = /^(?:开启|关闭|true|false|yes|no|on|off|是|否|开|关|1|0)$/iu
-const TASK_USAGE = '请使用完整格式：目录：{工单号}；问题：{需要分析的问题}。目录是日志目录下已同步的工单日志目录名。'
+const TASK_USAGE = '请使用完整格式：目录：{工单号}；问题：{需要分析的问题}。目录是日志目录下已有 HCI 或 VDI 资料的工单目录名。'
 /** 工单日志目录命名规则；仅用于在报错时筛出可复制的真实目录名。 */
 const TASK_DIRECTORY_NAME = /^Q\d{8,}$/u
 const AVAILABLE_DIRECTORY_LIMIT = 10
@@ -169,7 +169,7 @@ function errorCode(error: unknown): string | undefined {
 }
 
 /**
- * 列出 workspace 下已同步的工单目录，供「找不到目录」时直接抄写。
+ * 列出 workspace 下已有材料的工单目录，供「找不到目录」时直接抄写。
  *
  * 只展示符合工单号命名的目录，避免把 knowledge/workflows 等固定目录混进来；
  * 目录数可能达数千，因此只取按名称倒序的前若干个（工单号含日期，天然最新在前）。
@@ -268,8 +268,8 @@ export async function resolveGroupTaskDirectory(
     }
     const available = await availableTaskDirectories(root)
     const hint = available.length > 0
-      ? `当前已同步的工单目录：${available.join('、')}`
-      : '当前公共 workspace 下没有已同步的工单目录，请先同步工单日志后再试'
+      ? `当前有日志资料的工单目录：${available.join('、')}`
+      : '当前公共 workspace 下没有工单日志目录，请先完成 HCI 同步或 VDI 上传'
     throw unavailable(`找不到 ${JSON.stringify(requestedDirectory)}；${hint}`)
   }
   if (target === root || !inside(root, target)) {

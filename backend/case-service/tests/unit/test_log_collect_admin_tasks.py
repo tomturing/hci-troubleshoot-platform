@@ -30,6 +30,41 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+@pytest.mark.asyncio
+async def test_collection_intents_keep_ordered_modules_and_scenario(monkeypatch):
+    ticket = "Q2026010100001"
+    observed = {}
+
+    async def fake_fetch(sql, params):
+        observed["sql"] = sql
+        observed["params"] = params
+        return [
+            {
+                "task_id": "new",
+                "case_id": ticket,
+                "modules": ["network", "storage"],
+                "scenario": None,
+                "task_source": "log_server_manual",
+            },
+            {
+                "task_id": "old",
+                "case_id": ticket,
+                "modules": ["core"],
+                "scenario": {"kind": "custom"},
+                "task_source": "platform",
+            },
+        ]
+
+    monkeypatch.setattr(routes, "_fetch", fake_fetch)
+    response = await routes.collection_intents(ticket)
+    assert observed["params"] == {"case_id": ticket}
+    assert "ORDER BY created_at DESC LIMIT 100" in observed["sql"]
+    assert [task["task_id"] for task in response["tasks"]] == ["old", "new"]
+    assert response["tasks"][0]["modules"] == ["core"]
+    assert response["tasks"][0]["scenario"] == {"kind": "custom"}
+    assert response["tasks"][1]["task_source"] == "log_server_manual"
+
+
 def test_filters_are_parameterized():
     now = _now()
     where, params = routes._build_filters(

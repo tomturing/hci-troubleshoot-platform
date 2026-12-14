@@ -6,6 +6,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { createGunzip, createZstdDecompress } from 'node:zlib'
 import { caseAgent } from './case-agent.mjs'
 import { remoteInventoryPaths, resolveRemoteEvidenceContext, runRemoteOp } from './remote-evidence.mjs'
+import { dumpAnalyze, packetAnalyze, vdiCheck } from './specialized-tools.mjs'
+import { bundleMap, collectorManifest } from './bundle-map.mjs'
 
 export const name = 'hci-weknora-evidence-tools'
 export const inject = ['tools']
@@ -18,7 +20,43 @@ const MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024
 const MAX_ARCHIVE_STREAM_BYTES = 2 * 1024 * 1024 * 1024
 const DEFAULT_ARCHIVE_TIME_MS = 20000
 const MAX_INVENTORY_CACHE_ENTRIES = 4
+const INVENTORY_CACHE_TTL_MS = 15_000
 const inventoryCache = new Map()
+const analysisLeaseCache = new Map()
+
+async function protectActiveHciReading(root, owner) {
+  const url = process.env.DSH_TICKET_SYNC_LEASE_URL?.trim()
+  const token = process.env.DSH_TICKET_SYNC_LEASE_TOKEN?.trim()
+  if (!url && !token) return
+  if (!url || !token) throw new Error('DSH ticket-sync lease URL and token must be configured together')
+  const ticketId = basename(root)
+  if (!/^Q\d{13}$/u.test(ticketId)) return
+  let hasHci = false
+  for (const candidate of ['hci', 'log_list.json']) {
+    try { await stat(resolve(root, candidate)); hasHci = true; break } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+  if (!hasHci) {
+    const handle = await opendir(root)
+    try { for await (const entry of handle) if (entry.name.startsWith('sp_')) { hasHci = true; break } }
+    finally { await handle.close().catch(() => undefined) }
+  }
+  if (!hasHci) return
+  const sessionId = String(owner?.id ?? owner?.session?.header?.id ?? '')
+  if (!sessionId) throw new Error('Analysis lease needs a bound session id')
+  const leaseId = createHash('sha256').update(sessionId).digest('hex').slice(0, 32)
+  const key = `${root}\0${leaseId}`
+  if ((analysisLeaseCache.get(key) ?? 0) > Date.now() - 60_000) return
+  const response = await fetch(`${url.replace(/\/$/u, '')}/materials/${ticketId}/analysis-lease`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', 'x-ticket-lease-token': token },
+    body: JSON.stringify({ leaseId, ttlSeconds: 7200 }),
+    signal: AbortSignal.timeout(5000),
+  })
+  if (!response.ok) throw new Error(`Ticket analysis lease failed (${response.status})`)
+  analysisLeaseCache.set(key, Date.now())
+}
 
 function hash(value) {
   return createHash('sha256').update(value).digest('hex')
@@ -83,13 +121,16 @@ export async function resolveEvidenceRoots(agent, config = {}) {
     if (target === workspace || !inside(workspace, target)) {
       throw new Error('WeCom task directory resolves outside its workspace')
     }
+    await protectActiveHciReading(target, owner)
     const sourceRoot = typeof bound?.materializedPath === 'string' && bound.materializedPath.trim()
       ? await checkedDirectory(bound.materializedPath, 'HCI rule workspace root') : undefined
     return { root: target, sourceRoot }
   }
   if (config.allowFallbackSupportRoot === true
     && typeof config.fallbackSupportRoot === 'string' && config.fallbackSupportRoot.trim()) {
-    return { root: await checkedDirectory(config.fallbackSupportRoot, 'HCI fallback support root'), sourceRoot: undefined }
+    const root = await checkedDirectory(config.fallbackSupportRoot, 'HCI fallback support root')
+    await protectActiveHciReading(root, owner)
+    return { root, sourceRoot: undefined }
   }
   throw new Error('This session has no bound support package. Bind a WeCom task directory or configure HCI_SUPPORT_ROOT for standalone testing.')
 }
@@ -171,6 +212,8 @@ async function buildInventory(root, sourceRoot, directory = '', afterPath = '', 
       entries.sort((left, right) => sortKey(left) < sortKey(right) ? -1 : sortKey(left) > sortKey(right) ? 1 : 0)
       for (const entry of entries) {
         const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
+        if (relativePath === 'vdi/.batches' && !directory.startsWith('vdi/.batches')) continue
+        if (relativePath === 'hci/.collection-batches' && !directory.startsWith('hci/.collection-batches')) continue
         // 直接剪掉游标之前的子树，使清单上限后的文件也能接续发现。
         if ((relativePath + (entry.isDirectory() ? '/' : '')) < afterPath
           && (!entry.isDirectory() || !afterPath.startsWith(relativePath + '/'))) continue
@@ -220,7 +263,7 @@ async function inventoryPaths(root, sourceRoot, matcher = () => true, refresh = 
   if (refresh) {
     for (const cachedKey of inventoryCache.keys()) if (cachedKey.startsWith(`${root}\0${sourceRoot ?? ''}\0`)) inventoryCache.delete(cachedKey)
   }
-  // 同步完成标记变化或目录被原子替换时丢弃旧清单；未标记的嵌套修改由 refresh 显式刷新。
+  // 同步标记变化或目录替换立即失效；人工向 VDI 深层补文件时由短时限兜底。
   const fingerprint = info => info ? `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}` : ''
   const rootInfo = await stat(root)
   let markerInfo
@@ -229,12 +272,12 @@ async function inventoryPaths(root, sourceRoot, matcher = () => true, refresh = 
   }
   const generation = `${fingerprint(rootInfo)}\0${fingerprint(markerInfo)}`
   let cached = inventoryCache.get(key)
-  if (cached?.generation !== generation) {
+  if (cached?.generation !== generation || (cached && Date.now() - cached.createdAt >= INVENTORY_CACHE_TTL_MS)) {
     inventoryCache.delete(key)
     while (inventoryCache.size >= MAX_INVENTORY_CACHE_ENTRIES) {
       inventoryCache.delete(inventoryCache.keys().next().value)
     }
-    cached = { generation, pending: buildInventory(root, sourceRoot, directory, afterPath, entryLimit) }
+    cached = { generation, createdAt: Date.now(), pending: buildInventory(root, sourceRoot, directory, afterPath, entryLimit) }
     inventoryCache.set(key, cached)
   }
   let found
@@ -262,7 +305,7 @@ function ruleRelativePath(value) {
   return typeof value === 'string' && value.startsWith('knowledge/') ? value.slice('knowledge/'.length) : value
 }
 
-async function resolveSourceFile(roots, inputPath) {
+export async function resolveSourceFile(roots, inputPath) {
   const path = relativePath(inputPath)
   const lexical = resolve(roots.root, path)
   if (!inside(roots.root, lexical)) throw new Error('Source path escapes the analysis root')
@@ -1052,19 +1095,32 @@ export function definitions(config = {}) {
         column_start: { type: 'integer' }, max_chars: { type: 'integer' },
       }, required: ['path'], additionalProperties: false,
     }, assetRead),
-    definition('support_inventory', 'Discover files only in this session\'s bound HCI support package. Reuse the cached file list; set refresh=true after material changes.', {
+    definition('support_inventory', 'Discover files in this session\'s bound HCI/VDI case directory. Refresh after material changes; the inventory cache also expires after 15 seconds.', {
       type: 'object', properties: {
         pattern: { type: 'string' }, directory: { type: 'string', description: 'Relative node/subdirectory to prune traversal before inventory limits.' }, after_path: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' }, refresh: { type: 'boolean' },
         entry_limit: { type: 'integer', minimum: 1, maximum: MAX_FILES },
       }, additionalProperties: false,
     }, inventory, config),
-    definition('support_read', 'Read UTF-8 source lines from this session\'s bound HCI support package and return an E citation.', {
+    definition('support_bundle_map', 'Classify HCI/VDI source paths and file availability within this bound case. Directory names are navigation clues.', {
+      type: 'object', properties: {
+        pattern: { type: 'string' }, directory: { type: 'string' }, after_path: { type: 'string' },
+        offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
+        refresh: { type: 'boolean' },
+        entry_limit: { type: 'integer', minimum: 1, maximum: MAX_FILES },
+      }, additionalProperties: false,
+    }, bundleMap, config),
+    definition('support_collect_manifest', 'Summarize bounded per-node log_collect action results from a bound log_list.json. Navigation only; read original records before citing.', {
+      type: 'object', properties: {
+        path: { type: 'string', pattern: '^(?:log_list\\.json|hci/log_list\\.json|hci/\\.collection-batches/[0-9]+-[0-9]+/log_list\\.json)$' },
+      }, additionalProperties: false,
+    }, collectorManifest, config),
+    definition('support_read', 'Read UTF-8 source lines from this session\'s bound HCI/VDI case directory and return an E citation.', {
       type: 'object', properties: {
         path: { type: 'string' }, start_line: { type: 'integer' }, line_count: { type: 'integer' },
         column_start: { type: 'integer' }, max_chars: { type: 'integer' },
       }, required: ['path'], additionalProperties: false,
     }, read, config),
-    definition('support_search', 'Literal search in this session\'s bound HCI support package. A hit is navigation and must be read.', {
+    definition('support_search', 'Literal search in this session\'s bound HCI/VDI case directory. A hit is navigation and must be read.', {
       type: 'object', properties: {
         query: { type: 'string' }, queries: { type: 'array', items: { type: 'string' }, maxItems: 20 },
         match_mode: { type: 'string', enum: ['any', 'all'] }, pattern: { type: 'string' },
@@ -1104,6 +1160,25 @@ export function definitions(config = {}) {
         params: { type: 'array', items: { type: ['string', 'number', 'null'] }, maxItems: 50 }, limit: { type: 'integer' },
       }, required: ['path', 'sql'], additionalProperties: false,
     }, sqliteQuery, config),
+    definition('support_packet_analyze', 'Analyze selected PCAP/PCAPNG frames from the bound support package. Returns bounded source-backed packet observations.', {
+      type: 'object', properties: {
+        path: { type: 'string' }, ip: { type: 'string' }, port: { type: 'integer' },
+        max_packets: { type: 'integer', minimum: 1, maximum: 20000 },
+      }, required: ['path'], additionalProperties: false,
+    }, (roots, args) => packetAnalyze(roots, args, config), config),
+    definition('support_dump_analyze', 'Analyze one bound Windows dump offline and return bounded source-backed findings.', {
+      type: 'object', properties: {
+        path: { type: 'string' }, header_only: { type: 'boolean' },
+      }, required: ['path'], additionalProperties: false,
+    }, (roots, args) => dumpAnalyze(roots, args, config), config),
+    definition('support_vdi_check', 'Run one bounded VDI skill candidate check against one authorized log. Read original lines before citing.', {
+      type: 'object', properties: {
+        path: { type: 'string' },
+        skill: { type: 'string', enum: ['vdc-addomain-analyzer', 'vdc-admin-analyzer', 'vdc-authproxy-analyzer',
+          'vdc-cluster-analyzer', 'vdi-pc-analyzer', 'vdi-vdesk-diskmap-analyzer', 'vdi-win-boot-repair'] },
+        terminal: { type: 'string' },
+      }, required: ['path', 'skill', 'terminal'], additionalProperties: false,
+    }, (roots, args) => vdiCheck(roots, args, config), config),
   ]
 }
 

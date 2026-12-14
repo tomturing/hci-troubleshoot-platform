@@ -1,0 +1,38 @@
+services:
+  analyzer:
+    image: windump-linux:0.1.0
+    pull_policy: never
+    platform: linux/amd64
+    user: "${LOCAL_UID:-65534}:${LOCAL_GID:-65534}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      WINDUMP_NETWORK_ISOLATED: '1'
+      WINDUMP_REPORT_DIR: /reports
+    tmpfs:
+      - /tmp:rw,size=2g,mode=1777
+    volumes:
+      - ./resources:/resources:ro
+      - ./resources/manifests:/resources/manifests
+      - ./dumps:/dumps:ro
+      - ./reports:/reports
+    mem_limit: 4g
+    pids_limit: 128
+  collector:
+    image: windump-linux:0.1.0
+    pull_policy: never
+    platform: linux/amd64
+    user: "${LOCAL_UID:-65534}:${LOCAL_GID:-65534}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,size=2g,mode=1777
+    volumes:
+      - ./resources:/resources
+      - ./dumps:/dumps:ro
+      - ./inputs:/inputs:ro
+    mem_limit: 4g
