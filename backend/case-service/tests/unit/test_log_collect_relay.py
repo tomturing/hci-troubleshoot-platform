@@ -14,6 +14,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from app.services.log_collect_relay_service import (
+    ArchiveAlreadyExistsError,
     LogCollectRelayService,
     RelayDrainingError,
     SangforRelayClient,
@@ -1476,9 +1477,7 @@ async def test_confirm_archive_keeps_observed_size_untrusted(storage, monkeypatc
     task, _ = _make_task(storage, case_id, b"01234567")
     task.archive_size = 8
     task.created_at = datetime.now(UTC) - timedelta(minutes=2)
-    service = LogCollectRelayService(
-        make_factory(_FakeResult()), storage, SangforRelayClient("http://relay")
-    )
+    service = LogCollectRelayService(make_factory(_FakeResult()), storage, SangforRelayClient("http://relay"))
 
     async with make_client(handler) as http:
         snapshot = await service._confirm_archive(task, http, f"{case_id}.zip")
@@ -1625,3 +1624,139 @@ async def test_run_skips_upload_when_server_already_done(storage, monkeypatch):
 
     assert calls["chunk"] == 0
     assert finished["status"] == "success"
+
+
+# ── init_upload 409 duplicate_archive：同 sha256 归档已落盘 ──────────────────
+
+
+async def test_init_upload_409_duplicate_raises_structured_error():
+    """5888 返回 duplicate_archive 时转成结构化异常，带 size/reason 供上层判定。"""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409,
+            json={
+                "error": "duplicate_archive",
+                "reason": "sha256_matched",
+                "stored_name": "Q1.zip",
+                "size": 20,
+                "mtime": 1797228146,
+            },
+        )
+
+    client = SangforRelayClient("http://relay/")
+    async with make_client(handler) as http:
+        with pytest.raises(ArchiveAlreadyExistsError) as exc:
+            await client.init_upload(http, "Q1.zip", 20)
+
+    assert exc.value.size == 20
+    assert exc.value.reason == "sha256_matched"
+    assert exc.value.stored_name == "Q1.zip"
+
+
+async def test_init_upload_409_non_duplicate_still_raises_http():
+    """非 duplicate_archive 的 409（如会话终态）不能被误判成归档已存在。"""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, json={"error": "Upload already done"})
+
+    client = SangforRelayClient("http://relay/")
+    async with make_client(handler) as http:
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.init_upload(http, "Q1.zip", 20)
+
+
+async def test_run_skips_upload_when_archive_already_present(storage, monkeypatch):
+    """同 sha256 规范名已落盘：跳过分片与会话轮询，仍做链尾确认后置 success。
+
+    对应 Q2026121400485：人工上传早于 relay 37 分钟发布同包，relay init_upload
+    被 409 duplicate_archive 拒绝。修复后不能再无限重传，也不能跳过 archive_status。
+    """
+    case_id = "Q2026121400485"
+    task, _ = _make_task(storage, case_id, b"01234567")
+    calls = {"chunk": 0, "await_archive": 0, "archive_status": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/init_upload":
+            return httpx.Response(
+                409,
+                json={
+                    "error": "duplicate_archive",
+                    "reason": "sha256_matched",
+                    "stored_name": f"{case_id}.zip",
+                    "size": 8,
+                },
+            )
+        if request.url.path == "/upload_chunk":
+            calls["chunk"] += 1
+            return httpx.Response(200, json={"status": "complete"})
+        if request.url.path.startswith("/upload_status/"):
+            calls["await_archive"] += 1
+            return httpx.Response(404, json={"error": "expired"})
+        if request.url.path == "/archive_status":
+            calls["archive_status"] += 1
+            return httpx.Response(
+                200,
+                json={"found": True, "size": 8, "mtime": int(datetime.now(UTC).timestamp())},
+            )
+        return httpx.Response(500)
+
+    _patch_http_transport(monkeypatch, handler)
+    service = LogCollectRelayService(
+        make_factory(_FakeResult(scalar=task)), storage, SangforRelayClient("http://relay")
+    )
+    finished: dict = {}
+    service._finish = AsyncMock(
+        side_effect=lambda task_id, status, error=None, archive_confirmation=None: finished.update(
+            status=status, confirmation=archive_confirmation
+        )
+    )
+
+    await service.run(task.task_id)
+
+    assert calls["chunk"] == 0, "同包已落盘不应重传分片"
+    assert calls["await_archive"] == 0, "没有本次会话，不应轮询 upload_status"
+    assert calls["archive_status"] >= 1, "必须走权威落盘核验"
+    assert finished["status"] == "success"
+    assert finished["confirmation"]["verified"] is True
+
+
+async def test_run_fails_on_duplicate_with_size_mismatch(storage, monkeypatch):
+    """同名但落盘体积与本次不同：不能当成交付成功，必须失败。
+
+    对抗性边界：duplicate_archive 只证明"有同 sha256 的包"，若服务端回的 size
+    与本次要发的不一致，说明响应不可信或场景异常，宁可失败也不能误判。
+    """
+    case_id = "Q2026121400486"
+    task, _ = _make_task(storage, case_id, b"01234567")  # 本次 size=8
+    finished: dict = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/init_upload":
+            return httpx.Response(
+                409,
+                json={
+                    "error": "duplicate_archive",
+                    "reason": "sha256_matched",
+                    "stored_name": f"{case_id}.zip",
+                    "size": 999,  # 与本次 8 字节不符
+                },
+            )
+        return httpx.Response(500)
+
+    _patch_http_transport(monkeypatch, handler)
+    service = LogCollectRelayService(
+        make_factory(_FakeResult(scalar=task)), storage, SangforRelayClient("http://relay")
+    )
+    service._finish = AsyncMock(
+        side_effect=lambda task_id, status, error=None, archive_confirmation=None, error_code=None: finished.update(
+            status=status, error=error, error_code=error_code
+        )
+    )
+
+    # size 不符时 _run_with_retry 落 failed 终态后仍向上抛（既有设计）。
+    with pytest.raises(SangforRelayError):
+        await service.run(task.task_id)
+
+    assert finished.get("status") == "failed"
+    assert "落盘=999" in (finished.get("error") or "")

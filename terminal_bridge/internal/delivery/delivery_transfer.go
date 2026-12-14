@@ -314,10 +314,13 @@ func (r *deliveryRunner) prepareDirect(ctx context.Context, session NodeSession,
 		)
 	}
 	if !*probed.Exists {
-		return &deliveryFatalError{reason: fmt.Sprintf(
-			"节点上已确认没有源包（%s）：%s；重试无意义，请重新采集后再交付",
-			sourcePath, firstNonEmpty(probed.Diag, "命令已执行且明确报文件不存在"),
-		)}
+		return &deliveryFatalError{
+			code: logcontract.ErrTransferArchiveMissing,
+			reason: fmt.Sprintf(
+				"节点上已确认没有源包（%s）：%s；重试无意义，请重新采集后再交付",
+				sourcePath, firstNonEmpty(probed.Diag, "命令已执行且明确报文件不存在"),
+			),
+		}
 	}
 	if probed.Size <= 0 {
 		return fmt.Errorf(
@@ -834,25 +837,34 @@ func (r *deliveryRunner) pull(ctx context.Context, session NodeSession, job *del
 // 返回的错误一律是 fatal：源包内容已经变了，重试只会重复拉一遍。
 func verifyPulledIntegrity(sourceSHA, sourceMD5, localSHA, localMD5 string, written, expected int64) error {
 	if expected > 0 && written != expected {
-		return &deliveryFatalError{reason: fmt.Sprintf(
-			"拉取字节数与源包不一致：期望 %d，实际 %d；节点上的包可能已被覆盖或截断，请重新采集后再交付",
-			expected, written,
-		)}
+		return &deliveryFatalError{
+			code: logcontract.ErrTransferSourceStillWriting,
+			reason: fmt.Sprintf(
+				"拉取字节数与源包不一致：期望 %d，实际 %d；节点上的包可能已被覆盖或截断，请重新采集后再交付",
+				expected, written,
+			),
+		}
 	}
 	if sourceSHA != "" {
 		if !strings.EqualFold(sourceSHA, localSHA) {
-			return &deliveryFatalError{reason: fmt.Sprintf(
-				"源包完整性校验失败：节点 SHA-256 %s，本地副本 %s；已丢弃本地残包，需重新采集后再交付",
-				sourceSHA, localSHA,
-			)}
+			return &deliveryFatalError{
+				code: logcontract.ErrTransferSourceStillWriting,
+				reason: fmt.Sprintf(
+					"源包完整性校验失败：节点 SHA-256 %s，本地副本 %s；已丢弃本地残包，需重新采集后再交付",
+					sourceSHA, localSHA,
+				),
+			}
 		}
 		return nil
 	}
 	if sourceMD5 != "" && !strings.EqualFold(sourceMD5, localMD5) {
-		return &deliveryFatalError{reason: fmt.Sprintf(
-			"源包完整性校验失败：节点 MD5 %s，本地副本 %s；已丢弃本地残包，需重新采集后再交付",
-			sourceMD5, localMD5,
-		)}
+		return &deliveryFatalError{
+			code: logcontract.ErrTransferSourceStillWriting,
+			reason: fmt.Sprintf(
+				"源包完整性校验失败：节点 MD5 %s，本地副本 %s；已丢弃本地残包，需重新采集后再交付",
+				sourceMD5, localMD5,
+			),
+		}
 	}
 	return nil
 }
@@ -1134,7 +1146,10 @@ func (r *deliveryRunner) complete(ctx context.Context, job *deliveryJob) error {
 		if len(detail) > 400 {
 			detail = detail[:400]
 		}
-		return &deliveryFatalError{reason: fmt.Sprintf("平台收尾校验未通过（HTTP %d）：%s", response.StatusCode, detail)}
+		return &deliveryFatalError{
+			code:   logcontract.ErrTransferArchiveUnverified,
+			reason: fmt.Sprintf("平台收尾校验未通过（HTTP %d）：%s", response.StatusCode, detail),
+		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return platformStatusError("平台收尾失败", response.StatusCode)
