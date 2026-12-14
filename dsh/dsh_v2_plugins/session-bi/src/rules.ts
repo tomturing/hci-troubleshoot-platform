@@ -289,7 +289,7 @@ export class RulePackageStore implements SessionOpsRuntime {
     ]
     if (directory !== undefined) sections.push(`本次案件目录：${directory}`)
     if (materializedPath !== undefined) {
-      sections.push(`本次会话规则目录：${materializedPath}。规则文件只属于当前规则版本；现场日志通过会话工作区的 logs 软链接读取。请优先读取该规则目录。`)
+      sections.push(`本次会话规则包目录：${materializedPath}。规则文件只属于当前规则版本；现场日志通过会话工作区的 logs 软链接读取。请优先读取该规则包。已知知识规则位于其 knowledge/ 子目录，但 rule_inventory / rule_read 的路径已经以该 knowledge/ 目录为根：请使用 logs/INDEX.md 这类相对路径，不要再写 knowledge/ 前缀（写成 knowledge/logs/INDEX.md 会被当成 knowledge/knowledge/logs/INDEX.md 而读取失败）。`)
       const references = await listAssetReferenceFiles(root)
       if (references.length > 0) sections.push(`规则包参考资料（脚本/数据表，位于分析目录 assets/ 下）：${references.join('、')}。可用只读文件工具按需读取。`)
     }

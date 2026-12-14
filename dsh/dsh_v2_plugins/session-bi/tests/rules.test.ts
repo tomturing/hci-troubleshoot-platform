@@ -27,6 +27,10 @@ describe('RulePackageStore', () => {
       const prepared = await rules.prepareWebSession('web-session', '目录：Q2026112601073；问题：备份失败')
       expect(prepared?.materializationMode).toBe('linked')
       expect(rules.sessionTask('web-session')).toMatchObject({ directory: await realpath(task), materializedPath: prepared?.materializedPath })
+      // 提示词必须讲清 rule_inventory / rule_read 以 knowledge/ 为根，避免 agent 把
+      // knowledge/ 再拼一遍，读出 knowledge/knowledge/logs/INDEX.md 这类不存在的路径。
+      expect(prepared?.prompt).toContain('rule_inventory / rule_read 的路径已经以该 knowledge/ 目录为根')
+      expect(prepared?.prompt).toContain('不要再写 knowledge/ 前缀')
       expect(await readFile(join(prepared!.materializedPath!, 'AGENTS.md'), 'utf8')).toContain('# Rules')
       await expect(rules.prepareWebSession('outside', '目录：Q2026112601074；问题：备份失败')).rejects.toThrow()
       expect(records.get('outside')).toBeUndefined()
