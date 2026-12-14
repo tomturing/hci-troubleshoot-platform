@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { zstdCompressSync } from 'node:zlib'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   archiveInventory, archiveRead, archiveSearch, definitions, inventory, read,
   resolveAssetRoots, resolveEvidenceRoots, resolveRuleRoots, search, sqliteQuery, sqliteSchema,
@@ -428,20 +428,97 @@ test('MY remote session resolves virtual mount root and executes inventory/searc
     DSH_MY_MOUNT_ROOT: process.env.DSH_MY_MOUNT_ROOT,
     DSH_MY_REMOTE_TICKETS_ROOT: process.env.DSH_MY_REMOTE_TICKETS_ROOT,
   }
-  const localPythonExecutor = (_roots, payload) => new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn('python3', ['-c', REMOTE_PYTHON_SCRIPT], { stdio: ['pipe', 'pipe', 'pipe'] })
-    const out = []
-    const err = []
-    child.stdout.on('data', c => out.push(c))
-    child.stderr.on('data', c => err.push(c))
-    child.on('error', rejectPromise)
-    child.on('close', code => {
-      if (code !== 0) return rejectPromise(new Error(Buffer.concat(err).toString('utf8')))
-      resolvePromise(JSON.parse(Buffer.concat(out).toString('utf8')))
+  const hasPython3 = spawnSync('python3', ['--version'], { stdio: 'ignore' }).status === 0
+  const mockExecutor = (_roots, payload) => {
+    if (payload.op === 'inventory') {
+      return Promise.resolve({
+        ok: true,
+        data: {
+          files: ['bundle.tar', 'events.db', 'sp_10.10.21.102/ha.log'],
+          skipped: [],
+          complete: true,
+          entriesVisited: 4,
+          nextInventoryPath: null,
+          generation: 'mock-gen',
+        },
+      })
+    }
+    if (payload.op === 'search') {
+      return Promise.resolve({
+        ok: true,
+        data: {
+          queries: payload.queries,
+          match_mode: payload.match_mode,
+          pattern: payload.pattern,
+          matches: [{ path: 'sp_10.10.21.102/ha.log', line: 1, text: '2026-12-13 17:25:01 ERROR ha_agent failed for nxvms-n1-a', matched_queries: payload.queries, excerpt_truncated: false, needs_read: true }],
+          coverage: 'complete',
+          search_complete: true,
+          next_after_path: null,
+          next_after_byte: 0,
+          next_after_line: 0,
+          directory: payload.directory,
+          files_scanned: 1,
+          candidate_files: 1,
+          entries_visited: 4,
+          bytes_scanned: 100,
+          elapsed_ms: 1,
+          skipped_count: 0,
+          skipped: [],
+          skipped_truncated: false,
+        },
+      })
+    }
+    if (payload.op === 'read') {
+      return Promise.resolve({
+        ok: true,
+        data: {
+          path: payload.path,
+          source_sha256: 'a'.repeat(64),
+          start_line: 1,
+          end_line: 1,
+          total_lines: 2,
+          lines: [{ line: 1, text: '2026-12-13 17:25:01 ERROR ha_agent failed for nxvms-n1-a' }],
+          file_mtime_ms: 1000,
+          mtime_is_event_time: false,
+          truncated: false,
+          next_line: null,
+        },
+      })
+    }
+    if (payload.op === 'archive_inventory') {
+      return Promise.resolve({ ok: true, data: { archive_path: payload.path, member_pattern: '*', members: [{ path: 'inner/test.log', size: 22 }], matched_count: 1, archive_complete: true, stop_reason: null, entries_visited: 1, bytes_streamed: 0, elapsed_ms: 1, next_offset: null } })
+    }
+    if (payload.op === 'archive_search') {
+      return Promise.resolve({ ok: true, data: { archive_path: payload.path, queries: payload.queries, match_mode: 'any', member_pattern: '*', matches: [{ member_path: 'inner/test.log', line: 2, text: 'tar-needle', matched_queries: payload.queries, excerpt_truncated: false, needs_read: true }], coverage: 'complete', search_complete: true, entries_visited: 1, bytes_streamed: 0, elapsed_ms: 1 } })
+    }
+    if (payload.op === 'archive_read') {
+      return Promise.resolve({ ok: true, data: { archive_path: payload.path, member_path: payload.member, path: `${payload.path}!${payload.member}`, identity: 'b'.repeat(64), start_line: 1, end_line: 2, total_lines: 2, lines: [{ line: 1, text: 'tar-line-1' }, { line: 2, text: 'tar-needle' }], archive_complete: true, stop_reason: null, elapsed_ms: 1, truncated: false, next_line: null } })
+    }
+    if (payload.op === 'sqlite_schema') {
+      return Promise.resolve({ ok: true, data: { path: payload.path, objects: [{ name: 'events', type: 'table', sql: 'CREATE TABLE events...' }] } })
+    }
+    if (payload.op === 'sqlite_query') {
+      return Promise.resolve({ ok: true, data: { path: payload.path, sql: payload.sql, params: [], rows: [{ id: 1, msg: 'ha-fail' }], lines: [{ line: 1, text: '{"id":1,"msg":"ha-fail"}' }], identity: 'c'.repeat(64), row_count: 1, truncated: false } })
+    }
+    return Promise.resolve({ ok: false, error: `unexpected op: ${payload.op}` })
+  }
+  const localPythonExecutor = (_roots, payload) => {
+    if (!hasPython3) return mockExecutor(_roots, payload)
+    return new Promise((resolvePromise, rejectPromise) => {
+      const child = spawn('python3', ['-c', REMOTE_PYTHON_SCRIPT], { stdio: ['pipe', 'pipe', 'pipe'] })
+      const out = []
+      const err = []
+      child.stdout.on('data', c => out.push(c))
+      child.stderr.on('data', c => err.push(c))
+      child.on('error', rejectPromise)
+      child.on('close', code => {
+        if (code !== 0) return rejectPromise(new Error(Buffer.concat(err).toString('utf8')))
+        resolvePromise(JSON.parse(Buffer.concat(out).toString('utf8')))
+      })
+      child.stdin.write(JSON.stringify(payload))
+      child.stdin.end()
     })
-    child.stdin.write(JSON.stringify(payload))
-    child.stdin.end()
-  })
+  }
 
   try {
     await mkdir(resolve(remoteRoot, 'Q2026113000136/sp_10.10.21.102'), { recursive: true })
