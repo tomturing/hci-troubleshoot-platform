@@ -10,7 +10,7 @@ import {
   archiveInventory, archiveRead, archiveSearch, definitions, inventory, read,
   resolveAssetRoots, resolveEvidenceRoots, resolveRuleRoots, search, sqliteQuery, sqliteSchema,
 } from '../integration/evidence-tools.mjs'
-import { REMOTE_PYTHON_SCRIPT, resetRemoteEvidenceStateForTest } from '../integration/remote-evidence.mjs'
+import { REMOTE_PYTHON_SCRIPT, buildRemoteSshArgs, resetRemoteEvidenceStateForTest } from '../integration/remote-evidence.mjs'
 
 function tar(entries) {
   const blocks = []
@@ -613,4 +613,11 @@ test('MY remote SSH transport error opens 60s circuit breaker', async () => {
     if (prevEnabled === undefined) delete process.env.DSH_MY_REMOTE_ENABLED
     else process.env.DSH_MY_REMOTE_ENABLED = prevEnabled
   }
+})
+
+test('buildRemoteSshArgs encodes python script as single-line base64 safe for remote shell', () => {
+  const args = buildRemoteSshArgs({ sshConfig: '/tmp/dsh-ssh/config', sshAlias: 'my-acli' })
+  const remoteCmd = args.at(-1)
+  assert.equal(remoteCmd.includes('\n'), false)
+  assert.match(remoteCmd, /^python3 -c 'import base64;exec\(base64\.b64decode\("[A-Za-z0-9+/=]+"\)+\)'$/)
 })

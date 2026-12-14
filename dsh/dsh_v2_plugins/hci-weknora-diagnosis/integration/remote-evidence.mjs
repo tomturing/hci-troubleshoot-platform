@@ -719,20 +719,28 @@ if __name__ == "__main__":
     main()
 `
 
+const REMOTE_PYTHON_SCRIPT_B64 = Buffer.from(REMOTE_PYTHON_SCRIPT, 'utf8').toString('base64')
+
+export function buildRemoteSshArgs(roots) {
+  const args = []
+  if (roots?.sshConfig) args.push('-F', roots.sshConfig)
+  args.push(
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=30',
+    '-o', 'ServerAliveCountMax=3',
+    '-o', 'ControlMaster=auto',
+    '-o', 'ControlPersist=10m',
+    roots?.sshAlias || 'my-acli',
+    // SSH 会把远端参数拼接后交由远端 login shell 解析；Base64 编码可彻底避免换行和引号被拆散。
+    `python3 -c 'import base64;exec(base64.b64decode("${REMOTE_PYTHON_SCRIPT_B64}"))'`,
+  )
+  return args
+}
+
 function defaultSshExecutor(roots, payload, timeoutMs = DEFAULT_REMOTE_TIMEOUT_MS) {
   return new Promise((resolvePromise, rejectPromise) => {
-    const args = []
-    if (roots.sshConfig) args.push('-F', roots.sshConfig)
-    args.push(
-      '-o', 'BatchMode=yes',
-      '-o', 'ConnectTimeout=10',
-      '-o', 'ServerAliveInterval=30',
-      '-o', 'ServerAliveCountMax=3',
-      '-o', 'ControlMaster=auto',
-      '-o', 'ControlPersist=10m',
-      roots.sshAlias || 'my-acli',
-      'python3', '-c', REMOTE_PYTHON_SCRIPT,
-    )
+    const args = buildRemoteSshArgs(roots)
 
     const child = spawn('ssh', args, { stdio: ['pipe', 'pipe', 'pipe'] })
     const stdoutChunks = []
