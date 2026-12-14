@@ -243,6 +243,14 @@ function relativePath(value) {
   return parts.join('/')
 }
 
+// 规则工具的路径基准就是规则包的 knowledge/ 子目录；会话提示词把规则文件标注为
+// knowledge/...，agent 容易把这个前缀也带进入参，拼出 knowledge/knowledge/...
+// 后误报「文件不存在」。与 assets/ 前缀处理保持一致：入参容忍该前缀，工具内部按
+// 相对 knowledge/ 根的路径解析。
+function ruleRelativePath(value) {
+  return typeof value === 'string' && value.startsWith('knowledge/') ? value.slice('knowledge/'.length) : value
+}
+
 async function resolveSourceFile(roots, inputPath) {
   const path = relativePath(inputPath)
   const lexical = resolve(roots.root, path)
@@ -870,7 +878,7 @@ function assetDefinition(name, description, parameters, operation) {
 }
 
 async function ruleInventory(roots, args) {
-  const result = await inventory(roots, args)
+  const result = await inventory(roots, { ...args, pattern: ruleRelativePath(args.pattern) })
   return {
     rule_root: roots.root,
     pattern: result.pattern,
@@ -882,7 +890,7 @@ async function ruleInventory(roots, args) {
 }
 
 async function ruleRead(roots, args) {
-  const result = await read(roots, args)
+  const result = await read(roots, { ...args, path: ruleRelativePath(args.path) })
   return {
     rule_path: result.path,
     start_line: result.start_line,
@@ -925,12 +933,12 @@ async function assetRead(roots, args) {
 
 export function definitions(config = {}) {
   return [
-    ruleDefinition('rule_inventory', 'List Markdown guidance in this session\'s materialized rule package. Rule text is methodology, not current-case evidence.', {
+    ruleDefinition('rule_inventory', 'List Markdown guidance under knowledge/ in this session\'s materialized rule package. Paths are relative to knowledge/; a leading knowledge/ is accepted. Rule text is methodology, not current-case evidence.', {
       type: 'object', properties: {
         pattern: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' },
       }, additionalProperties: false,
     }, ruleInventory),
-    ruleDefinition('rule_read', 'Read Markdown guidance from this session\'s materialized rule package. This does not create an E evidence citation.', {
+    ruleDefinition('rule_read', 'Read Markdown guidance under knowledge/ from this session\'s materialized rule package. Use paths returned by rule_inventory (relative to knowledge/, or optionally prefixed with knowledge/). This does not create an E evidence citation.', {
       type: 'object', properties: {
         path: { type: 'string' }, start_line: { type: 'integer' }, line_count: { type: 'integer' },
         column_start: { type: 'integer' }, max_chars: { type: 'integer' },

@@ -229,6 +229,13 @@ test('rule tools read only the materialized knowledge tree without producing E e
     const result = await registered.find(item => item.name.endsWith('rule_read')).execute({ path: 'logs/IMPORT_RESTORE.md' }, { agent })
     assert.equal(result.lines[0].text, '# 导入还原')
     assert.equal('citation_id' in result, false)
+    // 会话提示词把文件标注为 knowledge/...，agent 常把该前缀带进入参；
+    // 工具以 knowledge/ 为根，必须容忍重复的 knowledge/ 前缀而不是拼成 knowledge/knowledge/。
+    const listedWithPrefix = await registered.find(item => item.name.endsWith('rule_inventory')).execute({ pattern: 'knowledge/logs/*.md' }, { agent })
+    assert.deepEqual(listedWithPrefix.files, ['logs/IMPORT_RESTORE.md'])
+    const resultWithPrefix = await registered.find(item => item.name.endsWith('rule_read')).execute({ path: 'knowledge/logs/IMPORT_RESTORE.md' }, { agent })
+    assert.equal(resultWithPrefix.lines[0].text, '# 导入还原')
+    assert.equal(resultWithPrefix.rule_path, 'logs/IMPORT_RESTORE.md')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
