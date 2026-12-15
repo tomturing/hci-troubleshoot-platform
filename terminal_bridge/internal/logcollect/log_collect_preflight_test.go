@@ -196,6 +196,47 @@ func TestFailureSnapshotKeepsRuntimeProgressEvidence(t *testing.T) {
 	}
 }
 
+// SSH 认证失败必须在写清单之前就出 LC-SPC-007，而不是被压成「插件不完整」。
+//
+// 现场 Q2026121500811：27.60 免密不可用，用户在 4 次下发里只看到
+// 「场景清单写入未通过（目标 2 台，成功 1 台）」，每次都要等 SPC 写完再回滚，
+// 且提示引导去查专项配置。认证是确定性失败，重试不会自愈，必须一次说清。
+func TestClassifyPluginFindingsAuthFailedBeforePluginCodes(t *testing.T) {
+	// 即使同一批里还有缺文件与空间不足，认证仍是第一位的：连不上时那两项都无从判定。
+	code, errType, message := classifyPluginFindings([]logCollectHostFinding{
+		{IP: "192.168.27.60", AvailableMB: -1, SSHError: spcErrAuthFailed,
+			SSHErrorDetail: "root@192.168.27.60: Permission denied (publickey,password)."},
+		{IP: "192.168.27.62", Missing: []string{logCollectPluginBinary}, AvailableMB: 8000, DiskProbed: true},
+		{IP: "192.168.27.63", MissingSlots: []string{"slowdisk"}, AvailableMB: 31, DiskProbed: true, DiskLow: true},
+	})
+	if code != logcontract.ErrSpcSSHAuthFailed || errType != spcErrAuthFailed {
+		t.Fatalf("认证失败必须优先出 LC-SPC-007，实际 code=%q type=%q", code, errType)
+	}
+	for _, want := range []string{"192.168.27.60", "免密", "重新下发"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("文案缺少 %q：%s", want, message)
+		}
+	}
+	// 必须明确否掉「换个专项/改参数再试」，否则用户会继续重复下发。
+	if !strings.Contains(message, "无关") {
+		t.Fatalf("文案必须说明与采集参数无关：%s", message)
+	}
+}
+
+// 认证失败的 finding 不能同时被当成「插件缺失」，否则修好免密后还会再被拦一次。
+func TestHostFindingAuthErrorIsNotPluginBroken(t *testing.T) {
+	finding := logCollectHostFinding{IP: "192.168.27.60", AvailableMB: -1, SSHError: spcErrAuthFailed}
+	if !finding.sshBlocked() {
+		t.Fatal("SSHError 非空应判为 SSH 阻断")
+	}
+	if finding.broken() {
+		t.Fatal("SSH 认证失败不是插件文件缺失，broken 必须为 false")
+	}
+	if finding.code() != logcontract.ErrSpcSSHAuthFailed {
+		t.Fatalf("应报 LC-SPC-007，实际 %q", finding.code())
+	}
+}
+
 func TestParseFailureSnapshot(t *testing.T) {
 	output := strings.Join([]string{
 		"FILE /sf/data/local/acli/plugins/log_collect/log_collect.log 23308",

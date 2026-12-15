@@ -2990,6 +2990,194 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
   })
 
   /**
+   * 现场回归（Q2026121500811 / 2026-12-15）：
+   * 27.60 免密不可用，用户 12 分钟内连点 4 次「开始收集」，
+   * 每次都得到同一条 LC-SPC-007，界面上只有多出来的 failed 行。
+   *
+   * 契约：参数与上次失败完全一致、且失败原因在节点侧（免密/磁盘/插件）时，
+   * 必须在建任务之前把上次的根因摆出来让用户确认，而不是再发一次注定失败的请求。
+   * 但**不能硬拦**：用户可能刚补好免密，"已修复，继续下发"必须能走通。
+   */
+  it('同参且上次失败在节点侧时先确认，取消则不建任务', async () => {
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '192.168.24.245', port: 22, username: 'root' }
+    vi.mocked(logCollectApi.createTask).mockReset()
+    const failedTask = taskFixture({
+      status: 'failed',
+      progress: 0,
+      error_code: 'LC-SPC-007',
+      error_message: '场景清单写入未通过（目标 2 台，成功 1 台）：192.168.27.60 — 目标节点 SSH 认证失败',
+      origin_node_ip: '192.168.24.245',
+      modules: ['other'],
+      ips: ['all'],
+      date_from: '2026-12-14',
+      date_to: '2026-12-14',
+      finished_at: '2026-12-15T04:33:24Z',
+      detail: {
+        request: {
+          origin_node_ip: '192.168.24.245',
+          modules: ['other'],
+          date_from: '2026-12-14',
+          date_to: '2026-12-14',
+          ips: ['all'],
+          extra_paths: [],
+        },
+      },
+    })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 1, items: [failedTask] } as any)
+    // 面板打开时会按 id 恢复这条失败任务（resumeTask → getTask），必须回同一条记录，
+    // 否则恢复流程拿到 undefined，表单渲染不出来。
+    vi.mocked(logCollectApi.getTask).mockResolvedValue(failedTask)
+    // 用户选择"先去处理"：ElMessageBox.confirm reject 即取消
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'probe',
+        status: 'ok',
+        log_data: {
+          architecture: 'x86_64', acli_installed: true, acli_version: '1.0.1',
+          available_mb: 20480, log_server_reachable: true, http_code: 200,
+          catalog_source: 'acli_help',
+          modules: [{ value: 'other', label: '默认场景' }],
+          hosts: [{ ip: '192.168.24.245', name: 'node-1', master: true }],
+        },
+      }),
+    })
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await flushPromises()
+
+    // 失败任务会被恢复到结果态；回到表单要沿用户真实路径点「重新收集」。
+    const recollect = wrapper.findAll('button').find((item) => item.text() === '重新收集')
+    expect(recollect).toBeTruthy()
+    await recollect!.trigger('click')
+    await flushPromises()
+
+    const start = wrapper.findAll('button').find((item) => item.text() === '开始收集')
+    expect(start).toBeTruthy()
+    await start!.trigger('click')
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await flushPromises()
+
+    // 弹窗必须出现，正文要点名上次的码与目标节点
+    expect(confirmSpy).toHaveBeenCalled()
+    const notice = String(confirmSpy.mock.calls[0][0])
+    expect(notice).toContain('LC-SPC-007')
+    expect(notice).toContain('192.168.27.60')
+
+    // 取消后：不建任务、不发 create
+    expect(logCollectApi.createTask).not.toHaveBeenCalled()
+    expect(sentMessages.some((item) => item.includes('"log_action":"create"'))).toBe(false)
+
+    // 取消后必须仍停在可下发状态：按钮不能卡在 loading/探测中，
+    // 否则用户修好节点回来会发现面板已经点不动了。
+    const startAfter = wrapper.findAll('button').find((item) => item.text() === '开始收集')
+    expect(startAfter).toBeTruthy()
+    expect(startAfter!.attributes('disabled')).toBeUndefined()
+    confirmSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  /**
+   * 与上一条相反的方向：用户已经修好免密、在弹窗里点「已修复，继续下发」，
+   * 必须能真正建任务——否则「重复提示」就变成了「修好了也不让重试」。
+   */
+  it('同参重复下发时确认继续仍可建任务', async () => {
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '192.168.24.245', port: 22, username: 'root' }
+    const created = taskFixture({ status: 'pending', progress: 0, finished_at: null, archive_path: null })
+    vi.mocked(logCollectApi.createTask).mockReset()
+    vi.mocked(logCollectApi.createTask).mockResolvedValue(created)
+    vi.mocked(logCollectApi.patchTask).mockResolvedValue({ ...created, status: 'collecting' })
+    const failedTask = taskFixture({
+      status: 'failed',
+      progress: 0,
+      error_code: 'LC-SPC-007',
+      error_message: '目标节点 SSH 认证失败',
+      origin_node_ip: '192.168.24.245',
+      modules: ['other'],
+      ips: ['all'],
+      date_from: '2026-12-14',
+      date_to: '2026-12-14',
+      detail: {
+        request: {
+          origin_node_ip: '192.168.24.245',
+          modules: ['other'],
+          date_from: '2026-12-14',
+          date_to: '2026-12-14',
+          ips: ['all'],
+          extra_paths: [],
+        },
+      },
+    })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 1, items: [failedTask] } as any)
+    vi.mocked(logCollectApi.getTask).mockResolvedValue(failedTask)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as any)
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'probe',
+        status: 'ok',
+        log_data: {
+          architecture: 'x86_64', acli_installed: true, acli_version: '1.0.1',
+          available_mb: 20480, log_server_reachable: true, http_code: 200,
+          catalog_source: 'acli_help',
+          modules: [{ value: 'other', label: '默认场景' }],
+          hosts: [{ ip: '192.168.24.245', name: 'node-1', master: true }],
+        },
+      }),
+    })
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await flushPromises()
+
+    const recollect = wrapper.findAll('button').find((item) => item.text() === '重新收集')
+    expect(recollect).toBeTruthy()
+    await recollect!.trigger('click')
+    await flushPromises()
+
+    const start = wrapper.findAll('button').find((item) => item.text() === '开始收集')
+    await start!.trigger('click')
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await flushPromises()
+
+    // createTask 在下发前的节点对账之后才调用，必须先给一次 progress 基线
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result', log_action: 'progress', status: 'ok',
+        log_data: {
+          status: '空闲', percent: 0, done: 0, total: 0, node_state: 'none',
+          archive_path: '', hosts: [], raw: '状态：节点上没有采集任务',
+        },
+      }),
+    })
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await flushPromises()
+
+    expect(confirmSpy).toHaveBeenCalled()
+    expect(logCollectApi.createTask).toHaveBeenCalled()
+    confirmSpy.mockRestore()
+    // 本用例真的建了任务：调用历史必须清掉，否则后面断言 calls[0] 的用例
+    // 会读到这一次的参数，失败点看起来与它们毫无关系。
+    vi.mocked(logCollectApi.createTask).mockClear()
+    wrapper.unmount()
+  })
+
+  /**
    * 额外路径（acli -p）是本次采集范围的一部分：
    * 必须随 create 下发；非法路径要在提交前拦下 —— 插件把路径直接拼进
    * `cp -r`（未加引号），一个含分号的路径等于在客户节点执行命令。
