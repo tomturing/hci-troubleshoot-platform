@@ -282,6 +282,51 @@ class TestUpdateTask:
         with pytest.raises(InvalidTransitionError):
             await service.update_task("11111111-1111-1111-1111-111111111111", LogCollectTaskPatch(progress=50))
 
+    async def test_upload_mode_plan_cannot_override_relay_fact(self, service, mock_repo):
+        """计划值不得覆盖事实值（Q2026121400174）。
+
+        降级 P2 之后 upload_mode=bridge_relay 是平台自己记账的硬事实；
+        桥的观测协程每 10 秒拿启动配置里的 acli_direct 回传，若照写就会
+        出现「库里写直传、字节全在平台分片目录」的矛盾，且会让补交付/统计
+        口径全部错位。降级方向必须仍然放行，见 domain 层单测。
+        """
+        task = MagicMock(spec=LogCollectTask)
+        task.task_id = "11111111-1111-1111-1111-111111111111"
+        task.status = "completed"
+        task.progress = 100
+        task.upload_mode = "bridge_relay"
+        task.detail = {}
+        mock_repo.get_by_id = AsyncMock(return_value=task)
+        mock_repo.merge_detail = AsyncMock(return_value={})
+        mock_repo.flush = AsyncMock()
+        mock_repo.refresh = AsyncMock()
+
+        result = await service.update_task(
+            "11111111-1111-1111-1111-111111111111", LogCollectTaskPatch(upload_mode="acli_direct")
+        )
+
+        assert result.upload_mode == "bridge_relay", "事实值不得被计划值覆盖"
+        assert result.detail["write_audit"]["ignored"] == ["upload_mode(relay_is_fact)"]
+
+    async def test_upload_mode_downgrade_to_relay_is_allowed(self, service, mock_repo):
+        """P1→P2 降级必须能写入：那是真的发生了、由平台自己记账。"""
+        task = MagicMock(spec=LogCollectTask)
+        task.task_id = "11111111-1111-1111-1111-111111111111"
+        task.status = "completed"
+        task.progress = 100
+        task.upload_mode = "acli_direct"
+        task.detail = {}
+        mock_repo.get_by_id = AsyncMock(return_value=task)
+        mock_repo.merge_detail = AsyncMock(return_value={})
+        mock_repo.flush = AsyncMock()
+        mock_repo.refresh = AsyncMock()
+
+        result = await service.update_task(
+            "11111111-1111-1111-1111-111111111111", LogCollectTaskPatch(upload_mode="bridge_relay")
+        )
+
+        assert result.upload_mode == "bridge_relay"
+
     async def test_completed_forces_progress_100(self, service, mock_repo):
         task = MagicMock(spec=LogCollectTask)
         task.status = "uploading"
