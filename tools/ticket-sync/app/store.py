@@ -105,6 +105,10 @@ CLEANUP_KIND_RECONCILE = "reconcile"
 # 使自动巡检不再把该工单拉回来，直到用户手动点一次同步。
 CLEANUP_KIND_MANUAL = "manual"
 
+# 自动清理（保留期/水位/容量）写下的墓碑。与 manual 的区别是它**不代表人的
+# 判断**，只是"空间到期回收"，因此远端后来出现更新的包时必须放行重同步。
+CLEANUP_KIND_CLEANUP = "cleanup"
+
 # 清理流水的保留天数。与墓碑同量级：够覆盖一次事故回溯，又不至于无限增长。
 CLEANUP_EVENT_RETENTION_DAYS = 30
 
@@ -396,15 +400,19 @@ class Store:
     # ---------------- 墓碑（已同步标记） ----------------
 
     @_locked
-    def add_tombstone(self, ticket_id: str, synced_at: float, reason: str = "") -> None:
-        """记录"这个工单同步成功过，产物已被按策略删除"。
+    def add_tombstone(self, ticket_id: str, synced_at: float, reason: str = "") -> float:
+        """记录"这个工单同步成功过，产物已被按策略删除"，返回实写的 removed_at。
 
         存在的唯一理由：自动扫描放宽到跨天之后，删掉产物的工单会被再次发现，
         于是"删了又拉"变成无限循环。墓碑让扫描能区分"没同步过"与"同步过但已清理"。
         它只约束自动扫描——用户手动 POST 代表新的判断，不该被墓碑挡住。
+
+        为什么要把 removed_at 回传：调用方需要把它缓存在内存里做"墓碑之后有没有
+        新归档"的判据。自己再取一次时间会与库里差几毫秒到几秒，判据与审计记录
+        就对不上同一个事实；写失败时返回 0.0，让调用方明确知道"库里没有这一行"。
         """
+        now = datetime.now().timestamp()
         try:
-            now = datetime.now().timestamp()
             self._conn.execute(
                 """
                 INSERT INTO tombstones (ticket_id, synced_at, removed_at, reason)
@@ -419,6 +427,8 @@ class Store:
             self._conn.commit()
         except sqlite3.Error as exc:
             logger.warning("写入墓碑失败 ticket=%s error=%s", ticket_id, exc)
+            return 0.0
+        return now
 
     @_locked
     def tombstone_map(self) -> dict[str, dict[str, Any]]:

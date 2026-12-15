@@ -139,6 +139,105 @@ class TombstoneTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(TICKET_ID, self.registry._tombstones)
 
 
+class CleanupTombstoneAllowsNewArchiveTest(unittest.IsolatedAsyncioTestCase):
+    """cleanup 墓碑只挡「墓碑之后没有新内容」，不挡「墓碑之后的新采集」。
+
+    背景（Q2026120800735）：12-13 保留期清理写下 cleanup 墓碑，12-14 客户重新
+    采集了一个新包，旧实现只判断工单号在不在墓碑集合里就 `return None`，且
+    该分支**没有任何日志**，于是新包被静默丢弃，直到人工发现才补同步。
+
+    对抗性审查：这条放行必须**只对 cleanup 生效**。manual 墓碑代表用户显式
+    删除（#1416 的语义是"我不要这个本地副本了"），若也因远端换包而复活，
+    用户点删除就成了"过几天自己又回来"，那是比漏同步更糟的体验。
+    """
+
+    async def asyncSetUp(self) -> None:
+        self.root = tempfile.mkdtemp(prefix="ticket-sync-tombstone-new-")
+        self.cfg = _make_config(self.root)
+        self.now = datetime.now(TZ)
+        self.registry = JobRegistry(self.cfg)
+
+    async def asyncTearDown(self) -> None:
+        self.registry.close()
+        _clear_env()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _tombstone(self, reason: str, removed_offset: float = -3600.0) -> float:
+        """写一条墓碑，返回它的 removed_at（默认 1 小时前）。"""
+        removed_at = self.registry._store.add_tombstone(
+            TICKET_ID, self.now.timestamp() + removed_offset, reason
+        )
+        self.registry._tombstones[TICKET_ID] = {
+            "ticket_id": TICKET_ID,
+            "synced_at": self.now.timestamp() + removed_offset,
+            "removed_at": removed_at,
+            "reason": reason,
+        }
+        return removed_at
+
+    def _archive_at(self, mtime: float) -> RemoteArchive:
+        return RemoteArchive(TICKET_ID, f"/sf/log/{TICKET_ID}/{TICKET_ID}.zip", 123, mtime)
+
+    async def test_cleanup_tombstone_allows_newer_archive(self) -> None:
+        """核心用例：cleanup 墓碑之后重采集的新包必须能自动入队。"""
+        removed_at = self._tombstone("cleanup")
+
+        job = await self.registry.create_auto(self._archive_at(removed_at + 86400))
+
+        self.assertIsNotNone(job)
+        self.assertEqual(job.phase, Phase.QUEUED)
+        self.registry.jobs.pop(TICKET_ID, None)
+        self.registry._history.pop(TICKET_ID, None)
+
+    async def test_cleanup_tombstone_blocks_same_archive(self) -> None:
+        """旧包仍要挡住：这正是墓碑存在的理由，挡不住就是"删了又拉"死循环。"""
+        removed_at = self._tombstone("cleanup")
+
+        job = await self.registry.create_auto(self._archive_at(removed_at - 86400))
+
+        self.assertIsNone(job)
+
+    async def test_cleanup_tombstone_blocks_archive_at_same_instant(self) -> None:
+        """边界：mtime 恰好等于 removed_at 不算新归档（必须严格大于）。
+
+        用严格比较而非留容差，是因为"刚同步完就被清理"的包 mtime 常常只比
+        removed_at 早几秒到几分钟；留容差会把这种包判成新包，等于把死循环放回来。
+        """
+        removed_at = self._tombstone("cleanup")
+
+        job = await self.registry.create_auto(self._archive_at(removed_at))
+
+        self.assertIsNone(job)
+
+    async def test_manual_tombstone_blocks_even_newer_archive(self) -> None:
+        """manual 墓碑是人的显式决定，远端换包也不放行。"""
+        removed_at = self._tombstone("manual")
+
+        job = await self.registry.create_auto(self._archive_at(removed_at + 86400))
+
+        self.assertIsNone(job)
+
+    async def test_missing_removed_at_keeps_old_behavior(self) -> None:
+        """墓碑行异常（removed_at 缺失）时宁可维持拦截，也不要凭空重拉。"""
+        self.registry._tombstones[TICKET_ID] = {"ticket_id": TICKET_ID, "reason": "cleanup"}
+
+        job = await self.registry.create_auto(self._archive_at(self.now.timestamp() + 86400))
+
+        self.assertIsNone(job)
+
+    async def test_allow_after_restart_uses_persisted_removed_at(self) -> None:
+        """重启后判据必须仍成立：内存是从库里 tombstone_map() 重建的。"""
+        removed_at = self._tombstone("cleanup")
+        self.registry.close()
+
+        self.registry = JobRegistry(self.cfg)
+        job = await self.registry.create_auto(self._archive_at(removed_at + 86400))
+
+        self.assertIsNotNone(job)
+        self.registry.jobs.pop(TICKET_ID, None)
+        self.registry._history.pop(TICKET_ID, None)
+
+
 class RetryPersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.root = tempfile.mkdtemp(prefix="ticket-sync-retry-")

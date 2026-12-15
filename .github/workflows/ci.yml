@@ -85,6 +85,14 @@ jobs:
               - 'backend/**'
               - 'database/**'
               - 'tests/**'
+              # 宿主机侧两个 Python 套件（log-server 的 lifecycle 清理、ticket-sync
+              # 的工单同步）源码在 tools/ 下，而 unit-tests job 里确实写了它们的
+              # pytest 步骤。但此前 backend filter 不含 tools/**，改了这两个目录
+              # 的 PR 里 unit-tests 整个 job 都是 skipped——步骤存在、永远不会跑，
+              # 与"测试写了但从不跑"同型（2026-12-02 那次只是把步骤补进 job，
+              # 没检查触发条件）。PR #1826 改 ticket-sync 时实测 unit-tests 被判
+              # skipping，289 项测试一次都没执行，故在此补上。
+              - 'tools/**'
               - 'scripts/ci/check_signal_schemas.py'
               - 'Makefile'
               - 'uv.lock'
