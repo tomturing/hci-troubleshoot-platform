@@ -123,6 +123,8 @@ python3 -m app.vdi_upload --root /sf/tickets --ticket Q2026010100001 --component
 
 可加 `--collected-at 2026-12-13T10:00:00+08:00`、`--instance vdc-node-1`、`--window-start` 和 `--window-end` 登记来源及故障窗口，时间必须带时区。批次号同工单不可重复。命令先校验来源中的普通文件和符号链接，按默认 250 GiB 剩余空间水位检查，再在 `.tmp/.vdi-staging/` 构建合并树，整批发布到 `工单/vdi/`。成功后输出含文件数、字节数、SHA-256 和上传时刻的 JSON 回执，完整批次保存在 `vdi/.vdi-batches.json`。每批原件通过硬链接保留在 `vdi/.batches/<批次号>/`，供覆盖后按清单中的 `snapshotPath` 回读；首次覆盖未登记的旧文件时原件保留在 `vdi/.batches/_legacy/`。常规盘点隐藏这些快照以免重复计证。复制失败或来源无文件时保持旧版 VDI 目录。提交期间应由该命令独占同工单 VDI 写入，旧式直接复制的文件可被发现，但没有批次回执。不同部署的安全水位可用 `--min-free-bytes` 调整。
 
+管理端“日志收集”页面还提供“上传 VDI”入口：填写工单号并选择压缩包后，浏览器以原始二进制流调用 `POST /ticket-sync/vdi-upload?ticket_id=<工单号>`。压缩包必须以 `vdi/` 为根目录，可为 zip、tar、tar.gz、tgz、tar.xz 或 tar.bz2；服务端逐文件校验路径、链接和大小后，原子合入或创建 `工单/vdi/`，不会删除已有 HCI 或 VDI 批次。上传回执会写入同一套 `.vdi-batches.json` / `.vdi-summary.json`，后续 HCI 自动同步只替换 `工单/hci/`，沿用并保留该工单容器及 `vdi/` 内容。
+
 `GET /materials` 和 `GET /materials/{ticketId}` 分别返回全部及单工单的 HCI、VDI 来源可用性。VDI 状态区分 `committed`、`unregistered` 和 `absent`。`GET /artifacts` 在原有 HCI 同步字段之外附带 `materials`，供管理端同时展示两侧材料。材料需求由 DSH 按问题判断，来源存在和故障窗覆盖由具体取证确认。
 - `.tmp` 以点开头，文件选择器默认不展示。
 - **不再有 `.trash` 回收站**：旧版本在发布时直接删除。原件始终留在日志源服务器

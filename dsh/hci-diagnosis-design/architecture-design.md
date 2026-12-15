@@ -946,6 +946,42 @@ WinDump-Linux 0.1.0 以固定 CLI 和 `schema_version=1` JSON 接入部署侧 Wo
 
 Worker 任务以案件、输入修订、dump 指纹、引擎和符号修订及分析参数确定可复用范围。复用前重新核验授权与来源。取消、超时和进程退出均收敛任务及子进程，失败结果保留诊断。补入符号后生成新的解析结果并复核受影响判断。网络包 Agent 使用独立离线 Worker，两项专项的调度、回读与生命周期见[网络包与转储专项 Agent 设计](网络包与转储专项Agent设计.md)。
 
+### 15.4.1 网络包与转储专项的实际技术栈和 DSH 交互
+
+两个专项目前以 DSH-V2 插件内的受控工具实现，未部署为独立 HTTP 服务。主 Agent 通过 `evidence-tools.mjs` 注册的 `support_packet_analyze` 和 `support_dump_analyze` 工具发起调用，`agent-guard.mjs` 控制可用工具，`flow-gate.mjs` 将成功结果登记到当前案件的 E 证据账本，并在 `hci_evidence_status` / `hci_finalize` 阶段校验引用。
+
+| 层 | 网络包分析 | 转储分析 |
+|---|---|---|
+| DSH 入口 | Node.js 24 ESM 的 `evidence-tools.mjs` 和 `specialized-tools.mjs` | Node.js 24 ESM 的 `evidence-tools.mjs` 和 `specialized-tools.mjs` |
+| 文件解析 | `tshark` 读取字段，`capinfos` 读取包数，输入为 PCAP/PCAPNG/CAP | `/opt/windump-venv/bin/python -m windump`，输入为 DMP/MDMP/HDMP |
+| 引擎 | 固定字段白名单和受控显示过滤器，不使用 Wireshark MCP | Windump-Linux 根据 `inspect` 结果选择 `minidump-stackwalk`、Volatility、summary 或 header-only |
+| 运行隔离 | Node `spawn` 创建进程组，30 秒 TShark、10 秒 capinfos、2 MiB 输出上限 | Linux amd64 容器内 venv，离线网络模式，单任务临时目录，150 秒 Worker 上限，原始 dump 只读 |
+| 依赖来源 | 镜像中的 TShark/capinfos | 镜像中的固定 Windump 源码、Volatility3/pefile vendor wheel 和辅助二进制 |
+| 结果 | `complete`、`partial`、`parser_failed`、`timeout`，含包数、筛选条件、代表帧和限制 | 引擎状态、JSON 字段、符号/资源缺口、限制、退出码和状态 |
+
+调用时序固定为：DSH 先绑定案件目录并确认 HCI/VDI 来源，再把相对路径、对象、时窗及有限筛选参数传入工具。工具重新校验路径在授权根内、文件扩展名和大小，计算源文件 SHA-256，执行离线解析，复核文件大小与 mtime 未变化后返回结构化 JSON。产生可引用发现时，工具返回源路径、文件指纹、定位字段或帧号以及 `citation_id`。主 Agent 必须回读原始日志或专项定位，结合 VMID、会话、采集点和时序判断，不能把工具完成状态直接当成根因。专项超时、空文件、解析失败、缺符号和部分扫描都作为覆盖限制写入报告。
+
+```mermaid
+sequenceDiagram
+    participant D as DSH 主 Agent
+    participant G as agent-guard/flow-gate
+    participant T as evidence-tools.mjs
+    participant W as TShark/capinfos 或 Windump-Linux
+    participant E as E 证据账本
+
+    D->>G: 选择专项，提交路径、目标、时窗和筛选
+    G->>T: 校验案件绑定、只读路径、权限和预算
+    T->>T: 计算 SHA-256，固定输入指纹
+    T->>W: 启动有界离线解析进程
+    W-->>T: JSON/字段结果、状态和限制
+    T->>T: 复核源文件未改变
+    T->>E: 登记 citation_id、路径、指纹和定位
+    T-->>D: 结构化专项结果
+    D->>G: hci_evidence_status
+    G-->>D: 检查证据、知识回读和限制
+    D->>G: hci_finalize
+```
+
 ### 15.5 实施、回退与验收
 
 **新增读取器的接入契约。** 当前源码在多个环节按工具名分派。每种新增解析器应声明能力、操作类型（盘点、分析或证据回读）和受控回读方法，同一声明供以下环节核对。这里列出的是实施改动。
@@ -1008,3 +1044,4 @@ DSH 的输入是已授权工单及该轮可读材料。保留现有工单根和 
 | 2026-12-14 | 按 `Q2001010100001/vdi` 实包补齐 VDC、客户端、虚拟机 OS、SBC、PC 纳管、IOM、aSpace 和 Other 的真实目录与实例命名。 |
 | 2026-12-14 | 补齐 Windows、Linux、Debian、Android、aPhone、macOS、iPhone 和 TCI 客户端实例的子目录与抓包结构。 |
 | 2026-12-14 | 增加双产线工单的完整目录树，集中呈现工单元数据、HCI、VDI、批次快照、抓包和转储入口。 |
+| 2026-12-14 | 补充网络包和转储专项的实际技术栈、离线 Worker、工具契约、资源限制及 DSH 交互时序。 |

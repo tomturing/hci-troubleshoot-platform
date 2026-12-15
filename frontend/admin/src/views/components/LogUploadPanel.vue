@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /**
- * 管理端「日志上传」：所有工单（P1/P2）的日志收集与上传情况，全只读。
+ * 管理端「日志上传」：展示所有工单（P1/P2）的日志收集与上传情况；保留 HCI 同步、
+ * 本地副本管理和 VDI 压缩包上传等明确受控操作。
  *
  * 第一性原理：列表里的「平台状态」与「日志服务器状态」是两套独立事实。
  * 平台查不到 5888 上的会话，只能说明"暂时没有记录"——会话 24h 过期、
@@ -15,7 +16,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { TableInstance } from 'element-plus'
-import { Delete, Document, Refresh } from '@element-plus/icons-vue'
+import { Delete, Document, Refresh, Upload } from '@element-plus/icons-vue'
 import {
   BUCKET_LABELS,
   CONCLUSION_TONES,
@@ -65,6 +66,7 @@ import {
   fetchSyncArtifacts,
   mib,
   phaseText,
+  uploadVdiArchive,
   type CleanupEvent,
   type CleanupThresholds,
   type SyncArtifact,
@@ -105,6 +107,11 @@ const manualSync = reactive({
 const manualSyncBusy = ref(false)
 let manualSyncTimer: number | null = null
 let manualSyncTicks = 0
+const vdiUploadDialogVisible = ref(false)
+const vdiUploadBusy = ref(false)
+const vdiUploadTicketId = ref('')
+const vdiUploadFile = ref<File | null>(null)
+const vdiFileInput = ref<HTMLInputElement | null>(null)
 // 批量删除本地副本：同步服务只提供单工单 DELETE，批量由前端串行发起。
 // 勾选只对「有可删副本」的行开放，避免选了却什么都不发生。
 const tableRef = ref<TableInstance | null>(null)
@@ -819,6 +826,46 @@ async function handleToolbarSync() {
   }
 }
 
+function openVdiUpload() {
+  vdiUploadTicketId.value = filters.case_id.trim()
+  vdiUploadFile.value = null
+  vdiUploadDialogVisible.value = true
+}
+
+function chooseVdiFile() {
+  vdiFileInput.value?.click()
+}
+
+function handleVdiFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  vdiUploadFile.value = input.files?.[0] ?? null
+  input.value = ''
+}
+
+async function handleVdiUpload() {
+  const ticketId = vdiUploadTicketId.value.trim()
+  if (!TICKET_ID_PATTERN.test(ticketId)) {
+    ElMessage.warning('工单号格式错误，应为 Q + 13 位数字')
+    return
+  }
+  if (!vdiUploadFile.value) {
+    ElMessage.warning('请选择 VDI 压缩包')
+    return
+  }
+  vdiUploadBusy.value = true
+  try {
+    const receipt = await uploadVdiArchive(ticketId, vdiUploadFile.value)
+    ElMessage.success(`VDI 已解压到 ${ticketId}/vdi/，共 ${receipt.fileCount} 个文件`)
+    vdiUploadDialogVisible.value = false
+    vdiUploadFile.value = null
+    void loadSyncArtifacts()
+  } catch (error: any) {
+    ElMessage.error(`VDI 上传失败：${error?.response?.data?.message ?? error?.message ?? error}`)
+  } finally {
+    vdiUploadBusy.value = false
+  }
+}
+
 async function handleDeleteSync(row: AdminLogCollectTask) {
   const item = syncOf(row)
   if (!item) return
@@ -1175,6 +1222,10 @@ const summaryCells = computed(() => [
           title="按工单号手动同步日志：用于手工上传到日志服务器、任务进展里没有采集任务的包"
           @click="handleToolbarSync"
         >同步</el-button>
+        <el-button type="success" plain @click="openVdiUpload">
+          <el-icon><Upload /></el-icon>
+          上传 VDI
+        </el-button>
         <div class="upload-toolbar-right">
           <!-- 三个次要操作收成图标 + 悬停提示：筛选条件较多，文字按钮会把这一行挤到
                第二行；图标不换行，删除数量用角标继续可见。 -->
@@ -1227,6 +1278,33 @@ const summaryCells = computed(() => [
       </div>
 
       <div v-if="errorText" class="upload-error">{{ errorText }}</div>
+
+      <input
+        ref="vdiFileInput"
+        class="vdi-file-input"
+        type="file"
+        accept=".zip,.tar,.tgz,.tar.gz,.tar.xz,.tar.bz2,.tar.zst"
+        @change="handleVdiFileChange"
+      >
+
+      <el-dialog v-model="vdiUploadDialogVisible" title="上传 VDI 日志压缩包" width="520px">
+        <div class="vdi-upload-form">
+          <el-input v-model="vdiUploadTicketId" placeholder="工单号，例如 Q2026010100001" clearable>
+            <template #prepend>工单号</template>
+          </el-input>
+          <div class="vdi-upload-file-row">
+            <el-button @click="chooseVdiFile">选择压缩包</el-button>
+            <span class="upload-sub">{{ vdiUploadFile?.name ?? '尚未选择文件' }}</span>
+          </div>
+          <div class="upload-sub">
+            压缩包根目录必须为 vdi，上传后自动发布到“工单号/vdi/”；已有 HCI 目录和 VDI 批次会保留。
+          </div>
+        </div>
+        <template #footer>
+          <el-button @click="vdiUploadDialogVisible = false">取消</el-button>
+          <el-button type="primary" :loading="vdiUploadBusy" @click="handleVdiUpload">上传并解压</el-button>
+        </template>
+      </el-dialog>
 
       <el-table
         ref="tableRef"
@@ -1724,6 +1802,28 @@ const summaryCells = computed(() => [
   align-items: center;
   gap: 8px;
   margin-left: auto;
+}
+
+.vdi-file-input {
+  display: none;
+}
+
+.vdi-upload-form {
+  display: grid;
+  gap: 16px;
+}
+
+.vdi-upload-file-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.vdi-upload-file-row .upload-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .upload-toolbar-right .el-button + .el-button {
   margin-left: 0;

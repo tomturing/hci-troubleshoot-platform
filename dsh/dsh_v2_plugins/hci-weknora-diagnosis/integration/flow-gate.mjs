@@ -438,7 +438,8 @@ export function apply(ctx, config = {}) {
         instruction: '先补齐 missing/citation_missing，再使用 citation_templates 原样引用；只列入与判断有关的案例，重复提及案例 ID 时也使用同一链接。报告先完成一次检查，再提交 hci_finalize。',
         evidence: [...state.evidence],
         evidence_records: [...state.evidenceRecords].map(([id, record]) => ({ citation_id: id, path: record.path })),
-        evidence_budget_error: state.evidenceBudgetError,
+        // 工具返回值必须是无损 JSON；没有预算错误时显式返回 null，不能把 undefined 交给运行时。
+        evidence_budget_error: state.evidenceBudgetError ?? null,
         judgments: state.judgments,
         candidate_decisions: [...state.decisions.values()],
         issue: issueContext(caseAgent(exec.agent)).issueKey,

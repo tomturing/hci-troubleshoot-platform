@@ -8,10 +8,13 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import tarfile
 import tempfile
-from datetime import datetime, timezone
-from pathlib import Path
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
+from zipfile import ZipFile, is_zipfile
 
 from .config import DEFAULT_MIN_FREE_BYTES
 from .merge import clone_tree
@@ -22,6 +25,213 @@ MANIFEST_NAME = ".vdi-batches.json"
 SUMMARY_NAME = ".vdi-summary.json"
 MAX_FILES = 200_000
 MAX_BYTES = 400 * 1024**3
+
+
+def _archive_member_path(name: str) -> Path | None:
+    """校验并去掉 VDI 压缩包约定的顶层 vdi 目录。"""
+    if not name or "\\" in name:
+        raise ValueError("VDI 压缩包包含非法路径")
+    raw = PurePosixPath(name)
+    if raw.is_absolute():
+        raise ValueError("VDI 压缩包不能包含绝对路径")
+    parts = [part for part in raw.parts if part not in {"", "."}]
+    if not parts or ".." in parts:
+        raise ValueError("VDI 压缩包包含路径穿越")
+    if parts[0] != "vdi":
+        raise ValueError("VDI 压缩包根目录必须为 vdi")
+    relative = parts[1:]
+    if not relative or any(part.startswith(".") for part in relative):
+        raise ValueError("VDI 压缩包不能包含隐藏路径或空文件")
+    return Path(*relative)
+
+
+def _archive_entries(archive: Path) -> list[tuple[str, object]]:
+    """读取压缩包文件成员并拒绝链接、设备文件和重复路径。"""
+    entries: list[tuple[str, object]] = []
+    seen: set[str] = set()
+    if is_zipfile(archive):
+        with ZipFile(archive) as source:
+            for info in source.infolist():
+                if info.is_dir():
+                    continue
+                mode = (info.external_attr >> 16) & 0xFFFF
+                file_type = stat.S_IFMT(mode)
+                if stat.S_ISLNK(mode) or file_type not in {0, stat.S_IFREG}:
+                    raise ValueError("VDI 压缩包不能包含符号链接或特殊文件")
+                relative = _archive_member_path(info.filename)
+                assert relative is not None
+                key = relative.as_posix()
+                if key in seen:
+                    raise ValueError(f"VDI 压缩包包含重复路径: {key}")
+                seen.add(key)
+                entries.append((key, info))
+        return entries
+    try:
+        readable = tarfile.open(archive, mode="r:*")
+    except (tarfile.TarError, OSError) as exc:
+        raise ValueError("VDI 压缩包格式不受支持或已损坏") from exc
+    with readable as source:
+        for info in source.getmembers():
+            if info.isdir():
+                continue
+            if not info.isfile():
+                raise ValueError("VDI 压缩包不能包含符号链接或特殊文件")
+            relative = _archive_member_path(info.name)
+            assert relative is not None
+            key = relative.as_posix()
+            if key in seen:
+                raise ValueError(f"VDI 压缩包包含重复路径: {key}")
+            seen.add(key)
+            entries.append((key, info))
+    return entries
+
+
+def _sha256_file(source: Path) -> str:
+    """流式计算上传原件指纹，避免把大压缩包一次性读入内存。"""
+    digest = hashlib.sha256()
+    with source.open("rb") as reader:
+        while block := reader.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def upload_archive(
+    root: Path,
+    ticket_id: str,
+    source: Path,
+    *,
+    source_name: str | None = None,
+    batch_id: str | None = None,
+    max_archive_bytes: int = 20 * 1024**3,
+    min_free_bytes: int = 0,
+) -> dict:
+    """将一个根为 ``vdi/`` 的压缩包原子合入工单 VDI 目录。"""
+    validate_ticket_id(ticket_id)
+    if min_free_bytes < 0:
+        raise ValueError("磁盘安全水位不能为负数")
+    source = source.resolve()
+    if not source.is_file() or source.is_symlink():
+        raise ValueError("VDI 压缩包必须是普通文件")
+    source_size = source.stat().st_size
+    if source_size <= 0 or source_size > max_archive_bytes:
+        raise ValueError("VDI 压缩包超过服务上限或为空")
+    entries = _archive_entries(source)
+    if not entries:
+        raise ValueError("VDI 压缩包没有可上传的文件")
+    if len(entries) > MAX_FILES:
+        raise ValueError("VDI 批次超过文件上限")
+    expanded_bytes = sum(
+        int(getattr(member, "file_size", getattr(member, "size", 0))) for _, member in entries
+    )
+    if expanded_bytes > MAX_BYTES:
+        raise ValueError("VDI 批次解压后超过字节上限")
+
+    root = root.resolve()
+    ticket = root / ticket_id
+    vdi = ticket / "vdi"
+    staging_root = root / ".tmp" / ".vdi-staging"
+    lock_root = root / ".tmp" / ".vdi-locks"
+    staging_root.mkdir(parents=True, exist_ok=True)
+    lock_root.mkdir(parents=True, exist_ok=True)
+    effective_batch = batch_id or (f"archive-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:8]}")
+    if not effective_batch or any(
+        char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+        for char in effective_batch
+    ):
+        raise ValueError("批次号只能含字母、数字、下划线和连字符")
+    with (lock_root / f"{ticket_id}.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ticket.mkdir(parents=True, exist_ok=True)
+        recover_publish(vdi)
+        batches = _manifest(vdi) if vdi.is_dir() else []
+        if any(batch.get("batchId") == effective_batch for batch in batches):
+            raise ValueError("该工单已有同名 VDI 批次")
+        stage = Path(tempfile.mkdtemp(prefix=f"{ticket_id}-", dir=staging_root))
+        try:
+            clone_tree(vdi, stage)
+            files: list[dict] = []
+            total_bytes = 0
+            with ZipFile(source) if is_zipfile(source) else tarfile.open(source, mode="r:*") as archive:
+                for relative_name, member in entries:
+                    size = int(getattr(member, "file_size", getattr(member, "size", 0)))
+                    total_bytes += size
+                    if shutil.disk_usage(root).free - size < min_free_bytes:
+                        raise OSError("VDI 上传已触及本机磁盘安全水位")
+                    target = stage / relative_name
+                    if target.exists() or target.is_symlink():
+                        legacy = stage / ".batches" / "_legacy" / relative_name
+                        if not legacy.exists():
+                            legacy.parent.mkdir(parents=True, exist_ok=True)
+                            if target.is_file() and not target.is_symlink():
+                                os.link(target, legacy)
+                            else:
+                                raise ValueError(f"VDI 目标路径不是普通文件: {relative_name}")
+                        target.unlink()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    digest = hashlib.sha256()
+                    temporary = target.with_name(f".{target.name}.{uuid4().hex}.uploading")
+                    written = 0
+                    reader = (
+                        archive.open(member) if isinstance(archive, ZipFile) else archive.extractfile(member)  # type: ignore[union-attr]
+                    )
+                    if reader is None:
+                        raise ValueError(f"VDI 压缩包成员无法读取: {relative_name}")
+                    try:
+                        with reader, temporary.open("wb") as writer:
+                            while block := reader.read(1024 * 1024):
+                                writer.write(block)
+                                digest.update(block)
+                                written += len(block)
+                        if written != size:
+                            raise ValueError(f"VDI 文件写入大小不一致: {relative_name}")
+                        os.replace(temporary, target)
+                    except Exception:
+                        temporary.unlink(missing_ok=True)
+                        raise
+                    snapshot = stage / ".batches" / effective_batch / relative_name
+                    snapshot.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(target, snapshot)
+                    files.append(
+                        {
+                            "path": relative_name,
+                            "snapshotPath": f".batches/{effective_batch}/{relative_name}",
+                            "bytes": size,
+                            "sha256": digest.hexdigest(),
+                        }
+                    )
+            source_digest = _sha256_file(source)
+            receipt = {
+                "batchId": effective_batch,
+                "component": "vdi-archive",
+                "sourceName": source_name or source.name,
+                "sourceSha256": source_digest,
+                "sourceBytes": source_size,
+                "uploadedAt": datetime.now(UTC).isoformat(),
+                "fileCount": len(files),
+                "bytes": total_bytes,
+                "files": files,
+            }
+            manifest = stage / MANIFEST_NAME
+            manifest_tmp = stage / f"{MANIFEST_NAME}.{uuid4().hex}.tmp"
+            manifest_tmp.write_text(json.dumps([*batches, receipt], ensure_ascii=False), encoding="utf-8")
+            os.replace(manifest_tmp, manifest)
+            summary = stage / SUMMARY_NAME
+            summary_tmp = stage / f"{SUMMARY_NAME}.{uuid4().hex}.tmp"
+            summary_tmp.write_text(
+                json.dumps(
+                    {
+                        "batchCount": len(batches) + 1,
+                        "latestBatch": {key: value for key, value in receipt.items() if key != "files"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(summary_tmp, summary)
+            publish(stage, vdi)
+            return receipt
+        finally:
+            cleanup_workspace(stage)
 
 
 def _component(value: str) -> str:
@@ -149,7 +359,7 @@ def upload(
             receipt = {
                 "batchId": batch_id,
                 "component": component,
-                "uploadedAt": datetime.now(timezone.utc).isoformat(),
+                "uploadedAt": datetime.now(UTC).isoformat(),
                 "collectedAt": collected_at,
                 "instance": instance,
                 "windowStart": window_start,

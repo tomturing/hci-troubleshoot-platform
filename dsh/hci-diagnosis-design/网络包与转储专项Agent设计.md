@@ -34,6 +34,55 @@ flowchart LR
 
 专项 Agent 接收限定问题，从允许的检查中选择下一项，判断现有材料能支持到哪一步，并说明仍需的反证。Worker 负责确定性解析、计数、取样和生成定位信息。主 Agent 持有两个专项的调度权和最终判断权。子任务继承本案授权和剩余预算，只能使用本专项读取器，跨专项需求作为线索交还主 Agent。文本调查可单独运行，两项服务独立启停、定版和回退。
 
+## 2.1 当前实现技术栈与 DSH 交互
+
+当前实现没有另起一个 HTTP Agent 服务。两个专项作为 `hci-weknora-diagnosis` 插件中的受控工具，由 DSH 主 Agent 通过工具协议调用。工具进程、解析器和案件绑定在同一个 dsh-offline 容器内完成。
+
+| 能力 | 调度层 | 实际解析器 | 输入与输出 |
+|---|---|---|---|
+| 网络数据包分析 | Node.js 24 ESM 插件 `evidence-tools.mjs` → `specialized-tools.mjs` | 固定命令行 `tshark` 读取字段，`capinfos` 读取包数；不是 Wireshark MCP | 只读 PCAP/PCAPNG/Cap 文件，输出筛选条件、包数、代表帧、覆盖状态、限制和 E 引用 |
+| Windows dump 分析 | Node.js 24 ESM 插件 `evidence-tools.mjs` → `specialized-tools.mjs` | `/opt/windump-venv/bin/python -m windump`；Windump-Linux 内含 Python 解析器、Volatility3、pefile 和固定的 minidump/内核辅助引擎 | 只读 DMP/MDMP/HDMP，先 `inspect` 再按格式选择引擎 `minidump-stackwalk`、`vol`、`summary` 或 `header-only`，输出 JSON 字段、引擎状态、缺失资源、限制和 E 引用 |
+
+网络包工具的执行边界如下。
+
+- 单文件最大 2 GiB，TShark 单次最多扫描 20,000 个包，最多返回 40 条代表帧。
+- 只接受受支持的路径和 IP/端口筛选，命令由 Node `child_process.spawn` 启动，进程组可终止。
+- TShark 超时为 30 秒，capinfos 超时为 10 秒，标准输出最多 2 MiB。
+- 文件分析前后检查大小和 mtime，SHA-256 在读取前生成。源文件发生变化时整次分析失败。
+- 状态包括 `complete`、`partial`、`parser_failed` 和 `timeout`。`partial` 不能直接作为完整协议结论。
+
+转储工具的执行边界如下。
+
+- DSH 镜像在 Linux amd64 中安装 Python 3 venv，第三方 wheel 从镜像内固定 vendor 离线安装。
+- Node 先执行 `windump inspect`，再根据格式、架构和 dump type 选择分析引擎。
+- 分析命令使用 `--network-mode offline`、单任务临时目录、最长 150 秒和有限输出。
+- 原始 dump 只读挂载，结果 JSON、资源缓存和失败 ledger 写入临时任务目录，分析结束后清理临时目录。
+- 结果保留原始状态、引擎状态、符号或资源缺口、限制和退出码。`header-only`、`partial`、`unsupported`、`timeout` 和 `error` 不得被主 Agent 解释成已确认根因。
+
+```mermaid
+sequenceDiagram
+    participant D as DSH 主 Agent
+    participant G as agent-guard/flow-gate
+    participant T as evidence-tools.mjs
+    participant P as TShark/capinfos 或 Windump-Linux
+    participant E as E 证据账本
+
+    D->>G: 选择专项并提交问题、路径、对象和时窗
+    G->>T: 校验工单绑定、只读路径、预算和工具权限
+    T->>T: 计算源文件 SHA-256，记录输入指纹
+    T->>P: 在隔离临时目录执行有界离线命令
+    P-->>T: 结构化观察、状态、限制和 stderr 摘要
+    T->>T: 复核源文件未被修改
+    T->>E: 成功发现生成 citation_id 和源文件定位
+    T-->>D: JSON 结果
+    D->>T: support_read / support_dump_analyze / support_packet_analyze 回读
+    D->>G: hci_evidence_status
+    G-->>D: 检查 E/K 覆盖、限制和报告引用
+    D->>G: hci_finalize
+```
+
+当前工具入口是 `support_packet_analyze` 和 `support_dump_analyze`。主 Agent 先通过 `support_bundle_map`、`support_inventory` 定位来源，再调用专项工具。专项工具结果只提供结构化观察，主 Agent 负责把它与 HCI/VDI 文本日志、VMID、会话、时窗和连接模式关联。`flow-gate` 会记录专项结果并要求报告引用可回读的证据，工具执行成功本身不能替代因果判断。
+
 ## 3. 网络包 Agent 的分析方法
 
 ### 输入与采集位置
@@ -90,3 +139,4 @@ VDI 虚拟桌面或远程应用连接问题先读取[资源通道连接模式](.
 |---|---|
 | 2026-12-10 | 建立网络包分析和转储分析两个专项 Agent 的按需委派、取证回读与联合验收设计。 |
 | 2026-12-11 | 纳入 VDC、HCI 与 SBC 的资源通道选路及代理前后分段抓包核查。 |
+| 2026-12-14 | 补充网络包与转储专项的实际技术栈、容器内 Worker、工具参数、资源限制和 DSH 工具交互时序。 |

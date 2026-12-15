@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import shutil
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -60,6 +62,38 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["status"], "ok")
         self.assertGreater(body["diskFreeBytes"], 0)
         self.assertEqual(body["activeJobs"], 0)
+
+    async def test_vdi_archive_upload_creates_ticket_root_and_material(self) -> None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("vdi/VDC日志/vdc.log", "vdc")
+        response = await self.client.post(
+            "/vdi-upload",
+            params={"ticket_id": "Q2026010100020", "filename": "vdi.zip"},
+            content=buffer.getvalue(),
+            headers={"content-type": "application/zip"},
+        )
+
+        self.assertEqual(response.status_code, 201)
+        ticket = Path(self.root) / "Q2026010100020"
+        self.assertEqual((ticket / "vdi" / "VDC日志" / "vdc.log").read_text(), "vdc")
+        self.assertFalse((ticket / "hci").exists())
+        materials = (await self.client.get("/materials/Q2026010100020")).json()
+        self.assertEqual(materials["vdi"]["batchCount"], 1)
+
+    async def test_vdi_archive_upload_rejects_non_vdi_root_without_partial_ticket(self) -> None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("logs/vdc.log", "not-vdi")
+        response = await self.client.post(
+            "/vdi-upload?ticket_id=Q2026010100021",
+            content=buffer.getvalue(),
+            headers={"content-type": "application/zip"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"], "vdi-upload-invalid")
+        self.assertFalse((Path(self.root) / "Q2026010100021").exists())
 
     async def test_metrics_exposes_alertable_series(self) -> None:
         """指标是给告警用的，必须有磁盘余量与维护耗时这两条。"""

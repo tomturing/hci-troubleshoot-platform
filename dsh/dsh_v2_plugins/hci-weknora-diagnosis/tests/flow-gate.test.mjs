@@ -25,6 +25,25 @@ function fixture() {
   return { guards, middleware, registered, ctx }
 }
 
+function assertLosslessJson(value, path = '$') {
+  if (value === undefined) assert.fail(`${path} must not be undefined`)
+  if (typeof value === 'number') assert.ok(Number.isFinite(value), `${path} must be finite`)
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => assertLosslessJson(item, `${path}[${index}]`))
+    return
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) assertLosslessJson(item, `${path}.${key}`)
+  }
+}
+
+test('hci evidence status uses explicit null for optional JSON fields', async () => {
+  const { registered } = fixture()
+  const status = await registered.get('hci_evidence_status').execute({}, { agent: {} })
+  assert.equal(status.evidence_budget_error, null)
+  assertLosslessJson(status)
+})
+
 test('restoring an over-budget legacy ledger blocks finalization without overwriting its durable original', async () => {
   const { ctx, registered } = fixture()
   const stored = { evidenceRecords: Array.from({ length: 257 }, (_, index) => [`E:${index}`, {

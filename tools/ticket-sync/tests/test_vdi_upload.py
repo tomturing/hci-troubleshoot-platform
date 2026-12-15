@@ -6,11 +6,12 @@ import json
 import shutil
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 from app.materials import list_materials, ticket_materials
-from app.vdi_upload import upload
+from app.vdi_upload import upload, upload_archive
 
 TICKET = "Q2026010100001"
 
@@ -113,3 +114,35 @@ class VdiUploadTest(unittest.TestCase):
         snapshot = self.root / TICKET / "vdi" / ".batches" / "_legacy" / "VDC日志" / "vdc.log"
         self.assertEqual(snapshot.read_text(), "unregistered old")
         self.assertEqual(legacy.read_text(), "first")
+
+    def test_archive_upload_creates_ticket_and_publishes_under_vdi(self) -> None:
+        archive = self.root / "vdi-package.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("vdi/VDC日志/vdc.log", "vdc")
+            package.writestr("vdi/客户端日志/client.log", "client")
+
+        receipt = upload_archive(self.root, TICKET, archive, source_name="现场VDI.zip", batch_id="archive-1")
+
+        ticket = self.root / TICKET
+        self.assertEqual(receipt["fileCount"], 2)
+        self.assertEqual(receipt["sourceName"], "现场VDI.zip")
+        self.assertEqual((ticket / "vdi" / "VDC日志" / "vdc.log").read_text(), "vdc")
+        self.assertEqual((ticket / "vdi" / "客户端日志" / "client.log").read_text(), "client")
+        self.assertFalse((ticket / "hci").exists())
+        self.assertEqual(ticket_materials(ticket)["vdi"]["batchCount"], 1)
+
+    def test_archive_upload_keeps_hci_and_rejects_path_escape(self) -> None:
+        ticket = self.root / TICKET
+        hci = ticket / "hci" / "sp_10.0.0.1"
+        hci.mkdir(parents=True)
+        (hci / "host.log").write_text("host", encoding="utf-8")
+        archive = self.root / "vdi-escape.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("vdi/../../outside.log", "escape")
+
+        with self.assertRaises(ValueError):
+            upload_archive(self.root, TICKET, archive, batch_id="archive-escape")
+
+        self.assertEqual((hci / "host.log").read_text(), "host")
+        self.assertFalse((self.root / "outside.log").exists())
+        self.assertFalse((ticket / "vdi").exists())
