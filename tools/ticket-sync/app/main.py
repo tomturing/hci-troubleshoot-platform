@@ -91,6 +91,7 @@ from .store import (
     CLEANUP_KIND_WATERLINE,
     Store,
 )
+from .vdi_upload import upload_archive
 from .waterline import ensure_waterline, free_bytes
 
 logger = logging.getLogger("ticket-sync")
@@ -1957,6 +1958,57 @@ async def list_artifacts(request: Request) -> dict[str, Any]:
 async def get_materials(request: Request) -> dict[str, Any]:
     cfg: Config = request.app.state.cfg
     return {"items": await asyncio.to_thread(list_materials, cfg.root), "root": str(cfg.root)}
+
+
+@app.post("/vdi-upload", status_code=201)
+async def upload_vdi_archive(ticket_id: str, request: Request, filename: str | None = None):
+    """流式接收 VDI 压缩包并原子发布到 ``工单/vdi/``。"""
+    cfg: Config = request.app.state.cfg
+    ticket_id = validate_ticket_id(ticket_id)
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > cfg.max_archive_bytes:
+                raise TicketError(ErrorCode.TOO_LARGE, "VDI 压缩包超过服务上限")
+        except ValueError as exc:
+            raise TicketError(ErrorCode.EXTRACT_FAILED, "上传请求大小无效") from exc
+
+    upload_root = cfg.tmp_dir() / ".vdi-upload"
+    upload_root.mkdir(parents=True, exist_ok=True)
+    temporary = upload_root / f"{ticket_id}-{uuid.uuid4().hex}.archive"
+    received = 0
+    try:
+        with temporary.open("wb") as target:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                received += len(chunk)
+                if received > cfg.max_archive_bytes:
+                    raise TicketError(ErrorCode.TOO_LARGE, "VDI 压缩包超过服务上限")
+                await asyncio.to_thread(target.write, chunk)
+        if received == 0:
+            raise TicketError(ErrorCode.ARCHIVE_CORRUPT, "VDI 压缩包为空")
+        try:
+            receipt = await asyncio.to_thread(
+                upload_archive,
+                cfg.root,
+                ticket_id,
+                temporary,
+                source_name=filename,
+                max_archive_bytes=cfg.max_archive_bytes,
+                min_free_bytes=cfg.min_free_bytes,
+            )
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": "vdi-upload-invalid", "message": str(exc)})
+        except OSError as exc:
+            logger.warning("VDI 上传写入失败 ticket=%s error=%s", ticket_id, exc)
+            return JSONResponse(
+                status_code=507,
+                content={"error": "no-space", "message": "VDI 上传失败，磁盘空间不足"},
+            )
+        return {"ticketId": ticket_id, "vdi": receipt}
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 @app.get("/materials/{ticket_id}")

@@ -91,11 +91,25 @@ export interface TicketMaterials {
       uploadedAt: string
       fileCount: number
       bytes: number
+      sourceName?: string
+      sourceSha256?: string
+      sourceBytes?: number
       instance?: string | null
       windowStart?: string | null
       windowEnd?: string | null
     } | null
   }
+}
+
+export interface VdiUploadReceipt {
+  batchId: string
+  component: string
+  sourceName: string
+  sourceSha256: string
+  sourceBytes: number
+  uploadedAt: string
+  fileCount: number
+  bytes: number
 }
 
 /** 一次自动清理动作的流水记录。 */
@@ -278,6 +292,20 @@ export async function fetchSyncArtifacts(): Promise<SyncArtifactList> {
     // 硬编码路径会把用户引到错误的位置去清理。
     root: (res.data?.root ?? null) as string | null,
   }
+}
+
+/** 上传根目录为 vdi/ 的 VDI 压缩包；服务端会流式接收并原子发布到工单/vdi。 */
+export async function uploadVdiArchive(ticketId: string, file: File): Promise<VdiUploadReceipt> {
+  const res = await client.post(
+    '/vdi-upload',
+    file,
+    {
+      params: { ticket_id: ticketId, filename: file.name },
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      timeout: 0,
+    },
+  )
+  return res.data?.vdi as VdiUploadReceipt
 }
 
 /** 查询自动清理动作流水（保留期删除、水位淘汰、幽灵行对账、熔断拒绝）。 */

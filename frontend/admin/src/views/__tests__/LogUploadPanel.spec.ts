@@ -6,8 +6,8 @@
  * 2. 30s 真实进度轮询只查「进行中」的行；首次加载对已交付/失败行一次性补查并缓存，
  *    既让终态归档结果可见，又不把 N 个终态任务塞进轮询；
  * 3. 「查不到 ≠ 失败」：no_record/unsupported 只陈述观测，不出现失败结论；
- * 4. 页面只对工单的**本地同步副本**开放删除/手动同步；不得出现重新核验/终止/
- *    重传/导出入口，也不得出现任何删除命令。定时器在卸载时必须清理。
+ * 4. 页面只对工单的**本地同步副本**开放删除/手动同步，并单独提供 VDI 压缩包上传；
+ *    不出现重新核验/终止/导出入口，也不展示任何删除命令。定时器在卸载时必须清理。
  */
 
 import { flushPromises, mount } from '@vue/test-utils'
@@ -38,6 +38,7 @@ const syncApi = vi.hoisted(() => ({
   deleteSyncArtifact: vi.fn(),
   createSyncJob: vi.fn(),
   cancelSyncJob: vi.fn(),
+  uploadVdiArchive: vi.fn(),
   fetchCleanupEvents: vi.fn(),
 }))
 
@@ -97,6 +98,7 @@ beforeEach(() => {
   syncApi.deleteSyncArtifact.mockResolvedValue(undefined)
   syncApi.createSyncJob.mockResolvedValue(undefined)
   syncApi.cancelSyncJob.mockResolvedValue(undefined)
+  syncApi.uploadVdiArchive.mockResolvedValue({ fileCount: 1 })
   syncApi.fetchCleanupEvents.mockResolvedValue({ items: [], last24h: {}, thresholds: null })
   api.getAdminTask.mockResolvedValue({ ...doneTask, transfer: null, network: null })
   api.getHostResults.mockResolvedValue({ task_id: 'task-done', items: [], reported_at: null, source: 'bridge_execution_logs' })
@@ -301,6 +303,17 @@ describe('LogUploadPanel', () => {
     expect(toolbarTexts).not.toContain('清理记录')
     expect(toolbarTexts).not.toContain('刷新')
     expect(toolbarTexts).not.toContain('批量删除副本')
+    wrapper.unmount()
+  })
+
+  it('提供 VDI 压缩包上传入口并说明工单目录契约', async () => {
+    const wrapper = await mountPanel()
+    const button = wrapper.findAll('button').find((item) => item.text().includes('上传 VDI'))
+    expect(button).toBeDefined()
+    await button!.trigger('click')
+    expect(wrapper.text()).toContain('上传 VDI 日志压缩包')
+    expect(wrapper.text()).toContain('压缩包根目录必须为 vdi')
+    expect(wrapper.text()).toContain('工单号/vdi/')
     wrapper.unmount()
   })
 
