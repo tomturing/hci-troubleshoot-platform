@@ -239,7 +239,7 @@
 <tspan x="680" dy="0">规则与知识</tspan>
 </text>
 <text x="680" y="1320" text-anchor="start" font-size="23" font-weight="400" fill="#44566c">
-<tspan x="680" dy="0">Session BI 规则包 1.5.0</tspan>
+<tspan x="680" dy="0">Session BI 规则包 1.6.0</tspan>
 <tspan x="680" dy="38">knowledge/hci 与 /vdi</tspan>
 <tspan x="680" dy="38">WeKnora 案例 / 方案</tspan>
 </text>
@@ -262,7 +262,7 @@
 </text>
 <text x="1812" y="1320" text-anchor="start" font-size="23" font-weight="400" fill="#44566c">
 <tspan x="1812" dy="0">bundle_map / search / read</tspan>
-<tspan x="1812" dy="38">VDI 文本候选判据</tspan>
+<tspan x="1812" dy="38">VDI skill 分析指引</tspan>
 <tspan x="1812" dy="38">网络包专项 → TShark</tspan>
 <tspan x="1812" dy="38">转储专项 → WinDump</tspan>
 </text>
@@ -307,7 +307,7 @@
 <tspan x="120" dy="0">已接入并完成本地验证</tspan>
 </text>
 <text x="120" y="1791" text-anchor="start" font-size="22" font-weight="400" fill="#466456">
-<tspan x="120" dy="0">合包盘点 · 受控回读 · VDI 部分文本判据</tspan>
+<tspan x="120" dy="0">合包盘点 · 受控回读 · VDI skill 分析</tspan>
 <tspan x="120" dy="32">PCAP/PCAPNG 与 Windows 转储工具 · 会话级 E/K 复核</tspan>
 </text>
 <text x="1584" y="1749" text-anchor="start" font-size="30" font-weight="700" fill="#98631c">
@@ -318,6 +318,6 @@
 <tspan x="1584" dy="32">跨 Session 案件核心 · 固定报告 · 真实工单盲测</tspan>
 </text>
 <text x="91" y="1880" text-anchor="start" font-size="20" font-weight="400" fill="#687a8d">
-<tspan x="91" dy="0">规则与技术依据：dsh/hci-diagnosis-design · hci-diagnosis@1.5.0    |    当前样例为零字节目录框架，根因正确性需真实材料验收</tspan>
+<tspan x="91" dy="0">规则与技术依据：dsh/hci-diagnosis-design · hci-diagnosis@1.6.0    |    当前样例为零字节目录框架，根因正确性需真实材料验收</tspan>
 </text>
 </svg>

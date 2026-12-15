@@ -40,7 +40,7 @@ _TICKET_DIR = re.compile(r"^Q\d{13}$")
 SYNC_META_NAME = ".sync-meta.json"
 HCI_DIR_NAME = "hci"
 VDI_DIR_NAME = "vdi"
-_RESERVED_TICKET_ENTRIES = frozenset({HCI_DIR_NAME, VDI_DIR_NAME, SYNC_META_NAME})
+_RESERVED_TICKET_ENTRIES = frozenset({HCI_DIR_NAME, VDI_DIR_NAME, SYNC_META_NAME, ".hci-guests"})
 
 
 def legacy_hci_entries(ticket_dir: Path) -> list[Path]:

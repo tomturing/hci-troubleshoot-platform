@@ -3,13 +3,18 @@ import { spawn } from 'node:child_process'
 import { createReadStream } from 'node:fs'
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { isIP } from 'node:net'
 import { resolveSourceFile } from './evidence-tools.mjs'
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024
+const MAX_STREAMING_LOG_BYTES = 8 * 1024 * 1024 * 1024
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 const MAX_PACKET_LINES = 40
+const MAX_ANALYSIS_FACTS = 420
+const MAX_ANALYSIS_FACT_CHARS = 1600
+const DEFAULT_WINDOWS_TOOLS_ROOT = '/opt/dsh-offline-tools/windows-log-tools'
+const DEFAULT_WINDOWS_TOOLS_PYTHON = '/opt/windows-log-venv/bin/python'
 
 async function digestFile(path) {
   const digest = createHash('sha256')
@@ -48,10 +53,160 @@ async function fixedCommand(binary, argumentsList, timeoutMs, pythonPath) {
   })
 }
 
-async function source(roots, path, extensions) {
+function optionalAnalysisText(args, name, maxChars = 200) {
+  if (args[name] === undefined) return undefined
+  if (typeof args[name] !== 'string' || args[name].length > maxChars) {
+    throw new Error(`${name} must be a string of at most ${maxChars} characters`)
+  }
+  return args[name]
+}
+
+function optionalAnalysisInteger(args, name, low, high) {
+  if (args[name] === undefined) return undefined
+  const value = args[name]
+  if (!Number.isInteger(value) || value < low || value > high) {
+    throw new Error(`${name} must be an integer between ${low} and ${high}`)
+  }
+  return value
+}
+
+function optionalAnalysisIntegerArray(args, name, low, high, maxItems) {
+  if (args[name] === undefined) return undefined
+  const values = args[name]
+  if (!Array.isArray(values) || values.length > maxItems
+    || values.some(value => !Number.isInteger(value) || value < low || value > high)) {
+    throw new Error(`${name} must be an array of at most ${maxItems} integers between ${low} and ${high}`)
+  }
+  return values
+}
+
+function optionalAnalysisTimestamp(args, name) {
+  const value = optionalAnalysisText(args, name, 80)
+  if (value === undefined) return undefined
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/u.test(value) || Number.isNaN(Date.parse(value))) {
+    throw new Error(`${name} must be an ISO-8601 timestamp`)
+  }
+  return value
+}
+
+function optionalAnalysisTimeOfDay(args, name) {
+  const value = optionalAnalysisText(args, name, 40)
+  if (value === undefined) return undefined
+  const match = /^(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?$/u.exec(value.trim())
+  if (!match || Number(match[1]) > 23 || Number(match[2]) > 59 || Number(match[3]) > 59) {
+    throw new Error(`${name} must be a time of day in HH:MM:SS[.fffffff] format`)
+  }
+  return value
+}
+
+function windowsAnalysisOptions(kind, args, deadlineSeconds) {
+  const options = { deadline_s: deadlineSeconds }
+  const assign = (name, value) => { if (value !== undefined) options[name] = value }
+  if (kind === 'evtx') {
+    assign('start_time', optionalAnalysisTimestamp(args, 'start_time'))
+    assign('end_time', optionalAnalysisTimestamp(args, 'end_time'))
+    assign('event_ids', optionalAnalysisIntegerArray(args, 'event_ids', 0, 65535, 50))
+    assign('levels', optionalAnalysisIntegerArray(args, 'levels', 0, 5, 6))
+    assign('provider', optionalAnalysisText(args, 'provider'))
+    assign('channel', optionalAnalysisText(args, 'channel'))
+    assign('keyword', optionalAnalysisText(args, 'keyword'))
+    assign('max_events', optionalAnalysisInteger(args, 'max_events', 1, 200))
+  } else if (kind === 'etl') {
+    assign('start_time', optionalAnalysisTimestamp(args, 'start_time'))
+    assign('end_time', optionalAnalysisTimestamp(args, 'end_time'))
+    assign('max_chunks', optionalAnalysisInteger(args, 'max_chunks', 1, 200000))
+  } else if (kind === 'procmon') {
+    assign('process', optionalAnalysisText(args, 'process'))
+    assign('pid', optionalAnalysisInteger(args, 'pid', 0, 2147483647))
+    assign('operation', optionalAnalysisText(args, 'operation', 120))
+    assign('result', optionalAnalysisText(args, 'result', 120))
+    if (args.failed_only !== undefined) {
+      if (typeof args.failed_only !== 'boolean') throw new Error('failed_only must be a boolean')
+      options.failed_only = args.failed_only
+    }
+    assign('keyword', optionalAnalysisText(args, 'keyword'))
+    assign('time_start', optionalAnalysisTimeOfDay(args, 'time_start'))
+    assign('time_end', optionalAnalysisTimeOfDay(args, 'time_end'))
+    assign('max_events', optionalAnalysisInteger(args, 'max_events', 1, 300))
+    assign('max_scan_events', optionalAnalysisInteger(args, 'max_scan_events', 1, 5000000))
+  } else {
+    throw new Error(`Unsupported Windows analysis kind: ${kind}`)
+  }
+  return options
+}
+
+async function windowsLogAnalyze(kind, roots, args = {}, config = {}, specification) {
+  const file = await source(roots, args.path, specification.extensions, specification.maxBytes ?? MAX_STREAMING_LOG_BYTES)
+  const before = file.info
+  const fingerprint = await digestFile(file.target)
+  const temporary = await mkdtemp(join(tmpdir(), `dsh-${kind}-`))
+  const configuredTimeout = Number(config.windowsToolsTimeoutMs)
+  const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout >= 1000
+    ? Math.min(configuredTimeout, 150000) : specification.timeoutMs
+  const deadlineSeconds = Math.max(1, Math.min(140, Math.floor((timeoutMs - 1000) / 1000)))
+  const options = windowsAnalysisOptions(kind, args, deadlineSeconds)
+  const modulePaths = [config.windowsToolsRoot ?? DEFAULT_WINDOWS_TOOLS_ROOT,
+    ...(Array.isArray(config.windowsToolsExtraPaths) ? config.windowsToolsExtraPaths : [])]
+  try {
+    const reportPath = join(temporary, 'report.json')
+    const result = await fixedCommand(
+      config.windowsToolsPythonPath ?? DEFAULT_WINDOWS_TOOLS_PYTHON,
+      ['-m', 'windows_log_tools', kind, '--input', file.target, '--output', reportPath, '--options', JSON.stringify(options)],
+      timeoutMs,
+      modulePaths.join(delimiter),
+    )
+    const after = await stat(file.target)
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw new Error('Source changed during analysis')
+    if (result.timedOut) {
+      return {
+        path: file.path, source_sha256: fingerprint, status: 'timeout',
+        limitations: [`Windows log analyzer exceeded ${timeoutMs} ms`], exit_code: result.code,
+      }
+    }
+    let report
+    try { report = JSON.parse(await readFile(reportPath, 'utf8')) } catch { /* 解析器未写出有效报告时按失败返回。 */ }
+    if (!report || typeof report !== 'object' || Array.isArray(report)) {
+      const detail = (result.stderr || '').trim().slice(-800)
+      return {
+        path: file.path, source_sha256: fingerprint, status: 'parser_failed',
+        limitations: [`Windows log analyzer returned no JSON report${detail ? `: ${detail}` : ''}`], exit_code: result.code,
+      }
+    }
+    const rawFacts = Array.isArray(report.facts) ? report.facts : []
+    const facts = rawFacts
+      .filter(value => typeof value === 'string' && value.trim())
+      .map(value => value.slice(0, MAX_ANALYSIS_FACT_CHARS))
+      .slice(0, MAX_ANALYSIS_FACTS)
+    const citable = ['complete', 'partial'].includes(report.status) && facts.length > 0
+    const limitations = Array.isArray(report.limitations) ? [...report.limitations].map(String) : []
+    if (result.code !== 0 && !['parser_failed', 'unavailable'].includes(report.status)) {
+      limitations.push(`Windows log analyzer exited with code ${result.code}`)
+    }
+    const { facts: _facts, ...data } = report
+    return {
+      ...data,
+      ...(citable ? evidence(roots, file, fingerprint, kind, facts)
+        : { path: file.path, source_sha256: fingerprint }),
+      limitations: limitations.slice(0, 30),
+      exit_code: result.code,
+    }
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return {
+        path: file.path, source_sha256: fingerprint, status: 'unavailable',
+        limitations: [`Windows log analyzer executable is unavailable: ${String(error.message)}`],
+      }
+    }
+    throw error
+  } finally {
+    await rm(temporary, { recursive: true, force: true })
+  }
+}
+
+async function source(roots, path, extensions, maxBytes = MAX_FILE_BYTES) {
   const file = await resolveSourceFile(roots, path)
   if (!extensions.some(extension => file.path.toLowerCase().endsWith(extension))) throw new Error('Unsupported source extension')
-  if (file.info.size > MAX_FILE_BYTES) throw new Error('Source exceeds analysis budget')
+  if (file.info.size > maxBytes) throw new Error('Source exceeds analysis budget')
   return file
 }
 
@@ -169,23 +324,20 @@ export async function dumpAnalyze(roots, args = {}, config = {}) {
   } finally { await rm(temporary, { recursive: true, force: true }) }
 }
 
-const VDI_SKILLS = new Set([
-  'vdc-addomain-analyzer', 'vdc-admin-analyzer', 'vdc-authproxy-analyzer',
-  'vdc-cluster-analyzer', 'vdi-pc-analyzer', 'vdi-vdesk-diskmap-analyzer',
-  'vdi-win-boot-repair',
-])
+export async function evtxAnalyze(roots, args = {}, config = {}) {
+  return windowsLogAnalyze('evtx', roots, args, config, {
+    extensions: ['.evtx'], timeoutMs: 45000, maxBytes: 4 * 1024 * 1024 * 1024,
+  })
+}
 
-export async function vdiCheck(roots, args = {}, config = {}) {
-  if (!VDI_SKILLS.has(args.skill)) throw new Error('Unsupported VDI skill')
-  if (typeof args.terminal !== 'string' || args.terminal.length > 64) throw new Error('Invalid terminal type')
-  const file = await resolveSourceFile(roots, args.path)
-  if (file.info.size > 16 * 1024 * 1024) throw new Error('Narrow the VDI log before candidate checking')
-  const root = config.vdiRoot ?? '/opt/dsh-offline-tools/vdi'
-  const python = config.pythonPath ?? '/opt/windump-venv/bin/python'
-  const result = await fixedCommand(python, [join(root, 'check_candidate.py'), '--skill', args.skill,
-    '--source', file.target, '--terminal', args.terminal], 20000)
-  if (result.code !== 0 || result.timedOut) throw new Error('VDI candidate check failed: ' + result.stderr)
-  const after = await stat(file.target)
-  if (after.size !== file.info.size || after.mtimeMs !== file.info.mtimeMs) throw new Error('Source changed during check')
-  return { path: file.path, ...JSON.parse(result.stdout), interpretation: 'Candidate navigation only. Read the original source before citing.' }
+export async function etlAnalyze(roots, args = {}, config = {}) {
+  return windowsLogAnalyze('etl', roots, args, config, {
+    extensions: ['.etl'], timeoutMs: 90000, maxBytes: MAX_STREAMING_LOG_BYTES,
+  })
+}
+
+export async function procmonAnalyze(roots, args = {}, config = {}) {
+  return windowsLogAnalyze('procmon', roots, args, config, {
+    extensions: ['.xml'], timeoutMs: 90000, maxBytes: MAX_STREAMING_LOG_BYTES,
+  })
 }

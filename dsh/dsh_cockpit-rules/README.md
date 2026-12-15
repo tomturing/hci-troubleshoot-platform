@@ -1,5 +1,9 @@
 # DSH 诊断规则包维护说明
 
+## hci-diagnosis 1.6.0
+
+[融合规则](hci-diagnosis-1.6.0/AGENTS.md)包含 HCI 三阶段诊断协议、VDI 业务流/技能参考知识、HCI 磁盘健康分析与按需抓包、转储分析入口。统一知识入口位于[knowledge/INDEX.md](hci-diagnosis-1.6.0/knowledge/INDEX.md)，HCI 与 VDI 分别位于 `knowledge/hci/` 和 `knowledge/vdi/`。HCI 的[采集专项与解包目录](hci-diagnosis-1.6.0/knowledge/hci/COLLECTION_MODULES.md)覆盖 ticket-sync 直接产物与人工合包两个入口。其 `manifest.json` 声明 `hci-diagnosis@1.6.0`。DSH 镜像启动时将本版首次播种到 Session BI 规则目录，试点会话显式选择该键。已存在的同版规则由 Session BI 管理。实际工具能力由 DSH 插件和镜像提供。1.6.0 的分析入口与 `knowledge/` 专项 skill 只包含 Markdown 指引与参考文档，不包含 Python/Shell 分析脚本；日志由 ticket-sync 或上传前整理展开。根目录的 diskchecker.py、get_log_info.py 以及 raidfw.json、ssdfw.json、sensekey.json 保留为静态业务规则来源，已转写为 [hci-disk-health-analyzer](hci-diagnosis-1.6.0/knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md) 的可读参考，不由规则包执行。VDI 日志分析由 DSH 按 skill 文档和当前工单材料完成，1.5.0 及更早版本保留用于历史回退。
+
 ## hci-diagnosis 1.5.0
 
 [融合规则](hci-diagnosis-1.5.0/AGENTS.md)包含 HCI 三阶段诊断协议、VDI 业务流/技能参考知识与按需抓包、转储分析入口。统一知识入口位于[knowledge/INDEX.md](hci-diagnosis-1.5.0/knowledge/INDEX.md)，HCI 与 VDI 分别位于 `knowledge/hci/` 和 `knowledge/vdi/`。HCI 的[采集专项与解包目录](hci-diagnosis-1.5.0/knowledge/hci/COLLECTION_MODULES.md)覆盖 ticket-sync 直接产物与人工合包两个入口。其 `manifest.json` 声明 `hci-diagnosis@1.5.0`。DSH 镜像启动时将本版首次播种到 Session BI 规则目录，试点会话显式选择该键。已存在的同版规则由 Session BI 管理。实际工具能力由 DSH 插件和镜像提供。
@@ -78,5 +82,6 @@
 | 2026-12-11 | 1.5.0 | 将 HCI 知识目录调整为 `knowledge/hci/`，增加双产线入口和 HCI 业务链路索引。 |
 | 2026-12-13 | 1.5.0 | 增加 `log_collect` 模块与 ticket-sync 解包目录规则，支持两种 HCI 根路径。 |
 | 2026-12-13 | 1.5.0 | 补充单次有序多模块动作合并与同单多次采集批次区分。 |
+| 2026-12-15 | 1.6.0 | 发布 1.6.0：VDI 专项技能统一改为纯 Markdown 并由 DSH 按当前工单材料分析；将 diskchecker/get_log_info 与 raidfw/ssdfw/sensekey 转为 HCI 磁盘健康 skill 和 references，接入卡慢盘、磁盘寿命及固件风险路由；根目录参考文件保留但不执行。 |
 | 2026-12-01 | 1.3.0 | 阶段一计划补回「诊断起点」小节，与「Harness 初步推测」并列；同步收紧普通/DSH-V2 实例的可见计划守卫与系统提示词 |
 | 2026-12-01 | 1.3.0 | 集中流程并补回取证协议，增加竞争解释、多轮接续和领域诊断方法；保留旧版，提供导入与独立验收说明 |

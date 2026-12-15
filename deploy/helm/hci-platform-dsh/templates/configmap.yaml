@@ -122,6 +122,10 @@ data:
                 proxy_read_timeout 3600s;
                 proxy_send_timeout 3600s;
                 proxy_buffering off;
+                # Session BI 规则包 ZIP 上传：DSH buffered 路由默认上限 300MB，
+                # Nginx 默认 1MB 会提前返回 413。
+                client_max_body_size 64m;
+                proxy_request_buffering off;
             }
         }
     }

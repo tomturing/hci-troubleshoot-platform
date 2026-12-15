@@ -38,6 +38,7 @@ const syncApi = vi.hoisted(() => ({
   deleteSyncArtifact: vi.fn(),
   createSyncJob: vi.fn(),
   cancelSyncJob: vi.fn(),
+  uploadHciGuestArchive: vi.fn(),
   uploadVdiArchive: vi.fn(),
   fetchCleanupEvents: vi.fn(),
 }))
@@ -98,6 +99,7 @@ beforeEach(() => {
   syncApi.deleteSyncArtifact.mockResolvedValue(undefined)
   syncApi.createSyncJob.mockResolvedValue(undefined)
   syncApi.cancelSyncJob.mockResolvedValue(undefined)
+  syncApi.uploadHciGuestArchive.mockResolvedValue({ fileCount: 1, batchId: 'guest-1' })
   syncApi.uploadVdiArchive.mockResolvedValue({ fileCount: 1 })
   syncApi.fetchCleanupEvents.mockResolvedValue({ items: [], last24h: {}, thresholds: null })
   api.getAdminTask.mockResolvedValue({ ...doneTask, transfer: null, network: null })
@@ -314,6 +316,16 @@ describe('LogUploadPanel', () => {
     expect(wrapper.text()).toContain('上传 VDI 日志压缩包')
     expect(wrapper.text()).toContain('压缩包根目录必须为 vdi')
     expect(wrapper.text()).toContain('工单号/vdi/')
+    wrapper.unmount()
+  })
+
+  it('提供同一工单的多文件 HCI 虚机日志上传入口', async () => {
+    const wrapper = await mountPanel()
+    const button = wrapper.findAll('button').find((item) => item.text().includes('上传 HCI 虚机日志'))
+    expect(button).toBeDefined()
+    await button!.trigger('click')
+    expect(wrapper.text()).toContain('选择多个压缩包')
+    expect(wrapper.text()).toContain('一个包也可以放多台虚机')
     wrapper.unmount()
   })
 

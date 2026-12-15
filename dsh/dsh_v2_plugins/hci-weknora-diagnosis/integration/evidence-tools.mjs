@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createGunzip, createZstdDecompress } from 'node:zlib'
 import { caseAgent } from './case-agent.mjs'
 import { remoteInventoryPaths, resolveRemoteEvidenceContext, runRemoteOp } from './remote-evidence.mjs'
-import { dumpAnalyze, packetAnalyze, vdiCheck } from './specialized-tools.mjs'
+import { dumpAnalyze, etlAnalyze, evtxAnalyze, packetAnalyze, procmonAnalyze } from './specialized-tools.mjs'
 import { bundleMap, collectorManifest } from './bundle-map.mjs'
 
 export const name = 'hci-weknora-evidence-tools'
@@ -1101,7 +1101,7 @@ export function definitions(config = {}) {
         entry_limit: { type: 'integer', minimum: 1, maximum: MAX_FILES },
       }, additionalProperties: false,
     }, inventory, config),
-    definition('support_bundle_map', 'Classify HCI/VDI source paths and file availability within this bound case. Directory names are navigation clues.', {
+    definition('support_bundle_map', 'Classify bound HCI/VDI paths, endpoint instances and material formats. Directory names and format hints are navigation clues.', {
       type: 'object', properties: {
         pattern: { type: 'string' }, directory: { type: 'string' }, after_path: { type: 'string' },
         offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 },
@@ -1171,14 +1171,42 @@ export function definitions(config = {}) {
         path: { type: 'string' }, header_only: { type: 'boolean' },
       }, required: ['path'], additionalProperties: false,
     }, (roots, args) => dumpAnalyze(roots, args, config), config),
-    definition('support_vdi_check', 'Run one bounded VDI skill candidate check against one authorized log. Read original lines before citing.', {
+    definition('support_evtx_analyze', 'Stream one bound Windows .evtx event log offline. Returns bounded event statistics, filtered representative events and a source-backed E citation.', {
       type: 'object', properties: {
         path: { type: 'string' },
-        skill: { type: 'string', enum: ['vdc-addomain-analyzer', 'vdc-admin-analyzer', 'vdc-authproxy-analyzer',
-          'vdc-cluster-analyzer', 'vdi-pc-analyzer', 'vdi-vdesk-diskmap-analyzer', 'vdi-win-boot-repair'] },
-        terminal: { type: 'string' },
-      }, required: ['path', 'skill', 'terminal'], additionalProperties: false,
-    }, (roots, args) => vdiCheck(roots, args, config), config),
+        start_time: { type: 'string', description: 'ISO-8601 start time. Timestamps without an offset are treated as UTC.' },
+        end_time: { type: 'string', description: 'ISO-8601 end time. Timestamps without an offset are treated as UTC.' },
+        event_ids: { type: 'array', items: { type: 'integer', minimum: 0, maximum: 65535 }, maxItems: 50 },
+        levels: { type: 'array', items: { type: 'integer', minimum: 0, maximum: 5 }, maxItems: 6 },
+        provider: { type: 'string', description: 'Case-insensitive provider substring.' },
+        channel: { type: 'string', description: 'Case-insensitive channel substring.' },
+        keyword: { type: 'string', description: 'Case-insensitive literal match against the event XML.' },
+        max_events: { type: 'integer', minimum: 1, maximum: 200 },
+      }, required: ['path'], additionalProperties: false,
+    }, (roots, args) => evtxAnalyze(roots, args, config), config),
+    definition('support_etl_analyze', 'Scan one bound Windows WPR/xperf .etl trace offline. Returns bounded trace, CPU, memory, disk, process, module and ETW statistics with a source-backed E citation.', {
+      type: 'object', properties: {
+        path: { type: 'string' },
+        start_time: { type: 'string', description: 'ISO-8601 trace window start. Timestamps without an offset are treated as UTC.' },
+        end_time: { type: 'string', description: 'ISO-8601 trace window end. Timestamps without an offset are treated as UTC.' },
+        max_chunks: { type: 'integer', minimum: 1, maximum: 200000, description: 'Optional scan budget in ETL chunks, including the header chunk.' },
+      }, required: ['path'], additionalProperties: false,
+    }, (roots, args) => etlAnalyze(roots, args, config), config),
+    definition('support_procmon_analyze', 'Stream one bound Process Monitor XML file offline with bounded memory. Returns statistics, optional filtered representative events and a source-backed E citation.', {
+      type: 'object', properties: {
+        path: { type: 'string' },
+        process: { type: 'string', description: 'Case-insensitive process name substring.' },
+        pid: { type: 'integer', minimum: 0, maximum: 2147483647 },
+        operation: { type: 'string', description: 'Case-insensitive exact operation name.' },
+        result: { type: 'string', description: 'Case-insensitive exact result name.' },
+        failed_only: { type: 'boolean' },
+        keyword: { type: 'string', description: 'Case-insensitive literal match against Path, Detail or Operation.' },
+        time_start: { type: 'string', description: 'Local time-of-day HH:MM:SS[.fffffff] compared with ProcMon Time_of_Day.' },
+        time_end: { type: 'string', description: 'Local time-of-day HH:MM:SS[.fffffff] compared with ProcMon Time_of_Day.' },
+        max_events: { type: 'integer', minimum: 1, maximum: 300 },
+        max_scan_events: { type: 'integer', minimum: 1, maximum: 5000000 },
+      }, required: ['path'], additionalProperties: false,
+    }, (roots, args) => procmonAnalyze(roots, args, config), config),
   ]
 }
 
