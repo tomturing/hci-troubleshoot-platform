@@ -311,7 +311,7 @@
 > 阶段 6 覆盖**不在请求链路上**、由终端本机环境引起的故障（来源：《客户端场景分析.xlsx · 常见案例分析》
 > 人工梳理的 36 条现场案例）。**入口判据：先分清"仅单台终端异常"还是"全局异常"**——
 > 全局异常走阶段 1~5；单台异常走本节。每组的具体场景与 Q 号见
-> `skills/vdi-client-localenv-analyzer/references/client-localenv-steps.md`。
+> [client-localenv-steps.md](../../skills/vdi-client-localenv-analyzer/references/client-localenv-steps.md)。
 
 | 业务（总册） | SKILL | 触发信号 | 支持端 |
 |---|---|---|---|

@@ -1007,7 +1007,7 @@ sequenceDiagram
 
 三个 Worker 统一返回 `schema_version=1` JSON：`status`（`complete`/`partial`/`empty`/`parser_failed`/`unavailable`/`timeout`）、`summary`、`coverage`、`limitations` 与稳定排序的 `facts`。DSH Node 层只把 `complete`/`partial` 且有事实的结果转成来源绑定的 E citation；`parser_failed`、`unavailable`、`timeout`、`empty` 不签发引用。`agent-guard.mjs` 把三个工具加入根 Agent 与直接只读 workflow 子任务白名单；`flow-gate.mjs` 在实时工具结果、会话恢复和 `hci_finalize` 证据复核中按工具名重新调用相同解析器，校验 citation 未因源文件变化而失效。
 
-依赖由仓库内四个纯 Python wheel 提供；镜像构建期由 `scripts/install_tools.py` 按 `tools.lock.json` 校验 SHA-256，再用 `pip install --no-index --find-links=...` 安装到 `/opt/windows-log-venv`，运行期不联网。Compose 只读挂载 Worker 源码；CI 的 DSH 插件路径过滤、镜像构建计划（`DSH_IMAGE_PATHS` / `DSH_COMMON_PATHS`）均覆盖 `dsh/offline-tools/`，防止解析器改动遗漏镜像重建。自动化验证包含真实公开 EVTX/ETL 小样本、合成 kernel Disk I/O ETL chunk、合成 ProcMon XML，以及过滤、截断、损坏、超时、不可用、citation 稳定性与 `hci_finalize` 来源变更检测。
+依赖由仓库内四个纯 Python wheel 提供；镜像构建期由 `dsh/offline-tools/windows-log-tools/scripts/install_tools.py` 按 `tools.lock.json` 校验 SHA-256，再用 `pip install --no-index --find-links=...` 安装到 `/opt/windows-log-venv`，运行期不联网。Compose 只读挂载 Worker 源码；CI 的 DSH 插件路径过滤、镜像构建计划（`DSH_IMAGE_PATHS` / `DSH_COMMON_PATHS`）均覆盖 `dsh/offline-tools/`，防止解析器改动遗漏镜像重建。自动化验证包含真实公开 EVTX/ETL 小样本、合成 kernel Disk I/O ETL chunk、合成 ProcMon XML，以及过滤、截断、损坏、超时、不可用、citation 稳定性与 `hci_finalize` 来源变更检测。
 
 ### 15.5 实施、回退与验收
 

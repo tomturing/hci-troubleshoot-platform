@@ -9,9 +9,9 @@
 | `windows_log_tools/` | 固定 CLI 与三个格式解析器，入口为 `python -m windows_log_tools` |
 | `vendor/` | 构建期离线安装的四个纯 Python wheel |
 | `tools.lock.json` | wheel 来源、版本、SHA256 与许可记录 |
-| `scripts/install_tools.py` | 构建期校验 vendor 完整性与哈希 |
+| [scripts/install_tools.py](scripts/install_tools.py) | 构建期校验 vendor 完整性与哈希 |
 | `tests/` | 真实 EVTX/ETL 小样本、合成 ProcMon XML、过滤/截断/损坏/CLI 测试 |
-| `docs/licenses/` 与 `docs/THIRD_PARTY.md` | 第三方来源、构建方式与许可 |
+| [docs/licenses/](docs/licenses/) 与 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) | 第三方来源、构建方式与许可 |
 
 ## DSH 工具对应关系
 
@@ -54,7 +54,7 @@ JSON 顶层包含 `schema_version=1`、`format`、`parser`、`status`、`summary
 
 ## 依赖与构建
 
-`vendor/` 中的 `python-evtx 0.8.0`、`hexdump 3.3`、`etl-parser 1.0.1`、`construct 2.10.70` 均为纯 Python wheel。镜像构建期先运行 `scripts/install_tools.py` 校验全部 SHA256，再用 `pip install --no-index --find-links=...` 安装到 `/opt/windows-log-venv`；运行期不联网下载。
+`vendor/` 中的 `python-evtx 0.8.0`、`hexdump 3.3`、`etl-parser 1.0.1`、`construct 2.10.70` 均为纯 Python wheel。镜像构建期先运行 [scripts/install_tools.py](scripts/install_tools.py) 校验全部 SHA256，再用 `pip install --no-index --find-links=...` 安装到 `/opt/windows-log-venv`；运行期不联网下载。
 
 本地测试可直接把 `vendor/*.whl` 加入 `PYTHONPATH`，无需 pip 安装：
 

@@ -7,7 +7,7 @@ description: 基于深信服云计算产品离线支持包进行信息查询和�
 
 ## HCI 与 VDI 合包入口
 
-同一授权工单可包含 `hci/`、`vdi/` 或两者。先从[双产线知识入口](knowledge/INDEX.md)选取主故障域。纯 HCI 故障按[HCI 日志入口](knowledge/hci/INDEX.md)取证。VDI 登录、桌面、远程应用、PC 纳管和专项服务按[VDI 业务流入口](knowledge/vdi/KB/VDI_Business_Flow/vdi-kbs-business-flows.md)与[VDI 日志类型](knowledge/vdi/KB/routing/problem-skill-map.md)确定首查组件。VDI 虚拟桌面依托 HCI 虚机，启动、连接、显示、卡慢和掉线调查须同步安排[HCI 底座定向核查](knowledge/VDI_HCI_CHECK.md)。桌面卡慢同时出现磁盘 I/O、VS 告警、踢盘或超时线索时，按 [HCI 磁盘健康分析 skill](knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md) 的卡慢盘模式核查。已有 VMID 和日志时可与 VDI 链路并行取证。发现 HCI 异常后按故障时的资源映射、任务和时窗验证因果；HCI 事件影响桌面时，也按 VM 与会话映射确认受影响范围。
+同一授权工单可包含 `hci/`、`vdi/` 或两者。先从[双产线知识入口](knowledge/INDEX.md)选取主故障域。纯 HCI 故障按[HCI 日志入口](knowledge/hci/INDEX.md)取证。VDI 登录、桌面、远程应用、PC 纳管和专项服务按[VDI 业务流入口](knowledge/vdi/KB/VDI_Business_flow/vdi-kbs-business-flows.md)与[VDI 日志类型](knowledge/vdi/KB/routing/problem-skill-map.md)确定首查组件。VDI 虚拟桌面依托 HCI 虚机，启动、连接、显示、卡慢和掉线调查须同步安排[HCI 底座定向核查](knowledge/VDI_HCI_CHECK.md)。桌面卡慢同时出现磁盘 I/O、VS 告警、踢盘或超时线索时，按 [HCI 磁盘健康分析 skill](knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md) 的卡慢盘模式核查。已有 VMID 和日志时可与 VDI 链路并行取证。发现 HCI 异常后按故障时的资源映射、任务和时窗验证因果；HCI 事件影响桌面时，也按 VM 与会话映射确认受影响范围。
 
 桌面或远程应用连接失败、黑屏、掉线时，先核对[资源通道连接模式](knowledge/vdi/CONNECTION_MODES.md)。默认模式的尝试顺序为直连、深信服负载均衡代理、VDC 代理；报告当前会话实际选用的路径及失败段。VDC 的认证与资源下发链路和选定资源的通道连接分别取证。
 
