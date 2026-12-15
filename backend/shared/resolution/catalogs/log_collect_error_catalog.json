@@ -336,7 +336,7 @@
       "retryable": false,
       "http_status": 400,
       "user_hint": "所选收集专项不受支持，请重新选择。",
-      "ops_hint": "枚举：other/system/slowdisk/network/storage/vm_start/vm_suspend/host_offline/performance/core。"
+      "ops_hint": "枚举：other/system/slowdisk/network/storage/vm_start/vm_suspend/host_offline/performance/core/asyscol。"
     },
     {
       "code": "LC-PLUGIN-003",

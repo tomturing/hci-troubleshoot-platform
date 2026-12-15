@@ -431,7 +431,8 @@ vm_suspend（虚拟机挂起专项）              vm_start（虚拟机开机失
 host_offline（主机离线专项）              network（网络专项）
 storage（虚拟存储专项）                    slowdisk（卡慢盘专项，单天收集时间约4min）
 performance（性能专项）                    core（core文件专项）
-system（中台专项）                          other（默认收集专项，不收集上述n个场景日志）
+system（中台专项）                          asyscol（外置存储专项）
+other（默认收集专项，不收集上述n个场景日志）
 -d|--date-range=STRING                指定日期范围（使用英文逗号拼接起始日期，结束日期）
 
 说明:
@@ -442,10 +443,10 @@ acli log_collect create -s Q2025052777777 -m network -i 1.1.1.1 -d 2025-06-25,20
 错误: 未定义参数: --help
 `
 	options := parseLogCollectModuleCatalog(help)
-	if len(options) != 10 {
-		t.Fatalf("应解析出 10 个场景，实际 %d 个：%+v", len(options), options)
+	if len(options) != 11 {
+		t.Fatalf("应解析出 11 个场景，实际 %d 个：%+v", len(options), options)
 	}
-	wantOrder := []string{"vm_suspend", "vm_start", "host_offline", "network", "storage", "slowdisk", "performance", "core", "system", "other"}
+	wantOrder := []string{"vm_suspend", "vm_start", "host_offline", "network", "storage", "slowdisk", "performance", "core", "system", "asyscol", "other"}
 	for i, want := range wantOrder {
 		if options[i].Value != want {
 			t.Fatalf("第 %d 项应为 %s，实际 %s", i, want, options[i].Value)
@@ -477,8 +478,8 @@ func TestParseLogCollectModuleCatalogFallback(t *testing.T) {
 			t.Fatalf("无枚举段落时应返回空（触发内置回退），实际：%+v", got)
 		}
 	}
-	if got := builtinLogCollectModules(); len(got) != 10 {
-		t.Fatalf("内置目录应覆盖全部 10 个场景，实际 %d 个", len(got))
+	if got := builtinLogCollectModules(); len(got) != 11 {
+		t.Fatalf("内置目录应覆盖全部 11 个场景，实际 %d 个", len(got))
 	}
 }
 
@@ -1058,13 +1059,14 @@ func TestParseLogCollectHelpModules(t *testing.T) {
 		"host_offline（主机离线专项）              network（网络专项）",
 		"storage（虚拟存储专项）                    slowdisk（卡慢盘专项）",
 		"performance（性能专项）                    core（core文件专项）",
-		"system（中台专项）                          other（默认收集专项）",
+		"system（中台专项）                          asyscol（外置存储专项）",
+		"other（默认收集专项）",
 	}
 	helpWithCore := "枚举值：\n" + strings.Join(enumLines, "\n") + "\n说明:\n-s 为必要参数\n"
 
 	t.Run("全量 help 返回全部白名单专项且按目录顺序", func(t *testing.T) {
 		got := parseLogCollectHelpModules(helpWithCore)
-		want := []string{"vm_suspend", "vm_start", "host_offline", "network", "storage", "slowdisk", "performance", "core", "system", "other"}
+		want := []string{"vm_suspend", "vm_start", "host_offline", "network", "storage", "slowdisk", "performance", "core", "system", "asyscol", "other"}
 		if !sameStrings(got, want) {
 			t.Fatalf("真实枚举 = %v，期望 %v", got, want)
 		}
@@ -1078,12 +1080,12 @@ func TestParseLogCollectHelpModules(t *testing.T) {
 				t.Fatalf("help 未列出 core 时真实枚举不得含 core：%v", got)
 			}
 		}
-		if len(got) != 9 {
-			t.Fatalf("应返回其余 9 个专项：%v", got)
+		if len(got) != 10 {
+			t.Fatalf("应返回其余 10 个专项：%v", got)
 		}
 		// 展示目录不受影响：core 仍在可选全集里（警示但保留可选）。
-		if catalog := parseLogCollectModuleCatalog(withoutCore); len(catalog) != 10 {
-			t.Fatalf("展示目录应仍补全 10 项：%d", len(catalog))
+		if catalog := parseLogCollectModuleCatalog(withoutCore); len(catalog) != 11 {
+			t.Fatalf("展示目录应仍补全 11 项：%d", len(catalog))
 		}
 	})
 
@@ -1110,16 +1112,17 @@ func TestParseLogCollectHelpModules(t *testing.T) {
    host_offline（Host Offline Issue）         network（Network Issue）
    storage（Virtual Storage Issue）           slowdisk（Slow Disk Issue, approx. 4min collection time per day）
    performance（Performance Issue）           system（Platform Issue）
-   core（Core Issue）                         other（Default Collection Issue, does not collect logs for the above n scenarios）
+   core（Core Issue）                         asyscol（External Storage Issue）
+   other（Default Collection Issue, does not collect logs for the above n scenarios）
 Note:
 -s is required parameter
 `
-		want := []string{"vm_suspend", "vm_start", "host_offline", "network", "storage", "slowdisk", "performance", "core", "system", "other"}
+		want := []string{"vm_suspend", "vm_start", "host_offline", "network", "storage", "slowdisk", "performance", "core", "system", "asyscol", "other"}
 		if got := parseLogCollectHelpModules(english); !sameStrings(got, want) {
 			t.Fatalf("英文长标签 help 真实枚举 = %v，期望 %v", got, want)
 		}
-		if catalog := parseLogCollectModuleCatalog(english); len(catalog) != 10 {
-			t.Fatalf("展示目录应仍补全 10 项：%d", len(catalog))
+		if catalog := parseLogCollectModuleCatalog(english); len(catalog) != 11 {
+			t.Fatalf("展示目录应仍补全 11 项：%d", len(catalog))
 		}
 	})
 }

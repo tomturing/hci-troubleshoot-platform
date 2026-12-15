@@ -269,6 +269,7 @@ const BUILTIN_MODULES: ModuleOption[] = [
   { value: 'performance', label: '性能专项' },
   { value: 'core', label: 'core 文件专项' },
   { value: 'system', label: '中台专项' },
+  { value: 'asyscol', label: '外置存储专项' },
   { value: 'other', label: '默认收集专项（不收集上述场景日志）' },
 ]
 

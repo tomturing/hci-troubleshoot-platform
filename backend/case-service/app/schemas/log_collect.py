@@ -42,6 +42,7 @@ LogCollectModule = Literal[
     "host_offline",
     "performance",
     "core",
+    "asyscol",
 ]
 # 交付路径收敛为两条：acli_direct = P1（HCI 直传 5888），bridge_relay = P2（bridge 中转）。
 # 原 platform_direct（平台直传）对应已废弃的 P2，不再接受。

@@ -32,7 +32,7 @@ const (
 	logCollectMaxRangeDays = 30
 )
 
-// logCollectModules 是 acli log_collect -m 的合法枚举（实机 acli 1.0.1 帮助）。
+// logCollectModules 是 acli log_collect -m 的合法枚举（实机 acli 1.0.4 帮助，asyscol 为 1.0.4 新增）。
 var logCollectModules = map[string]bool{
 	"other":        true,
 	"system":       true,
@@ -44,6 +44,7 @@ var logCollectModules = map[string]bool{
 	"host_offline": true,
 	"performance":  true,
 	"core":         true,
+	"asyscol":      true,
 }
 
 // logCollectModuleOption 是前端下拉的一项：value 为 -m 的取值，label 为人工可读文案。
@@ -59,7 +60,7 @@ type logCollectModuleOption struct {
 // 与既有测试无需改动。
 type logCollectHostOption = models.NodeOption
 
-// logCollectModuleLabels 是平台内置场景目录，文案取自 acli 1.0.1 帮助原文。
+// logCollectModuleLabels 是平台内置场景目录，文案取自 acli 帮助原文（asyscol 来自 1.0.4）。
 // 对抗性审查：help 解析可能因插件升级改版而失败，内置目录保证下拉永远有可选项，
 // 而不是把「探测失败」变成「无法收集」。
 var logCollectModuleLabels = map[string]string{
@@ -72,13 +73,15 @@ var logCollectModuleLabels = map[string]string{
 	"performance":  "性能专项",
 	"core":         "core 文件专项",
 	"system":       "中台专项",
+	"asyscol":      "外置存储专项",
 	"other":        "默认收集专项（不收集上述场景日志）",
 }
 
 // logCollectModuleCatalogOrder 固定内置目录顺序，避免 map 迭代导致下拉顺序抖动。
+// asyscol 排在 system 与 other 之间，与 DB 字典 sort_order=95 保持一致。
 var logCollectModuleCatalogOrder = []string{
 	"vm_suspend", "vm_start", "host_offline", "network", "storage",
-	"slowdisk", "performance", "core", "system", "other",
+	"slowdisk", "performance", "core", "system", "asyscol", "other",
 }
 
 // logCollectAcliInvoke 把「acli 之后的参数串」包成可直接下发的自解析命令。

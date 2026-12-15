@@ -149,8 +149,8 @@ jobs:
             v_other_rank int;
           BEGIN
             SELECT count(*) INTO n_total FROM log_collect_scenario;
-            IF n_total <> 10 THEN
-              RAISE EXCEPTION '场景字典应有 10 行，实际 %', n_total;
+            IF n_total <> 11 THEN
+              RAISE EXCEPTION '场景字典应有 11 行，实际 %', n_total;
             END IF;
 
             SELECT count(*) INTO n_exclusive FROM log_collect_scenario WHERE exclusive;
@@ -171,7 +171,7 @@ jobs:
             END IF;
           END $$;
           SQL
-          echo "✅ 字典断言通过：10 行、无互斥项、other 为兜底且 ranked=100"
+          echo "✅ 字典断言通过：11 行、无互斥项、other 为兜底且 ranked=100"
 
       # ── Step 3: Schema 完整性验证 ─────────────────────────────────────────
       # 验证核心业务表存在，废弃表未被创建
