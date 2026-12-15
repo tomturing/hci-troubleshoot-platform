@@ -1,0 +1,4 @@
+[
+  {"note":  "asyscol 存储健康采集专项（log_collect script 调用）"},
+  {"action": "script", "path": "asyscol.py", "docker": "vt", "interpreter": "python"}
+]

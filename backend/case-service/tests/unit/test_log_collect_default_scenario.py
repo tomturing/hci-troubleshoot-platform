@@ -51,6 +51,20 @@ def _override(module: str, items: list[dict]) -> SimpleNamespace:
     return SimpleNamespace(module_code=module, items=items, revision=2, enabled=True)
 
 
+def test_asyscol_snapshot_is_single_script_from_acli_104():
+    """asyscol 是 acli 1.0.4 新增的外置存储专项，清单为单条 script。
+
+    快照缺失会让 admin-ui 该页签显示 0 条、下发时无 asyscol.json 可 cp，
+    因此用测试锁定其存在与结构（来源：24 环境 acli 1.0.4 插件原文）。
+    """
+    items = catalog_items("asyscol")
+    assert len(items) == 1
+    assert items[0]["action"] == "script"
+    assert items[0]["path"] == "asyscol.py"
+    assert items[0]["docker"] == "vt"
+    assert items[0]["interpreter"] == "python"
+
+
 def test_catalog_items_keep_action_path_and_note():
     items = catalog_items("vm_start")
     assert items, "平台快照里必须有 vm_start 清单"
