@@ -87,6 +87,7 @@ from .publisher import (
 )
 from .store import (
     CLEANUP_EVENT_RETENTION_DAYS,
+    CLEANUP_KIND_CLEANUP,
     CLEANUP_KIND_MANUAL,
     CLEANUP_KIND_WATERLINE,
     Store,
@@ -283,7 +284,11 @@ class JobRegistry:
         self._retries: dict[str, RetryState] = {}
         # 已同步过、产物已按策略删除的工单。自动扫描靠它区分"没同步过"与
         # "同步过但已清理"，否则扫描窗口一放宽就会删了又拉。
-        self._tombstones: set[str] = set()
+        # 存成「工单号 → 墓碑行」而不是 `set[str]`：只留工单号就没有任何字段
+        # 能和远端 mtime 比较，命中后唯一能做的动作只能是无差别拦截——这正是
+        # Q2026120800735 在 2026-12-14 被静默丢包的原因（清理墓碑挡住了墓碑
+        # 之后客户重新采集的新包，且该分支当时连日志都没有）。
+        self._tombstones: dict[str, dict[str, Any]] = {}
         # 上次 7 天宽窗口扫描的单调时钟时间戳。宽窗口只在有失败工单时启用，
         # 但启用后若不节流，就退化成每轮巡检都全量遍历远端归档。
         self.last_deep_scan_at: float = 0.0
@@ -296,7 +301,7 @@ class JobRegistry:
         self._history: dict[str, Job] = {}
         self._load_history()
         self._load_retries()
-        self._tombstones = set(self._store.tombstone_map())
+        self._tombstones = dict(self._store.tombstone_map())
 
     def close(self) -> None:
         self._store.close()
@@ -433,7 +438,36 @@ class JobRegistry:
                 # 同步过、产物已按保留期或容量淘汰删掉的工单：扫描窗口现在覆盖 7 天，
                 # 远端归档很可能还在（保留期也是 7 天），没有墓碑就会删了又拉。
                 # 只挡自动扫描——手动 POST 代表用户新的判断，不该被墓碑拦下。
-                return None
+                #
+                # 但"删过"不等于"永远不需要"：墓碑只该挡「墓碑之后没有新内容」。
+                # 第一性原理：墓碑记录的是"截至 removed_at 那一刻，这个工单的内容
+                # 已经交付过了"。此后远端又出现更新的包，说明客户重新采集了一份
+                # 要我们同步的东西——那是全新的同步意图，与墓碑要防的"删了又拉"
+                # 不是同一件事。旧实现不看证据就一律 return None，且**没有任何
+                # 日志**，于是 Q2026120800735 在 2026-12-14 16:22 重采集的新包被
+                # 12-13 的清理墓碑静默吞掉，直到人工发现才手动补同步。
+                row = self._tombstones.get(archive.ticket_id) or {}
+                removed_at = row.get("removed_at")
+                reason = row.get("reason") or CLEANUP_KIND_CLEANUP
+                # 人工删除是人的显式决定（#1416 定的语义），绝不因远端换包破例：
+                # 用户点的是"不要再有本地副本"，不是"等我下次采集再说"。
+                newer = reason != CLEANUP_KIND_MANUAL and _remote_is_newer_than_tombstone(archive, removed_at)
+                if not newer:
+                    logger.info(
+                        "ticket=%s 命中墓碑且无新归档，跳过 reason=%s 远端mtime=%.3f 墓碑removed_at=%s",
+                        archive.ticket_id,
+                        reason,
+                        archive.mtime,
+                        removed_at,
+                    )
+                    return None
+                logger.info(
+                    "ticket=%s 墓碑后有新归档，重新同步 reason=%s 远端mtime=%.3f 墓碑removed_at=%s",
+                    archive.ticket_id,
+                    reason,
+                    archive.mtime,
+                    removed_at,
+                )
 
             state = self._retries.get(archive.ticket_id)
             if state is not None:
@@ -539,14 +573,18 @@ class JobRegistry:
         """
         row = self._store.get_artifact(ticket_id)
         synced_at = row.get("completed_at") if row else None
+        synced_ts = float(synced_at) if synced_at else _now().timestamp()
         # reason 统一写 cleanup：具体是保留期还是水位淘汰，由 cleanup_events
         # 的 kind 精确回答。墓碑只需要回答"它曾经同步成功过"这一个问题。
-        self._store.add_tombstone(
-            ticket_id,
-            float(synced_at) if synced_at else _now().timestamp(),
-            "cleanup",
-        )
-        self._tombstones.add(ticket_id)
+        removed_at = self._store.add_tombstone(ticket_id, synced_ts, CLEANUP_KIND_CLEANUP)
+        # 内存侧必须带 removed_at：判据要拿它和远端 mtime 比。用回传值而不是
+        # 自己再取一次时间，才能保证内存判据与库里的审计记录是同一个事实。
+        self._tombstones[ticket_id] = {
+            "ticket_id": ticket_id,
+            "synced_at": synced_ts,
+            "removed_at": removed_at,
+            "reason": CLEANUP_KIND_CLEANUP,
+        }
         self._store.delete_artifact(ticket_id)
         self._store.clear_retry(ticket_id)
         self._retries.pop(ticket_id, None)
@@ -626,8 +664,13 @@ class JobRegistry:
                         exc,
                     )
 
-            self._store.add_tombstone(ticket_id, float(synced_at), CLEANUP_KIND_MANUAL)
-            self._tombstones.add(ticket_id)
+            removed_at = self._store.add_tombstone(ticket_id, float(synced_at), CLEANUP_KIND_MANUAL)
+            self._tombstones[ticket_id] = {
+                "ticket_id": ticket_id,
+                "synced_at": float(synced_at),
+                "removed_at": removed_at,
+                "reason": CLEANUP_KIND_MANUAL,
+            }
             self._store.delete_artifact(ticket_id)
             self._store.clear_retry(ticket_id)
             self._retries.pop(ticket_id, None)
@@ -732,7 +775,7 @@ class JobRegistry:
         removed = self._store.prune_tombstones(cutoff)
         if removed:
             # 内存集合与库对齐：否则被回收的工单号仍会挡住自动扫描。
-            self._tombstones = set(self._store.tombstone_map())
+            self._tombstones = dict(self._store.tombstone_map())
         return removed
 
     async def list_artifacts(self) -> list[dict[str, Any]]:
@@ -821,7 +864,7 @@ class JobRegistry:
             removed_at = row.get("removed_at")
             if not isinstance(removed_at, (int, float)):
                 continue
-            reason = row.get("reason") or "cleanup"
+            reason = row.get("reason") or CLEANUP_KIND_CLEANUP
             display_days = (
                 MANUAL_DELETE_DISPLAY_DAYS if reason == CLEANUP_KIND_MANUAL else CLEANED_DISPLAY_DAYS
             )
@@ -1233,7 +1276,7 @@ class JobRegistry:
                 # 重新同步成功，墓碑必须抹掉：否则它下次被清理后会被当成"仍已同步过"
                 # 而不再进入自动扫描，等于把用户显式要求的重拉结果又丢掉。
                 self._store.clear_tombstone(ticket_id)
-                self._tombstones.discard(ticket_id)
+                self._tombstones.pop(ticket_id, None)
                 logger.info(
                     "ticket=%s job=%s 完成 合并包数=%d 跳过坏包=%d 层数=%d 文件=%d 字节=%d 旧版本=%s",
                     ticket_id,
@@ -1374,7 +1417,7 @@ class JobRegistry:
         self._persist(job)
         self._clear_retry(job.ticket_id)
         self._store.clear_tombstone(job.ticket_id)
-        self._tombstones.discard(job.ticket_id)
+        self._tombstones.pop(job.ticket_id, None)
         logger.info(
             "ticket=%s job=%s 全部为转储包，不更新产物 skipped=%d",
             job.ticket_id,
@@ -1415,7 +1458,7 @@ class JobRegistry:
                 logger.warning("ticket=%s 对齐远端版本失败 error=%s", job.ticket_id, error)
         self._clear_retry(job.ticket_id)
         self._store.clear_tombstone(job.ticket_id)
-        self._tombstones.discard(job.ticket_id)
+        self._tombstones.pop(job.ticket_id, None)
         logger.info(
             "ticket=%s job=%s 无需合并 已是最新 path=%s",
             job.ticket_id,
@@ -2334,6 +2377,34 @@ def _remote_archive_changed(ticket_dir: Path, archive: RemoteArchive) -> bool:
         # 拉取时刻），这个方向的比较会稳定地判"没变"，不会退化成每轮重拉 65 GiB。
         return archive.mtime > float(recorded_mtime) + REMOTE_UPDATE_TOLERANCE_SECONDS
     return False
+
+
+def _remote_is_newer_than_tombstone(archive: RemoteArchive, removed_at: Any) -> bool:
+    """墓碑之后，远端是否又出现了更新的归档（即客户重新采集过）。
+
+    判据是**严格大于**：`archive.mtime` 必须晚于写墓碑的那一刻。
+
+    为什么不能留容差（对抗性审查）：留"偏放行"的容差（`> removed_at - 60`）
+    会把「刚同步完、随后被保留期清理」的同一个包也判成新包——那正是墓碑本来
+    要防的"删了又拉"死循环，而且每次重拉都是几十 GiB。留"偏拦截"的容差则相反，
+    会在源机时钟偏快时漏掉真实新包。两侧都不可取，因此按 0 容差比较。
+
+    跨主机时钟的影响是可接受的：2026-12-15 实测两端偏差 0.24 秒；而真实的
+    "清理 → 客户重新采集"间隔以天计（Q2026120800735 是 12-13 清理、12-14 重采），
+    秒级偏差不可能把两者混淆。若源机时钟恰好在清理前一瞬偏快，代价只是多同步
+    一次——成功后墓碑被清掉，下一轮 `removed_at` 已晚于远端 mtime，不会循环。
+
+    `removed_at` 缺失或非法时返回 False（按"没有新内容"处理）：schema 上它是
+    NOT NULL，真的缺失说明墓碑行异常，此时宁可维持旧行为也不要凭空重拉。
+    """
+    if not isinstance(removed_at, (int, float)) or isinstance(removed_at, bool):
+        logger.warning(
+            "ticket=%s 墓碑缺少有效的 removed_at，按无新归档处理 removed_at=%r",
+            archive.ticket_id,
+            removed_at,
+        )
+        return False
+    return archive.mtime > float(removed_at)
 
 
 def _prepare_dirs(cfg: Config) -> None:
