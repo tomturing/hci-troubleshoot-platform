@@ -60,6 +60,10 @@ const (
 // 固定路径方案下不再产生 spc_dir_ambiguous：目录唯一，不存在"择一"场景。
 const (
 	spcErrUnreachable = "host_unreachable"
+	// spcErrAuthFailed 是 SSH 认证失败（免密缺失/密钥变更/账号不一致）。
+	// 与 host_unreachable 分开：它是确定性失败，重试不会自愈，必须在写清单前阻断；
+	// 不可达与超时可能是瞬态的，仍按 SPC 既有语义交给写入阶段（all 模式下不参与本轮）。
+	spcErrAuthFailed  = "host_auth_failed"
 	spcErrDirMissing  = "spc_dir_missing"
 	spcErrFileMissing = "spc_file_missing"
 	// spcErrModuleMissing 是「节点上根本没有这个场景的原件」，与磁盘/权限导致的

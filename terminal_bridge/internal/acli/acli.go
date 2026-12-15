@@ -186,6 +186,14 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 			"remote_filename": remoteFilename, "parsed_version": remoteVersion, "parsed_build": remoteBuild,
 		})
 	}
+	// 定制包留痕：线上取到的是现场定制构建而非官方发布包。这是解释
+	// 「版本号对不上官方节奏」「同一版本号行为不同」的唯一可自证事实，
+	// 排障时不必再靠猜发布侧发了什么。
+	if probeErr == nil && isCustomAcliPackageName(remoteFilename) {
+		evidence.Emit("INFO", "acli_sync.custom_package_name", "下载源返回定制命名安装包（custom-acli_<架构>_<版本>_<时间戳>.acli）", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			"remote_filename": remoteFilename, "parsed_version": remoteVersion, "parsed_build": remoteBuild,
+		})
+	}
 	if probeErr == nil && remoteFilename != "" && remoteVersion == "" && remoteBuild == "" {
 		evidence.Emit("WARN", "acli_sync.build_parse_failed", "远端包名不符合已知命名约定，无法判序，保守跳过升级（可 force）", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
 			"remote_filename": remoteFilename,
@@ -889,6 +897,44 @@ var (
 	acliRemoteBuildRe   = regexp.MustCompile(`_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.acli$`)
 )
 
+// ── 定制包命名：custom-acli_<架构>_<版本>_<YYYYMMDDHHMMSS>.acli ───────────────
+//
+// 与官方命名的唯一差异是**字段顺序**：官方是「版本在前、架构在中」，定制包是
+// 「架构在前、版本在中」。因此不能复用官方正则，必须整串锚定匹配。
+//
+// 为什么必须整串匹配而不能只补版本前缀：官方的时间戳正则 `_(\d{14})\.acli$`
+// 对**任何**以 .acli 结尾的名字都会命中。若定制包只被它顺手匹配到，结果就是
+// 「版本落空、只有日期」——判序退化到纯日期，旧版本用新日期重打包即触发降级
+// 重装（Q2026111700614 同形事故）。整串匹配保证「识别到名字」与「拿到版本」
+// 是同一个事实，不会出现半解析状态。
+//
+// 架构段允许下划线（x86_64 / x86-c86_64 均含 `_`），版本段锚定在时间戳之前，
+// 前面用非贪婪避免架构段把版本段吞掉。
+var acliCustomRemoteRe = regexp.MustCompile(
+	`^custom-acli_([A-Za-z0-9.-]+(?:_[A-Za-z0-9.-]+)*)_(\d+\.\d+\.\d+)_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.acli$`)
+
+// isCustomAcliPackageName 判断包名是否属于定制命名族。
+// 调用方据此留痕：它说明线上取到的是定制包而非官方包，是「为什么版本号
+// 与官方发布节奏对不上」的唯一可自证事实。
+func isCustomAcliPackageName(filename string) bool {
+	return strings.HasPrefix(strings.TrimSpace(filename), "custom-acli_")
+}
+
+// parseCustomAcliRemoteName 从定制包名整串解析版本与打包时间。
+// 只有整串合乎约定才返回非空版本；否则一律返回空串交调用方保守处理，
+// 不做「按前缀猜版本」——猜出来的版本会直接进判序，比解析失败更危险。
+func parseCustomAcliRemoteName(filename string) (version string, buildTime string) {
+	m := acliCustomRemoteRe.FindStringSubmatch(strings.TrimSpace(filename))
+	if len(m) != 9 {
+		return "", ""
+	}
+	if strings.Contains(m[1], "..") {
+		// 架构段来自远端响应头，含 `..` 的形态只可能是路径穿越尝试。
+		return "", ""
+	}
+	return m[2], fmt.Sprintf("%s-%s-%s %s:%s:%s", m[3], m[4], m[5], m[6], m[7], m[8])
+}
+
 // ── 临时兼容：旧命名安装包（2026-11-24 引入，发布侧回滚后删除）───────────────
 //
 // 背景：1.0.3 发布后测出安装环节新问题，发布侧临时把 latest 端点回退到上一版
@@ -934,6 +980,10 @@ func parseLegacyAcliRemoteName(filename string) (version string, buildTime strin
 // 任一 segment 不符合约定即返回空串，由调用方决定留痕与保守跳过；
 // 这里不做兜底猜测——猜出来的时间戳会直接进判序，比解析失败更危险。
 func parseAcliRemoteName(filename string) (version string, buildTime string) {
+	// 定制命名字段顺序与官方不同，必须先整串识别，不能落到下面的通用日期正则。
+	if isCustomAcliPackageName(filename) {
+		return parseCustomAcliRemoteName(filename)
+	}
 	if m := acliRemoteVersionRe.FindStringSubmatch(filename); len(m) == 2 {
 		version = m[1]
 	}

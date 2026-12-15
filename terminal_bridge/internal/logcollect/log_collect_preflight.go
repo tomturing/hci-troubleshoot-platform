@@ -75,6 +75,14 @@ type logCollectHostFinding struct {
 	AvailableMB int64 `json:"available_mb"`
 	DiskProbed  bool  `json:"disk_probed"`
 	DiskLow     bool  `json:"disk_low"`
+	// SSHError 是预检阶段就建立了不了可用 SSH 连接的确定性原因（当前只有 host_auth_failed）。
+	//
+	// 为什么它必须和「插件不完整」分开成两个字段：后者修法是重装插件，前者修法是补免密。
+	// 而且重装插件本身也要走同一条 root SSH——认证不通时让用户去「重新安装」，
+	// 只会把同一个失败再演一遍（Q2026121500811：连点 4 次才发现 27.60 免密不通）。
+	SSHError string `json:"ssh_error,omitempty"`
+	// SSHErrorDetail 是 SSH 原始 stderr 尾部，随 finding 一起回到任务详情，便于取证。
+	SSHErrorDetail string `json:"ssh_error_detail,omitempty"`
 }
 
 // broken 表示插件文件层面不完整。
@@ -82,11 +90,23 @@ func (f logCollectHostFinding) broken() bool {
 	return len(f.Missing) > 0 || len(f.MissingSlots) > 0
 }
 
-// code 给出这台节点应上报的错误码：空间不足优先。
+// sshBlocked 表示这台节点连 root SSH 都不通，后续任何文件判定都不成立。
+func (f logCollectHostFinding) sshBlocked() bool {
+	return f.SSHError != ""
+}
+
+// code 给出这台节点应上报的错误码：SSH 认证失败优先，其次空间不足，最后缺文件。
 //
-// 为什么空间优先：文件缺失是结果，空间不足是原因。同时报两个码时，用户按
-// 「缺文件」去重装，重装仍会因为空间不足失败；先说空间，才是一次说清。
+// 为什么认证最优先：另外两条都要求「能连上这台机器」才成立。认证不通时，
+// 报「缺 plugin/manifest」或「空间不足」都是猜测——预检根本没读到文件系统。
+// 而且处置动作完全不同：认证要补免密/换发起节点，重装插件与清空间都无效。
+//
+// 为什么空间次优先于文件缺失：文件缺失是结果，空间不足是原因。同时报两个码时，
+// 用户按「缺文件」去重装，重装仍会因为空间不足失败；先说空间，才是一次说清。
 func (f logCollectHostFinding) code() string {
+	if f.sshBlocked() {
+		return logcontract.ErrSpcSSHAuthFailed
+	}
 	if f.DiskLow {
 		return logcontract.ErrInstallPluginDiskLow
 	}
@@ -236,22 +256,48 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 	type probeResult struct {
 		finding logCollectHostFinding
 		err     error
+		errType string
+		detail  string
 	}
 	fanout := reconcile.Fanout{Concurrency: cluster.FanoutConcurrency, HostTimeout: -1, BatchMode: true}
 	results := fanout.Each(preflightCtx, targets, func(ctx context.Context, ip string) reconcile.HostResult {
-		output, _, _, err := cluster.RunOnHostStreams(s, ctx, ip, localIPs[ip], command)
+		output, stderr, _, err := cluster.RunOnHostStreams(s, ctx, ip, localIPs[ip], command)
 		if err != nil {
-			// SSH 不可达不属于「插件不完整」：它有自己的 LC-ENV 码，
-			// 这里只记录，由调用方决定是否阻断。
-			return reconcile.HostResult{Host: ip, Value: probeResult{err: err}}
+			// SSH 失败分成两类，处置完全不同：
+			//   1. 认证失败是确定性失败（免密没配/密钥变了/账号不一致），重试一万次也不会变，
+			//      必须在写清单之前就阻断，否则用户要连点几次才看到根因。
+			//   2. 不可达/超时可能是瞬态的（节点刚重启、网络抖动），保持既有语义：
+			//      只记录，由 spc 写入阶段各自给码（all 模式下视为本轮不参与）。
+			errType, detail := ClassifySpcCommandError(err, stderr, SpcStepDir)
+			return reconcile.HostResult{Host: ip, Value: probeResult{
+				err:     err,
+				errType: errType,
+				detail:  detail,
+			}}
 		}
 		return reconcile.HostResult{Host: ip, Value: probeResult{finding: parseHostHealthOutput(ip, output)}}
 	})
 	unreachable := 0
+	authFailed := make([]string, 0, 2)
 	for _, result := range results {
 		value, ok := result.Value.(probeResult)
-		if !ok || value.err != nil {
+		if !ok {
 			unreachable++
+			continue
+		}
+		if value.err != nil {
+			if value.errType != spcErrAuthFailed {
+				unreachable++
+				continue
+			}
+			// 认证失败：把「连不上」变成一个明确的阻断项，而不是一个计数器。
+			authFailed = append(authFailed, result.Host)
+			findings = append(findings, logCollectHostFinding{
+				IP:             result.Host,
+				AvailableMB:    -1,
+				SSHError:       value.errType,
+				SSHErrorDetail: value.detail,
+			})
 			continue
 		}
 		if value.finding.broken() || value.finding.DiskLow {
@@ -259,6 +305,7 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 		}
 	}
 	sort.Slice(findings, func(i, j int) bool { return findings[i].IP < findings[j].IP })
+	sort.Strings(authFailed)
 	// 事件里显式区分「阻断判据」与「仅观测项」以及预检范围：事后可直接核对
 	// 为什么只检选定节点或全集群、以及每台的可用空间。
 	evidence.Emit("INFO", "log_collect.plugin_preflight", "发起采集前校验内置插件与场景原件", cfg.TraceID, cfg.CaseID, cfg.NodeIP, cfg.CustomUI, map[string]any{
@@ -267,6 +314,7 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 		"slots":                  normalizePluginProbeSlots(slots),
 		"findings":               findings,
 		"unreachable":            unreachable,
+		"ssh_auth_failed":        authFailed,
 		"task_id":                cfg.TaskID,
 		"blocking_paths":         append(logCollectInstallArtifacts(), logCollectPluginSpcDir+"/<slot>.json"),
 		"observation_only_paths": []string{logCollectRuntimeProgress},
@@ -276,19 +324,38 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 
 // classifyPluginFindings 把逐台结论压成「一个码 + 一句可执行文案」。
 //
-// 码只有两种：空间不足（LC-INSTALL-011）与安装不完整（LC-INSTALL-010）。
-// 同一批里两种都有时按空间不足上报，并在文案里点名哪些节点缺文件——
-// 让用户先修因（清空间），再靠重装自动补齐结果（缺文件）。
+// 码有三种：SSH 认证失败（LC-SPC-007）、空间不足（LC-INSTALL-011）、
+// 安装不完整（LC-INSTALL-010）。优先级按「先决条件」排：
+//   - 认证失败最先：连不上的机器上，缺文件/空间不足都无从谈起，而且处置动作
+//     （补免密/换发起节点）与重装插件互斥；先报插件问题会把用户引去做无效的重装。
+//   - 空间不足排在文件缺失之前：文件缺失是结果，空间不足是原因。同一批里两种都有时
+//     按空间不足上报，让用户先修因（清空间），再靠重装自动补齐结果（缺文件）。
 func classifyPluginFindings(findings []logCollectHostFinding) (code, errType, message string) {
+	authFailed := make([]logCollectHostFinding, 0, len(findings))
 	diskLow := make([]logCollectHostFinding, 0, len(findings))
 	broken := make([]logCollectHostFinding, 0, len(findings))
 	for _, finding := range findings {
+		if finding.sshBlocked() {
+			authFailed = append(authFailed, finding)
+			continue
+		}
 		if finding.DiskLow {
 			diskLow = append(diskLow, finding)
 		}
 		if finding.broken() {
 			broken = append(broken, finding)
 		}
+	}
+	if len(authFailed) > 0 {
+		hosts := make([]string, 0, len(authFailed))
+		for _, finding := range authFailed {
+			hosts = append(hosts, finding.IP)
+		}
+		message = fmt.Sprintf("发起节点到目标节点的 SSH 认证失败（%d 台）：%s。"+
+			"请先在发起节点确认 root 免密可用（ssh -o BatchMode=yes root@<IP> true）后重新下发；"+
+			"这与采集参数、专项选择无关，重复点击不会恢复，换一台免密可用的管理节点发起也可绕过。",
+			len(authFailed), joinLimited(hosts, 3))
+		return logcontract.ErrSpcSSHAuthFailed, spcErrAuthFailed, message
 	}
 	describeDisk := func(list []logCollectHostFinding) string {
 		parts := make([]string, 0, len(list))
