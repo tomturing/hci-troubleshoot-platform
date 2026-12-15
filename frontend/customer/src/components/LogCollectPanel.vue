@@ -59,6 +59,11 @@ import {
 } from '@/utils/logCollectDelivery'
 import { logCollectErrorHint } from '@/services/logCollectErrorHints'
 import {
+  buildDuplicateNotice,
+  findDuplicateFailure,
+  type DuplicateKey,
+} from '@/utils/logCollectDuplicate'
+import {
   customerFaultText,
   showCustomerFault,
   withFaultCode,
@@ -3621,6 +3626,52 @@ async function handlePrimaryAction(): Promise<void> {
   await handleStart()
 }
 
+/**
+ * 同参重复下发的二次确认。返回 true 表示"继续下发"。
+ *
+ * 第一性原理：参数完全没变 + 上次失败在节点侧（免密/磁盘/插件）= 这次必然同样失败。
+ * 平台每次都会新建一行 failed 任务，但界面上一行与四行没有区别，用户只能靠
+ * 「再点一次试试」来试探——这正是 Q2026121500811 连点 4 次的机制。
+ *
+ * 对抗性审查：
+ * - 不能直接阻断：用户可能刚补好免密，"确认继续"必须能走通，否则就变成
+ *   "修好了也不让人重试"的更严重问题。
+ * - 只有确定性失败才提示：节点不可达/超时/主机忙会自愈，拿它们弹窗会让用户
+ *   误以为重试无效，反而更不敢动。
+ * - 判定依据是服务端参数快照（detail.request），不是表单：自定义场景的 modules
+ *   会被改写成 ["core"]，用任务列比对会把同一次下发误判成不同参数。
+ * - 读不到历史（首次下发、跨端刚打开）时一律放行，绝不因为没有证据就拦住用户。
+ */
+async function confirmDuplicateSubmit(current: DuplicateKey): Promise<boolean> {
+  let tasks = historyTasks.value
+  if (!tasks.length) {
+    // 本地无历史（首次在本端下发、或还没走过恢复流程）时补查一次平台：
+    // 判重依赖的是平台事实，不是本端内存。查询失败按"无法判定"放行，
+    // 绝不因为一次列表失败就把用户拦在门外。
+    try {
+      const list = await logCollectApi.listTasks(props.caseId, 20)
+      tasks = list.items ?? []
+    } catch {
+      return true
+    }
+  }
+  const failure = findDuplicateFailure(tasks, current)
+  if (!failure || !failure.nodeSide) return true
+  try {
+    await ElMessageBox.confirm(buildDuplicateNotice(failure), '与上一次失败的参数完全相同', {
+      confirmButtonText: '已修复，继续下发',
+      cancelButtonText: '先去处理',
+      type: 'warning',
+      // 弹窗正文是多行诊断，必须保留换行；默认的 white-space 会把三句话压成一行。
+      customClass: 'log-collect-duplicate-confirm',
+      dangerouslyUseHTMLString: false,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
 async function handleStart() {
   if (!form.dateRange || form.dateRange.length !== 2) {
     ElMessage.warning('请选择时间范围')
@@ -3682,6 +3733,36 @@ async function handleStart() {
   }
   form.extraPaths = extraPaths
 
+  // 自定义模式固定 -m other：config 的 modules 永不生效，显式传 other 让
+  // "专项日志照常收"成为可预期事实，而不是依赖 acli 的默认值。
+  const modules = isCustomMode.value
+    ? (['other'] as LogCollectModule[])
+    : (form.modules.length ? form.modules : (['other'] as LogCollectModule[]))
+
+  // 同参重复下发提醒：必须在建任务之前、也必须**在打开 bridge 会话之前**拦。
+  //
+  // 第一性原理：参数一字未改、上次失败又落在节点侧（免密/磁盘/插件）时，
+  // 再点一次得到的必然是同一个失败。Q2026121500811 就是这样连点了 4 次，
+  // 每次都在写清单阶段失败，直到人工介入才发现 27.60 免密不通。
+  // 这里只做提醒不阻断：用户可能刚把免密补好，"确认继续"必须仍然可用。
+  //
+  // 位置很关键：放到 openSocket() 之后，用户点"先去处理"时上一轮的结果态
+  // 已经被 resetTransfer()/currentTask=null 清空（想回详情页看失败原因只剩空表单），
+  // 且 mainFlowActive 会停在 true，把后续自动对账全挡住。
+  // 所以这里在任何副作用之前返回，状态机原封不动。
+  if (!(await confirmDuplicateSubmit({
+    originNodeIp: targetNode,
+    modules: [...modules],
+    dateFrom: form.dateRange[0],
+    dateTo: form.dateRange[1],
+    hosts: targetHosts,
+    extraPaths,
+    scenarioId: isCustomMode.value ? form.customScenarioId : '',
+  }))) {
+    // 用户选择先去处理：此时还没改过任何状态，直接返回即可。
+    return
+  }
+
   cleanupTip.value = ''
   errorMessage.value = ''
   failedStep.value = 0
@@ -3715,11 +3796,6 @@ async function handleStart() {
   observeMode.value = false
   stopAutoSync()
 
-  // 自定义模式固定 -m other：config 的 modules 永不生效，显式传 other 让
-  // "专项日志照常收"成为可预期事实，而不是依赖 acli 的默认值。
-  const modules = isCustomMode.value
-    ? (['other'] as LogCollectModule[])
-    : (form.modules.length ? form.modules : (['other'] as LogCollectModule[]))
   stage.value = 'probing'
   try {
     // 复用准备阶段的探测结果：打开面板时已经读过集群，这里再探一次纯属浪费，
@@ -8208,5 +8284,24 @@ onBeforeUnmount(() => {
    跟随 inner 的白色文字色，保证注释与标题一致可读 */
 .lc-custom-scenario.is-active .lc-custom-meta {
   color: inherit;
+}
+</style>
+
+<!--
+  重复下发确认弹窗的正文样式：必须**不**加 scoped。
+  ElMessageBox 会把节点 teleport 到 body 上，scoped 的 data-v 属性命中不了它，
+  写在上面那个 scoped 块里等于没写（实测正文仍是 white-space: normal，
+  三句诊断被压成一大段）。这里用 customClass 限定作用域，不污染其他弹窗。
+-->
+<style>
+.log-collect-duplicate-confirm {
+  max-width: 520px;
+}
+.log-collect-duplicate-confirm .el-message-box__message p {
+  /* 正文是多行诊断，靠 \n 分段；默认 normal 会把换行折叠成空格 */
+  white-space: pre-line;
+  line-height: 1.65;
+  /* 失败原文可能带很长的路径或命令，避免把弹窗顶宽 */
+  word-break: break-word;
 }
 </style>
