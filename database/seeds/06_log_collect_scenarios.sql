@@ -24,7 +24,7 @@
 --   - 本表只提供「叫什么 / 收什么 / 什么症状选它 / 大概多久 / 是否互斥」。
 --
 -- 内容来源与边界（必须保留，避免后来者把草稿当事实）：
---   1. label 取自 acli 1.0.1 help 原文（与 terminal_bridge/log_collect.go 的 logCollectModuleLabels 一致）；
+--   1. label 取自 acli help 原文（asyscol 来自 1.0.4，其余来自 1.0.1；与 terminal_bridge/internal/logcollect/log_collect_probe.go 的 logCollectModuleLabels 一致）；
 --   2. collects / typical_symptoms 是**平台侧按专项名的中文起草**，acli 没有对应字段，
 --      管理端「编辑说明」可随时修订；
 --   3. duration_hint 只有 slowdisk 有 acli 原文依据（「单天收集时间约4min」），其余留空，不编造；
@@ -96,6 +96,12 @@ VALUES
      '采集管理平台各组件的运行日志',
      '登录/页面异常、任务下发失败、平台服务重启、升级后异常',
      NULL, false, 90, true),
+
+    ('asyscol', '外置存储专项',
+     '外置/共享存储链路异常、存储卷不可见或 IO 异常',
+     '采集外置存储挂载、多路径与存储链路相关日志',
+     '外置存储卷丢失、路径切换失败、主机看不到存储卷、存储侧告警',
+     NULL, false, 95, true),
 
     ('other', '默认收集专项（不收集上述场景日志）',
      '不属于以上任何场景时的兜底采集，可与具体专项叠加',

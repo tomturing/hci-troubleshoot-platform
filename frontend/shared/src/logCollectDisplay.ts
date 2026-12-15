@@ -1901,7 +1901,7 @@ export const FAULT_CATALOG = {
   },
   "LC-PLUGIN-002": {
     "action": "所选收集专项不受支持，请重新选择。",
-    "admin_detail": "枚举：other/system/slowdisk/network/storage/vm_start/vm_suspend/host_offline/performance/core。",
+    "admin_detail": "枚举：other/system/slowdisk/network/storage/vm_start/vm_suspend/host_offline/performance/core/asyscol。",
     "business_stage": "create",
     "check": [
       "按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"

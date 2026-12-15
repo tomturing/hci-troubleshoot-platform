@@ -20,6 +20,7 @@ export type LogCollectModule =
   | 'host_offline'
   | 'performance'
   | 'core'
+  | 'asyscol'
 
 export type LogCollectStatus =
   | 'pending'

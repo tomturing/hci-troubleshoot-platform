@@ -1976,7 +1976,7 @@
       "fix": [
         "所选收集专项不受支持，请重新选择。"
       ],
-      "admin_detail": "枚举：other/system/slowdisk/network/storage/vm_start/vm_suspend/host_offline/performance/core。",
+      "admin_detail": "枚举：other/system/slowdisk/network/storage/vm_start/vm_suspend/host_offline/performance/core/asyscol。",
       "evidence": "detail.spc_hosts / bridge_execution_logs（PLUGIN 层原始输出）",
       "tone": "warning",
       "owner": "platform",

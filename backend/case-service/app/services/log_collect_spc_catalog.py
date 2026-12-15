@@ -23,13 +23,14 @@ MODULE_LABELS = {
     "slowdisk": "slowdisk（卡慢盘）",
     "performance": "performance（性能）",
     "core": "core（core 收集）",
+    "asyscol": "asyscol（外置存储）",
     "compute": "compute（计算，仅 -s 可用）",
 }
 
 # 能被 acli -m 接受的白名单；不在其中的模块只能走 sfd_main。
 M_WHITELIST = {
     "other", "system", "slowdisk", "network", "storage",
-    "vm_start", "vm_suspend", "host_offline", "performance", "core",
+    "vm_start", "vm_suspend", "host_offline", "performance", "core", "asyscol",
 }
 
 COPY_ACTION = "copy"
