@@ -371,6 +371,59 @@ class TestTransferAndNetwork:
         assert payload["transfer"]["stalled"] is False
         assert payload["transfer"]["stalled_seconds"] is None
 
+    @pytest.mark.parametrize(
+        ("delivery_status", "expected_phase"),
+        [("queued", "settled"), ("pulling", "fetching"), ("uploading", "uploading")],
+    )
+    def test_completed_but_delivery_open_keeps_stalled(self, delivery_status, expected_phase):
+        """Q2026121400765：采集结束≠传输终结，交付仍挂着时必须保留停滞提示。
+
+        这类任务 status=completed，但交付还在 queued/pulling/uploading；旧实现按
+        phase 判 settled，把最后一帧 stalled=true 一并丢掉，界面只剩「待补交付」，
+        用户分不清「刚点上传」与「已经空转两天」。queued 时 phase 恰好是 settled，
+        正是漏洞最直接的形态。
+        """
+        stale = {"stage": "uploading", "percent": 100.0, "stalled": True, "created_at": NOW - timedelta(hours=40)}
+        payload = derive(
+            make_task(
+                status="completed",
+                delivery_status=delivery_status,
+                archive_size=3 * 1024**3,
+                delivery_started_at=NOW - timedelta(hours=40),
+            ),
+            metrics=stale,
+            now=NOW,
+        )
+
+        assert payload["display"]["phase"] == expected_phase
+        assert payload["transfer"]["stalled"] is True
+        assert payload["transfer"]["stalled_seconds"] == 40 * 3600
+        assert "stalled" in key_list(payload)
+
+    def test_failed_delivery_drops_residual_stalled(self):
+        """交付已失败属传输终结：最后一帧 stalled 不能继续报，否则失败与"还在传"同屏。"""
+        stale = {"stage": "uploading", "percent": 40.0, "stalled": True, "created_at": NOW - timedelta(hours=2)}
+        payload = derive(
+            make_task(status="failed", delivery_status="failed", archive_size=1024**3),
+            metrics=stale,
+            now=NOW,
+        )
+
+        assert payload["transfer"]["stalled"] is False
+
+    def test_p1_direct_in_flight_keeps_stalled(self):
+        """P1 直传在途（status=uploading、delivery_status=none）不得被判成传输终结。"""
+        stale = {"stage": "uploading", "percent": 30.0, "stalled": True, "created_at": NOW - timedelta(seconds=180)}
+        payload = derive(
+            make_task(status="uploading", delivery_status="none", archive_size=1024**3),
+            metrics=stale,
+            now=NOW,
+        )
+
+        assert payload["display"]["phase"] == "uploading"
+        assert payload["transfer"]["stalled"] is True
+        assert "stalled" in key_list(payload)
+
 
 @pytest.fixture
 def service() -> LogCollectService:
