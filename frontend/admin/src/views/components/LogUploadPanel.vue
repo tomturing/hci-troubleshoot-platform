@@ -67,6 +67,7 @@ import {
   mib,
   phaseText,
   uploadVdiArchive,
+  uploadHciGuestArchive,
   type CleanupEvent,
   type CleanupThresholds,
   type SyncArtifact,
@@ -95,6 +96,9 @@ const ticketMaterials = ref<Record<string, TicketMaterials>>({})
 const vdiOnlyTickets = computed(() =>
   Object.values(ticketMaterials.value).filter(material => material.vdi.available && !material.hci.available),
 )
+const hciOnlyTickets = computed(() =>
+  Object.values(ticketMaterials.value).filter(material => material.hci.available && !material.vdi.available),
+)
 let syncSeq = 0
 // 按工单号手动同步：面向「手工上传到日志服务器、任务进展里没有采集任务行」的日志包。
 // 工单号复用顶部筛选框，不另起一个输入框——同一个工单号在页面上只能有一份输入。
@@ -112,6 +116,12 @@ const vdiUploadBusy = ref(false)
 const vdiUploadTicketId = ref('')
 const vdiUploadFile = ref<File | null>(null)
 const vdiFileInput = ref<HTMLInputElement | null>(null)
+const guestDialogVisible = ref(false)
+const guestTicketId = ref('')
+const guestFiles = ref<File[]>([])
+const guestInput = ref<HTMLInputElement | null>(null)
+const guestBusy = ref(false)
+const guestProgress = ref('')
 // 批量删除本地副本：同步服务只提供单工单 DELETE，批量由前端串行发起。
 // 勾选只对「有可删副本」的行开放，避免选了却什么都不发生。
 const tableRef = ref<TableInstance | null>(null)
@@ -612,9 +622,10 @@ function vdiStatusText(row: AdminLogCollectTask): string {
 function hciTaskRecordText(row: AdminLogCollectTask): string {
   const hci = ticketMaterials.value[row.case_id]?.hci
   if (!hci?.available) return ''
-  if (!hci.collectionTaskCount) return '采集参数未登记'
+  const guest = hci.guestBatchCount ? `Guest 补传 ${hci.guestBatchCount} 批` : ''
+  if (!hci.collectionTaskCount) return guest ? `${guest} · 采集参数未登记` : '采集参数未登记'
   const known = hci.collectionParamsKnownCount ?? 0
-  return `采集任务 ${hci.collectionTaskCount} 条 · 参数已知 ${known} 条`
+  return [guest, `采集任务 ${hci.collectionTaskCount} 条 · 参数已知 ${known} 条`].filter(Boolean).join(' · ')
 }
 
 function vdiOnlyStatusText(material: TicketMaterials): string {
@@ -863,6 +874,51 @@ async function handleVdiUpload() {
     ElMessage.error(`VDI 上传失败：${error?.response?.data?.message ?? error?.message ?? error}`)
   } finally {
     vdiUploadBusy.value = false
+  }
+}
+
+function openGuestUpload() {
+  guestTicketId.value = filters.case_id.trim()
+  guestFiles.value = []
+  guestProgress.value = ''
+  guestDialogVisible.value = true
+}
+
+function selectGuestFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  guestFiles.value = Array.from(input.files ?? [])
+  input.value = ''
+}
+
+async function submitGuestFiles() {
+  const ticketId = guestTicketId.value.trim()
+  if (!TICKET_ID_PATTERN.test(ticketId)) {
+    ElMessage.warning('工单号格式错误，应为 Q + 13 位数字')
+    return
+  }
+  if (!guestFiles.value.length) {
+    ElMessage.warning('请选择虚机 Guest 压缩包')
+    return
+  }
+  guestBusy.value = true
+  let uploaded = 0
+  try {
+    for (const file of guestFiles.value) {
+      guestProgress.value = `${uploaded + 1}/${guestFiles.value.length} ${file.name}`
+      await uploadHciGuestArchive(ticketId, file)
+      uploaded++
+    }
+    guestDialogVisible.value = false
+    guestFiles.value = []
+    ElMessage.success(`已将 ${uploaded} 个 Guest 包合入 ${ticketId}/hci/`)
+    void loadSyncArtifacts()
+  } catch (error: any) {
+    guestFiles.value = guestFiles.value.slice(uploaded)
+    ElMessage.error(`已完成 ${uploaded} 个包，当前包失败：${error?.response?.data?.message ?? error?.message ?? error}`)
+    void loadSyncArtifacts()
+  } finally {
+    guestBusy.value = false
+    guestProgress.value = ''
   }
 }
 
@@ -1158,6 +1214,12 @@ const summaryCells = computed(() => [
         {{ index ? '、' : '' }}{{ material.ticketId }}（{{ vdiOnlyStatusText(material) }}）
       </span>
     </div>
+    <div v-if="hciOnlyTickets.length" class="upload-sub">
+      仅有 HCI/Guest 资料的工单：
+      <span v-for="(material, index) in hciOnlyTickets" :key="material.ticketId">
+        {{ index ? '、' : '' }}{{ material.ticketId }}（HCI 已同步{{ material.hci.guestBatchCount ? `，Guest 补传 ${material.hci.guestBatchCount} 批` : '' }}）
+      </span>
+    </div>
     <div v-if="!summaryIdentityOk" class="upload-error">
       统计恒等式异常：五桶合计 {{ bucketSum }}，总数 {{ summary?.total ?? 0 }}；请刷新重试。
     </div>
@@ -1226,6 +1288,7 @@ const summaryCells = computed(() => [
           <el-icon><Upload /></el-icon>
           上传 VDI
         </el-button>
+        <el-button type="primary" plain @click="openGuestUpload">上传 HCI 虚机日志</el-button>
         <div class="upload-toolbar-right">
           <!-- 三个次要操作收成图标 + 悬停提示：筛选条件较多，文字按钮会把这一行挤到
                第二行；图标不换行，删除数量用角标继续可见。 -->
@@ -1286,6 +1349,26 @@ const summaryCells = computed(() => [
         accept=".zip,.tar,.tgz,.tar.gz,.tar.xz,.tar.bz2,.tar.zst"
         @change="handleVdiFileChange"
       >
+      <input ref="guestInput" class="vdi-file-input" type="file" multiple
+        accept=".zip,.tar,.tgz,.tar.gz,.tar.xz,.tar.bz2" @change="selectGuestFiles">
+
+      <el-dialog v-model="guestDialogVisible" title="批量上传 HCI 虚机日志" width="560px" :close-on-click-modal="!guestBusy">
+        <div class="vdi-upload-form">
+          <el-input v-model="guestTicketId" placeholder="工单号，例如 Q2026010100001" :disabled="guestBusy">
+            <template #prepend>工单号</template>
+          </el-input>
+          <div class="vdi-upload-file-row">
+            <el-button :disabled="guestBusy" @click="guestInput?.click()">选择多个压缩包</el-button>
+            <span class="upload-sub">已选 {{ guestFiles.length }} 个包</span>
+          </div>
+          <div class="upload-sub">每个包以 hci/ 为根，仅包含 windows_&lt;VMID&gt;_&lt;IP&gt;/、linux_&lt;VMID&gt;_&lt;IP&gt;/ 虚机目录。一个包也可以放多台虚机。</div>
+          <div v-if="guestProgress" class="upload-sub">正在上传 {{ guestProgress }}</div>
+        </div>
+        <template #footer>
+          <el-button :disabled="guestBusy" @click="guestDialogVisible = false">取消</el-button>
+          <el-button type="primary" :loading="guestBusy" @click="submitGuestFiles">上传并合入</el-button>
+        </template>
+      </el-dialog>
 
       <el-dialog v-model="vdiUploadDialogVisible" title="上传 VDI 日志压缩包" width="520px">
         <div class="vdi-upload-form">

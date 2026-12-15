@@ -1110,7 +1110,7 @@ function firstReportChapterIndex(text: string): number {
   return /^##\s*一、\s*\S/mu.exec(text)?.index ?? -1
 }
 
-function hasSuccessfulFormalEvidence(events: readonly SessionEvent[]): boolean {
+export function hasSuccessfulFormalEvidence(events: readonly SessionEvent[]): boolean {
   const formal = new Set([
     'mcp__hci_weknora__support_search',
     'mcp__hci_weknora__support_read',
@@ -1119,6 +1119,9 @@ function hasSuccessfulFormalEvidence(events: readonly SessionEvent[]): boolean {
     'mcp__hci_weknora__support_archive_read',
     'mcp__hci_weknora__support_packet_analyze',
     'mcp__hci_weknora__support_dump_analyze',
+    'mcp__hci_weknora__support_evtx_analyze',
+    'mcp__hci_weknora__support_etl_analyze',
+    'mcp__hci_weknora__support_procmon_analyze',
   ])
   const calls = new Map<string, string>()
   for (const event of events) {

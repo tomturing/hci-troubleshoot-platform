@@ -137,6 +137,7 @@ jobs:
               - 'scripts/verify/verify_dsh_config_contract.py'
             dsh_plugins:
               - 'dsh/plugin-manifest.json'
+              - 'dsh/offline-tools/**'
               - 'dsh/dsh_v1_plugins/**'
               - 'dsh/dsh_v2_plugins/**'
               - 'scripts/dsh/manage-plugins.mjs'
@@ -736,6 +737,9 @@ jobs:
 
       - name: 安装、测试并构建插件
         run: node scripts/dsh/manage-plugins.mjs build all
+
+      - name: 运行 Windows 离线解析器测试
+        run: python3 -m unittest discover -s dsh/offline-tools/windows-log-tools/tests -p 'test_*.py'
 
   agent-reliability-regression:
     name: agent-reliability-regression

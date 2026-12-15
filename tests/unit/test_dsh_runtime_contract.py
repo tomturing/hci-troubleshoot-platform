@@ -77,6 +77,79 @@ def test_dsh_image_materializes_plugins_from_manifest() -> None:
     assert "uv sync" not in dockerfile
 
 
+def test_dsh_runtime_seeds_current_rule_package_version() -> None:
+    """镜像、入口与 Compose 必须共同引用同一新版本规则包，避免只升级源码不生效。"""
+    rule_root = ROOT / "dsh" / "dsh_cockpit-rules" / "hci-diagnosis-1.6.0"
+    manifest = json.loads((rule_root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["packageId"] == "hci-diagnosis"
+    assert manifest["version"] == "1.6.0"
+    assert (rule_root / "knowledge" / "hci" / "skills" / "hci-disk-health-analyzer" / "SKILL.md").is_file()
+    assert not list((rule_root / "knowledge").rglob("*.py"))
+
+    dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+    assert "COPY dsh/dsh_cockpit-rules/hci-diagnosis-1.6.0 /opt/dsh-rules/v2/hci-diagnosis/1.6.0" in dockerfile
+    entrypoint = ENTRYPOINT.read_text(encoding="utf-8")
+    assert 'FUSION_RULE_SOURCE="/opt/dsh-rules/v2/hci-diagnosis/1.6.0"' in entrypoint
+    assert 'hci-diagnosis/1.6.0' in entrypoint
+    compose = (ROOT / "deploy" / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "../../dsh/dsh_cockpit-rules/hci-diagnosis-1.6.0:/opt/dsh-rules/v2/hci-diagnosis/1.6.0:ro" in compose
+
+
+def test_dsh_offline_parsers_are_vendored_and_trigger_image_build() -> None:
+    """EVTX/ETL/ProcMon Worker 依赖必须随镜像离线安装，源码变更必须触发 DSH 构建。"""
+    dockerfile = DOCKERFILE.read_text()
+    assert "dsh/offline-tools/windows-log-tools/tools.lock.json" in dockerfile
+    assert "COPY dsh/offline-tools/windows-log-tools/scripts/install_tools.py /app/windows-log-tools-build/scripts/install_tools.py" in dockerfile
+    assert "RUN python3 /app/windows-log-tools-build/scripts/install_tools.py" in dockerfile
+    assert "python3 -m venv /opt/windows-log-venv" in dockerfile
+    assert "pip install --no-index --find-links=/app/windows-log-tools-build/vendor" in dockerfile
+    assert "python-evtx==0.8.0 hexdump==3.3 etl-parser==1.0.1 construct==2.10.70" in dockerfile
+    plan = (ROOT / "scripts" / "ci" / "resolve_image_build_plan.py").read_text()
+    for constant in ("DSH_IMAGE_PATHS", "DSH_COMMON_PATHS"):
+        block = plan[plan.index(f"{constant} = (") : plan.index(")", plan.index(f"{constant} = ("))]
+        assert '"dsh/offline-tools/"' in block, constant
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    dsh_filter = ci[ci.index("            dsh_plugins:") : ci.index("            # 技能管理服务")]
+    assert "'dsh/offline-tools/**'" in dsh_filter
+    assert "python3 -m unittest discover -s dsh/offline-tools/windows-log-tools/tests" in ci
+
+
+def _nginx_location(text: str, marker: str) -> str:
+    """取 Nginx 单个 location 块，确保请求体上限放在正确的代理位置。"""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip().startswith("location ") and marker in line:
+            block = [line]
+            for follow in lines[index + 1:]:
+                block.append(follow)
+                if follow.strip() == "}":
+                    return "\n".join(block)
+            break
+    raise AssertionError(f"未找到 Nginx location：{marker}")
+
+
+def test_dsh_proxies_allow_rule_package_zip_uploads() -> None:
+    """规则包上传经多层 Nginx；任一层保持默认 1MB 都会在到达 DSH 前返回 413。"""
+    nginx_configs = [
+        (ROOT / "dsh" / "docker-compose-nginx.conf", "location /dsh/ {"),
+        (ROOT / "dsh" / "docker-compose-nginx-offline.conf", "location /dsh-offline/ {"),
+        (ROOT / "deploy" / "helm" / "hci-platform-dsh" / "templates" / "configmap.yaml", "location {{ $ingressPath }}/ {"),
+    ]
+    for path, marker in nginx_configs:
+        block = _nginx_location(path.read_text(encoding="utf-8"), marker)
+        assert "client_max_body_size 64m;" in block, path
+        assert "proxy_request_buffering off;" in block, path
+
+    admin_nginx = (ROOT / "frontend" / "admin" / "nginx.conf").read_text(encoding="utf-8")
+    for marker in ("location /dsh/ {", "location /dsh-offline/ {"):
+        block = _nginx_location(admin_nginx, marker)
+        assert "client_max_body_size 64m;" in block, marker
+        assert "proxy_request_buffering off;" in block, marker
+    for marker in ("location /api/deepseek-harness-session-bi/ {", "location /api/session-bi/ {"):
+        block = _nginx_location(admin_nginx, marker)
+        assert "client_max_body_size 64m;" in block, marker
+
+
 def test_dsh_entrypoint_prunes_missing_file_dependencies() -> None:
     """持久化 profile 引用已移除的制品时，入口必须清理依赖而不是崩溃。"""
     entrypoint = ENTRYPOINT.read_text()

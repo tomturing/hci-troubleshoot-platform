@@ -81,6 +81,33 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         materials = (await self.client.get("/materials/Q2026010100020")).json()
         self.assertEqual(materials["vdi"]["batchCount"], 1)
 
+    async def test_guest_batch_upload_keeps_multiple_vms_and_rejects_sp_payload(self) -> None:
+        ticket = "Q2026010100023"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("hci/windows_101_10.0.0.1/GuestAppDump/crash.dmp", b"dump")
+            package.writestr("hci/linux_102_10.0.0.2/messages", b"guest")
+        response = await self.client.post(
+            "/hci-guest-upload", params={"ticket_id": ticket, "filename": "two-vms.zip"},
+            content=buffer.getvalue(), headers={"content-type": "application/zip"},
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["guest"]["fileCount"], 2)
+        root = Path(self.root) / ticket
+        self.assertEqual((root / "hci/windows_101_10.0.0.1/GuestAppDump/crash.dmp").read_bytes(), b"dump")
+        self.assertEqual((root / "hci/linux_102_10.0.0.2/messages").read_bytes(), b"guest")
+        self.assertTrue((root / ".hci-guests/manifest.json").exists())
+        materials = (await self.client.get(f"/materials/{ticket}")).json()
+        self.assertEqual(materials["hci"]["guestBatchCount"], 1)
+        rejected = io.BytesIO()
+        with zipfile.ZipFile(rejected, "w") as package:
+            package.writestr("hci/sp_10.0.0.3/sf/log/host.log", b"not a guest")
+        response = await self.client.post(
+            "/hci-guest-upload", params={"ticket_id": ticket}, content=rejected.getvalue(),
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse((root / "hci/sp_10.0.0.3").exists())
+
     async def test_vdi_archive_upload_rejects_non_vdi_root_without_partial_ticket(self) -> None:
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as package:

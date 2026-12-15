@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { ConversationManager } from '../src/conversations.js'
+import { ConversationManager, hasSuccessfulFormalEvidence } from '../src/conversations.js'
 import type { GroupTaskBinding } from '../src/group-task.js'
 import { sessionIdFor } from '../src/util.js'
 import { testConfig } from './fixtures.js'
@@ -747,5 +747,18 @@ describe('ConversationManager', () => {
       expect(deferred).toHaveBeenCalledWith({ text: 'Long analysis complete', images: [] })
     })
     await manager.dispose()
+  })
+
+  it('把 EVTX/ETL/ProcMon 分析成功结果视为正式取证', () => {
+    for (const tool of ['support_evtx_analyze', 'support_etl_analyze', 'support_procmon_analyze']) {
+      expect(hasSuccessfulFormalEvidence([
+        { type: 'tool/call', data: { callId: 'c1', name: `mcp__hci_weknora__${tool}` } },
+        { type: 'tool/result', data: { message: { isError: false, toolCallId: 'c1' } } },
+      ] as never)).toBe(true)
+    }
+    expect(hasSuccessfulFormalEvidence([
+      { type: 'tool/call', data: { callId: 'c2', name: 'mcp__hci_weknora__support_evtx_analyze' } },
+      { type: 'tool/result', data: { message: { isError: true, toolCallId: 'c2' } } },
+    ] as never)).toBe(false)
   })
 })

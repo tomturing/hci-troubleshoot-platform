@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from app.config import Config
 from app.fetcher import RemoteArchive
+from app.hci_guest_upload import upload_guest_archive
 from app.main import ORIGIN_AUTO, ORIGIN_MANUAL, JobRegistry
 from app.maintenance import read_sync_meta, write_sync_meta
 from app.publisher import MERGE_ARCHIVES_DIR
@@ -208,6 +209,36 @@ class MergeFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._read("sp_10.0.0.1/first.log"), "first")
         self.assertEqual(self._read("sp_10.0.0.1/second.log"), "second")
         self.assertFalse((self.final_dir / "sp_10.0.0.1").exists())
+
+    async def test_guest_batch_survives_first_sync_and_incremental_resync(self) -> None:
+        """先补多台 Guest，后续 acli 初次和增量同步都保留人工原件。"""
+        archive = self.root / "guest.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("hci/windows_101_10.0.0.1/GuestAppDump/crash.dmp", b"dump")
+            package.writestr("hci/linux_102_10.0.0.2/messages", b"linux")
+        upload_guest_archive(
+            self.cfg.root,
+            TICKET,
+            archive,
+            source_name=archive.name,
+            max_archive_bytes=1_000_000,
+            min_free_bytes=0,
+        )
+        self.remote.add(f"{TICKET}.zip", 1000.0, {"sp_10.0.0.1/host.log": "first"})
+        self.assertEqual((await self._run()).phase.value, "ready")
+        self.remote.add(
+            f"{TICKET}-20261112120000.zip",
+            2000.0,
+            {"sp_10.0.0.1/new.log": "second"},
+        )
+        self.assertEqual((await self._run()).phase.value, "ready")
+        self.assertEqual(self._read("sp_10.0.0.1/host.log"), "first")
+        self.assertEqual(self._read("sp_10.0.0.1/new.log"), "second")
+        self.assertEqual(
+            (self.final_dir / "hci/windows_101_10.0.0.1/GuestAppDump/crash.dmp").read_bytes(), b"dump"
+        )
+        self.assertEqual((self.final_dir / "hci/linux_102_10.0.0.2/messages").read_bytes(), b"linux")
+        self.assertEqual(len(json.loads((self.final_dir / ".hci-guests/manifest.json").read_text())), 1)
 
     async def test_manual_hci_delete_keeps_vdi(self) -> None:
         vdi = self.final_dir / "vdi" / "vdc.log"

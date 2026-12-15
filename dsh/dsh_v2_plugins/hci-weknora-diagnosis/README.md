@@ -1,6 +1,6 @@
 # HCI 诊断（WeKnora）插件
 
-2026-12-10 源码增量提供 `support_bundle_map` 合包盘点、`support_vdi_check` 单文件候选检查、`support_packet_analyze` 离线抓包读取和 `support_dump_analyze` 离线转储读取。后两项与现有 E 账本、重启恢复、报告提交时的来源复核及企微正式取证识别共用同一授权范围。工具由主 Agent 按需使用，也可经现有受控 workflow 委派。相关源码、规则包与验收见[融合业务设计](../../hci-diagnosis-design/business-design.md#13-hci-与-vdi-离线日志融合业务设计)及[离线专项源码](../../offline-tools/README.md)。发布镜像需为 Linux amd64。
+2026-12-10 源码增量提供 `support_bundle_map` 合包盘点、`support_packet_analyze` 离线抓包读取和 `support_dump_analyze` 离线转储读取。2026-12-15 增加 `support_evtx_analyze`、`support_etl_analyze`、`support_procmon_analyze` 三个 Windows 二进制格式离线工具；这些分析与现有 E 账本、重启恢复、报告提交时的来源复核及企微正式取证识别共用同一授权范围。同日移除 `support_vdi_check` 和 `dsh/offline-tools/vdi/`，VDI 日志由 DSH 读取规则包 skill 文档并结合当前工单材料分析，文本用 `support_search` / `support_read`，二进制格式用对应的 `support_*_analyze`；规则包中的 VDI skill 仅保留 Markdown 与只读参考资料，不包含 Python/Shell 分析脚本。工具由主 Agent 按需使用，也可经现有受控 workflow 委派。相关源码、规则包与验收见[融合业务设计](../../hci-diagnosis-design/business-design.md#13-hci-与-vdi-离线日志融合业务设计)及[离线专项源码](../../offline-tools/README.md)。发布镜像需为 Linux amd64。
 
 2026-12-13 增加 `support_collect_manifest`，只读汇总 ticket-sync 直接产物或合包 `hci/` 下的 `log_list.json`。输出按节点列拷贝、命令、脚本动作及失败数，跳过顶层统计字段；它用于定位采集缺口，结论所需原文仍由 `support_read` 回读。两种 HCI 根目录的分类逻辑由 `support_bundle_map` 共用。
 
@@ -197,6 +197,12 @@ pnpm dsh --profile web --host 127.0.0.1 --port 3080 --no-open
 | `mcp__hci_weknora__support_inventory` | 盘点当前会话支持包 |
 | `mcp__hci_weknora__support_search` | 支持包字面导航搜索 |
 | `mcp__hci_weknora__support_read` | 回读原文并签发 E 引用 |
+| `mcp__hci_weknora__support_collect_manifest` | 汇总 HCI 每节点采集动作结果与失败数 |
+| `mcp__hci_weknora__support_packet_analyze` | 离线解析 PCAP/PCAPNG/CAP 字段并签发 E 引用 |
+| `mcp__hci_weknora__support_dump_analyze` | 离线解析 Windows DMP/MDMP/HDMP 并签发 E 引用 |
+| `mcp__hci_weknora__support_evtx_analyze` | 流式解析 EVTX 事件并在筛选后签发 E 引用 |
+| `mcp__hci_weknora__support_etl_analyze` | 流式解析 WPR/xperf ETL 摘要并在覆盖范围内签发 E 引用 |
+| `mcp__hci_weknora__support_procmon_analyze` | 流式解析 ProcMon XML 摘要与代表性事件并签发 E 引用 |
 | `mcp__hci_weknora__rule_asset_inventory` | 盘点当前会话物化规则包的只读参考资产 |
 | `mcp__hci_weknora__rule_asset_read` | 回读参考脚本/数据表，不签发 E 引用 |
 | `hci_finalize` | 检查 TopN 回读和最终 E/K 引用 |

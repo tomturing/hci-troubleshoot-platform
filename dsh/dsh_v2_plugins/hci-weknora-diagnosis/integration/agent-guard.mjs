@@ -22,7 +22,9 @@ export const TOOL_NAMES = [
   'mcp__hci_weknora__support_sqlite_query',
   'mcp__hci_weknora__support_packet_analyze',
   'mcp__hci_weknora__support_dump_analyze',
-  'mcp__hci_weknora__support_vdi_check',
+  'mcp__hci_weknora__support_evtx_analyze',
+  'mcp__hci_weknora__support_etl_analyze',
+  'mcp__hci_weknora__support_procmon_analyze',
   'mcp__hci_weknora__rule_inventory',
   'mcp__hci_weknora__rule_read',
   'mcp__hci_weknora__rule_asset_inventory',
@@ -64,7 +66,11 @@ export function apply(ctx, config = {}) {
     })
     agent.ctx.systemPrompt.section({
       name: 'hci:specialized-analysis', order: 197,
-      text: 'HCI 与 VDI 日志共用当前工单绑定。需要识别合包目录、VMID 或采集点时先用 support_bundle_map 定向盘点，零字节状态单独记录。HCI 支持包可直接从工单根的 sp_<IP>/ 开始，也可位于 hci/sp_<IP>/；用 rule_read 读取 hci/COLLECTION_MODULES.md，一次 log_collect 可用 -m 选择多个模块，先读取 hci/.collection-tasks.json 中的平台任务参数和有序模块，再逐模块核对 -d、-i；缺任务记录时标明未知，自定义场景的 core 槽位须结合 scenario 快照解释。先用 support_collect_manifest 汇总 log_list.json 的每节点动作结果，重要失败回读 collect_record.txt 与原文；逐包 source.json 的 collectionOrigin 可来自确切人工登记，或与 case-service 的 manual_log_server 补录在归档路径、大小、mtime 上吻合；其余保持未知，不能凭同工单存在任务就认定该包由客户端采集；.sync-meta.json 用于核实已合并归档，同单多次采集按批次另行核对。other 是独立默认专项，最终合并树的一份清单不能代表所有采集批次。纯 HCI 问题直接查平台和同一 hci/ 下的 Guest 材料；桌面问题按 VDC、宿主机、Guest、客户端的实际失败阶段追踪，并用 rule_read 读取 VDI_HCI_CHECK.md，对目标 VM 和故障窗同步做有界 HCI 底座核查。已知对象时两侧只读取证可并行；HCI 材料缺失时记录范围，发现异常时核对因果。先用规则知识按需定位 VDI 业务流；连接、黑屏或掉线时用 rule_read 读取 vdi/CONNECTION_MODES.md，确认默认模式的实际尝试路径或明确的直连、负载均衡代理、VDC 代理，并逐段取证。support_vdi_check 只返回候选，原文由 support_read 核实。需协议层证据时用 rule_read 读取 specialists/network-packet.md，再调用 support_packet_analyze；需 Windows 崩溃证据时读取 specialists/windows-dump.md，再调用 support_dump_analyze。两者独立时可交给有界 workflow 子任务，主 Agent 逐项核对返回结果。报告逐项回读抓包帧或转储字段，保留缺符号、扫描上限及采集点限制。文件名、同窗异常和解析任务完成均只作线索。',
+      text: 'HCI 与 VDI 日志共用当前工单绑定。需要识别合包目录、VMID 或采集点时先用 support_bundle_map 定向盘点，零字节状态单独记录。HCI 支持包可直接从工单根的 sp_<IP>/ 开始，也可位于 hci/sp_<IP>/；用 rule_read 读取 hci/COLLECTION_MODULES.md，一次 log_collect 可用 -m 选择多个模块，先读取 hci/.collection-tasks.json 中的平台任务参数和有序模块，再逐模块核对 -d、-i；缺任务记录时标明未知，自定义场景的 core 槽位须结合 scenario 快照解释。先用 support_collect_manifest 汇总 log_list.json 的每节点动作结果，重要失败回读 collect_record.txt 与原文；逐包 source.json 的 collectionOrigin 可来自确切人工登记，或与 case-service 的 manual_log_server 补录在归档路径、大小、mtime 上吻合；其余保持未知，不能凭同工单存在任务就认定该包由客户端采集；.sync-meta.json 用于核实已合并归档，同单多次采集按批次另行核对。other 是独立默认专项，最终合并树的一份清单不能代表所有采集批次。纯 HCI 问题直接查平台和同一 hci/ 下的 Guest 材料；桌面问题按 VDC、宿主机、Guest、客户端的实际失败阶段追踪，并用 rule_read 读取 VDI_HCI_CHECK.md，对目标 VM 和故障窗同步做有界 HCI 底座核查。已知对象时两侧只读取证可并行；HCI 材料缺失时记录范围，发现异常时核对因果。先用规则知识按需定位 VDI 业务流；连接、黑屏或掉线时用 rule_read 读取 vdi/CONNECTION_MODES.md，确认默认模式的实际尝试路径或明确的直连、负载均衡代理、VDC 代理，并逐段取证。VDI 日志按 vdi/LOG_READING.md 和命中的 skill 文档理解，文本现场事实用 support_search/support_read 取证。需协议层证据时用 rule_read 读取 specialists/network-packet.md，再调用 support_packet_analyze；需 Windows 崩溃证据时读取 specialists/windows-dump.md，再调用 support_dump_analyze；原始 .evtx 用 support_evtx_analyze，.etl 用 support_etl_analyze，ProcMon XML 用 support_procmon_analyze。先按时窗、事件/进程或操作缩小范围，再核对返回的代表性事件、统计与覆盖状态。独立检查可交给有界 workflow 子任务，主 Agent 逐项核对返回结果。报告引用可回读的帧、转储字段或解析事件，保留解析失败、采样、符号缺失、扫描上限及采集点限制。文件名、同窗异常和解析任务完成均只作线索。',
+    })
+    agent.ctx.systemPrompt.section({
+      name: 'vdi:log-reading', order: 198,
+      text: 'VDI 问题先用 rule_read 读取 vdi/LOG_READING.md、vdi/KB/routing/problem-skill-map.md 和命中的 vdi/skills/<name>/SKILL.md。日志分析由 DSH 按 skill 的链路、候选根因与日志锚点直接完成，文本日志用 support_search/support_read 取证；原始 .evtx、.etl 和大型 ProcMon XML 用对应的 support_evtx_analyze、support_etl_analyze、support_procmon_analyze 解析工具取证。归档未展开、日志加密或后端类型未知时明确覆盖缺口。先判定是否涉及目标 VM，纯终端、管理控制台或认证链路可用 VDI 侧证据收口；涉及虚机启动、连接或运行时，按 VDC 映射和故障时窗核查实际 HCI 节点。',
     })
   })
   if (typeof ctx.tools.presentAs === 'function') ctx.tools.presentAs('native')

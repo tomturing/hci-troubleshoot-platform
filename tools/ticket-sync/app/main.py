@@ -42,6 +42,7 @@ from .fetcher import (
     looks_like_non_log_bundle,
 )
 from .hci_batches import save_collection_batch
+from .hci_guest_upload import guest_lock, overlay_guests, upload_guest_archive
 from .maintenance import (
     HCI_DIR_NAME,
     SYNC_META_NAME,
@@ -408,7 +409,8 @@ class JobRegistry:
                 return None
 
             final_dir = self.cfg.root / archive.ticket_id
-            if hci_payload_path(final_dir) is not None:
+            guest_only = (final_dir / ".hci-guests").is_dir() and not read_sync_meta(final_dir)
+            if hci_payload_path(final_dir) is not None and not guest_only:
                 # 终态优先于一切自动判据。`retries` 里 failures 到上限有两种来源：
                 # 用户点了「放弃自动重试」（#1416），或重试次数真的用尽。两者共用
                 # 同一个标记，因此都必须在这里让路——尤其不能因为"远端换包"就把它
@@ -960,7 +962,9 @@ class JobRegistry:
 
                 hci_dir = final_dir / HCI_DIR_NAME
                 payload_dir = hci_payload_path(final_dir)
-                has_final = payload_dir is not None
+                has_final = payload_dir is not None and not (
+                    (final_dir / ".hci-guests").is_dir() and not read_sync_meta(final_dir)
+                )
                 meta = read_sync_meta(final_dir) if has_final else {}
                 pending = plan_pending(
                     ticket_id,
@@ -974,7 +978,9 @@ class JobRegistry:
                 if not pending:
                     if payload_dir == final_dir:
                         clone_tree(final_dir, build_dir, exclude_root=LEGACY_HCI_EXCLUDED)
-                        publish(build_dir, hci_dir)
+                        with guest_lock(self.cfg.root, ticket_id):
+                            overlay_guests(final_dir, build_dir, work_dir)
+                            publish(build_dir, hci_dir)
                         try:
                             remove_legacy_hci_entries(final_dir)
                         except OSError as error:
@@ -1181,13 +1187,13 @@ class JobRegistry:
 
                 # 产物统计以**合并后的最终树**为准：各包 stats 相加会把重复文件
                 # 计算多次，bytes/files 会明显偏大。
-                final_stats = tree_stats(build_dir, exclude_names={SYNC_META_NAME})
-                has_logs = has_usable_logs(build_dir)
-
-                # 旧版本直接删除，不进回收站：原件在日志源服务器上可随时重拉，
-                # 留一份"可回退"只会白占几十 GiB 且不计入容量记账。
-                final_dir.mkdir(parents=True, exist_ok=True)
-                replaced = publish(build_dir, hci_dir)
+                # Guest 批次与 HCI 发布共用工单锁，避免构建期间上传的新 Guest 被覆盖。
+                with guest_lock(self.cfg.root, ticket_id):
+                    overlay_guests(final_dir, build_dir, work_dir)
+                    final_stats = tree_stats(build_dir, exclude_names={SYNC_META_NAME})
+                    has_logs = has_usable_logs(build_dir)
+                    final_dir.mkdir(parents=True, exist_ok=True)
+                    replaced = publish(build_dir, hci_dir)
                 if payload_dir == final_dir:
                     try:
                         remove_legacy_hci_entries(final_dir)
@@ -2050,6 +2056,44 @@ async def upload_vdi_archive(ticket_id: str, request: Request, filename: str | N
                 content={"error": "no-space", "message": "VDI 上传失败，磁盘空间不足"},
             )
         return {"ticketId": ticket_id, "vdi": receipt}
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@app.post("/hci-guest-upload", status_code=201)
+async def upload_hci_guest(ticket_id: str, request: Request, filename: str = "guest.zip"):
+    """接收含多个虚机目录的 Guest 包，保留来源以供 HCI 重同步叠加。"""
+    cfg: Config = request.app.state.cfg
+    ticket_id = validate_ticket_id(ticket_id)
+    upload_root = cfg.tmp_dir() / ".hci-guest-staging"
+    upload_root.mkdir(parents=True, exist_ok=True)
+    temporary = upload_root / f"{ticket_id}-{uuid.uuid4().hex}.archive"
+    received = 0
+    try:
+        with temporary.open("wb") as writer:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > cfg.max_archive_bytes:
+                    raise TicketError(ErrorCode.TOO_LARGE, "Guest 压缩包超过服务上限")
+                writer.write(chunk)
+        try:
+            receipt = await asyncio.to_thread(
+                upload_guest_archive, cfg.root, ticket_id, temporary,
+                source_name=filename, max_archive_bytes=cfg.max_archive_bytes,
+                min_free_bytes=cfg.min_free_bytes,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "guest-upload-invalid", "message": str(exc)},
+            )
+        except OSError as exc:
+            logger.warning("Guest 上传失败 ticket=%s error=%s", ticket_id, exc)
+            return JSONResponse(
+                status_code=507,
+                content={"error": "no-space", "message": "Guest 上传写入失败"},
+            )
+        return {"ticketId": ticket_id, "guest": receipt}
     finally:
         temporary.unlink(missing_ok=True)
 
