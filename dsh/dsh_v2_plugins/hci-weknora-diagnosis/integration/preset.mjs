@@ -76,7 +76,8 @@ export function resolvePreset(config = {}) {
           allowFallbackSupportRoot,
           windumpRoot: '/opt/dsh-offline-tools/windump-linux',
           pythonPath: '/opt/windump-venv/bin/python',
-          vdiRoot: '/opt/dsh-offline-tools/vdi',
+          windowsToolsRoot: '/opt/dsh-offline-tools/windows-log-tools',
+          windowsToolsPythonPath: '/opt/windows-log-venv/bin/python',
         }
       }
       if (entry.id === 'hci-weknora-flow-gate') {

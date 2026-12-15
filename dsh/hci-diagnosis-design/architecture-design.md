@@ -226,7 +226,7 @@ Case 同一时刻只有一个活动决策者。首版用单进程所有者注册
 | `hci_kb_list_knowledge_bases` / `hci_kb_search` | 知识范围检查和 WeKnora 直接检索 | 已实现；搜索候选按文档登记，稳定资产修订待持久化 |
 | `hci_kb_read_document` | 按 WeKnora 文档 ID 回读片段 | 已实现；正式 K、资产修订和用途待案件核心签发 |
 | `hci_quick_ask` / `hci_reasoning_ask` | 首轮分诊和按需跨案例研判 | 已实现固定 Agent、知识范围和关闭外部搜索 |
-| `mcp__hci_weknora__support_inventory/search/read` | 支持包发现、有限搜索和原文 E 回读 | 已实现 UTF-8 文本路径；inventory/search 只导航，只有成功的 read 生成当前门禁可用 E；复杂格式待扩展 |
+| `mcp__hci_weknora__support_inventory/search/read` | 支持包发现、有限搜索和原文 E 回读 | 已实现 UTF-8 文本路径；inventory/search 只导航，只有成功的 read 生成当前门禁可用 E；PCAP、Dump、EVTX、ETL、ProcMon XML 另有受控 `support_*_analyze` 工具，其他二进制格式仍待扩展 |
 | `hci_evidence_status` / `hci_finalize` | 检查候选回读、E/K 文本引用和根因状态 | 已实现会话级流程门禁；未校验持久 Run、修订和逐断言语义 |
 | `workflow` | 主 Agent 并行安排独立只读取证和知识核查 | 0.2.5 源码已接入前台 fork workflow；单次 3 并发、20 总数；真实模型多 Agent 工单回归及跨会话互斥尚未完成 |
 | `hci_run` / `hci_work_record` / `hci_report_build` | 持久化 Run、C/S 和正式报告 | 目标能力，尚未实现 |
@@ -654,7 +654,7 @@ AT 用例的输入和期望由[业务设计](business-design.md)统一维护，�
 
 本节是 `dsh-offline` 的评审方案，对应[融合业务设计](business-design.md#13-hci-与-vdi-离线日志融合业务设计)的 BR-18～BR-23。现有承接点是 Harness 主 Agent、可信目录绑定、Session BI 规则包版本绑定、`support_*` 和 `hci_finalize`。统一材料识别、VDI 检查适配、跨线关联和 dump Worker 是本方案的新增能力。实际部署基线在试点开始前以运行环境核验。
 
-2026-12-10 源码增量已经纳入 `hci-diagnosis@1.5.0` 规则知识、`support_bundle_map`、`support_vdi_check`、`support_packet_analyze` 与 `support_dump_analyze`，并把 WinDump-Linux 和 VDI 技能源码纳入 `dsh/offline-tools/`。前两项完成目录分类与受限候选检查，后两项提供受当前案件绑定约束的同步分析及 E 回读。以下跨端关联持久化、知识分库、独立任务队列、完整格式覆盖和真实工单验收仍需逐项完成。
+2026-12-10 源码增量已经纳入 `hci-diagnosis@1.5.0` 规则知识、`support_bundle_map`、`support_packet_analyze` 与 `support_dump_analyze`，并把 WinDump-Linux 纳入 `dsh/offline-tools/`。2026-12-15 将融合规则升级为 `hci-diagnosis@1.6.0`：移除 VDI Python 候选分析器和 `support_vdi_check`，规则包中的 VDI skill 不包含 Python/Shell 分析脚本，VDI 日志由 DSH 读取 skill 文档并结合当前工单材料分析；同时将根目录 diskchecker/get_log_info 与 raidfw/ssdfw/sensekey 转为 HCI 磁盘健康 Markdown skill，并纳入 `support_evtx_analyze`、`support_etl_analyze`、`support_procmon_analyze` 及离线 Worker，使 EVTX/ETL/ProcMon XML 进入同一 E 证据账本与收尾复核。以下跨端关联持久化、知识分库、独立任务队列、完整格式覆盖和真实工单验收仍需逐项完成。
 
 ```mermaid
 flowchart LR
@@ -682,6 +682,8 @@ flowchart LR
 ### 15.1 材料布局与来源注册
 
 #### 15.1.0 双产线工单完整目录树
+
+人工补传的 HCI Guest 源批次位于工单隐藏目录 `.hci-guests/`，其 `active/` 树按原名发布到 `hci/windows_<VMID>_<IP>/` 与 `hci/linux_<VMID>_<IP>/`。HCI 自动同步的发布临界区会重新叠加这棵树；同工单可以提交多台虚机或多个包。隐藏批次文件用于追溯，常规分析从已发布的 `hci/` 取证。
 
 以下目录树以 `Q2001010100001` 和 `Q2001010100001/vdi` 实包为基准。大规模日志目录中的具体文件未逐项展开，`...` 只表示该目录下保留采集器原始文件。`hci/`、`vdi/` 任一分支都可以缺省。
 
@@ -892,7 +894,7 @@ Windows 虚机目录里的转储按文件头与适配器能力路由，文件名
 
 统一别名注册表接收 `PC纳管服务器`／`PC纳管服务器日志`、`Other`／`Other日志` 等布局差异，名称归一后仍保留原始相对路径。客户端、Guest、SBC 与 PC 先按上层组件目录和实例区分，再使用文件特征细化。相同文件名、同一 IP、中文别名或包内 manifest 只提供发现线索。冲突的识别结果保留候选，原始包保持只读。
 
-HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-diagnosis-1.5.0/knowledge/hci/COLLECTION_MODULES.md)的两种根。一次采集的 `-m` 是有顺序的多模块列表，按顺序形成去重后的 SPC 动作集合；`other` 是独立默认专项，`-d` 和 `-i` 限定部分时段与节点。InputBatch 按采集任务记录原始模块列表及顺序，并逐模块关联实际执行与覆盖。根部 `log_list.json` 记录每节点动作结果，`collect_record.txt` 给出可读执行记录，ticket-sync 的 `.sync-meta.json` 记录合并的归档身份。同路径跨批次以较新包发布，根部同名元数据也可能被覆盖；若任务参数和原包不可得，InputBatch 保留模块及文件归属未知。VDI `vdi/` 下的人工汇集资料按其各自来源和批次登记。
+HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/hci/COLLECTION_MODULES.md)的两种根。一次采集的 `-m` 是有顺序的多模块列表，按顺序形成去重后的 SPC 动作集合；`other` 是独立默认专项，`-d` 和 `-i` 限定部分时段与节点。InputBatch 按采集任务记录原始模块列表及顺序，并逐模块关联实际执行与覆盖。根部 `log_list.json` 记录每节点动作结果，`collect_record.txt` 给出可读执行记录，ticket-sync 的 `.sync-meta.json` 记录合并的归档身份。同路径跨批次以较新包发布，根部同名元数据也可能被覆盖；若任务参数和原包不可得，InputBatch 保留模块及文件归属未知。VDI `vdi/` 下的人工汇集资料按其各自来源和批次登记。
 
 在 §4.4、§6 的 Source/InputBatch 记录上细化以下内容。只有实际发现的来源才分配可读句柄。
 
@@ -910,7 +912,7 @@ HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-
 
 1. **主诉入口。** 维持信息查询直答、诊断先计划后正式取证及按问题接续。首份计划前沿用当前有界预检和案例检索开关，从已授权材料发现可用领域、最小对象和阶段候选。主诉为 HCI 平台问题时直接使用现有 HCI 故障域。VDI 主诉按资源类型、接入拓扑和失败阶段选择业务流。故障涉及目标 VM 的启动、承载、资源通道或性能，且底座相关性仍需鉴别时，即使主诉未提到 HCI 也建立定向检查项。已经证实止于独立认证、策略或客户端等环节时，按 VDI 证据交付。
 2. **控制链。** 从 VDC 操作记录关联 HCI Public API 网关和任务，再沿实际失败组件进入 aSV、aSAN 或 aNET。相同的任务标识优先。标识无法贯通时回查同一站点/集群、资源映射、操作及原始时序，保留歧义。HCI §4.1.2.1 和 §6.8 提供架构依据。
-3. **连接模式与会话链。** 按[资源通道连接模式](../dsh_cockpit-rules/hci-diagnosis-1.5.0/knowledge/vdi/CONNECTION_MODES.md)区分直连、深信服负载均衡代理和 VDC 代理。默认配置依次尝试这三种路径，当前会话的实际选路由客户端与代理记录核实。沿所选路径关联客户端、实际代理节点、HCI 虚拟化平台或 SBC，再进入 HEDC、Guest/SBC 与客户端显示。对 VDC 分发器与真实处理节点建角色关系；局部标识保留所属站点或集群命名空间。
+3. **连接模式与会话链。** 按[资源通道连接模式](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/vdi/CONNECTION_MODES.md)区分直连、深信服负载均衡代理和 VDC 代理。默认配置依次尝试这三种路径，当前会话的实际选路由客户端与代理记录核实。沿所选路径关联客户端、实际代理节点、HCI 虚拟化平台或 SBC，再进入 HEDC、Guest/SBC 与客户端显示。对 VDC 分发器与真实处理节点建角色关系；局部标识保留所属站点或集群命名空间。
 4. **逐段取证。** 直连核对客户端到目标，代理连接分别核对客户端到代理和代理到 HCI/SBC。记录每次尝试的模式、源/目标地址、端口、代理实例、故障时段、结果与来源 E。代理两侧的五元组可能不同，用会话、资源和转发记录建立映射；单段无命中需先核实采集点、过滤与覆盖。
 5. **底座定向检查。** 已知 VMID 和故障窗时，VDI 会话链与 HCI 虚机状态、宿主机、卷、网络及相关 HA/迁移事件可并行只读取证；按现象选择有鉴别价值的项目。HCI 侧无异常时记录实际覆盖，资料缺失时记录具体节点、VM 和时段缺口。HCI 告警或性能异常进入因果结论前，核对它对应目标 VM、故障时资源关系及作用机制。
 6. **扩展和收口。** 共享同一问题的证据和预算。故障时宿主机关联需有当时状态或迁移事件支撑，采集快照标明观察时刻。对于已核实的 HCI 事件，也可用相同机制从 VM/宿主机查受影响桌面。最终判断逐条关联原始证据、反证及覆盖限制，通过现有 `hci_finalize` 入口。旧 HCI 调用和 E 引用保持兼容。
@@ -924,14 +926,23 @@ HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-
 | 资产 | 融合方式 |
 |---|---|
 | HCI 规则 | 复用三阶段协议、HCI 日志索引、故障域和取证约束。在统一入口增加 VDI 导航及跨线检查点。 |
+| HCI 磁盘健康专项 | 将规则包根目录的 diskchecker.py、get_log_info.py 与 raidfw.json、ssdfw.json、sensekey.json 转为纯 Markdown 的 [hci-disk-health-analyzer](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md)。卡慢盘/VS 踢盘/I/O 超时走卡慢盘模式，寿命/磨损/坏道增长/返修与固件走寿命模式；HCI 路由、VDI 底座核查和采集模块文档均指向该 skill。根目录原文件保留为静态规则来源，DSH 不执行。 |
 | VDI 业务流、进程索引、端侧日志参考 | 转入受信规则知识，按资源类型、组件和业务阶段读取。按 aDesk 版本与实际部署区分条件。 |
-| VDI 专项判据与解析器 | 保留候选原因、鉴别条件、反证和适用版本。先接入文本专项，重点为 VDC 域认证、管理面、认证代理、集群、PC、磁盘映射及已有业务流。AD/LDAP 先用已存在的专项；RADIUS 把 VDC 及外部日志关联纳入业务流，单独验证响应、超时与采集缺失。 |
-| 通用格式能力 | EVTX、ETL、ProcMon XML 各自按固定解析器的离线运行及真实样本验收开放。能力不可用时返回格式缺口和替代来源，其他日志调查可继续。 |
+| VDI 专项判据与技能 | 保留候选原因、鉴别条件、反证和适用版本，作为 DSH 可读取的 skill 文档。重点覆盖 VDC 域认证、管理面、认证代理、集群、PC、磁盘映射及已有业务流。AD/LDAP 沿用已有专项；RADIUS 把 VDC 及外部日志关联纳入业务流，单独验证响应、超时与采集缺失。 |
+| 通用格式能力 | EVTX、ETL、ProcMon XML 由固定离线 Worker 按 `support_evtx_analyze`、`support_etl_analyze`、`support_procmon_analyze` 接入，已有真实样本与边界测试；能力不可用时返回 `unavailable`/`parser_failed` 和替代来源，其他日志调查可继续。 |
 | 历史案例、方案及白皮书 | 可信规则提供检查方法。经评审且允许发布的案例和方案进入知识检索，按产品线、版本、组件、资源类型及阶段控制范围。双线扩展按当前调查需要触发。引用知识原文遵循 K，现场证据遵循 E。 |
 
-保留 DSH 主 Agent 和报告入口，由固定解析器在原授权、预算、窗口和对象范围内产出候选。旧 VDI 端到端入口、自动下载/解包流程、研发 Agent 路由与独立报告生成留在其原使用范围。旧 `inventory.py` 在合包根只识别顶层 `hci` 与 `vdi`，共享 analyzer runner 的 `--time` 仅透传，匹配片段缺少逐条文件位置，因此接入时由材料层提供规范来源和窗口，专项结果携带原文位置、检查状态及实际覆盖。由取证层回读或校验可追溯解析结果，再签发 E。
+保留 DSH 主 Agent 和报告入口，由 DSH 读取规则包 skill 文档，在当前工单的授权、预算、窗口和对象范围内使用 `support_bundle_map` / `support_search` / `support_read` 直接取证分析。旧 VDI 端到端入口、自动下载/解包流程、研发 Agent 路由与独立报告生成留在其原使用范围。文件位置、时间和覆盖由当前工单盘点结果提供，只有实际回读并经取证层核验的内容才签发 E。
 
 检索阶段保持当前快速案例与原文回读流程。实施时在同一受信配置中映射产品线、知识用途（案例或方案）、允许库以及修订；首轮快速问答与深度研判、阶段二直检及采用文档回读均在各自允许范围内。同步更新 preset 的知识范围提示与 flow-gate 的库范围判定。纯 VDI 遇到仅配 HCI 库时，记录适用库未配置，用本地规则和现场 E 继续调查。原文方案无法回读时交付方案缺口。向知识服务传递最少技术特征，客户原文、凭据、转储内容和认证票据保留在案件授权域。
+
+#### VDI 新版日志读取与技能分析
+
+`support_bundle_map` 按目录层级返回 VDI 组件、端类型、实例及可识别的 IP/VMID；读取有限文件头标记加密或归档等格式。结果用于导航，实例和后端归属仍需现有取证工具确认。
+
+规则包不包含 VDI Python/Shell 分析脚本。模型按[专项路由](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/vdi/KB/routing/problem-skill-map.md#dsh-专项入口)通过 `rule_read` 读取 `knowledge/vdi/skills/<技能名>/SKILL.md` 及其参考文档，把其中的链路、候选根因和日志锚点作为分析指引；文本现场事实用 `support_search` / `support_read`，原始 `.evtx`、`.etl` 和大型 ProcMon XML 分别用 `support_evtx_analyze`、`support_etl_analyze`、`support_procmon_analyze` 解析并核对覆盖状态。VM 专项没有可信的 HCI/VMP 一刀切默认值，日志里的组件仅作为后端提示。未知格式、密文、零字节和可使用的专项格式由盘点单独反馈，归档读取沿用受控 tar 工具。专项结果的引用以 `support_read` 或相应格式工具获得的来源绑定结果为准。
+
+HCI 磁盘健康分析沿用同一 Markdown skill 机制。HCI 路由在卡慢盘、VS 检测/踢盘、I/O 超时或虚拟机卡顿涉及磁盘时用 `rule_read` 读取 [hci-disk-health-analyzer](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md)，再按模式读取 `slow-disk-rules.md`、`lifespan-and-repair-rules.md`、`firmware-compatibility.md`、`sensekey-reference.md` 与 `log-evidence-map.md`。DSH 用 support_bundle_map/support_inventory 定位慢盘/VS 专项、RAIDlog、SMART 历史、iostat/blackbox 与内核/QEMU 日志，用 support_search/support_read 回读原文；根目录脚本和 JSON 只作静态业务来源，不执行，也不复现其中网络 AIOPS 调用。需要返修时由主 Agent 按现有外部返修流程或人工确认处理，不在规则包新增 Agent、建单或换盘能力。
 
 ### 15.4 Windows dump 受控接入
 
@@ -981,6 +992,22 @@ sequenceDiagram
     G-->>D: 检查证据、知识回读和限制
     D->>G: hci_finalize
 ```
+
+### 15.4.2 Windows EVTX / ETL / ProcMon 离线格式能力
+
+规则包只保留 Markdown 指引，二进制解析由 `dsh/offline-tools/windows-log-tools/` 的固定 Worker 提供。DSH-V2 插件通过 `support_evtx_analyze`、`support_etl_analyze`、`support_procmon_analyze` 按需调用；三个工具沿用包、转储专项的受控边界：只接受当前案件根内相对路径和对应扩展名，计算 SHA-256，解析后复核源文件大小与 mtime，不执行输入内容，不访问网络，进程组受时限与输出上限约束。
+
+| 层 | EVTX | ETL | ProcMon XML |
+|---|---|---|---|
+| DSH 入口 | `support_evtx_analyze` | `support_etl_analyze` | `support_procmon_analyze` |
+| 运行环境 | `/opt/windows-log-venv/bin/python` + `/opt/dsh-offline-tools/windows-log-tools` | 同左 | 同左（仅 Python 标准库） |
+| 固定依赖 | `python-evtx 0.8.0`、`hexdump 3.3` | `etl-parser 1.0.1`、`construct 2.10.70` | 无第三方依赖 |
+| 输出重点 | 时间范围、Event ID/级别/Provider/Channel 统计、按条件筛选的代表性事件 | 跟踪元数据、CPU 采样、内存事件数、磁盘 IO、进程/线程、模块、ETW provider、分块/时窗覆盖 | 进程 PE 元数据、Top 进程/操作/结果、失败事件率、按条件筛选的代表性事件与栈帧 |
+| 主要限制 | 解析失败的记录计数；事件列表受 `max_events` 限制；大文件可在内部期限后返回 `partial` | 返回数据以 ETL 记录到的采样/事件为限；高容量分组可能采样；`max_chunks`/时窗/期限可产生 `partial` | XML 为流式扫描；`max_scan_events`/期限/解析错误可产生 `partial`；`Time_of_Day` 只提供本地时段，不补造日期 |
+
+三个 Worker 统一返回 `schema_version=1` JSON：`status`（`complete`/`partial`/`empty`/`parser_failed`/`unavailable`/`timeout`）、`summary`、`coverage`、`limitations` 与稳定排序的 `facts`。DSH Node 层只把 `complete`/`partial` 且有事实的结果转成来源绑定的 E citation；`parser_failed`、`unavailable`、`timeout`、`empty` 不签发引用。`agent-guard.mjs` 把三个工具加入根 Agent 与直接只读 workflow 子任务白名单；`flow-gate.mjs` 在实时工具结果、会话恢复和 `hci_finalize` 证据复核中按工具名重新调用相同解析器，校验 citation 未因源文件变化而失效。
+
+依赖由仓库内四个纯 Python wheel 提供；镜像构建期由 `dsh/offline-tools/windows-log-tools/scripts/install_tools.py` 按 `tools.lock.json` 校验 SHA-256，再用 `pip install --no-index --find-links=...` 安装到 `/opt/windows-log-venv`，运行期不联网。Compose 只读挂载 Worker 源码；CI 的 DSH 插件路径过滤、镜像构建计划（`DSH_IMAGE_PATHS` / `DSH_COMMON_PATHS`）均覆盖 `dsh/offline-tools/`，防止解析器改动遗漏镜像重建。自动化验证包含真实公开 EVTX/ETL 小样本、合成 kernel Disk I/O ETL chunk、合成 ProcMon XML，以及过滤、截断、损坏、超时、不可用、citation 稳定性与 `hci_finalize` 来源变更检测。
 
 ### 15.5 实施、回退与验收
 
@@ -1045,3 +1072,5 @@ DSH 的输入是已授权工单及该轮可读材料。保留现有工单根和 
 | 2026-12-14 | 补齐 Windows、Linux、Debian、Android、aPhone、macOS、iPhone 和 TCI 客户端实例的子目录与抓包结构。 |
 | 2026-12-14 | 增加双产线工单的完整目录树，集中呈现工单元数据、HCI、VDI、批次快照、抓包和转储入口。 |
 | 2026-12-14 | 补充网络包和转储专项的实际技术栈、离线 Worker、工具契约、资源限制及 DSH 交互时序。 |
+| 2026-12-15 | 纳入 EVTX、ETL、ProcMon XML 的受控离线解析 Worker 与 `support_evtx_analyze`/`support_etl_analyze`/`support_procmon_analyze`，接入权限、证据账本与收尾复核，并让 `dsh/offline-tools/` 变更触发 DSH 镜像重建。 |
+| 2026-12-15 | 发布 `hci-diagnosis@1.6.0`：将 diskchecker/get_log_info 与 raidfw/ssdfw/sensekey 转为 HCI 磁盘健康 Markdown skill 和 references，接入卡慢盘/磁盘寿命/固件风险路由，原根目录文件保留为静态参考。 |

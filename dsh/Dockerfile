@@ -77,8 +77,17 @@ RUN python3 /app/scripts/install_tools.py \
     && /opt/windump-venv/bin/pip install --no-index --find-links=/app/vendor volatility3==2.28.2 pefile==2024.8.26 \
     && rm -rf /app/vendor
 COPY dsh/offline-tools/windump-linux/windump /opt/dsh-offline-tools/windump-linux/windump
-COPY dsh/offline-tools/vdi/skills /opt/dsh-offline-tools/vdi/skills
-COPY dsh/offline-tools/vdi/check_candidate.py /opt/dsh-offline-tools/vdi/check_candidate.py
+
+# EVTX、ETL 与 ProcMon XML 使用仓库内固定的纯 Python wheel，构建期校验后离线安装。
+COPY dsh/offline-tools/windows-log-tools/tools.lock.json /app/windows-log-tools-build/tools.lock.json
+COPY dsh/offline-tools/windows-log-tools/vendor /app/windows-log-tools-build/vendor
+COPY dsh/offline-tools/windows-log-tools/scripts/install_tools.py /app/windows-log-tools-build/scripts/install_tools.py
+RUN python3 /app/windows-log-tools-build/scripts/install_tools.py \
+    && python3 -m venv /opt/windows-log-venv \
+    && /opt/windows-log-venv/bin/pip install --no-index --find-links=/app/windows-log-tools-build/vendor \
+        python-evtx==0.8.0 hexdump==3.3 etl-parser==1.0.1 construct==2.10.70 \
+    && rm -rf /app/windows-log-tools-build
+COPY dsh/offline-tools/windows-log-tools/windows_log_tools /opt/dsh-offline-tools/windows-log-tools/windows_log_tools
 
 # 预装官方 SSH 远端执行插件家族（与 DSH_VERSION 精确对齐），保证只读容器运行期零联网下载。
 RUN mkdir -p /opt/dsh-ssh-runtime \
@@ -123,7 +132,7 @@ COPY dsh/skills/admin/server.mjs /opt/dsh-skill-admin/server.mjs
 COPY dsh/agent-instructions /opt/dsh-agent-instructions
 # 普通 DSH 的默认 cockpit 规则包。运行时只读使用，具体会话通过软链接挂入自己的工作区。
 COPY dsh/dsh_cockpit-rules/dsh_v1_cockpit-rule /opt/dsh-rules/v1
-COPY dsh/dsh_cockpit-rules/hci-diagnosis-1.5.0 /opt/dsh-rules/v2/hci-diagnosis/1.5.0
+COPY dsh/dsh_cockpit-rules/hci-diagnosis-1.6.0 /opt/dsh-rules/v2/hci-diagnosis/1.6.0
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-compose-entrypoint.sh
 
 # 固定以非 root 身份运行（node 官方镜像自带 node:node = 1000:1000）

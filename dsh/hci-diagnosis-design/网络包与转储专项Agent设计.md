@@ -91,7 +91,7 @@ sequenceDiagram
 - **虚机、终端和服务组件。** 支持 HCI Windows/Linux 虚机相关目录，以及 VDI 客户端、Guest、VDC、SBC、PC、aSpace、IOM 和 Other 中实际存在的授权抓包。目录提供来源线索，接口与方向通过采集记录、文件元数据和现场拓扑核实。重复采集保留来源关系。
 - **文件格式。** 首批目标为离线 PCAP 和 PCAPNG。以文件头辨识格式，PCAPNG 按 section 和 interface 区分多接口及时间精度。记录声明时窗、实际观测时窗、截取长度、截断或损坏位置、已知过滤条件及丢包统计的可用性。零字节、有效文件但无帧、扫描预算耗尽分别返回。
 
-VDI 虚拟桌面或远程应用连接问题先读取[资源通道连接模式](../dsh_cockpit-rules/hci-diagnosis-1.5.0/knowledge/vdi/CONNECTION_MODES.md)，记录配置模式和当前会话实际选路。直连时比较客户端与 HCI/SBC，深信服负载均衡代理或 VDC 代理时分别比较代理入口与出口。默认模式需按直连、负载均衡代理、VDC 代理的实际尝试结果选择相应抓包，代理前后按会话及转发记录映射连接。
+VDI 虚拟桌面或远程应用连接问题先读取[资源通道连接模式](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/vdi/CONNECTION_MODES.md)，记录配置模式和当前会话实际选路。直连时比较客户端与 HCI/SBC，深信服负载均衡代理或 VDC 代理时分别比较代理入口与出口。默认模式需按直连、负载均衡代理、VDC 代理的实际尝试结果选择相应抓包，代理前后按会话及转发记录映射连接。
 
 ### 从流到证据
 

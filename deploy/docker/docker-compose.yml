@@ -616,8 +616,8 @@ services:
       - ../../dsh/dsh_v2_plugins/ip-redactor:/opt/dsh-plugins/common/ip-redactor:ro
       - ../../dsh/dsh_v2_plugins/remote-ssh-router:/opt/dsh-plugins/common/remote-ssh-router:ro
       - ../../dsh/offline-tools/windump-linux/windump:/opt/dsh-offline-tools/windump-linux/windump:ro
-      - ../../dsh/offline-tools/vdi:/opt/dsh-offline-tools/vdi:ro
-      - ../../dsh/dsh_cockpit-rules/hci-diagnosis-1.5.0:/opt/dsh-rules/v2/hci-diagnosis/1.5.0:ro
+      - ../../dsh/offline-tools/windows-log-tools/windows_log_tools:/opt/dsh-offline-tools/windows-log-tools/windows_log_tools:ro
+      - ../../dsh/dsh_cockpit-rules/hci-diagnosis-1.6.0:/opt/dsh-rules/v2/hci-diagnosis/1.6.0:ro
       # 客户日志是宿主机路径，容器内固定为只读 /data/customer-logs。
       - ${DSH_OFFLINE_CUSTOMER_LOGS_PATH:-../../dsh/data/customer-logs}:/data/customer-logs:ro
       # 工单宿主机路径挂载到 WECOM_WORKSPACE_ROOT；两者必须保持同一容器路径。

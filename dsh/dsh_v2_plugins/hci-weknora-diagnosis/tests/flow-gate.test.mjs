@@ -1,8 +1,26 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { spawnSync } from 'node:child_process'
+import { copyFile, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { resolve } from 'node:path'
 import { apply, investigationKbSearchEnabled, validateSummary } from '../integration/flow-gate.mjs'
+import { etlAnalyze, evtxAnalyze, procmonAnalyze } from '../integration/specialized-tools.mjs'
 
-function fixture() {
+const windowsToolsRoot = resolve(import.meta.dirname, '../../../offline-tools/windows-log-tools')
+const windowsAnalyzerConfig = {
+  windowsToolsRoot,
+  windowsToolsPythonPath: 'python3',
+  windowsToolsExtraPaths: [
+    'python_evtx-0.8.0-py3-none-any.whl',
+    'hexdump-3.3-py3-none-any.whl',
+    'etl_parser-1.0.1-py3-none-any.whl',
+    'construct-2.10.70-py3-none-any.whl',
+  ].map(name => resolve(windowsToolsRoot, 'vendor', name)),
+}
+const python3Available = spawnSync('python3', ['--version'], { stdio: 'ignore' }).status === 0
+
+function fixture(overrides = {}) {
   const guards = []
   const middleware = []
   const registered = new Map()
@@ -21,6 +39,7 @@ function fixture() {
     playbookKnowledgeBaseIds: ['kb-playbooks'],
     caseTopN: 3,
     playbookTopN: 2,
+    ...overrides,
   })
   return { guards, middleware, registered, ctx }
 }
@@ -378,4 +397,70 @@ test('direct workflow children share root evidence and current-turn search polic
   }))
   assert.deepEqual((await registered.get('hci_evidence_status').execute({}, { agent: root })).evidence, ['E:root:file:hash:L1-2'])
   assert.equal(validateSummary(root, '已回读案例（[原始案例 ID：44561](https://example.test/cases/44561)）\n<CASE_ROOT>/host/sf/log/cdp.log\n```text\n2026-11-26 ERROR backup configuration missing\n```', 'confirmed').valid, true)
+})
+
+test('Windows format analyzer citations enter the ledger and are revalidated by hci_finalize', { skip: !python3Available }, async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'hci-flow-windows-'))
+  try {
+    await copyFile(resolve(windowsToolsRoot, 'tests/fixtures/issue_38.evtx'), resolve(root, 'System.evtx'))
+    await copyFile(resolve(windowsToolsRoot, 'tests/fixtures/lxcore_kernel.etl'), resolve(root, 'trace.etl'))
+    await writeFile(resolve(root, 'procmon.xml'), `<?xml version="1.0" encoding="utf-8"?>
+<procmon><processlist><process><ProcessIndex>0</ProcessIndex><ProcessId>100</ProcessId>
+<ProcessName>vdiagent.exe</ProcessName><CompanyName>Sangfor</CompanyName></process></processlist>
+<eventlist><event><Time_of_Day>10:30:45.0000000</Time_of_Day><ProcessIndex>0</ProcessIndex><PID>100</PID>
+<Process_Name>vdiagent.exe</Process_Name><Operation>CreateFile</Operation><Path>C:\\Windows\\missing.dll</Path>
+<Result>NAME NOT FOUND</Result><Detail>Desired Access: Read</Detail></event></eventlist></procmon>`)
+    const roots = { root: await realpath(root) }
+    const { middleware, registered } = fixture({
+      ...windowsAnalyzerConfig,
+      allowFallbackSupportRoot: true,
+      fallbackSupportRoot: root,
+    })
+    const evtx = await evtxAnalyze(roots, { path: 'System.evtx', event_ids: [4672] }, windowsAnalyzerConfig)
+    const etl = await etlAnalyze(roots, { path: 'trace.etl' }, windowsAnalyzerConfig)
+    const procmon = await procmonAnalyze(roots, { path: 'procmon.xml', failed_only: true }, windowsAnalyzerConfig)
+    const agent = {}
+    for (const [name, argumentsValue, value] of [
+      ['mcp__hci_weknora__support_evtx_analyze', { path: 'System.evtx', event_ids: [4672] }, evtx],
+      ['mcp__hci_weknora__support_etl_analyze', { path: 'trace.etl' }, etl],
+      ['mcp__hci_weknora__support_procmon_analyze', { path: 'procmon.xml', failed_only: true }, procmon],
+    ]) {
+      await middleware[0]({ agent, name, arguments: argumentsValue }, async () => ({ isError: false, value }))
+    }
+    const status = await registered.get('hci_evidence_status').execute({}, { agent })
+    assert.deepEqual(new Set(status.evidence), new Set([evtx.citation_id, etl.citation_id, procmon.citation_id]))
+
+    const records = [
+      { path: 'System.evtx', evidence: evtx, excerpt: evtx.lines.find(line => line.text.includes('top_event_id event_id=4672')).text },
+      { path: 'trace.etl', evidence: etl, excerpt: etl.lines.find(line => line.text.includes('session="lxcore_kernel"')).text },
+      { path: 'procmon.xml', evidence: procmon, excerpt: procmon.lines.find(line => line.text.includes('operation="CreateFile"')).text },
+    ]
+    const claims = records.map((item, index) => ({
+      statement: `格式 ${index + 1} 返回了可核验的解析事实。`,
+      subjects: [item.path],
+      level: 'observation',
+      status: 'undetermined',
+      time_basis: 'unknown',
+      evidence_ids: [item.evidence.citation_id],
+      counter_evidence_ids: [],
+      limitations: ['仅确认解析事实'],
+    }))
+    const summary = [
+      ...claims.map(claim => claim.statement),
+      ...records.flatMap(item => [`<CASE_ROOT>/${item.path}`, '```text', item.excerpt, '```']),
+    ].join('\n')
+    const finalized = await registered.get('hci_finalize').execute({
+      summary, root_cause_status: 'undetermined', claims,
+    }, { agent })
+    assert.equal(finalized.validated, true, finalized.errors?.join('\n'))
+
+    await writeFile(resolve(root, 'System.evtx'), Buffer.from('replaced-evtx'.repeat(600)))
+    const stale = await registered.get('hci_finalize').execute({
+      summary, root_cause_status: 'undetermined', claims,
+    }, { agent })
+    assert.equal(stale.validated, false)
+    assert.match(stale.errors.join('\n'), /来源已变化|当前无法核验/u)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

@@ -63,7 +63,7 @@ Session BI 规则包原始内容位于 `dsh/dsh_cockpit-rules/`，它与 DSH 插
 跨轮证据记录及性能/导入兼容性方法。版本目录保留原始规则，导入后需显式选择；源码新增不改变
 运行环境默认版本或已有会话。版本差异、导入方式与验收清单见 [规则包维护说明](dsh_cockpit-rules/README.md)。
 
-`hci-diagnosis@1.5.0` 将 HCI 和 VDI 业务流知识纳入同一规则包，并提供合包盘点、VDI 文本候选、抓包及 Windows 转储的受控工具。镜像首次启动将该版本播种到 Session BI 规则目录，试点会话可显式选用。解析源码和固定依赖见[离线专项源码](offline-tools/README.md)。
+`hci-diagnosis@1.6.0` 将 HCI 和 VDI 业务流知识纳入同一规则包，并提供合包盘点、抓包、Windows 转储以及 EVTX/ETL/ProcMon XML 的受控工具；VDI 文本日志由 DSH 读取规则包中的 skill 文档并结合当前工单材料分析，VDI skill 只保留 Markdown 与参考文档，不包含 Python/Shell 脚本，HCI 卡慢盘与磁盘寿命由新增的 HCI 磁盘健康 skill 提供分析指引。镜像首次启动将该版本播种到 Session BI 规则目录，试点会话可显式选用；1.5.0 保留作历史回退。抓包、转储及 Windows 二进制日志解析器的源码和固定依赖见[离线专项源码](offline-tools/README.md)。
 
 普通 DSH 与 Offline DSH 均对诊断任务强制展示初始计划：先给出「### 诊断起点」（故障现象、
 诊断对象、主故障事件、时间窗口、关键线索），再给出「### 云小服 初步推测」。普通实例只展示

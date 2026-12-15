@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { apply } from '../integration/agent-guard.mjs'
+import { apply, TOOL_NAMES } from '../integration/agent-guard.mjs'
 
 test('root can orchestrate while direct children only use HCI read tools', () => {
+  assert.ok(!TOOL_NAMES.includes('mcp__hci_weknora__support_vdi_check'))
+  assert.ok(TOOL_NAMES.includes('mcp__hci_weknora__support_packet_analyze'))
+  assert.ok(TOOL_NAMES.includes('mcp__hci_weknora__support_dump_analyze'))
+  assert.ok(TOOL_NAMES.includes('mcp__hci_weknora__support_evtx_analyze'))
+  assert.ok(TOOL_NAMES.includes('mcp__hci_weknora__support_etl_analyze'))
+  assert.ok(TOOL_NAMES.includes('mcp__hci_weknora__support_procmon_analyze'))
   const guards = []
   const denied = []
   const sections = []
@@ -24,6 +30,8 @@ test('root can orchestrate while direct children only use HCI read tools', () =>
   assert.match(sections.find(section => section.name === 'hci:specialized-analysis').text, /VDI_HCI_CHECK\.md.*同步做有界 HCI 底座核查/u)
   assert.match(sections.find(section => section.name === 'hci:specialized-analysis').text, /vdi\/CONNECTION_MODES\.md.*逐段取证/u)
   assert.match(sections.find(section => section.name === 'hci:specialized-analysis').text, /hci\/COLLECTION_MODULES\.md.*other 是独立默认专项/u)
+  assert.match(sections.find(section => section.name === 'hci:specialized-analysis').text, /support_evtx_analyze.*support_etl_analyze.*support_procmon_analyze/u)
+  assert.match(sections.find(section => section.name === 'vdi:log-reading').text, /support_evtx_analyze、support_etl_analyze、support_procmon_analyze/u)
   assert.deepEqual(denied.sort(), ['bash', 'subagent'])
   assert.equal(guards[0]({ name: 'workflow', agent: { session: { header: {} } } }), undefined)
   assert.match(guards[0]({ name: 'subagent' }), /bounded workflow/)

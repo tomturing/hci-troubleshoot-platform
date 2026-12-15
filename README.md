@@ -252,6 +252,7 @@ HCI 环境 AI 故障诊断平台。微服务架构 + S0-S6 六阶段诊断状态
 - **部署形态**：独立 Chart `hci-platform-dsh` + 独立 namespace `hci-dsh` + 独立 ArgoCD Application。Pod 内为双容器：dsh 主容器绑定 `127.0.0.1:3080`（上游在加载期直接拒绝 `0.0.0.0`），对外暴露由同 Pod 的 nginx 反代 sidecar 承担。对外路径 `/dsh`。
 - **会话鉴权**：DSH 无匿名模式，进入必须携带一次性 launch token；该 token 由 api-gateway 的 `GET /api/dsh/launch`（`require_admin`）代持下发，admin-ui 仅用于 iframe 内嵌。token 每次 DSH 进程启动都会变化，故接口不缓存、实时拉取。
 - **已知边界**：NetworkPolicy 默认关闭（当前 CNI 为 k3s 默认 flannel，不强制执行，开启只会制造假象）；客户日志为 `hostPath` 只读挂载，仅在当前单节点拓扑下有效；DSH 保留完整 Agent 能力（shell / ssh / computer-use），启用前须完成 LLM 凭证 Secret 配置。
+- **离线格式能力（2026-12-15）**：DSH 受控工具新增 EVTX、ETL、ProcMon XML 的固定离线解析 Worker，结果进入 E 证据账本并接受 `hci_finalize` 来源复核；规则包中的 VDI skill 继续保持纯 Markdown，不携带分析脚本。实现、依赖锁定与测试见 [Windows 离线解析器](dsh/offline-tools/windows-log-tools/README.md)。
   详见 [需求](docs/requirement/events/2026-10-22-DSH诊断集成.md)、[方案](docs/solution/events/2026-10-22-DSH诊断集成.md)、[任务](docs/task/events/2026-10-22-DSH诊断集成.md)。
 
 ### 可观测性与日志治理（2026-09-20）

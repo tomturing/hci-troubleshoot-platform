@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def _backup_path(final_dir: Path) -> Path:
-    branch = final_dir.name if final_dir.name in {"hci", "vdi"} else "ticket"
+    branch = final_dir.name if final_dir.name in {"hci", "vdi", ".hci-guests"} else "ticket"
     root = final_dir.parent.parent if branch != "ticket" else final_dir.parent
     ticket_id = final_dir.parent.name if branch != "ticket" else final_dir.name
     return root / ".tmp" / ".publish-backups" / f"{ticket_id}-{branch}"
@@ -206,6 +206,9 @@ def cleanup_stale_workspaces(
             ".publish-backups",
             ".vdi-staging",
             ".vdi-locks",
+            ".hci-guest-locks",
+            ".hci-guest-staging",
+            ".vdi-upload",
             ".manual-intents",
         }:
             continue

@@ -14,6 +14,14 @@ from .vdi_upload import MANIFEST_NAME, SUMMARY_NAME
 
 def ticket_materials(ticket: Path) -> dict[str, Any]:
     hci = hci_payload_path(ticket)
+    guest_overlay = ticket / ".hci-guests"
+    guest_batches = []
+    try:
+        value = json.loads((guest_overlay / "manifest.json").read_text(encoding="utf-8"))
+        if isinstance(value, list):
+            guest_batches = value
+    except (OSError, ValueError):
+        pass
     vdi = ticket / "vdi"
     summary: dict[str, Any] = {}
     if vdi.is_dir() and not vdi.is_symlink():
@@ -61,6 +69,8 @@ def ticket_materials(ticket: Path) -> dict[str, Any]:
             "collectionTaskCount": len(tasks) if tasks is not None else None,
             "collectionParamsKnownCount": known_params,
             "collectionTasksFetchedAt": intents.get("fetchedAt"),
+            "guestBatchCount": len(guest_batches),
+            "guestLatestBatch": guest_batches[-1] if guest_batches else None,
         },
         "vdi": {
             "available": vdi_files,

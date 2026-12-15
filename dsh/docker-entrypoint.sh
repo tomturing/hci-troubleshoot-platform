@@ -62,11 +62,11 @@ TERMINATION_HANDLED=0
 
 mkdir -p "$PROFILE_DIR"
 # 只在规则键首次出现时播种融合版本，保留已经由 Session BI 管理的现场目录。
-FUSION_RULE_SOURCE="/opt/dsh-rules/v2/hci-diagnosis/1.5.0"
+FUSION_RULE_SOURCE="/opt/dsh-rules/v2/hci-diagnosis/1.6.0"
 RULE_PACKAGE_ROOT="${DSH_SESSION_BI_RULE_PACKAGE_ROOT:-${DSH_HOME}/session-bi/rule-packages}"
-if [ -d "$FUSION_RULE_SOURCE" ] && [ ! -e "${RULE_PACKAGE_ROOT}/hci-diagnosis/1.5.0" ]; then
+if [ -d "$FUSION_RULE_SOURCE" ] && [ ! -e "${RULE_PACKAGE_ROOT}/hci-diagnosis/1.6.0" ]; then
     mkdir -p "${RULE_PACKAGE_ROOT}/hci-diagnosis"
-    cp -R "$FUSION_RULE_SOURCE" "${RULE_PACKAGE_ROOT}/hci-diagnosis/1.5.0"
+    cp -R "$FUSION_RULE_SOURCE" "${RULE_PACKAGE_ROOT}/hci-diagnosis/1.6.0"
 fi
 if [ "$HEAP_SNAPSHOT_ENABLED" = "true" ] || [ "$HEAP_SNAPSHOT_ENABLED" = "1" ]; then
     mkdir -p "$HEAP_SNAPSHOT_DIR"

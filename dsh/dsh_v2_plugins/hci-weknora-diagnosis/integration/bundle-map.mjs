@@ -1,6 +1,78 @@
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { open, readFile } from 'node:fs/promises'
+import { isIP } from 'node:net'
 import { inventory, resolveSourceFile } from './evidence-tools.mjs'
+
+const VDI_ENDPOINTS = {
+  'VDC日志': { vdc: 'vdc' },
+  '客户端日志': {
+    windows: 'windows_client', linux: 'linux_client', mac: 'mac_client',
+    'debian-client': 'debian_client',
+    'android-client': 'android_thin_client', 'tci-client': 'tci_client',
+    iphone: 'iphone_client', aphone: 'android_phone_client',
+  },
+  '虚拟机OS日志': { windows: 'windows_guest', linux: 'linux_guest' },
+  'SBC服务器日志': { sbc: 'sbc' },
+  'PC纳管服务器日志': { pc: 'managed_pc' },
+  'aspace日志': { aspace: 'aspace' },
+  'IOM日志': { iom: 'iom' },
+}
+
+// 技术架构 §15.1 定义发布目录；历史别名仅用于读取时归类。
+const VDI_COMPONENT_ALIASES = new Map([
+  ['PC纳管服务器', 'PC纳管服务器日志'],
+  ['Other', 'Other日志'],
+])
+
+function describeVdi(parts) {
+  const component = VDI_COMPONENT_ALIASES.get(parts[1]) ?? parts[1] ?? 'unknown'
+  // 第三个字段只有作为目录时才是实例，兼容旧的组件目录下直接放文件。
+  const directory = parts.length > 3 ? parts[2] : ''
+  const match = /^(?<prefix>[a-z-]+)_(?<identity>.+)$/iu.exec(directory)
+  const endpoint = VDI_ENDPOINTS[component]?.[match?.groups.prefix.toLowerCase()]
+  if (typeof endpoint !== 'string') return { component }
+  const { identity } = match.groups
+  const [first, second] = identity.split('_')
+  const guest = component === '虚拟机OS日志'
+  const firstIp = first.split('-')[0]
+  const secondIp = second?.split('-')[0]
+  const vmid = guest && !isIP(firstIp) && isIP(secondIp ?? '') && !/[<>]/u.test(first) ? first : null
+  const ip = vmid ? secondIp : firstIp
+  return {
+    component, endpoint, instance_directory: directory,
+    ...(isIP(ip) ? { ip } : {}),
+    ...(guest ? {
+      os: match.groups.prefix.toLowerCase(), ...(vmid ? { vmid } : {}),
+    } : {}),
+  }
+}
+
+export async function vdiMaterialFormat(file) {
+  const path = file.path.toLowerCase()
+  const handle = await open(file.target, 'r')
+  const buffer = Buffer.alloc(8192)
+  let head
+  try {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    head = buffer.subarray(0, bytesRead)
+  } finally { await handle.close() }
+  if (head.subarray(0, 4).equals(Buffer.from([0xab, 0xcd, 0x12, 0x34]))) return 'encrypted_vdi_log'
+  if (/\.(pcap|pcapng|cap)$/u.test(path)) return 'packet_capture'
+  if (/\.(dmp|mdmp|hdmp)$/u.test(path)) return 'windows_dump'
+  if (/\.(evtx|etl)$/u.test(path)) return 'windows_trace'
+  if (/\.xml$/u.test(path)) {
+    const prefix = head.toString('utf8').replace(/^\uFEFF/u, '')
+    if (/<(?:procmon|ProcessMonitor)\b/iu.test(prefix) || (/<processlist\b/iu.test(prefix) && /<eventlist\b/iu.test(prefix))) {
+      return 'procmon_xml'
+    }
+  }
+  const magic = head.subarray(0, 4).toString('hex')
+  if (/\.(zip|tar|tgz|gz|bz2|xz|zst|zstd|rar|7z)$/u.test(path)
+    || ['504b0304', '504b0506', '504b0708', '28b52ffd'].includes(magic)
+    || magic.startsWith('1f8b')) return 'archive'
+  if (/^(fffe|feff)/u.test(head.toString('hex'))) return 'utf16'
+  return 'unknown'
+}
 
 export function describePath(path) {
   const parts = path.split('/')
@@ -32,11 +104,7 @@ export function describePath(path) {
     }
   } else if (parts[0] === 'vdi') {
     result.product = 'vdi'
-    result.component = parts[1] ?? 'unknown'
-    if (parts[1] === '虚拟机OS日志') {
-      const guest = /^(?<os>windows|linux)_(?<vmid>[^_]+)_(?<ip>[^-]+)-/iu.exec(parts[2] ?? '')
-      if (guest) Object.assign(result, guest.groups)
-    }
+    Object.assign(result, describeVdi(parts))
   }
   return result
 }
@@ -50,8 +118,14 @@ export async function bundleMap(roots, args = {}) {
     const descriptor = describePath(path)
     try {
       const source = await resolveSourceFile(roots, path)
+      const materialFormat = descriptor.product === 'vdi' && source.info.size
+        ? await vdiMaterialFormat(source) : undefined
       return { ...descriptor, bytes: source.info.size, readable: true,
-        content_status: source.info.size === 0 ? 'empty' : 'present' }
+        content_status: source.info.size === 0 ? 'empty' : 'present',
+        ...(materialFormat ? { material_format: materialFormat } : {}),
+        ...(materialFormat === 'windows_trace' ? {
+          trace_format: /\.evtx$/iu.test(path) ? 'evtx' : 'etl',
+        } : {}) }
     } catch (error) {
       return { ...descriptor, readable: false, error: String(error) }
     }

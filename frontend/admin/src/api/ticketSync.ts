@@ -79,6 +79,8 @@ export interface TicketMaterials {
     collectionTaskCount?: number | null
     collectionParamsKnownCount?: number | null
     collectionTasksFetchedAt?: string | null
+    guestBatchCount?: number
+    guestLatestBatch?: { batchId: string; sourceName?: string; fileCount?: number; bytes?: number } | null
   }
   vdi: {
     available: boolean
@@ -306,6 +308,16 @@ export async function uploadVdiArchive(ticketId: string, file: File): Promise<Vd
     },
   )
   return res.data?.vdi as VdiUploadReceipt
+}
+
+/** 一个压缩包可包含多台 Guest；页面可连续提交多个包。 */
+export async function uploadHciGuestArchive(ticketId: string, file: File): Promise<{ fileCount: number; batchId: string }> {
+  const res = await client.post('/hci-guest-upload', file, {
+    params: { ticket_id: ticketId, filename: file.name },
+    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    timeout: 0,
+  })
+  return res.data?.guest
 }
 
 /** 查询自动清理动作流水（保留期删除、水位淘汰、幽灵行对账、熔断拒绝）。 */

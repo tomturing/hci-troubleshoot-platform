@@ -396,9 +396,9 @@ WeKnora 的 W0～W2 契约、导入与影子评测可和 M0/M1 并行，不是�
 
 本节是 `dsh-offline` 的评审方案。技术契约见[融合技术架构](architecture-design.md#15-hci-与-vdi-离线日志融合技术架构)。企微和 Web 继续使用现有工单入口，同一问题可上传单线包、HCI 与 VDI 合包，或先后补齐不同来源。三条路径均可独立交付和验收。
 
-2026-12-10 源码已提供合包盘点、VDI 部分文本判据候选检查、PCAP/PCAPNG 离线帧读取和 Windows 转储离线检查。专项工具由主 Agent 或受控 workflow 子任务按需调用。其余业务验收条件仍按本节用例逐项验证。
+2026-12-10 源码已提供合包盘点、PCAP/PCAPNG 离线帧读取和 Windows 转储离线检查。2026-12-15 起 VDI 日志分析由 DSH 结合规则包中的 skill 文档和当前工单材料完成，不再部署独立的 VDI Python 候选分析器。抓包与转储工具由主 Agent 或受控 workflow 子任务按需调用。其余业务验收条件仍按本节用例逐项验证。
 
-HCI 平台日志经 `log_collect` 按专项、节点和日期采集，一次任务可通过 `-m` 选择多个模块，再由 ticket-sync 解压到工单 `hci/`；VDI 各端材料由人工汇集到同一工单的 `vdi/`。诊断前保留一次任务的模块列表及顺序，逐模块核对现场动作与路径；同工单多次任务还需按批次核对。`other` 是独立专项，不能用它表示所有专项均已收集。HCI 采集范围及解包口径见[专项与目录说明](../dsh_cockpit-rules/hci-diagnosis-1.5.0/knowledge/hci/COLLECTION_MODULES.md)。
+HCI 平台日志经 `log_collect` 按专项、节点和日期采集，一次任务可通过 `-m` 选择多个模块，再由 ticket-sync 解压到工单 `hci/`；VDI 各端材料由人工汇集到同一工单的 `vdi/`。诊断前保留一次任务的模块列表及顺序，逐模块核对现场动作与路径；同工单多次任务还需按批次核对。`other` 是独立专项，不能用它表示所有专项均已收集。HCI 采集范围及解包口径见[专项与目录说明](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/hci/COLLECTION_MODULES.md)。
 
 | 路径 | 用户目标 | 调查方式 |
 |---|---|---|
@@ -421,9 +421,11 @@ HCI 平台日志经 `log_collect` 按专项、节点和日期采集，一次任�
 | 备份失败、快照不能删、合并卡住 | 按 UPID、VMID 或备份 ID 关联任务终态、执行组件原始错误与存储条件，区分调度、执行、占用和清理。 |
 | 主机重启、硬件告警、多台虚机卡慢 | 主机重启校准 BMC 时钟后查 IPMI/MCE/kernel/kdump；卡慢查故障窗的 blackbox、资源指标和健康对照。采集时快照仅描述该时点。 |
 
-HCI 路由和候选路径沿用[融合规则包的 HCI 故障域路由](../dsh_cockpit-rules/hci-diagnosis-1.5.0/knowledge/hci/ROUTES.md)，按材料实际版本及覆盖核对。
+HCI 路由和候选路径沿用[融合规则包的 HCI 故障域路由](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/hci/ROUTES.md)，按材料实际版本及覆盖核对。
 
 **VDI 桌面与接入现象**
+
+新版 VDI 参考规则按失败阶段选择客户端或 VDC 原文。用户认证、资源授权与下发、资源通道、Guest 和虚机承载分别确认；控制台管理员登录单独核对。确认纯认证或终端本地故障后可用 VDI 侧证据收口。虚拟桌面启动或运行出现异常时，从 VDC 资源 ID、VMID 和故障窗关联 HCI 任务及承载节点。具体导航见[VDI 专项路由](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/vdi/KB/routing/problem-skill-map.md#dsh-专项入口)。
 
 | 用户现象 | 首查与分支 |
 |---|---|
@@ -435,7 +437,7 @@ HCI 路由和候选路径沿用[融合规则包的 HCI 故障域路由](../dsh_c
 
 路由依据为 aDesk 5.9.6 技术白皮书 §1.1.2、§3.1–3.2、§3.7、§4.3、§5.4–5.6，以及 VDI-Auto-Remediation 1.0.0 的业务流总册、端侧日志参考和专项判据。白皮书描述适用版本的机制，现场配置、响应和时间线支持本案判断。
 
-VDC 控制台提供直连、深信服负载均衡代理、VDC 代理和默认模式。默认模式依次尝试前三种路径；每次调查记录配置模式与实际会话选路。VDC 的登录、授权和资源配置下发，与客户端访问 HCI 或 SBC 的资源通道分别核对。代理模式需分别检查客户端到代理、代理到目标，详见[连接模式规则](../dsh_cockpit-rules/hci-diagnosis-1.5.0/knowledge/vdi/CONNECTION_MODES.md)。
+VDC 控制台提供直连、深信服负载均衡代理、VDC 代理和默认模式。默认模式依次尝试前三种路径；每次调查记录配置模式与实际会话选路。VDC 的登录、授权和资源配置下发，与客户端访问 HCI 或 SBC 的资源通道分别核对。代理模式需分别检查客户端到代理、代理到目标，详见[连接模式规则](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/vdi/CONNECTION_MODES.md)。
 
 ### 13.2 计划、补证与交付
 

@@ -1,0 +1,38 @@
+[
+  {
+    "name": "python_evtx-0.8.0-py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/eb/42/e85976f61899a28033d9c6bc619e61b631795c1e243bb8ce45a66ef7d174/python_evtx-0.8.0-py3-none-any.whl",
+    "sha256": "219ca566cb8433543a9b7f01edb637ca191f7d7c3807aac7163b1356721d8771",
+    "version": "0.8.0",
+    "repo": "williballenthin/python-evtx",
+    "license": "Apache-2.0"
+  },
+  {
+    "name": "hexdump-3.3-py3-none-any.whl",
+    "source_url": "https://files.pythonhosted.org/packages/55/b3/279b1d57fa3681725d0db8820405cdcb4e62a9239c205e4ceac4391c78e4/hexdump-3.3.zip",
+    "source_sha256": "d781a43b0c16ace3f9366aade73e8ad3a7bd5137d58f0b45ab2d3f54876f20db",
+    "sha256": "1c696cd83ae6d3a6f88c2604e79cf565a13f6230dea500c74fb081ce5e29e757",
+    "version": "3.3",
+    "repo": "techtonik/hexdump",
+    "license": "Public Domain",
+    "build": "setuptools bdist_wheel from the locked upstream sdist"
+  },
+  {
+    "name": "etl_parser-1.0.1-py3-none-any.whl",
+    "source_url": "https://files.pythonhosted.org/packages/a5/01/8b0e59f99423dabf4f9b9099979f4766dd5030211db3dd96d0e5b8977256/etl-parser-1.0.1.tar.gz",
+    "source_sha256": "61a6b56cdaeddce976a54f15215a7d389ba5a663a56ae3ae00dc4fb8764854d7",
+    "sha256": "7920ada284b6bda8099eab422c9c223c14dc4934bc342f22d1c5023d86a160bd",
+    "version": "1.0.1",
+    "repo": "airbus-cert/etl-parser",
+    "license": "Apache-2.0",
+    "build": "setuptools bdist_wheel from the locked upstream sdist"
+  },
+  {
+    "name": "construct-2.10.70-py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/b2/fb/08b3f4bf05da99aba8ffea52a558758def16e8516bc75ca94ff73587e7d3/construct-2.10.70-py3-none-any.whl",
+    "sha256": "c80be81ef595a1a821ec69dc16099550ed22197615f4320b57cc9ce2a672cb30",
+    "version": "2.10.70",
+    "repo": "construct/construct",
+    "license": "MIT"
+  }
+]

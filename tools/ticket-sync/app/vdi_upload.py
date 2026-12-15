@@ -27,7 +27,7 @@ MAX_FILES = 200_000
 MAX_BYTES = 400 * 1024**3
 
 
-def _archive_member_path(name: str) -> Path | None:
+def _archive_member_path(name: str, root_name: str = "vdi") -> Path | None:
     """校验并去掉 VDI 压缩包约定的顶层 vdi 目录。"""
     if not name or "\\" in name:
         raise ValueError("VDI 压缩包包含非法路径")
@@ -37,15 +37,15 @@ def _archive_member_path(name: str) -> Path | None:
     parts = [part for part in raw.parts if part not in {"", "."}]
     if not parts or ".." in parts:
         raise ValueError("VDI 压缩包包含路径穿越")
-    if parts[0] != "vdi":
-        raise ValueError("VDI 压缩包根目录必须为 vdi")
+    if parts[0] != root_name:
+        raise ValueError(f"压缩包根目录必须为 {root_name}")
     relative = parts[1:]
     if not relative or any(part.startswith(".") for part in relative):
         raise ValueError("VDI 压缩包不能包含隐藏路径或空文件")
     return Path(*relative)
 
 
-def _archive_entries(archive: Path) -> list[tuple[str, object]]:
+def _archive_entries(archive: Path, root_name: str = "vdi") -> list[tuple[str, object]]:
     """读取压缩包文件成员并拒绝链接、设备文件和重复路径。"""
     entries: list[tuple[str, object]] = []
     seen: set[str] = set()
@@ -58,7 +58,7 @@ def _archive_entries(archive: Path) -> list[tuple[str, object]]:
                 file_type = stat.S_IFMT(mode)
                 if stat.S_ISLNK(mode) or file_type not in {0, stat.S_IFREG}:
                     raise ValueError("VDI 压缩包不能包含符号链接或特殊文件")
-                relative = _archive_member_path(info.filename)
+                relative = _archive_member_path(info.filename, root_name)
                 assert relative is not None
                 key = relative.as_posix()
                 if key in seen:
@@ -76,7 +76,7 @@ def _archive_entries(archive: Path) -> list[tuple[str, object]]:
                 continue
             if not info.isfile():
                 raise ValueError("VDI 压缩包不能包含符号链接或特殊文件")
-            relative = _archive_member_path(info.name)
+            relative = _archive_member_path(info.name, root_name)
             assert relative is not None
             key = relative.as_posix()
             if key in seen:
