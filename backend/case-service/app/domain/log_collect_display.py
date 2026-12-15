@@ -236,6 +236,22 @@ def is_delivery_zero_byte_stalled(task: Any, *, now: datetime | None = None) -> 
     return (reference - started).total_seconds() >= THRESHOLDS["delivery_zero_byte_minutes"] * 60
 
 
+def delivery_in_progress(task: Any) -> bool:
+    """交付是否**仍在进行**（已登记、尚未收到结果）。
+
+    这是传输停滞判定的前提：只有「还在传」时才谈得上「传着传着不动了」。
+    与 ``delivery_status == "delivered"`` 不是同一件事——``status=completed``
+    只说明采集结束，交付可能仍排队或在传（Q2026121400765 两条任务在
+    ``completed + queued`` 上停了两天，最后一帧样本 ``stalled=true`` 被丢弃后，
+    界面只剩「待补交付」，看不出是"刚提交"还是"卡死了"）。
+
+    为什么用白名单而不是排除 failed/cancelled：交付态集合由契约定义，
+    新增加的状态若默认落入「进行中」，会把已终结任务重新报成停滞；宁可
+    新状态先不报停滞，也不能在终结态上制造假告警。
+    """
+    return str(_get(task, "delivery_status") or "") in _ZERO_BYTE_WAITING_DELIVERY
+
+
 def _as_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
@@ -537,11 +553,16 @@ def _transfer_payload(
     老 bridge 不上报时返回 None —— 界面显示「桥接端版本较旧，暂无该数据」，
     绝不能拿 0 或 100 顶替（那正是历史假进度的来源）。
 
-    ``settled=True`` 表示任务已终结，此时必须丢弃样本里的 stalled：停滞的语义是
-    「还在传，但一段时间没有新进展」，任务一旦终结，"还在传"这个前提就不存在。
-    样本只是最后一帧历史快照，桥在交付成功那一刻常把它写成 ``stalled=true``
+    ``settled=True`` 表示**传输已终结**（字节已交付或交付已失败），此时必须丢弃样本里的
+    stalled：停滞的语义是「还在传，但一段时间没有新进展」，传输一旦终结，"还在传"这个
+    前提就不存在。样本只是最后一帧历史快照，桥在交付成功那一刻常把它写成 ``stalled=true``
     （Q2026121400485 已 completed、已交付、已归档核验通过，面板却显示
     「传输已停滞 7727 秒」，秒数还随 ``now`` 单调增长），结论与条件自相矛盾。
+
+    ``settled`` 不能等于「采集已结束」：``status=completed`` 只说明节点不再产字节，
+    交付（``delivery_status=queued/pulling/uploading``）可能仍挂在那里。若把这种任务
+    也按终结处理，就会把「已落盘 682 片、两天没有新进展」渲染成只剩「待补交付」，
+    用户分不清「刚点上传」与「已经空转两天」。Q2026121400765 即此形态。
     """
     source: Mapping[str, Any] | None = metrics if isinstance(metrics, Mapping) else None
     if source is None:
@@ -1193,7 +1214,12 @@ def derive(
     effective_manifest = _evidence_manifest(manifest, detail)
     artifact = _artifact_payload(task, effective_manifest, allow_size_inference=phase == "settled")
     quality = artifact["quality"]
-    transfer = _transfer_payload(task, metrics, now=now, settled=phase == "settled")
+    # 「传输已终结」= 整条流水线已收口且交付不再进行中。只用 phase 判断会把
+    # 「采集完成、交付仍排队」一并当成终结，从而丢掉真实停滞（Q2026121400765）；
+    # 只用 delivery_status 判断又会把 P1 直传中（status=uploading、delivery=none）
+    # 的在途传输误判为终结。两者必须同时成立。
+    transfer_settled = phase == "settled" and not delivery_in_progress(task)
+    transfer = _transfer_payload(task, metrics, now=now, settled=transfer_settled)
     # 客户面板轮询只拿任务行；证据写侧会把「每目标最新探测」落进 detail，
     # 这里读快照即可，避免每次轮询多查两张窄表。管理端显式传 probes 时优先用真表。
     effective_probes = probes
