@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from app.domain.log_collect_archive import is_size_only_backfill
+from app.domain.log_collect_archive import is_size_only_backfill, resolve_delivery_mode_write
 from app.models.log_collect import LogCollectTask
 from app.repositories.log_collect_repo import LogCollectTaskRepository
 from app.schemas.log_collect import LogCollectTaskPatch
@@ -363,3 +363,62 @@ def test_size_only_backfill_allows_artifact_completion_in_same_write():
         integrity_state="unverified",
         completes_artifact=True,
     )
+
+
+# ── 交付路径：事实优先于计划（Q2026121400174）─────────────────────────
+# 桥的 log_collect_runtime 观测协程每 10 秒把启动配置里的 upload_mode 原样
+# 回传（ClassifyRuntimeFromProgress 无条件填 UploadMode）。那只是下发时的
+# 计划值：P1 失败降级 P2 后，它会把平台按事实写死的 bridge_relay 覆盖回
+# acli_direct，界面显示"直传"、字节却全在平台分片目录。实测该单停了 11 小时
+# 仍写 acli_direct，而同批 14 单正常交付的全是 bridge_relay。
+
+
+def test_delivery_mode_rejects_plan_overriding_fact():
+    """迟到的 acli_direct 不得覆盖已成立的 bridge_relay。"""
+
+    writable, reason = resolve_delivery_mode_write(
+        current_mode="bridge_relay",
+        incoming_mode="acli_direct",
+    )
+
+    assert not writable
+    assert reason == "relay_is_fact"
+
+
+def test_delivery_mode_rejects_override_after_switch_recorded():
+    """降级标记已落 detail 时同样拦住计划值（当前值可能还没刷到 relay）。"""
+
+    writable, reason = resolve_delivery_mode_write(
+        current_mode="acli_direct",
+        incoming_mode="acli_direct",
+        switched_from="acli_direct",
+    )
+
+    assert not writable
+    assert reason == "switched_recorded"
+
+
+def test_delivery_mode_allows_downgrade_to_relay():
+    """降级方向必须放行：P2 是平台自己执行并记账的硬事实。"""
+
+    writable, reason = resolve_delivery_mode_write(
+        current_mode="acli_direct",
+        incoming_mode="bridge_relay",
+    )
+
+    assert writable
+    assert reason == "fact_mode"
+
+
+def test_delivery_mode_allows_unchanged_and_empty():
+    """未升级/未上报不制造冲突：首次 acli_direct 与空值都照常写。"""
+
+    assert resolve_delivery_mode_write(current_mode="acli_direct", incoming_mode="acli_direct") == (
+        True,
+        "no_conflict",
+    )
+    assert resolve_delivery_mode_write(current_mode=None, incoming_mode="acli_direct") == (
+        True,
+        "no_conflict",
+    )
+    assert resolve_delivery_mode_write(current_mode="bridge_relay", incoming_mode=None) == (False, "empty")

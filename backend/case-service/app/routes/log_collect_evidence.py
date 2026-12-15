@@ -31,7 +31,7 @@ from ..domain.log_collect_alerts import (
     is_collect_alert_source,
     merge_collect_alerts,
 )
-from ..domain.log_collect_archive import is_size_only_backfill
+from ..domain.log_collect_archive import is_size_only_backfill, resolve_delivery_mode_write
 from ..domain.log_collect_display_generated import (
     NETWORK_GRADE_LABELS,
     THRESHOLDS,
@@ -725,7 +725,7 @@ async def put_runtime_state(
             """
             SELECT status, progress, delivery_status, current_stage,
                    archive_path, archive_size, archive_sha256, detail, trace_id,
-                   object_size, integrity_state
+                   object_size, integrity_state, upload_mode
             FROM log_collect_task
             WHERE task_id = :task_id
             FOR UPDATE
@@ -755,6 +755,34 @@ async def put_runtime_state(
 
     now = datetime.now(UTC)
     detail = dict(row["detail"] or {})
+    # ── 交付路径：事实优先于计划（Q2026121400174）──────────────────────
+    # 桥的观测协程每 10 秒回传启动配置里的 upload_mode（计划值），会把平台已按
+    # 事实写死的 bridge_relay 覆盖回 acli_direct，导致「库里写直传、字节全在平台
+    # 分片目录」自相矛盾。判据收在 domain 层，单测与展示共用同一份。
+    mode_writable, mode_reason = resolve_delivery_mode_write(
+        current_mode=row.get("upload_mode"),
+        incoming_mode=payload.upload_mode,
+        switched_from=detail.get("upload_mode_switched_from"),
+    )
+    if not mode_writable and str(payload.upload_mode or "").strip():
+        # 被拒写必须留痕：否则事后无法解释「节点说直传、库里是中转」的差异。
+        detail["upload_mode_write_ignored"] = {
+            "at": now.isoformat(),
+            "incoming": payload.upload_mode,
+            "kept": str(row.get("upload_mode") or ""),
+            "reason": mode_reason,
+            "source": payload.source,
+        }
+        logger.info(
+            "log_collect.runtime_state_upload_mode_ignored task_id=%s incoming=%s kept=%s reason=%s source=%s trace_id=%s",
+            task_id,
+            payload.upload_mode,
+            row.get("upload_mode"),
+            mode_reason,
+            payload.source,
+            trace_id,
+        )
+    next_upload_mode = payload.upload_mode if mode_writable else None
     previous_state = detail.get("runtime_state") if isinstance(detail.get("runtime_state"), dict) else {}
     incoming_observed = _parse_observed_at(payload.observed_at) or now
     previous_observed = _parse_observed_at(previous_state.get("observed_at"))
@@ -896,7 +924,7 @@ async def put_runtime_state(
             "status": next_status,
             "progress": next_progress,
             "stage": next_stage,
-            "upload_mode": payload.upload_mode,
+            "upload_mode": next_upload_mode,
             "archive_path": next_archive_path,
             "archive_size": next_archive_size,
             "archive_sha256": next_archive_sha,

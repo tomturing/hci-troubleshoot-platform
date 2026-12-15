@@ -114,3 +114,50 @@ def is_size_only_backfill(
     if current_size or current_object_size:
         return False
     return not completes_artifact
+
+
+# 交付路径的两种事实强度：``bridge_relay`` 由平台自己执行并记账，是硬事实；
+# ``acli_direct`` 在多数上报里只是「创建时选的路」，节点是否真按它走不得而知。
+_DELIVERY_FACT_MODES = frozenset({"bridge_relay"})
+
+
+def resolve_delivery_mode_write(
+    *,
+    current_mode: str | None,
+    incoming_mode: str | None,
+    switched_from: str | None = None,
+) -> tuple[bool, str]:
+    """判断本次上报的 ``upload_mode`` 能否写进任务行，返回 ``(可写, 原因)``。
+
+    事实基础：``log_collect_task.upload_mode`` 一列同时承载两种语义——
+
+    1. **计划值**：用户建任务时选的路径（``request`` 快照里也有）；
+    2. **事实值**：这次字节实际怎么到的平台。
+
+    终端桥的 ``log_collect_runtime`` 观测协程每 10 秒把启动配置里的
+    ``cfg.UploadMode`` 原样回传（``ClassifyRuntimeFromProgress`` 无条件填
+    ``UploadMode``）。那只是**下发时的计划值**，不含任何「实际走了哪条路」的事实：
+    SSH 重连接管时它甚至由 ``RemoteURL`` 是否存在反推而来。而 P1 失败后的自动
+    降级 P2（``begin_delivery`` / 前端 PATCH 写 ``bridge_relay``）是**平台自己
+    发起并记账**的硬事实。二者方向不对称，绝不能互相覆盖：
+
+    - 迟到的 ``acli_direct`` 覆盖已确定的 ``bridge_relay`` → 单子里写着"直传"，
+      字节却全在平台分片目录里，2026-12-14 Q2026121400174 现场即此形态；
+    - 反过来 ``bridge_relay`` 覆盖 ``acli_direct`` 是合法的（降级是真的发生了），
+      因此只拦前者，且仅在``bridge_relay`` 已经是当前值或已有降级标记时。
+
+    判据（全部满足才拦）：入参是 ``acli_direct``、当前值已是 ``bridge_relay``
+    （或 detail 已记 ``upload_mode_switched_from``）、且本次不是用户显式切换。
+    其它情况一律放行，避免把真实降级/历史修正挡在外面。
+    """
+    mode = str(incoming_mode or "").strip()
+    if not mode:
+        return False, "empty"
+    if mode in _DELIVERY_FACT_MODES:
+        return True, "fact_mode"
+    current = str(current_mode or "").strip()
+    if current in _DELIVERY_FACT_MODES:
+        return False, "relay_is_fact"
+    if str(switched_from or "").strip():
+        return False, "switched_recorded"
+    return True, "no_conflict"
