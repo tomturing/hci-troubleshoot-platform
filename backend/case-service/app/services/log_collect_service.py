@@ -28,7 +28,7 @@ from shared.observability.metrics import (
 from sqlalchemy import text
 from sqlalchemy.orm.attributes import set_committed_value
 
-from ..domain.log_collect_archive import is_size_only_backfill
+from ..domain.log_collect_archive import is_size_only_backfill, resolve_delivery_mode_write
 from ..domain.log_collect_display import snapshot_artifact_evidence
 from ..models.log_collect import LogCollectTask
 from ..repositories.log_collect_repo import LogCollectTaskRepository
@@ -580,6 +580,23 @@ class LogCollectService:
                 for key in ("status", "error_code", "error_message"):
                     data.pop(key, None)
                 ignored.append("status(delivered_not_reversible)")
+            # ── 交付路径：事实优先于计划（Q2026121400174）─────────────────
+            # 与 put_runtime_state 共用 domain 层同一份判据。这里拦的是「拿创建时
+            # 选的路去覆盖平台已按事实写死的 bridge_relay」；降级方向（写
+            # bridge_relay）必须放行——那是真的发生了、由平台自己记账。
+            if "upload_mode" in data:
+                mode_writable, mode_reason = resolve_delivery_mode_write(
+                    current_mode=getattr(task, "upload_mode", None),
+                    incoming_mode=data.get("upload_mode"),
+                    switched_from=(data.get("detail") or {}).get("upload_mode_switched_from")
+                    if isinstance(data.get("detail"), dict)
+                    else (task.detail or {}).get("upload_mode_switched_from")
+                    if isinstance(task.detail, dict)
+                    else None,
+                )
+                if not mode_writable and str(data.get("upload_mode") or "").strip():
+                    data.pop("upload_mode", None)
+                    ignored.append(f"upload_mode({mode_reason})")
             if ignored:
                 logger.info(
                     "task.terminal_write_ignored task_id=%s trace_id=%s keys=%s",
