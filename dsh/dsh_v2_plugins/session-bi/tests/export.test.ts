@@ -64,11 +64,12 @@ describe('日志分析会话 Excel 导出', () => {
     const archive = buildSessionLedgerXlsx([{
       sessionId: 'session-1', sessionType: 'log_analysis', createdAt: Date.UTC(2026, 11, 10, 1, 2, 3), updatedAt: Date.UTC(2026, 11, 10, 2, 3, 4),
       status: 'completed', registrationStatus: 'registered', ticketStatus: 'resolved', directory: '/data/tickets/Q2026121000001',
-      problemDescription: '错误 <script> & "引号"', issueLabels: ['LOG_MISSING'], feedbacks: [], turns: 3, userMessages: 2, assistantMessages: 2,
+      problemDescription: '错误 <script> & "引号"', issueLabels: ['LOG_MISSING'], issueLabelNote: '日志时间范围未覆盖故障窗口', feedbacks: [], turns: 3, userMessages: 2, assistantMessages: 2,
       toolCalls: 5, toolErrors: 1, totalDurationMs: 600_000, labelSource: 'system',
     }])
     const sheet = unzipText(archive, 'xl/worksheets/sheet1.xml')
     expect(sheet).toContain('错误 &lt;script&gt; &amp; &quot;引号&quot;')
+    expect(sheet).toContain('日志时间范围未覆盖故障窗口')
     expect(sheet).toContain('<v>3</v>')
     expect(sheet).toContain('2026-12-10 09:02:03')
     expect(sheet).toContain('<v>10</v>')
