@@ -77,6 +77,7 @@ CREATE INDEX IF NOT EXISTS idx_log_collect_script_latest
 
 COMMENT ON COLUMN log_collect_script.arch IS '架构维度：any=与架构无关（文本脚本）/ x86_64 / aarch64；下发按目标节点 uname -m 选变体';
 COMMENT ON COLUMN log_collect_script."binary" IS '正文是二进制（ELF）：只能导入不能在线编辑，下发走 cat+stdin 通道';
-COMMENT ON COLUMN log_collect_script.content IS '脚本原始字节（bytea）：文本脚本为 UTF-8 文本，二进制变体为 ELF 原文';
+-- 注释文本必须与 desired_schema.sql 逐字一致，否则 Atlas 幂等 diff 会报差异。
+COMMENT ON COLUMN log_collect_script.content IS '脚本原始字节（bytea）：文本脚本为 UTF-8 文本，二进制变体为 ELF 原文；下发时写入节点 script 目录，任务终态还原';
 
 COMMIT;
