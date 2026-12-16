@@ -234,6 +234,9 @@ langfuse:
         memory: "2Gi"
   clickhouse:
     image: clickhouse/clickhouse-server:24
+    # 自诊断日志级别：trace 会让 text_log 每秒近百行写入并引发无限后台合并，
+    # 默认 warning；排障时可临时调回 trace（改动会触发 Pod 重建）
+    logLevel: warning
     storage: 2Gi
     storageClass: local-path
     resources:

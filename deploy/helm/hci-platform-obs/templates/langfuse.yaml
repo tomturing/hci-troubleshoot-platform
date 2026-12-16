@@ -22,6 +22,9 @@ spec:
     metadata:
       labels:
         {{- include "hci.podLabels" (dict "name" "langfuse-clickhouse" "Release" .Release "Chart" .Chart) | nindent 8 }}
+      annotations:
+        # 配置变更时触发 Pod 重建，使 config.d 降载配置在启动即生效
+        checksum/config: {{ .Values.langfuse.clickhouse.logLevel | default "warning" | sha256sum }}
     spec:
       containers:
         - name: clickhouse
@@ -44,6 +47,10 @@ spec:
           volumeMounts:
             - name: clickhouse-data
               mountPath: /var/lib/clickhouse
+            - name: clickhouse-config
+              mountPath: /etc/clickhouse-server/config.d/zz-log-level.xml
+              subPath: zz-log-level.xml
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /ping
@@ -60,6 +67,38 @@ spec:
         - name: clickhouse-data
           persistentVolumeClaim:
             claimName: langfuse-clickhouse-data
+        - name: clickhouse-config
+          configMap:
+            name: langfuse-clickhouse-config
+
+---
+# ClickHouse 自诊断日志降载配置：
+# 默认 trace 级别下 text_log 每秒近百行写入（实测 5 分钟 5.5 万行），
+# 186 天累积 52GiB/8.6 亿行，后台合并长期占满 1 核 CPU 并挤占宿主机磁盘。
+# 降为 warning 并放宽 metric 刷盘间隔，从源头收敛写入速率。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: langfuse-clickhouse-config
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "hci.labels" . | nindent 4 }}
+data:
+  zz-log-level.xml: |
+    <clickhouse>
+        <logger>
+            <level>{{ .Values.langfuse.clickhouse.logLevel | default "warning" }}</level>
+        </logger>
+        <text_log>
+            <level>{{ .Values.langfuse.clickhouse.logLevel | default "warning" }}</level>
+        </text_log>
+        <metric_log>
+            <flush_interval_milliseconds>30000</flush_interval_milliseconds>
+        </metric_log>
+        <asynchronous_metric_log>
+            <flush_interval_milliseconds>60000</flush_interval_milliseconds>
+        </asynchronous_metric_log>
+    </clickhouse>
 
 ---
 # ClickHouse PVC
