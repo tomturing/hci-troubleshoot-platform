@@ -4146,7 +4146,7 @@ CREATE TABLE IF NOT EXISTS log_collect_script (
     content bytea NOT NULL,
     content_sha256 char(64) NOT NULL,
     content_bytes integer NOT NULL,
-    binary boolean NOT NULL DEFAULT false,
+    "binary" boolean NOT NULL DEFAULT false,
     change_note varchar(200),
     source varchar(16) NOT NULL DEFAULT 'manual',
     enabled boolean NOT NULL DEFAULT true,
@@ -4168,7 +4168,7 @@ COMMENT ON COLUMN log_collect_script.arch IS '架构维度：any=与架构无关
 COMMENT ON COLUMN log_collect_script.name IS '管理端展示名';
 COMMENT ON COLUMN log_collect_script.interpreter IS '解释器：python/bash；与 spc 条目的 interpreter 字段一致';
 COMMENT ON COLUMN log_collect_script.content IS '脚本原始字节（bytea）：文本脚本为 UTF-8 文本，二进制变体为 ELF 原文；下发时写入节点 script 目录，任务终态还原';
-COMMENT ON COLUMN log_collect_script.binary IS '正文是二进制（ELF）：只能导入不能在线编辑，下发走 cat+stdin 通道';
+COMMENT ON COLUMN log_collect_script."binary" IS '正文是二进制（ELF）：只能导入不能在线编辑，下发走 cat+stdin 通道';
 COMMENT ON COLUMN log_collect_script.change_note IS '本次变更说明（界面必填），构成可读的变更历史';
 COMMENT ON COLUMN log_collect_script.source IS '来源：manual=手写；import=导入文件；baseline=从平台默认快照复制';
 COMMENT ON COLUMN log_collect_script.trace_id IS '唯一调用链：把保存动作与后续下发、还原事件串起来';

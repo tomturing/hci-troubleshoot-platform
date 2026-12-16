@@ -26,11 +26,12 @@ BEGIN;
 
 -- Step 1: 先加可空列 → 回填 → 再收紧 NOT NULL
 ALTER TABLE log_collect_script ADD COLUMN IF NOT EXISTS arch varchar(16);
-ALTER TABLE log_collect_script ADD COLUMN IF NOT EXISTS binary boolean;
+-- binary 是 PostgreSQL 保留字，列名必须加双引号，否则建表/改表报 syntax error。
+ALTER TABLE log_collect_script ADD COLUMN IF NOT EXISTS "binary" boolean;
 
 -- Step 2: 存量行都是架构无关的文本脚本（改列前 content 仍为 text）
 UPDATE log_collect_script SET arch = 'any' WHERE arch IS NULL;
-UPDATE log_collect_script SET binary = false WHERE binary IS NULL;
+UPDATE log_collect_script SET "binary" = false WHERE "binary" IS NULL;
 
 -- Step 3: 正文文本 → bytea（必须在收紧 NOT NULL 之前/之后都不影响，这里先做类型）
 ALTER TABLE log_collect_script
@@ -39,8 +40,8 @@ ALTER TABLE log_collect_script
 -- Step 4: 默认值与非空
 ALTER TABLE log_collect_script ALTER COLUMN arch SET DEFAULT 'any';
 ALTER TABLE log_collect_script ALTER COLUMN arch SET NOT NULL;
-ALTER TABLE log_collect_script ALTER COLUMN binary SET DEFAULT false;
-ALTER TABLE log_collect_script ALTER COLUMN binary SET NOT NULL;
+ALTER TABLE log_collect_script ALTER COLUMN "binary" SET DEFAULT false;
+ALTER TABLE log_collect_script ALTER COLUMN "binary" SET NOT NULL;
 
 -- Step 5: 主键/唯一键纳入 arch（旧键不含 arch，一个 code 只能存一份正文）
 ALTER TABLE log_collect_script DROP CONSTRAINT IF EXISTS log_collect_script_pkey;
@@ -62,7 +63,7 @@ CREATE INDEX IF NOT EXISTS idx_log_collect_script_latest
     ON log_collect_script (code, arch, revision DESC);
 
 COMMENT ON COLUMN log_collect_script.arch IS '架构维度：any=与架构无关（文本脚本）/ x86_64 / aarch64；下发按目标节点 uname -m 选变体';
-COMMENT ON COLUMN log_collect_script.binary IS '正文是二进制（ELF）：只能导入不能在线编辑，下发走 cat+stdin 通道';
+COMMENT ON COLUMN log_collect_script."binary" IS '正文是二进制（ELF）：只能导入不能在线编辑，下发走 cat+stdin 通道';
 COMMENT ON COLUMN log_collect_script.content IS '脚本原始字节（bytea）：文本脚本为 UTF-8 文本，二进制变体为 ELF 原文';
 
 COMMIT;
