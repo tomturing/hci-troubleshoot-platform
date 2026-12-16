@@ -31,7 +31,9 @@ spec:
   # 注意：仅 backoffLimit 不够。依赖对象缺失时 Pod 会停在 CreateContainerConfigError，
   # Job 不会失败，HookFailed 清理与后续重试都不会发生。activeDeadlineSeconds 把
   # 「永久挂死」转成「超时失败」，自愈链才能启动。
-  activeDeadlineSeconds: {{ .Values.dbMigrate.activeDeadlineSeconds | default 900 }}
+  # 阈值须覆盖「冷缓存镜像拉取」：2026-12-16 staging 实测 23 分钟（127MB，弱网链路），
+  # 900s 会在拉取完成前先判 DeadlineExceeded，导致 PreSync 阻塞、整个 sync 停在旧镜像。
+  activeDeadlineSeconds: {{ .Values.dbMigrate.activeDeadlineSeconds | default 2400 }}
   ttlSecondsAfterFinished: 3600
   template:
     metadata:
