@@ -13,7 +13,7 @@ it('台账接口支持保存、查询、局部更新及清空，拒绝无效评�
     await store.onCreated('s1', { id: 's1', createdAt: 1, cwd: '/tmp', isSeeded: false, delegationDepth: 0, agentPreset: 'standard' } as unknown as SessionHeader)
     const route = createTicketRoute(store)
     const post = (body: object) => route.fetch(new Request('http://localhost/api/session-bi/ticket', { method: 'POST', body: JSON.stringify({ sessionId: 's1', ...body }) }))
-    const review = { kbCaseId: 'KB123', kbCaseAssociationReason: '错误码一致', firstRootCauseAccurate: false, rootCauseAccuracyReason: '缺少证据', firstSolutionAccurate: true, solutionAccuracyReason: '已验证' }
+    const review = { kbCaseId: 'KB123', kbCaseAssociationReason: '错误码一致', issueLabelNote: '选择缺日志和证据不足：当前材料不完整', firstRootCauseAccurate: false, rootCauseAccuracyReason: '缺少证据', firstSolutionAccurate: true, solutionAccuracyReason: '已验证' }
     const saved = await post(review)
     expect(saved.status).toBe(200)
     expect(await saved.json()).toMatchObject(review)

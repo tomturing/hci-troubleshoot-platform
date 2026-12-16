@@ -11,7 +11,7 @@ tests:
           of: Job
       - equal:
           path: spec.activeDeadlineSeconds
-          value: 900
+          value: 2400
       - matchRegex:
           path: metadata.annotations["argocd.argoproj.io/hook-delete-policy"]
           pattern: "HookFailed"
