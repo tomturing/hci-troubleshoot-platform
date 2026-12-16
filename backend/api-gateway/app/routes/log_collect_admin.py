@@ -29,6 +29,9 @@ router = APIRouter(
 logger = get_logger("gateway-log-collect-scenarios")
 
 TIMEOUT_SECONDS = 15.0
+# 二进制脚本变体上传：单个上限 4MB（与 case-service 的 MAX_SCRIPT_BYTES 同口径），
+# 传输 + 入库给 60s，避免把大文件上传误判成超时。
+BINARY_UPLOAD_TIMEOUT_SECONDS = 60.0
 UPSTREAM_PREFIX = "/internal/log-collect/scenarios"
 
 
@@ -60,6 +63,9 @@ async def _request_upstream(
     *,
     prefix: str | None = None,
     query: str | None = None,
+    raw_body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float | None = None,
 ) -> Response:
     target_prefix = prefix or UPSTREAM_PREFIX
     url = f"{settings.CASE_SERVICE_URL.rstrip('/')}{target_prefix}{path}"
@@ -67,8 +73,14 @@ async def _request_upstream(
     if query:
         url = f"{url}?{query}"
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-            upstream = await client.request(method, url, json=payload, headers=_internal_headers(request))
+        async with httpx.AsyncClient(timeout=timeout or TIMEOUT_SECONDS) as client:
+            headers = _internal_headers(request)
+            if raw_body is not None:
+                # 二进制上传：body 必须是原始字节，不能被 json= 再序列化一次。
+                headers["content-type"] = content_type or "application/octet-stream"
+                upstream = await client.request(method, url, content=raw_body, headers=headers)
+            else:
+                upstream = await client.request(method, url, json=payload, headers=headers)
     except httpx.RequestError as exc:
         logger.error(event="log_collect_scenario_admin_proxy_error", message=str(exc), path=path, method=method)
         raise HTTPException(status_code=503, detail="Case Service unavailable") from exc
@@ -366,6 +378,29 @@ async def import_script(request: Request) -> Response:
 async def save_script(request: Request) -> Response:
     payload = await request.json()
     return await _request_upstream("POST", "/save", request, payload, prefix=SCRIPT_UPSTREAM_PREFIX)
+
+
+@script_router.post("/binary", status_code=201)
+async def upload_script_binary(request: Request) -> Response:
+    """二进制变体上传：原样转发原始字节。
+
+    为什么单独一个端点：上游要的是裸字节（ELF），这里绝不能 `request.json()`
+    ——那会把二进制解析失败或改写成 JSON。体积由上游按 4MB 校验，
+    网关这边走管理端前缀所以不受 1MiB 的全局限制（该限制只作用于非豁免路径，
+    而本路由是独立注册的 bin 路由，见 ``BinaryBodyLimitMiddleware`` 的豁免）。
+    """
+    body = await request.body()
+    return await _request_upstream(
+        "POST",
+        "/binary",
+        request,
+        prefix=SCRIPT_UPSTREAM_PREFIX,
+        query=_raw_query(request),
+        raw_body=body,
+        content_type=request.headers.get("content-type") or "application/octet-stream",
+        # 上传几 MB 的二进制 + 上游入库，30s 超时偏紧但足够；给足 60s 避免大文件误判。
+        timeout=BINARY_UPLOAD_TIMEOUT_SECONDS,
+    )
 
 
 @script_router.post("/reset")

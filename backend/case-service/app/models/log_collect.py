@@ -17,6 +17,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    LargeBinary,
     SmallInteger,
     String,
     Text,
@@ -219,20 +220,30 @@ class LogCollectScript(Base):
 
     与默认场景的唯一差别是版本必须留原文：默认场景用 ``module_code`` 单主键只留
     最新一版，脚本被任务引用后必须能回答"当时节点上跑的是哪一版脚本内容"，因此用
-    ``(script_id, revision)`` 复合主键，每次保存新增一行，历史永久可回放。
+    ``(script_id, arch, revision)`` 复合主键，每次保存新增一行，历史永久可回放。
+
+    ``arch`` 是同名脚本的架构维度：HCI 同时有 x86_64（含海光 C86）与 aarch64，
+    同一个脚本名必须能同时持有两个架构的二进制。为什么架构进版本键而不是进 code：
+    节点上 acli 只按 ``script/<code>`` 读文件，把架构拼进文件名会让场景清单里的
+    path 写死成某个架构；而单主键下两份二进制会互相覆盖。
     """
 
     __tablename__ = "log_collect_script"
 
     script_id = Column(UUID(as_uuid=True), primary_key=True, server_default="gen_random_uuid()")
     revision = Column(Integer, primary_key=True, nullable=False, default=1)
+    # any = 与架构无关（文本脚本）；x86_64 / aarch64 = 架构专属二进制变体。
+    arch = Column(String(16), primary_key=True, nullable=False, default="any", server_default="any")
     # 落盘文件名，也是 spc 条目 action=script 的 path；创建后不可改。
     code = Column(String(64), nullable=False)
     name = Column(String(64), nullable=False)
     interpreter = Column(String(16), nullable=False, default="bash", server_default="bash")
-    content = Column(Text, nullable=False)
+    # bytea：ELF 含 NUL 与非 UTF-8 字节，text 列存不下。
+    content = Column(LargeBinary, nullable=False)
     content_sha256 = Column(String(64), nullable=False)
     content_bytes = Column(Integer, nullable=False, default=0, server_default="0")
+    # 正文是二进制：只能导入、不可在线编辑，下发必须走 cat+stdin 通道。
+    binary = Column(Boolean, nullable=False, default=False, server_default="false")
     change_note = Column(String(200), nullable=True)
     source = Column(String(16), nullable=False, default="manual", server_default="'manual'")
     enabled = Column(Boolean, nullable=False, default=True, server_default="true")
@@ -242,4 +253,4 @@ class LogCollectScript(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default="now()")
 
     def __repr__(self) -> str:
-        return f"<LogCollectScript(code={self.code}, revision={self.revision})>"
+        return f"<LogCollectScript(code={self.code}, arch={self.arch}, revision={self.revision})>"

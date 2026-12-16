@@ -157,6 +157,9 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
         # acli 插件规格含完整脚本与附加文件（如 netdoctor 近 1MB 脚本），
         # 保存规格是管理员操作，走管理端 JWT；整族放行到 10MB 上限。
         "/api/v1/acli-plugins/",
+        # 收集脚本的架构二进制变体（x86_64/aarch64）：单个上限 4MB，
+        # 默认 1MB 会先被这里拦掉，表现为"上传二进制变体 413"。
+        "/api/v1/log-collect-scripts/binary",
         # DSH 技能文件同样是管理员操作（require_admin）：单个技能文件上限 2MB，
         # 默认 1MB 会先被这里拦掉，表现为"保存大脚本 413"。
         "/api/dsh/skills/",

@@ -2434,6 +2434,35 @@ export const FAULT_CATALOG = {
     "title_zh": "多台节点脚本写入失败",
     "tone": "error"
   },
+  "LC-SCRIPT-006": {
+    "action": "同名脚本在平台上只有部分架构的版本，本次目标节点里存在没有对应变体的架构，无法选择要下发的文件。",
+    "admin_detail": "平台脚本库按 (code, arch) 存变体；缺失架构时桥拒绝下发而不是退回其它架构（错架构二进制在节点上只会得到 exec format error）。补传对应架构变体即可。",
+    "business_stage": "create",
+    "check": [
+      "在任务详情里查看失败节点与其架构（x86_64 / aarch64）。",
+      "在管理端收集脚本库里确认该脚本已上传这些架构的变体。"
+    ],
+    "component": "hci",
+    "evidence": "bridge_execution_logs（log_collect.script_arch_unresolved）、script_hosts",
+    "fix": [
+      "为该架构补传一份同名脚本变体后重新发起采集。",
+      "确实不需要该架构节点时，先把它们移出目标列表再下发。"
+    ],
+    "http_status": 422,
+    "kind": "runtime",
+    "layer": "SCRIPT",
+    "match_keywords": [
+      "脚本缺少该架构变体",
+      "缺少架构变体"
+    ],
+    "owner": "customer",
+    "problem": "脚本缺少目标节点架构对应的变体",
+    "retryable": "manual",
+    "scope": "intranet",
+    "stage": "S3",
+    "title_zh": "脚本缺少该架构变体",
+    "tone": "error"
+  },
   "LC-SPC-001": {
     "action": "目标节点上找不到平台场景清单目录。节点可能未安装对应平台版本，或目录被移动/清理。",
     "admin_detail": "在报错 IP 上确认平台场景清单目录存在且只有一份；error_detail 带实际探测输出。确认节点版本与平台匹配后重试。",

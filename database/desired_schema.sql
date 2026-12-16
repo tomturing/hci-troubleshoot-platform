@@ -4129,19 +4129,24 @@ COMMENT ON COLUMN log_collect_task.script_restore_status IS 'none/pending/succes
 -- 说明: 日志收集「收集脚本」库。语义与默认场景完全同构：
 --       随镜像发布的 script_catalog 是平台默认快照，本表只存"被改过的脚本"
 --       （覆写内置脚本）与"平台新增脚本"，恢复默认即删除该 code 的全部覆写行。
--- 约束: 必须版本化 —— (script_id, revision) 复合主键保留每一版原文，
---       任务侧记录 code + revision + sha256，才能回答"当时节点上跑的是哪一版"。
+-- 约束: 必须版本化 —— (script_id, arch, revision) 复合主键保留每一版原文，
+--       任务侧记录 code + arch + revision + sha256，才能回答"当时节点上跑的是哪一版"。
 --       code 是落盘文件名（如 demo_check.py），创建后不可改；改名等于新建。
+--       arch 是同一 code 的架构维度：any=与架构无关（文本脚本）/ x86_64 / aarch64。
+--       同名脚本的两个架构二进制必须共存，因此 arch 必须进版本键（074 迁移）。
+--       content 是原始字节（bytea）：ELF 含 NUL 与非 UTF-8 字节，text 列存不下。
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS log_collect_script (
     script_id uuid NOT NULL DEFAULT gen_random_uuid(),
     revision integer NOT NULL DEFAULT 1,
+    arch varchar(16) NOT NULL DEFAULT 'any',
     code varchar(64) NOT NULL,
     name varchar(64) NOT NULL,
     interpreter varchar(16) NOT NULL DEFAULT 'bash',
-    content text NOT NULL,
+    content bytea NOT NULL,
     content_sha256 char(64) NOT NULL,
     content_bytes integer NOT NULL,
+    binary boolean NOT NULL DEFAULT false,
     change_note varchar(200),
     source varchar(16) NOT NULL DEFAULT 'manual',
     enabled boolean NOT NULL DEFAULT true,
@@ -4149,24 +4154,27 @@ CREATE TABLE IF NOT EXISTS log_collect_script (
     trace_id varchar(64),
     created_by varchar(255) NOT NULL DEFAULT 'system',
     created_at timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT log_collect_script_pkey PRIMARY KEY (script_id, revision),
-    CONSTRAINT uq_log_collect_script_code_revision UNIQUE (code, revision),
+    CONSTRAINT log_collect_script_pkey PRIMARY KEY (script_id, arch, revision),
+    CONSTRAINT uq_log_collect_script_code_revision UNIQUE (code, arch, revision),
     CONSTRAINT ck_log_collect_script_revision CHECK (revision >= 1),
     CONSTRAINT ck_log_collect_script_bytes CHECK (content_bytes >= 0),
+    CONSTRAINT ck_log_collect_script_arch CHECK (arch IN ('any', 'x86_64', 'aarch64')),
     CONSTRAINT ck_log_collect_script_source CHECK ((source)::text = ANY ((ARRAY['manual'::character varying, 'import'::character varying, 'baseline'::character varying])::text[]))
 );
 
-COMMENT ON TABLE log_collect_script IS '日志收集收集脚本库：script_catalog 快照的覆写版本 + 平台新增脚本，按 revision 版本化';
+COMMENT ON TABLE log_collect_script IS '日志收集收集脚本库：script_catalog 快照的覆写版本 + 平台新增脚本，按 (code, arch) 各自 revision 版本化';
 COMMENT ON COLUMN log_collect_script.code IS '落盘文件名（也是 spc 条目 action=script 的 path），创建后不可改';
+COMMENT ON COLUMN log_collect_script.arch IS '架构维度：any=与架构无关（文本脚本）/ x86_64 / aarch64；下发按目标节点 uname -m 选变体';
 COMMENT ON COLUMN log_collect_script.name IS '管理端展示名';
 COMMENT ON COLUMN log_collect_script.interpreter IS '解释器：python/bash；与 spc 条目的 interpreter 字段一致';
-COMMENT ON COLUMN log_collect_script.content IS '脚本原文；下发时写入节点 script 目录，任务终态还原';
+COMMENT ON COLUMN log_collect_script.content IS '脚本原始字节（bytea）：文本脚本为 UTF-8 文本，二进制变体为 ELF 原文；下发时写入节点 script 目录，任务终态还原';
+COMMENT ON COLUMN log_collect_script.binary IS '正文是二进制（ELF）：只能导入不能在线编辑，下发走 cat+stdin 通道';
 COMMENT ON COLUMN log_collect_script.change_note IS '本次变更说明（界面必填），构成可读的变更历史';
 COMMENT ON COLUMN log_collect_script.source IS '来源：manual=手写；import=导入文件；baseline=从平台默认快照复制';
 COMMENT ON COLUMN log_collect_script.trace_id IS '唯一调用链：把保存动作与后续下发、还原事件串起来';
 
 CREATE INDEX IF NOT EXISTS idx_log_collect_script_latest
-    ON log_collect_script (code, revision DESC);
+    ON log_collect_script (code, arch, revision DESC);
 CREATE INDEX IF NOT EXISTS idx_log_collect_script_order
     ON log_collect_script (enabled, sort_order, code);
 

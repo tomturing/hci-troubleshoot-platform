@@ -119,6 +119,12 @@ type spcHostSlotState struct {
 	ErrorDetail  string `json:"error_detail,omitempty"`
 	RestoreState string `json:"restore_state,omitempty"`
 	RestoreError string `json:"restore_error,omitempty"`
+	// Arch 是本次实际选中的变体架构（spc 槽位不使用）。
+	// 记它是为了事后能回答"这台节点到底收到了哪一份"——混部集群里
+	// 没有任何其它字段能区分两份同名脚本。
+	Arch string `json:"arch,omitempty"`
+	// Binary 标记本次写的是二进制（走 stdin 通道，不走 argv 分块）。
+	Binary bool `json:"binary,omitempty"`
 }
 
 type spcHostState struct {
@@ -131,6 +137,10 @@ type spcHostState struct {
 	Prepared    bool   `json:"prepared"`
 	ErrorCode   string `json:"error_code,omitempty"`
 	ErrorDetail string `json:"error_detail,omitempty"`
+	// Arch / Binary 是单槽位脚本通道的架构证据（spc 不使用）：
+	// 多槽位时逐槽位记在 Slots 里，这里留空。
+	Arch   string `json:"arch,omitempty"`
+	Binary bool   `json:"binary,omitempty"`
 	// Slots 为多槽位证据；单槽位通道保持为空，兼容既有回执与测试。
 	Slots []spcHostSlotState `json:"slots,omitempty"`
 	// RestoreState 取值：pending / restored / skipped / failed。
@@ -186,6 +196,9 @@ type spcTaskState struct {
 	activator *reconcile.Activator
 	// written 是骨架维护的写入集：回滚只碰它，不再从结果里手工挑一遍。
 	written reconcile.WrittenSet
+	// archs 是 ip → (code → arch)：只为还原证据保留"当时收到哪个架构的变体"。
+	// 脚本专用（spc 槽位不填），随任务状态一起在内存里存活到还原完成。
+	archs map[string]map[string]string
 }
 
 func (st *spcTaskState) setHosts(hosts []spcHostState) {
@@ -357,6 +370,9 @@ type spcRestorePlan struct {
 	Targets  []string
 	LocalIPs map[string]bool
 	Dirs     map[string]string
+	// Archs 是 ip → (code → arch)：还原只按路径操作，但证据要能回答
+	// "这台节点当时收的是哪个架构的变体"，否则混部集群事后无法分辨。
+	Archs map[string]map[string]string
 }
 
 // spcSlotFile 是归一化后的单槽位写入输入。

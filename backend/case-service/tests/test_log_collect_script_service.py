@@ -8,14 +8,22 @@ from __future__ import annotations
 
 import pytest
 from app.services.log_collect_script_service import (
+    ARCH_ANY,
+    ARCH_ARM,
+    ARCH_X86,
     MAX_SCRIPT_BYTES,
     LogCollectScriptService,
     ScriptError,
     _items_reference,
+    _variant_payload,
     baseline_content,
     baseline_scripts,
     infer_interpreter,
+    looks_binary,
+    normalize_arch,
+    normalize_binary,
     normalize_content,
+    normalize_payload,
     resolve_interpreter,
     sha256_of,
     validate_code,
@@ -140,3 +148,125 @@ async def test_assert_scenario_items_skips_db_without_script_items() -> None:
     ]
     assert await service.assert_scenario_items(items) == []
     assert items[1]["path"] == "demo_network.sh"
+
+
+# ── 双架构变体（本次新增）────────────────────────────────────────────────────
+
+
+def test_normalize_arch_accepts_common_spellings() -> None:
+    """uname 在不同发行版给不同写法，漏一种就把能用的机器判成"缺变体"。"""
+    assert normalize_arch("") == ARCH_ANY
+    assert normalize_arch(None) == ARCH_ANY
+    assert normalize_arch("any") == ARCH_ANY
+    for value in ("aarch64", "arm64", "ARM64", " arm "):
+        assert normalize_arch(value) == ARCH_ARM
+    # 海光 C86 的 uname -m 也报 x86_64，天然归入这一档，不需要单独一档。
+    for value in ("x86_64", "amd64", "x86-64", "X64"):
+        assert normalize_arch(value) == ARCH_X86
+
+
+def test_normalize_arch_rejects_unknown_instead_of_any() -> None:
+    """不认识的架构必须报错：静默退回 any 会让管理员以为"传上了"。"""
+    for value in ("mips64", "riscv64", "loongarch64"):
+        with pytest.raises(ScriptError):
+            normalize_arch(value)
+
+
+def test_looks_binary_uses_hard_evidence_only() -> None:
+    assert looks_binary(b"\x7fELF\x02\x01\x01\x00") is True
+    assert looks_binary(b"#!/bin/sh\necho hi\n") is False
+    # NUL 与非法 UTF-8 都不可能是有意义的脚本，属于硬证据。
+    assert looks_binary(b"#!/bin/sh\x00\n") is True
+    assert looks_binary(b"\xff\xfe\x00") is True
+    assert looks_binary(b"") is False
+
+
+def test_normalize_binary_never_touches_bytes() -> None:
+    """ELF 里的 0x0D/0x0A 是普通字节，任何"顺手规整"都会让文件跑不起来。"""
+    data = b"\x7fELF\r\n\x00\x0d\x0a"
+    assert normalize_binary(data) == data
+
+
+def test_normalize_payload_keeps_binary_and_normalizes_text() -> None:
+    elf = b"\x7fELF\x02\x01\x00\x00"
+    payload, is_binary = normalize_payload(elf)
+    assert is_binary is True
+    assert payload == elf
+
+    padded, is_binary = normalize_payload("#!/bin/sh\r\necho a\r\n")
+    assert is_binary is False
+    assert padded == b"#!/bin/sh\necho a\n"
+
+
+def test_variant_payload_encodes_binary_as_base64() -> None:
+    """JSON 字符串装不下 ELF 任意字节：二进制只能走 base64。"""
+    import base64
+
+    class _Row:
+        arch = ARCH_X86
+        content = b"\x7fELF\x00\xff"
+        content_sha256 = sha256_of(b"\x7fELF\x00\xff")
+        content_bytes = 6
+        revision = 1
+        interpreter = "binary"
+        binary = True
+
+    payload = _variant_payload(_Row())
+    assert "content" not in payload
+    assert base64.b64decode(payload["content_b64"]) == b"\x7fELF\x00\xff"
+    assert payload["binary"] is True
+    assert payload["arch"] == ARCH_X86
+
+
+@pytest.mark.asyncio
+async def test_build_script_files_does_not_duplicate_binary_payload(monkeypatch) -> None:
+    """二进制正文只在 variants 里编码一次：外层重复会让 WS 帧翻倍。
+
+    双架构 4MiB 时，外层 + 两份 variants 共编码三次约为 16MiB，正好顶到
+    uvicorn 默认 ws_max_size，连 JSON 其余字段一起必然超限。
+    """
+    import base64
+
+    x86 = b"\x7fELF\x02\x01" + b"x" * 100
+    arm = b"\x7fELF\x02\x07" + b"a" * 100
+
+    class _Row:
+        def __init__(self, arch: str, content: bytes) -> None:
+            self.code = "collector"
+            self.arch = arch
+            self.content = content
+            self.content_sha256 = sha256_of(content)
+            self.content_bytes = len(content)
+            self.revision = 1
+            self.interpreter = "binary"
+            self.binary = True
+            self.name = "collector"
+            self.enabled = True
+
+    latest = {
+        ("collector", ARCH_X86): _Row(ARCH_X86, x86),
+        ("collector", ARCH_ARM): _Row(ARCH_ARM, arm),
+    }
+
+    async def _fake_latest(self):
+        return latest
+
+    monkeypatch.setattr(LogCollectScriptService, "_latest_rows", _fake_latest)
+    service = LogCollectScriptService(session=object())
+    spc = [{"content": '[{"action":"script","path":"collector"}]'}]
+
+    files = await service.build_script_files(spc)
+    assert len(files) == 1
+    entry = files[0]
+    # 外层不再重复带 base64 正文
+    assert "content_b64" not in entry
+    assert entry["content"] == ""
+    # 两份架构变体各带一份正文，解码后与原文逐字节一致
+    assert len(entry["variants"]) == 2
+    decoded = {v["arch"]: base64.b64decode(v["content_b64"]) for v in entry["variants"]}
+    assert decoded[ARCH_X86] == x86
+    assert decoded[ARCH_ARM] == arm
+    # 同一份字节没有被编码两次：整条载荷里只出现两个 base64 字段
+    blobs = [v for v in (entry.get("content_b64"),) if v]
+    blobs += [v["content_b64"] for v in entry["variants"] if v.get("content_b64")]
+    assert len(blobs) == 2

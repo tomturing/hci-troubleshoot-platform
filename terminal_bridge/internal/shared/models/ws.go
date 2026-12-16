@@ -20,12 +20,36 @@ type SpcFile struct {
 // 与 SpcFile 同构但落地目录不同：spc 写清单目录下的 <slot>.json，
 // 脚本写与 spc 同级的脚本目录下的 <code>（code 是带扩展名的文件名）。
 // 内容体积上界由平台限制在 4MB，桥侧仍需独立复算摘要——载荷经前端透传，不可信。
+//
+// Variants 是同一 code 的架构变体集合：桥按**每台目标节点**的 `uname -m`
+// 挑一份写入。为什么选择在桥上做而不是平台做：目标节点可能跨架构（混部集群），
+// 只有节点自己的 uname 才是权威事实。
 type ScriptFile struct {
 	Code        string `json:"code"`
 	Content     string `json:"content"`
 	SHA256      string `json:"sha256"`
 	Interpreter string `json:"interpreter,omitempty"`
 	Revision    int    `json:"revision,omitempty"`
+	Arch        string `json:"arch,omitempty"`
+	Binary      bool   `json:"binary,omitempty"`
+	// ContentB64 是二进制正文的 base64（Content 为空时使用）。
+	ContentB64 string              `json:"content_b64,omitempty"`
+	Variants   []ScriptFileVariant `json:"variants,omitempty"`
+}
+
+// ScriptFileVariant 是一份架构变体。
+//
+// Content 与 ContentB64 二选一：文本脚本给 Content（可读、可直接比对），
+// 二进制只能给 base64——JSON 字符串装不下任意字节。
+type ScriptFileVariant struct {
+	Arch        string `json:"arch"`
+	Content     string `json:"content,omitempty"`
+	ContentB64  string `json:"content_b64,omitempty"`
+	SHA256      string `json:"sha256"`
+	Bytes       int    `json:"bytes,omitempty"`
+	Revision    int    `json:"revision,omitempty"`
+	Interpreter string `json:"interpreter,omitempty"`
+	Binary      bool   `json:"binary,omitempty"`
 }
 
 type InMessage struct {
