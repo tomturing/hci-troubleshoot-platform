@@ -359,7 +359,7 @@ volumeMounts:
 4. 访问地址变为 `https://acli.sangfor.com.cn:4443`（首次访问需接受自签名证书警告）
 
 **相关文件：**
-- `terminal_bridge/internal/app/server.go`：CORS 头支持（PR #225, #226，R0 重构后从 `terminal_bridge/main.go` 迁入）— **仅在 HTTPS 场景下必要**，PNA 预检需要服务端返回 `Access-Control-Allow-Private-Network: true`
+- `terminal_bridge/internal/app/server.go`：CORS 头支持（PR #225, #226，R0 重构后由原 main.go 迁入本文件）— **仅在 HTTPS 场景下必要**，PNA 预检需要服务端返回 `Access-Control-Allow-Private-Network: true`
 - `deploy/helm/hci-platform/templates/ingress.yaml`：TLS 入口切换（PR #227）— **真正的解决方案**，使页面成为安全上下文
 
 **错误判断（易踩坑）：**
