@@ -26,7 +26,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"terminal_bridge/internal/acli"
 	"terminal_bridge/internal/shared/models"
 	"terminal_bridge/internal/shared/remote"
 )
@@ -144,7 +143,7 @@ func scriptResolveArch(output string) (arch string, supported bool) {
 	if raw == "" {
 		return "", false
 	}
-	return acli.NormalizeTargetArch(raw)
+	return remote.NormalizeTargetArch(raw)
 }
 
 // scriptArchRawValue 取出节点上报的裸 uname 值（不做归一化）。
@@ -346,7 +345,7 @@ func normalizeScriptArch(raw string) string {
 	if value == "" {
 		return scriptArchAny
 	}
-	if arch, ok := acli.NormalizeTargetArch(value); ok {
+	if arch, ok := remote.NormalizeTargetArch(value); ok {
 		return arch
 	}
 	return value

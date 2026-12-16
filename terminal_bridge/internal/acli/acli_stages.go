@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"terminal_bridge/internal/shared/logcontract"
+	"terminal_bridge/internal/shared/remote"
 )
 
 // normalizeAcliRetryStage 归一化前端传入的重试起点。
@@ -38,23 +39,9 @@ func normalizeAcliRetryStage(raw string) string {
 // 同时接受 x86_64/amd64 与 aarch64/arm64 四种写法：不同发行版与容器里
 // uname 会给出不同拼写，漏掉任一种都会把"能装的机器"判成暂不支持。
 func parseTargetArch(unameOut string) (arch string, supported bool) {
-	return NormalizeTargetArch(unameOut)
-}
-
-// NormalizeTargetArch 是 parseTargetArch 的导出形式，供其它链路复用同一口径。
-//
-// 为什么必须复用而不是各写一份：收集脚本的架构变体选择与 acli 选包是同一个
-// 判断（"这台节点该用 x86_64 还是 aarch64 的二进制"）。两处口径一旦分叉，
-// 就会出现"下载了正确的包、脚本却写成别的架构"这种只在混部集群上偶发的故障。
-func NormalizeTargetArch(unameOut string) (arch string, supported bool) {
-	a := strings.ToLower(strings.TrimSpace(unameOut))
-	switch {
-	case strings.Contains(a, "aarch64"), strings.Contains(a, "arm64"):
-		return "aarch64", true
-	case strings.Contains(a, "x86_64"), strings.Contains(a, "amd64"):
-		return "x86_64", true
-	}
-	return a, false
+	// 架构判定是纯字符串函数，实现与收集脚本变体选择共用 shared/remote 的
+	// 唯一口径；放这里而非本包，是为了让 logcollect 不必跨域依赖 acli。
+	return remote.NormalizeTargetArch(unameOut)
 }
 
 // acliRemoteProbe 是「节点上那份安装包」的探测结果。
