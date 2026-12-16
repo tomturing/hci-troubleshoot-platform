@@ -11,8 +11,8 @@ def _items(catalog, module):
 def test_catalog_covers_all_snapshots():
     catalog = load_catalog()
     modules = {m["module"]: m for m in catalog["modules"]}
-    # 11 份：const_modules 的 10 个 + 只走 -s 的 compute
-    assert len(modules) == 11
+    # 12 份：acli 1.0.4 的 11 个 -m 专项（含新增 asyscol）+ 只走 -s 的 compute
+    assert len(modules) == 12
     assert modules["compute"]["m_whitelisted"] is False
     assert modules["other"]["m_whitelisted"] is True
     assert catalog["total_items"] > 0
@@ -33,7 +33,7 @@ def test_wildcard_and_filters_are_not_config_usable():
 def test_script_module_is_not_config_usable():
     catalog = load_catalog()
     modules = {m["module"]: m for m in catalog["modules"]}
-    for name in ("network", "storage", "slowdisk"):
+    for name in ("network", "storage", "slowdisk", "asyscol"):
         items = [i for g in modules[name]["groups"] for i in g["items"]]
         assert items and all(i["action"] == "script" for i in items)
         assert all(not i["usable_by_config"] for i in items)
