@@ -439,7 +439,6 @@ class LogCollectScriptService:
         items: list[dict[str, Any]] = []
 
         def variant_view(code: str, row: LogCollectScript) -> dict[str, Any]:
-            content = bytes(row.content or b"")
             return {
                 "arch": row.arch,
                 "revision": int(row.revision),

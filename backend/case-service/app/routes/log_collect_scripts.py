@@ -40,7 +40,6 @@ from ..services.log_collect_script_service import (
     baseline_source,
     looks_binary,
     normalize_arch,
-    normalize_content,
     normalize_payload,
     resolve_interpreter,
     sha256_of,
