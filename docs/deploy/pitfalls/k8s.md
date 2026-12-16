@@ -359,7 +359,7 @@ volumeMounts:
 4. 访问地址变为 `https://acli.sangfor.com.cn:4443`（首次访问需接受自签名证书警告）
 
 **相关文件：**
-- `terminal_bridge/main.go`：CORS 头支持（PR #225, #226）— **仅在 HTTPS 场景下必要**，PNA 预检需要服务端返回 `Access-Control-Allow-Private-Network: true`
+- `terminal_bridge/internal/app/server.go`：CORS 头支持（PR #225, #226，R0 重构后由原 main.go 迁入本文件）— **仅在 HTTPS 场景下必要**，PNA 预检需要服务端返回 `Access-Control-Allow-Private-Network: true`
 - `deploy/helm/hci-platform/templates/ingress.yaml`：TLS 入口切换（PR #227）— **真正的解决方案**，使页面成为安全上下文
 
 **错误判断（易踩坑）：**
@@ -1613,3 +1613,42 @@ Helm `admin-ui/deployment.yaml` 显式注入并按开关分流：
   Dockerfile ENV 清单 = Helm env 清单，三者对齐）。
 - 字面量 `proxy_pass` 与变量式 `proxy_pass` 的解析时机不同（启动期 libc vs 运行期 resolver），本地开发依赖
   `/etc/hosts`（Docker Desktop 注入）时必须用字面量形式，集群侧则必须保证启动期可解析——两种形态不可混淆。
+
+---
+
+## D-033：PreSync 迁移 hook 的 activeDeadlineSeconds 小于冷缓存镜像拉取耗时
+
+**触发场景：** ArgoCD PreSync hook Job（`db-migrate`）在镜像**未命中节点本地缓存**时首次拉取。2026-12-16 staging 实测。
+
+**症状：**
+- ArgoCD `operationState.phase=Running` 且 `message` 长期停在
+  `waiting for completion of hook batch/Job/db-migrate-<tag>-<rev>`，`retryCount` 递增；
+- 业务 Deployment 停在**旧镜像**（本次是 case-service 缺 `asyscol.json` 快照），而 env 仓库
+  与镜像 tag 都已是新值 —— 看起来像「PR 没生效」，实为 **sync 根本没走到 Sync 阶段**；
+- `kubectl get job` 里该 Job 状态 `FailureTarget`，Pod 主容器长时间 `PodInitializing`，
+  事件里只有一行 `Pulling image ...`，没有任何失败报错。
+
+**根因：**
+- kubelet 的 `pod_startup_latency_tracker` 给出真实拉取耗时：本次 `firstStartedPulling` 10:29:04
+  → `lastFinishedPulling` 10:52:03，即 **22m58s**（镜像 127MB，弱网链路）；
+- 而 hook 的 `activeDeadlineSeconds` 是 **900s（15 分钟）**：拉取还没完成就先被判
+  `DeadlineExceeded` → PreSync hook 失败 → ArgoCD 不进入 Sync 阶段 → 所有业务服务保持旧镜像；
+- 之后该镜像被缓存住，下一次 hook 重试 4 秒完成，链路自行恢复 —— 所以「等一会儿自己好了」
+  会掩盖这个缺陷，下次 schema 变更仍会复现。
+
+**排查要点（不要误判为网络被劫持）：**
+- `198.18.0.x` 是 Clash/Mihomo TUN 模式的标准 fake-ip 段，**所有**域名（含 github.com）都这么解析，
+  属正常工作方式，不是针对 ghcr 的劫持；
+- 用宿主机 `python/curl` 测 ghcr 下载速度**不能**代表 containerd 的拉取速率（路径不同），
+  必须以 kubelet 自己报告的 `firstStartedPulling`/`lastFinishedPulling` 为准：
+  ```bash
+  journalctl -u k3s | grep "Observed pod startup duration" | grep db-migrate
+  ```
+
+**预防：**
+- `dbMigrate.activeDeadlineSeconds` 默认值已从 900 放宽到 **2400s**（40 分钟，覆盖 23 分钟实测
+  的约 1.7 倍余量）；「卡住收敛为失败」的语义不变，只是把阈值抬到不会误杀真实拉取；
+- 只有 `db-migrate` 需要放宽：`db-seed`/`smoke-test`/`hci-sim-db-migrate` 用 `postgres:15-alpine`
+  等公共镜像，本地通常已缓存；
+- 该阈值同时被 `deploy/helm/hci-platform/tests/hooks_selfheal_test.yaml` 钉住，改默认值必须同步改断言；
+- 完整时间线与证据见 `docs/deploy/events/2026-12-16-PreSync迁移hook镜像拉取超时阻塞同步.md`。
