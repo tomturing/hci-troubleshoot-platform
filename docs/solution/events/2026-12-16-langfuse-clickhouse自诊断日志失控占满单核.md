@@ -35,6 +35,12 @@
 - `helm lint` / `helm template` 通过；渲染产物确认 ConfigMap、subPath 挂载、checksum 注解齐全。
 - 现场 `SYSTEM RELOAD CONFIG` 后实测写入速率下降 91%；合并队列 31 → 10 并持续收敛（存量 part 消化需要时间，CPU 回落滞后于写入收敛）。
 
+## 补充（同日二次验证）
+
+- **TTL 不随 Pod 重建保留**：system.* 日志表每次启动按配置重建，ALTER 加的 TTL 在 Pod 重建后丢失（实测新 Pod SHOW CREATE 无 TTL）。已在 chart 中用 postStart 钩子幂等重放 4 张表的 3 天 TTL。
+- **metric_log 大合并 OOM 死循环**：130 part 的 TTL mutation 在 3.6GiB 内存上限下反复 OOM 重试（5 分钟 394 次 Error），是降载后 CPU 仍 100% 的残余根因。对纯自监控表 `metric_log`/`asynchronous_metric_log`/`trace_log` 执行 TRUNCATE 后，CPU 从 100% 降至 **6%**，合并/mutation 队列清零。
+- 终态：clickhouse 6%、gnome-shell 0.2%、Xorg 0%、Clash GUI 0.6%（窗口最小化），PSI cpu some avg10 从 93% 降至 5.6%。
+
 ## 遗留
 
 - `langfuse-minio` ImagePullBackOff 已 34 天，`langfuse-server` 持续 S3 上传失败（ECONNREFUSED）；Langfuse 追踪链路事实上不可用，是否修复或整体下线待决策。
