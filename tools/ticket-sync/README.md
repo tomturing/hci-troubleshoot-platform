@@ -125,6 +125,8 @@ python3 -m app.vdi_upload --root /sf/tickets --ticket Q2026010100001 --component
 
 管理端“日志收集”页面还提供“上传 VDI”入口：填写工单号并选择压缩包后，浏览器以原始二进制流调用 `POST /ticket-sync/vdi-upload?ticket_id=<工单号>`。压缩包必须以 `vdi/` 为根目录，可为 zip、tar、tar.gz、tgz、tar.xz 或 tar.bz2；服务端逐文件校验路径、链接和大小后，原子合入或创建 `工单/vdi/`，不会删除已有 HCI 或 VDI 批次。上传回执会写入同一套 `.vdi-batches.json` / `.vdi-summary.json`，后续 HCI 自动同步只替换 `工单/hci/`，沿用并保留该工单容器及 `vdi/` 内容。
 
+VDI 压缩包的路径规则：绝对路径、路径穿越、反斜杠路径、符号链接、设备文件和其它特殊文件会拒绝；顶层普通文件必须位于 `vdi/` 下。macOS 压缩元数据 `__MACOSX`、`.DS_Store`、`._*` 会跳过，不写入产物；`vdi/` 下其它隐藏文件（例如 `.sangfor.*`）按普通日志文件保留。
+
 HCI 原始 acli 包缺少 Guest 系统资料时，管理端“上传 HCI 虚机日志”可一次选多个压缩包。每个包以 `hci/` 为根，下面只能包含 `windows_<VMID>_<IP>/` 或 `linux_<VMID>_<IP>/`，单个包也可包含多台虚机。`POST /ticket-sync/hci-guest-upload?ticket_id=<工单号>` 按文件流接收，校验目录与成员类型后发布到工单 `hci/`，并在工单隐藏目录 `.hci-guests/` 保存活跃版本和批次快照。HCI 自动同步发布前持同一工单锁重新叠加该活跃版本，因此先上传 Guest、后同步 acli 包，以及同工单增量同步均保留这些资料。多个浏览器文件顺序上传，每个文件有独立回执；失败时界面显示已完成数量，剩余文件可重试。原始压缩包只保留指纹和文件快照，不保留完整 ZIP。
 
 `GET /materials` 和 `GET /materials/{ticketId}` 分别返回全部及单工单的 HCI、VDI 来源可用性。VDI 状态区分 `committed`、`unregistered` 和 `absent`。`GET /artifacts` 在原有 HCI 同步字段之外附带 `materials`，供管理端同时展示两侧材料。材料需求由 DSH 按问题判断，来源存在和故障窗覆盖由具体取证确认。

@@ -319,6 +319,34 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
+  it('VDI 上传失败时在弹窗内展示分类原因，不留下无信息的转圈', async () => {
+    syncApi.uploadVdiArchive.mockImplementation(async (_ticketId, _file, onProgress) => {
+      onProgress?.({ loaded: 50, total: 100, percent: 50 })
+      throw {
+        response: {
+          status: 400,
+          data: { error: 'vdi-upload-invalid', message: '压缩包根目录必须为 vdi' },
+        },
+      }
+    })
+    const wrapper = await mountPanel()
+    const button = wrapper.findAll('button').find((item) => item.text().includes('上传 VDI'))
+    await button!.trigger('click')
+    await wrapper.find('input[placeholder="工单号，例如 Q2026010100001"]').setValue('Q2026121500765')
+
+    const file = new File(['vdi'], 'Q2026121500765.zip', { type: 'application/zip' })
+    const fileInput = wrapper.find('input.vdi-file-input')
+    Object.defineProperty(fileInput.element, 'files', { value: [file], configurable: true })
+    await fileInput.trigger('change')
+    await wrapper.findAll('button').find((item) => item.text().includes('上传并解压'))!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('上传失败，可修正后重试')
+    expect(wrapper.text()).toContain('【规则或文件校验失败】压缩包根目录必须为 vdi')
+    expect(wrapper.text()).toContain('已上传 50 B / 100 B')
+    wrapper.unmount()
+  })
+
   it('提供同一工单的多文件 HCI 虚机日志上传入口', async () => {
     const wrapper = await mountPanel()
     const button = wrapper.findAll('button').find((item) => item.text().includes('上传 HCI 虚机日志'))

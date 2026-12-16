@@ -27,8 +27,17 @@ MAX_FILES = 200_000
 MAX_BYTES = 400 * 1024**3
 
 
+def _is_macos_metadata(parts: list[str]) -> bool:
+    """识别 macOS 压缩时附带的元数据路径；这些文件不属于 VDI 日志。"""
+    return any(part == "__MACOSX" or part == ".DS_Store" or part.startswith("._") for part in parts)
+
+
 def _archive_member_path(name: str, root_name: str = "vdi") -> Path | None:
-    """校验并去掉 VDI 压缩包约定的顶层 vdi 目录。"""
+    """校验并去掉 VDI 压缩包约定的顶层 vdi 目录。
+
+    macOS 的 ``__MACOSX``、``.DS_Store`` 和 ``._*`` 仅作为压缩元数据跳过；
+    VDI 日志自身的其它隐藏文件（例如 ``.sangfor.*``）必须保留。
+    """
     if not name or "\\" in name:
         raise ValueError("VDI 压缩包包含非法路径")
     raw = PurePosixPath(name)
@@ -37,11 +46,13 @@ def _archive_member_path(name: str, root_name: str = "vdi") -> Path | None:
     parts = [part for part in raw.parts if part not in {"", "."}]
     if not parts or ".." in parts:
         raise ValueError("VDI 压缩包包含路径穿越")
+    if _is_macos_metadata(parts):
+        return None
     if parts[0] != root_name:
         raise ValueError(f"压缩包根目录必须为 {root_name}")
     relative = parts[1:]
-    if not relative or any(part.startswith(".") for part in relative):
-        raise ValueError("VDI 压缩包不能包含隐藏路径或空文件")
+    if not relative:
+        raise ValueError("VDI 压缩包不能包含空文件")
     return Path(*relative)
 
 
@@ -59,7 +70,8 @@ def _archive_entries(archive: Path, root_name: str = "vdi") -> list[tuple[str, o
                 if stat.S_ISLNK(mode) or file_type not in {0, stat.S_IFREG}:
                     raise ValueError("VDI 压缩包不能包含符号链接或特殊文件")
                 relative = _archive_member_path(info.filename, root_name)
-                assert relative is not None
+                if relative is None:
+                    continue
                 key = relative.as_posix()
                 if key in seen:
                     raise ValueError(f"VDI 压缩包包含重复路径: {key}")
@@ -77,7 +89,8 @@ def _archive_entries(archive: Path, root_name: str = "vdi") -> list[tuple[str, o
             if not info.isfile():
                 raise ValueError("VDI 压缩包不能包含符号链接或特殊文件")
             relative = _archive_member_path(info.name, root_name)
-            assert relative is not None
+            if relative is None:
+                continue
             key = relative.as_posix()
             if key in seen:
                 raise ValueError(f"VDI 压缩包包含重复路径: {key}")

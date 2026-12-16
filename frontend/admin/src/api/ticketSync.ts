@@ -114,6 +114,49 @@ export interface VdiUploadReceipt {
   bytes: number
 }
 
+export interface VdiUploadProgress {
+  loaded: number
+  total: number
+  percent: number
+}
+
+/**
+ * 把 VDI 上传失败归类为用户能采取行动的原因，避免只显示 axios 的状态码。
+ * 服务端错误响应同时存在 error/message 与 detail 两种历史形态，这里按优先级兼容。
+ */
+export function formatVdiUploadFailure(error: unknown): string {
+  const candidate = error as {
+    message?: unknown
+    code?: unknown
+    response?: { status?: number; data?: Record<string, unknown> }
+    problem?: { code?: string; detail?: string }
+  } | null
+  const response = candidate?.response
+  const payload = response?.data
+  const code = String(payload?.error ?? candidate?.problem?.code ?? candidate?.code ?? '')
+  const status = response?.status
+  const detail = String(
+    payload?.message ?? payload?.detail ?? candidate?.problem?.detail ?? candidate?.message ?? '',
+  ).trim()
+
+  let category = '服务端失败'
+  if (code === 'vdi-upload-invalid' || code === 'too-large' || status === 400) {
+    category = '规则或文件校验失败'
+  } else if (code === 'no-space' || status === 507) {
+    category = '磁盘空间不足'
+  } else if (status === 413) {
+    category = '网关拒绝：请求体超过入口限制'
+  } else if (status === 401 || status === 403) {
+    category = '权限或登录失败'
+  } else if (!response || status === 408 || status === 504) {
+    category = '网络或连接失败'
+  }
+
+  let reason = detail && detail !== code ? detail : code
+  if (!reason) reason = status ? `HTTP ${status}` : '连接未建立或服务无响应'
+  return `【${category}】${reason}`
+}
+
 /** 一次自动清理动作的流水记录。 */
 export interface CleanupEvent {
   id: number
@@ -297,7 +340,11 @@ export async function fetchSyncArtifacts(): Promise<SyncArtifactList> {
 }
 
 /** 上传根目录为 vdi/ 的 VDI 压缩包；服务端会流式接收并原子发布到工单/vdi。 */
-export async function uploadVdiArchive(ticketId: string, file: File): Promise<VdiUploadReceipt> {
+export async function uploadVdiArchive(
+  ticketId: string,
+  file: File,
+  onProgress?: (progress: VdiUploadProgress) => void,
+): Promise<VdiUploadReceipt> {
   const res = await client.post(
     '/vdi-upload',
     file,
@@ -305,6 +352,15 @@ export async function uploadVdiArchive(ticketId: string, file: File): Promise<Vd
       params: { ticket_id: ticketId, filename: file.name },
       headers: { 'Content-Type': file.type || 'application/octet-stream' },
       timeout: 0,
+      onUploadProgress: (event) => {
+        const total = event.total && event.total > 0 ? event.total : file.size
+        const loaded = Math.min(event.loaded, total)
+        onProgress?.({
+          loaded,
+          total,
+          percent: total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0,
+        })
+      },
     },
   )
   return res.data?.vdi as VdiUploadReceipt
