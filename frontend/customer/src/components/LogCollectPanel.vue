@@ -4022,6 +4022,15 @@ async function handleStart() {
       && (!capabilities || capabilities.status !== 'ok' || !capabilities.log_data?.platform_scripts)) {
       throw new Error('当前终端桥不支持平台脚本下发，请先升级桌面桥再重试（不会在缺脚本的情况下采集）')
     }
+    // 多架构变体要单独一道门：旧桥认识 script_files、但只读外层单变体，
+    // 于是只会写主变体（很可能是 x86_64）。发到 aarch64 节点上就是 exec format error，
+    // 而错架构在执行期与「脚本内容坏了」完全无法区分——必须 fail-closed，
+    // 不能在缺变体能力时按「大概没事」继续下发。
+    const hasArchVariants = (issuedScriptFiles ?? []).some((item) => (item.variants?.length ?? 0) > 1)
+    if (hasArchVariants
+      && (!capabilities || capabilities.status !== 'ok' || !capabilities.log_data?.platform_script_variants)) {
+      throw new Error('当前终端桥不支持按节点架构选择脚本变体，请先升级桌面桥再重试（不会把错架构的脚本写到节点上）')
+    }
 
     const created = await sendAndWait(
       ws,

@@ -11,8 +11,15 @@ package logcollect
 //  1. 目录不同：script/ 与 spc/ 并列，绝不互相覆盖；
 //  2. 文件名不同：spc 是 <slot>.json，脚本是平台给的带扩展名文件名（code）；
 //  3. 体积不同：脚本最大 4MB，超过 argv 单参数 128KB 上限，必须分块追加写入。
+//
+// 双架构（2026-12 新增）：同一个 code 可能带 x86_64 与 aarch64 两份二进制。
+// 节点上 `script/<code>` 只有一个路径，因此**每台节点只能收到一份**，
+// 选哪份必须由该节点的 `uname -m` 决定——这是本次唯一可信的架构事实来源。
 
 import (
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"path"
 	"regexp"
@@ -30,6 +37,12 @@ const (
 	// MAX_ARG_STRLEN 是 128KB；单引号转义最坏膨胀 4 倍（' → '\''），
 	// 16KB × 4 = 64KB，加上命令外壳仍安全。不要凭"一般脚本没有单引号"调大。
 	logCollectScriptChunkBytes = 16 << 10
+
+	// 架构常量必须与平台 `ARCH_*` 完全一致（x86_64 / aarch64 / any）。
+	scriptArchAny   = "any"
+	scriptArchX86   = "x86_64"
+	scriptArchARM   = "aarch64"
+	scriptArchLocal = ""
 )
 
 // scriptDeployDir 与 SpcDeployDir 位于同一插件目录树，由后者派生。
@@ -45,13 +58,37 @@ var scriptDeployDir = path.Dir(SpcDeployDir) + "/script"
 // 尾随斜杠与路径越界另由 scriptFilePath 的 path.Clean 比对兜住。
 var scriptCodeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*){0,2}$`)
 
-// scriptFile 是归一化后的一份待写脚本。
+// scriptArchUnsupportedRe 用于把 acli 的 parseTargetArch 结果转成"是否可下发"。
+// 单独包一层是为了让"架构不支持"在错误码层面可区分——它既不是写盘失败，
+// 也不是节点不可达，处置方式是"补对应架构的变体"。
+
+// scriptVariant 是归一化后的一份架构变体（正文已解码为字节）。
+type scriptVariant struct {
+	Arch        string
+	Content     []byte
+	SHA256      string
+	Interpreter string
+	Revision    int
+	Binary      bool
+}
+
+// scriptFile 是归一化后的一份待写脚本（含全部架构变体）。
+//
+// 为什么把变体放在同一项里：一台节点只能有一份 `script/<code>`，
+// 选变体发生在**写入前**、按该节点架构决定；拆成多项会让"同名两个文件"在
+// 还原时冲突（同一路径两份备份）。
 type scriptFile struct {
 	Code        string
+	Variant     scriptVariant
 	Content     string
 	SHA256      string
 	Interpreter string
 	Revision    int
+
+	// 全部候选变体（含已解码二进制）；1 个元素时等同于仅该变体。
+	Variants []scriptVariant
+	// Binary 为真表示本次选中的变体是二进制（写入必须走 stdin，不能 printf）。
+	Binary bool
 }
 
 // scriptFilePath 拼出目标文件路径；目录与相对路径都必须先过白名单。
@@ -85,6 +122,42 @@ func scriptBackupPath(path, taskID string) (string, error) {
 func buildScriptDirProbe() string {
 	q := remote.ShellQuote(scriptDeployDir)
 	return fmt.Sprintf("[ -d %s ] || mkdir -p %s; [ -d %s ] && printf '%%s\\n' %s", q, q, q, q)
+}
+
+// buildScriptArchProbe 逐台探测节点架构。
+//
+// 只认 `uname -m`：这是 acli 下载选包用的同一事实源（parseTargetArch），
+// 两处口径必须一致，否则"下载对了包、脚本却发错架构"会成为新的偶发故障。
+// 输出带固定前缀，避免与同会话其它命令的回显混淆。
+func buildScriptArchProbe() string {
+	return "printf 'SCRIPT_ARCH=%s\\n' \"$(uname -m 2>/dev/null)\""
+}
+
+// scriptResolveArch 从探测输出里取架构，并归一成 x86_64 / aarch64。
+//
+// supported=false 表示节点上报了不认识的架构（如 mips、riscv）：此时**必须拒绝**
+// 而不是猜一个——装错架构的可执行文件在节点上只会得到 exec format error，
+// 与"文件损坏"难以区分，会把排障引到错误方向。
+func scriptResolveArch(output string) (arch string, supported bool) {
+	raw := scriptArchRawValue(output)
+	if raw == "" {
+		return "", false
+	}
+	return remote.NormalizeTargetArch(raw)
+}
+
+// scriptArchRawValue 取出节点上报的裸 uname 值（不做归一化）。
+// 单独拆出来是为了让拒绝文案能回显原值：只说"架构不支持"而不给 mips/空，
+// 用户无法判断是硬件真不支持，还是命令没取到值。
+func scriptArchRawValue(output string) string {
+	for _, line := range strings.Split(strings.ReplaceAll(output, "\r", ""), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "SCRIPT_ARCH=") {
+			continue
+		}
+		return strings.TrimSpace(strings.TrimPrefix(line, "SCRIPT_ARCH="))
+	}
+	return ""
 }
 
 // scriptResolveDir 只认固定路径：命中即成功，否则一律视为插件目录缺失。
@@ -143,7 +216,7 @@ func buildScriptRestoreCommand(target, backup, marker string) string {
 		remote.ShellQuote(marker), remote.ShellQuote(target), remote.ShellQuote(marker))
 }
 
-// buildScriptWriteCommands 生成写入命令序列（分块追加 + 校验 + 原子替换）。
+// buildScriptWriteCommands 生成文本写入命令序列（分块追加 + 校验 + 原子替换）。
 //
 // 每条命令都包在子 shell 里并带同一套回滚：任一块失败立刻用备份还原，
 // 绝不让"写到一半的脚本"留在节点上（acli 会把它当正常脚本执行）。
@@ -173,7 +246,36 @@ func buildScriptWriteCommands(target, backup, marker, content string) []string {
 	return commands
 }
 
-// validateScriptContent 二级校验平台下发的脚本。
+// scriptBinaryWriteSpec 构造二进制写入规格：`cat > tmp` 收 stdin。
+//
+// 为什么二进制绝不能走 printf 分块：BuildChunkedArgvWriteCommands 按 UTF-8
+// **字符**边界切分，ELF 的字节序列不是合法 UTF-8，切分与 shell 引号转义都会
+// 破坏内容；而且 HCI 宿主机是极简系统（无 base64/python3），也没有可用的
+// argv 级转义路径。stdin 是唯一可靠通道，且已有成熟原语（remote.BuildWriteCommand）
+// 与安装包/插件脚本共用同一套「填充 → 校验 → 原子 mv」协议。
+//
+// MD5 必须一起算：远端协议的 sha256sum 缺失时会降级到 md5sum，并把比较基线换成
+// 期望 MD5。只填 SHA256 时基线是空串，任何非空摘要都判 digest_mismatch ——
+// 也就是"节点缺 sha256sum"会表现成"文件内容被改坏"，把排障引向完全错误的方向。
+func scriptBinaryWriteSpec(target, tmpPath string, data []byte) remote.WriteSpec {
+	sum := md5.Sum(data)
+	return remote.WriteSpec{
+		Path:    target,
+		TmpPath: tmpPath,
+		Data:    data,
+		Size:    int64(len(data)),
+		SHA256:  remote.Sha256Hex(data),
+		MD5:     hex.EncodeToString(sum[:]),
+		Mode:    "0755",
+	}
+}
+
+// buildScriptBinaryWriteCommand 生成二进制写入的单条远端命令。
+func buildScriptBinaryWriteCommand(target, tmpPath string, data []byte) string {
+	return remote.BuildWriteCommand(scriptBinaryWriteSpec(target, tmpPath, data))
+}
+
+// validateScriptContent 二级校验平台下发的文本脚本。
 // 平台已校验过，但原文经前端透传（不可信链路），桥必须独立证明。
 func validateScriptContent(content string) error {
 	if strings.TrimSpace(content) == "" {
@@ -191,8 +293,103 @@ func validateScriptContent(content string) error {
 	return nil
 }
 
-// parseScriptFiles 校验平台签发的脚本集合：文件名、大小、UTF-8、摘要自洽。
+// validateScriptBinary 二级校验二进制变体：只验体积与摘要自洽。
+//
+// 为什么不做更多检查：二进制没有 shebang/编码可验，唯一能自证的是
+// 「字节数 + sha256 与平台声明一致」。节点写完后还会再算一次摘要（写入协议），
+// 那才是"落盘的就是传过来的"的最终证据。
+func validateScriptBinary(data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("二进制内容为空")
+	}
+	if len(data) > logCollectScriptMaxBytes {
+		return fmt.Errorf("脚本过大：%d 字节（上限 %d）", len(data), logCollectScriptMaxBytes)
+	}
+	return nil
+}
+
+// decodeScriptVariant 把一份平台载荷解码成字节。
+//
+// content_b64 优先于 content：平台对二进制只填前者，对文本只填后者；
+// 两者同时存在时说明是异常载荷，取 base64（它是二进制唯一能表达的形态）。
+func decodeScriptVariant(arch, content, contentB64, sha string, size, revision int, interpreter string, binary bool) (scriptVariant, error) {
+	variant := scriptVariant{
+		Arch:        normalizeScriptArch(arch),
+		Interpreter: strings.TrimSpace(interpreter),
+		Revision:    revision,
+		Binary:      binary,
+		SHA256:      strings.ToLower(strings.TrimSpace(sha)),
+	}
+	if strings.TrimSpace(contentB64) != "" {
+		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(contentB64))
+		if err != nil {
+			return variant, fmt.Errorf("base64 解码失败：%w", err)
+		}
+		if err := validateScriptBinary(data); err != nil {
+			return variant, err
+		}
+		variant.Content = data
+		variant.Binary = true
+		return variant, nil
+	}
+	if err := validateScriptContent(content); err != nil {
+		return variant, err
+	}
+	variant.Content = []byte(content)
+	return variant, nil
+}
+
+// normalizeScriptArch 归一架构写法，未知值原样返回（由选择阶段判定是否可用）。
+func normalizeScriptArch(raw string) string {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if value == "" {
+		return scriptArchAny
+	}
+	if arch, ok := remote.NormalizeTargetArch(value); ok {
+		return arch
+	}
+	return value
+}
+
+// pickScriptVariant 按节点架构挑一份变体。
+//
+// 选择规则（顺序即优先级，任何一步都不猜）：
+//  1. 有与节点架构精确匹配的变体 → 用它；
+//  2. 没有匹配但有 `any`（架构无关文本）→ 用 any；
+//  3. 有架构专属变体、却没有本节点架构的 → **报错**，绝不退回别的架构：
+//     把 x86_64 二进制发给 aarch64 节点只会得到 exec format error，
+//     比"明确说缺变体"难查得多；
+//  4. 全都没有 → 报错。
+func pickScriptVariant(variants []scriptVariant, nodeArch string) (scriptVariant, error) {
+	archSpecific := make([]string, 0, len(variants))
+	var anyVariant *scriptVariant
+	for index := range variants {
+		variant := variants[index]
+		if variant.Arch == scriptArchAny {
+			anyVariant = &variants[index]
+			continue
+		}
+		archSpecific = append(archSpecific, variant.Arch)
+		if nodeArch != "" && variant.Arch == nodeArch {
+			return variant, nil
+		}
+	}
+	if anyVariant != nil {
+		return *anyVariant, nil
+	}
+	if len(archSpecific) > 0 {
+		return scriptVariant{}, fmt.Errorf(
+			"脚本缺少 %s 架构的变体（现有：%s），无法下发到该节点",
+			firstNonEmpty(nodeArch, "未知"), strings.Join(archSpecific, "、"))
+	}
+	return scriptVariant{}, fmt.Errorf("脚本没有任何可用变体")
+}
+
+// parseScriptFiles 校验平台签发的脚本集合：文件名、大小、编码、摘要自洽。
 // 任何一项不合规都拒绝下发，绝不带着半份脚本去改节点。
+//
+// 注意：这里**不选架构**——架构要到每台节点探测后才知道。此函数只负责
+// 把载荷解析成"一个 code + 一组候选变体"，并保证每个变体自洽。
 func parseScriptFiles(msg models.InMessage) ([]scriptFile, *spcRejection) {
 	if len(msg.ScriptFiles) == 0 {
 		return nil, nil
@@ -208,20 +405,71 @@ func parseScriptFiles(msg models.InMessage) ([]scriptFile, *spcRejection) {
 			return nil, &spcRejection{ErrType: "invalid_script", Message: fmt.Sprintf("脚本重复：%s", code)}
 		}
 		seen[code] = true
-		if err := validateScriptContent(raw.Content); err != nil {
-			return nil, &spcRejection{ErrType: "invalid_script", Message: fmt.Sprintf("脚本 %s 非法：%v", code, err)}
-		}
-		digest := spcSHA256(raw.Content)
-		if declared := strings.ToLower(strings.TrimSpace(raw.SHA256)); declared != "" && declared != digest {
-			return nil, &spcRejection{
-				ErrType: "script_digest_mismatch",
-				Message: fmt.Sprintf("脚本 %s 的摘要与内容不一致（传输可能被截断或改写）", code),
+
+		variants := make([]scriptVariant, 0, len(raw.Variants)+1)
+		for _, item := range raw.Variants {
+			variant, err := decodeScriptVariant(
+				item.Arch, item.Content, item.ContentB64, item.SHA256, item.Bytes, item.Revision, item.Interpreter, item.Binary,
+			)
+			if err != nil {
+				return nil, &spcRejection{ErrType: "invalid_script", Message: fmt.Sprintf("脚本 %s（%s）非法：%v", code, item.Arch, err)}
 			}
+			if declared := variant.SHA256; declared != "" {
+				if actual := remote.Sha256Hex(variant.Content); declared != actual {
+					return nil, &spcRejection{
+						ErrType: "script_digest_mismatch",
+						Message: fmt.Sprintf("脚本 %s（%s）的摘要与内容不一致（传输可能被截断或改写）", code, item.Arch),
+					}
+				}
+			}
+			variants = append(variants, variant)
 		}
+
+		// 兼容单变体载荷（旧平台 / 只有一份文本脚本）：外层字段即唯一变体。
+		if len(variants) == 0 {
+			variant, err := decodeScriptVariant(
+				raw.Arch, raw.Content, raw.ContentB64, raw.SHA256, 0, raw.Revision, raw.Interpreter, raw.Binary,
+			)
+			if err != nil {
+				return nil, &spcRejection{ErrType: "invalid_script", Message: fmt.Sprintf("脚本 %s 非法：%v", code, err)}
+			}
+			if declared := variant.SHA256; declared != "" {
+				if actual := remote.Sha256Hex(variant.Content); declared != actual {
+					return nil, &spcRejection{
+						ErrType: "script_digest_mismatch",
+						Message: fmt.Sprintf("脚本 %s 的摘要与内容不一致（传输可能被截断或改写）", code),
+					}
+				}
+			}
+			variants = append(variants, variant)
+		}
+
+		primary := variants[0]
 		files = append(files, scriptFile{
-			Code: code, Content: raw.Content, SHA256: digest,
-			Interpreter: strings.TrimSpace(raw.Interpreter), Revision: raw.Revision,
+			Code:        code,
+			Variant:     primary,
+			Content:     string(primary.Content),
+			SHA256:      primary.SHA256,
+			Interpreter: primary.Interpreter,
+			Revision:    primary.Revision,
+			Variants:    variants,
+			Binary:      primary.Binary,
 		})
 	}
 	return files, nil
+}
+
+// scriptNeedsArchProbe 判断是否需要逐台探测架构。
+//
+// 只有"同一 code 存在多个架构变体"时才需要探测：纯文本单变体脚本
+// （现状的绝大多数）保持零额外往返，避免给每个任务都加一条命令。
+func scriptNeedsArchProbe(files []scriptFile) bool {
+	for _, file := range files {
+		for _, variant := range file.Variants {
+			if variant.Arch != scriptArchAny {
+				return true
+			}
+		}
+	}
+	return false
 }

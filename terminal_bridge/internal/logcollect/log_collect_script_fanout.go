@@ -12,22 +12,111 @@ package logcollect
 //  3. 节点上可能原本没有这个文件（平台新增脚本），因此备份之外还有 created 标记。
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"path"
 	"strings"
+	"terminal_bridge/internal/shared/cluster"
 	"terminal_bridge/internal/shared/evidence"
 	"terminal_bridge/internal/shared/logcontract"
 	"terminal_bridge/internal/shared/models"
 	"terminal_bridge/internal/shared/reconcile"
+	"terminal_bridge/internal/shared/remote"
 	"terminal_bridge/internal/sshx"
 	"terminal_bridge/internal/sshx/session"
 	"time"
 )
 
+// logCollectScriptArchProbeTimeout 是单台架构探测的预算。
+// 与 spc 的目录探测同量级：一条 uname 而已，探不动就是节点不通，不能拖住整单。
+const logCollectScriptArchProbeTimeout = 20 * time.Second
+
+// logCollectScriptBinaryTimeout 是单份二进制走 stdin 的上传预算。
+//
+// 与文本分块写入（每条命令 30s）分开给预算：二进制是一次性流式传输，
+// 4MB 在慢链路上可能要几分钟，套 30s 会把"传得慢"误判成"写坏了"。
+const logCollectScriptBinaryTimeout = 300 * time.Second
+
 // scriptApplySpec 是写入所需的全部输入。
 type scriptApplySpec struct {
 	TaskID string
 	Files  []scriptFile
+	// NodeArchs 是逐台探测到的架构（ip -> x86_64/aarch64）。
+	//
+	// 为什么是逐台而不是全局一个：混部集群里同一批目标可能同时有 x86 与 arm 节点，
+	// 用发起节点的架构去代表全部节点，会把错架构的二进制写到部分节点上。
+	NodeArchs map[string]string
+}
+
+// probeScriptArchs 逐台探测目标节点架构。
+//
+// 只在"存在架构专属变体"时才调用：纯文本单变体脚本保持零额外往返。
+// 任一台探测失败或架构不支持都返回 rejection——**不猜架构**是这条链路的硬约束，
+// 装错架构的二进制在节点上只会得到 exec format error，与"文件损坏"无法区分。
+func probeScriptArchs(ctx context.Context, s *sshx.SSHSession, targets []string, localIPs map[string]bool,
+) (map[string]string, *spcRejection) {
+	archs := make(map[string]string, len(targets))
+	failed := make([]string, 0)
+	unsupported := make([]string, 0)
+	command := buildScriptArchProbe()
+	for _, ip := range targets {
+		local := localIPs[ip]
+		hostCtx, cancel := context.WithTimeout(ctx, logCollectScriptArchProbeTimeout)
+		output, errOut, _, err := RunSpcOnHostStreams(s, hostCtx, ip, local, command)
+		cancel()
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s（%s）", ip, sshx.TruncateString(SpcJoinDiag(output, errOut), 120)))
+			continue
+		}
+		arch, ok := scriptResolveArch(output)
+		if !ok {
+			// 回显原文比归一化后的值有用：mips/riscv 这类值原样给出去，
+			// 用户才能确认到底是"架构不支持"还是"uname 返回了空"。
+			raw := firstNonEmpty(strings.TrimSpace(scriptArchRawValue(output)), "空")
+			unsupported = append(unsupported, fmt.Sprintf("%s（uname -m=%s）", ip, raw))
+			continue
+		}
+		archs[ip] = arch
+	}
+	if len(unsupported) > 0 {
+		return nil, &spcRejection{
+			ErrType: "script_arch_unsupported",
+			Message: fmt.Sprintf("以下节点架构不在支持范围（仅 x86_64 / aarch64），无法选择脚本变体：%s",
+				strings.Join(unsupported, "、")),
+		}
+	}
+	if len(failed) > 0 {
+		return nil, &spcRejection{
+			ErrType: "script_arch_probe_failed",
+			Message: fmt.Sprintf("未能确认以下节点的架构（不猜架构，直接拒绝下发）：%s", strings.Join(failed, "、")),
+		}
+	}
+	return archs, nil
+}
+
+// validateScriptVariants 在写任何文件之前，先证明「每个目标节点都能选出一份变体」。
+//
+// 为什么要在写之前整体预检：写一台再发现另一台缺变体，就要回滚已经写好的节点，
+// 而回滚本身是新的风险动作。缺变体是纯静态事实（脚本库 × 节点架构），
+// 完全可以零成本先算清楚。
+func validateScriptVariants(files []scriptFile, targets []string, nodeArchs map[string]string) *spcRejection {
+	missing := make([]string, 0)
+	for _, file := range files {
+		for _, ip := range targets {
+			if _, err := pickScriptVariant(file.Variants, nodeArchs[ip]); err != nil {
+				missing = append(missing, fmt.Sprintf("%s@%s（%v）", file.Code, ip, err))
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return &spcRejection{
+		ErrType: "script_arch_missing",
+		Message: sshx.TruncateString(fmt.Sprintf(
+			"以下脚本缺少目标节点架构的变体，已停止下发（不会退回其它架构）：%s", strings.Join(missing, "、")), 560),
+	}
 }
 
 // prepareScriptScenario 完成「解析目标主机 + 逐台写入 + 全量校验」，成功才返回现场。
@@ -58,6 +147,28 @@ func prepareScriptScenario(b *session.Hub,
 		return nil, &spcRejection{ErrType: spcTargetErrType(err, "script_hosts_unknown"), Message: err.Error()}
 	}
 
+	localIPs := SpcLocalAddresses(s, ctx)
+	// 架构探测必须在写任何文件之前完成：探测失败要"什么都没写"地拒绝，
+	// 而不是写了一半再回滚（回滚本身也是有风险的操作）。
+	nodeArchs := map[string]string{}
+	if scriptNeedsArchProbe(files) {
+		probed, probeRejection := probeScriptArchs(ctx, s, targets, localIPs)
+		if probeRejection != nil {
+			evidence.Emit("ERROR", "log_collect.script_arch_unresolved", "节点架构未能确认，拒绝下发脚本", traceID, msg.CaseID, msg.NodeIP, customUI, map[string]any{
+				"task_id": taskID, "error_type": probeRejection.ErrType, "reason": probeRejection.Message,
+			})
+			return nil, probeRejection
+		}
+		nodeArchs = probed
+		if rejection := validateScriptVariants(files, targets, nodeArchs); rejection != nil {
+			evidence.Emit("ERROR", "log_collect.script_arch_missing", "目标节点存在无变体的架构，拒绝下发脚本", traceID, msg.CaseID, msg.NodeIP, customUI, map[string]any{
+				"task_id": taskID, "error_type": rejection.ErrType, "reason": rejection.Message,
+				"node_archs": nodeArchs,
+			})
+			return nil, rejection
+		}
+	}
+
 	codes := make([]string, 0, len(files))
 	digests := make([]string, 0, len(files))
 	totalBytes := 0
@@ -73,7 +184,7 @@ func prepareScriptScenario(b *session.Hub,
 		Slot:         codes[0],
 		Slots:        codes,
 		Targets:      targets,
-		LocalIPs:     SpcLocalAddresses(s, ctx),
+		LocalIPs:     localIPs,
 		CreatedAt:    time.Now(),
 		restoreState: "pending",
 		activator:    reconcile.NewActivator(),
@@ -81,11 +192,15 @@ func prepareScriptScenario(b *session.Hub,
 	evidence.Emit("INFO", "log_collect.script_fanout_start", "开始把收集脚本写入目标节点", traceID, msg.CaseID, msg.NodeIP, customUI, map[string]any{
 		"task_id": taskID, "codes": codes, "digests": digests,
 		"hosts_count": len(targets), "ips_all": all, "script_bytes": totalBytes,
+		"node_archs": nodeArchs,
 	})
 
-	results, writtenSet := applyScriptAll(b, ctx, s, state, scriptApplySpec{TaskID: taskID, Files: files})
+	results, writtenSet := applyScriptAll(b, ctx, s, state, scriptApplySpec{
+		TaskID: taskID, Files: files, NodeArchs: nodeArchs,
+	})
 	state.setHosts(results)
 	state.written = writtenSet
+	state.archs = scriptArchMap(results)
 
 	written, failed := spcClassifyHosts(results)
 	// all 模式下不可达视为本轮不参与（与 spc 一致）；点名模式下任何一台失败都拒绝。
@@ -129,6 +244,7 @@ func prepareScriptScenario(b *session.Hub,
 	evidence.Emit("INFO", "log_collect.script_fanout", "收集脚本已写入全部目标节点", traceID, msg.CaseID, msg.NodeIP, customUI, map[string]any{
 		"task_id": taskID, "codes": codes, "written": written,
 		"failed_hosts": spcHostAuditTrail(failed), "hosts": spcHostAuditTrail(results),
+		"node_archs": nodeArchs,
 	})
 	return state, nil
 }
@@ -206,12 +322,14 @@ func applyScriptToHost(b *session.Hub,
 	state.Dir = dir
 
 	for _, file := range spec.Files {
-		fileState := applyScriptFileToHost(b, ctx, s, ip, local, dir, spec.TaskID, file, activator)
+		fileState := applyScriptFileToHost(b, ctx, s, ip, local, dir, spec.TaskID, spec.NodeArchs[ip], file, activator)
 		if len(spec.Files) > 1 {
 			state.Slots = append(state.Slots, fileState)
 		}
 		if len(state.Slots) <= 1 {
 			state.Path, state.Backup, state.OriginalSHA = fileState.Path, fileState.Backup, fileState.OriginalSHA
+			// 单槽位通道不写 Slots，架构必须上提到主机级，否则还原证据会丢架构。
+			state.Arch, state.Binary = fileState.Arch, fileState.Binary
 		}
 		if fileState.OriginalSHA != "" {
 			state.Prepared = true
@@ -227,8 +345,11 @@ func applyScriptToHost(b *session.Hub,
 }
 
 // applyScriptFileToHost 在已探测到的目录里完成一份脚本的完整写入闭环。
+//
+// nodeArch 是该节点自己的 uname 结果（可能为空：纯 any 变体不需要探测）。
+// 选变体在这里而不是更早：只有到这里，"这份脚本要写到哪台节点"才是确定的。
 func applyScriptFileToHost(b *session.Hub,
-	ctx context.Context, s *sshx.SSHSession, ip string, local bool, dir, taskID string,
+	ctx context.Context, s *sshx.SSHSession, ip string, local bool, dir, taskID, nodeArch string,
 	file scriptFile, activator *reconcile.Activator,
 ) spcHostSlotState {
 	state := spcHostSlotState{Slot: file.Code}
@@ -244,6 +365,14 @@ func applyScriptFileToHost(b *session.Hub,
 		state.ErrorDetail = backupErr.Error()
 		return state
 	}
+	// 选变体必须早于任何落盘动作：选不出来就这台机器一个字节都不写。
+	variant, pickErr := pickScriptVariant(file.Variants, nodeArch)
+	if pickErr != nil {
+		state.ErrorCode = "script_arch_missing"
+		state.ErrorDetail = pickErr.Error()
+		return state
+	}
+	state.Arch = variant.Arch
 	marker := target + ".platform." + taskID + ".created"
 	state.Path, state.Backup = target, backup
 
@@ -260,30 +389,111 @@ func applyScriptFileToHost(b *session.Hub,
 	}
 	state.OriginalSHA = scriptMarkerField(prepareOut, "orig")
 
-	commands := buildScriptWriteCommands(target, backup, marker, file.Content)
-	for index, command := range commands {
-		writeOut, writeErrOut, _, writeErr := RunSpcOnHostStreams(s, ctx, ip, local, command)
-		if writeErr != nil {
-			state.ErrorCode, state.ErrorDetail = ClassifySpcCommandError(writeErr, SpcJoinDiag(writeOut, writeErrOut), SpcStepWrite)
-			state.ErrorCode = "script_write_failed"
+	// 二进制与文本是两条物理通道：文本走 argv 分块（内容可读、可 diff），
+	// 二进制只能走 stdin（argv 通道按 UTF-8 字符切分，会破坏 ELF 字节序列）。
+	if variant.Binary {
+		state.Binary = true
+		if code, detail := writeScriptBinaryToHost(b, ctx, s, ip, local, target, backup, marker, variant); code != "" {
+			state.ErrorCode, state.ErrorDetail = code, detail
 			return state
 		}
-		if reason := scriptFailureReason(writeOut); reason != "" {
-			state.ErrorCode = "script_write_failed"
-			state.ErrorDetail = fmt.Sprintf("第 %d/%d 块 %s；%s", index+1, len(commands), reason,
-				SpcOutputTail(SpcJoinDiag(writeOut, writeErrOut), 2, 200))
-			return state
-		}
-		if index == len(commands)-1 && !spcMarkerHas(writeOut, "__ACLI_WRITE_OK") {
-			state.ErrorCode = "script_write_failed"
-			state.ErrorDetail = "落盘校验未通过（未拿到写入成功标记）"
-			return state
+	} else {
+		commands := buildScriptWriteCommands(target, backup, marker, string(variant.Content))
+		for index, command := range commands {
+			writeOut, writeErrOut, _, writeErr := RunSpcOnHostStreams(s, ctx, ip, local, command)
+			if writeErr != nil {
+				state.ErrorCode, state.ErrorDetail = ClassifySpcCommandError(writeErr, SpcJoinDiag(writeOut, writeErrOut), SpcStepWrite)
+				state.ErrorCode = "script_write_failed"
+				return state
+			}
+			if reason := scriptFailureReason(writeOut); reason != "" {
+				state.ErrorCode = "script_write_failed"
+				state.ErrorDetail = fmt.Sprintf("第 %d/%d 块 %s；%s", index+1, len(commands), reason,
+					SpcOutputTail(SpcJoinDiag(writeOut, writeErrOut), 2, 200))
+				return state
+			}
+			if index == len(commands)-1 && !spcMarkerHas(writeOut, "__ACLI_WRITE_OK") {
+				state.ErrorCode = "script_write_failed"
+				state.ErrorDetail = "落盘校验未通过（未拿到写入成功标记）"
+				return state
+			}
 		}
 	}
 	state.Written = true
 	// 只有真正写成功才进入可回滚集合：备份名按任务隔离。
 	activator.Register(reconcile.WriteEntry{Path: target, BackupPath: backup})
 	return state
+}
+
+// writeScriptBinaryToHost 用 stdin 通道把二进制落到节点，失败返回 (根因码, 明细)。
+//
+// 为什么必须包 cluster.BuildSSHCommand：stdin 通道属于**当前会话**，远端节点要靠
+// 跳板侧那条 ssh 把 stdin 原样转发给远端 cat。不包 ssh 就只写到发起节点自己身上，
+// 其余节点会静默保留旧脚本（这是本功能最初要消灭的"看起来成功了"）。
+//
+// 校验协议与安装包/插件脚本同源（填充 → 摘要/体积校验 → 原子 mv → 0755），
+// 因此结论仍是可机器判定的 WriteResult，而不是靠人看文案猜成没成。
+func writeScriptBinaryToHost(b *session.Hub, ctx context.Context, s *sshx.SSHSession,
+	ip string, local bool, target, backup, marker string, variant scriptVariant,
+) (string, string) {
+	tmpPath := target + ".tmp"
+	spec := scriptBinaryWriteSpec(target, tmpPath, variant.Content)
+	command := remote.BuildWriteCommand(spec)
+	if !local {
+		command = cluster.BuildSSHCommand(ip, command)
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, logCollectScriptBinaryTimeout)
+	defer cancel()
+	stdout, exitCode, err := sshx.NewSSHRunner(s).WriteStdin(writeCtx, command, bytes.NewReader(variant.Content))
+	result := remote.ParseWriteOutput(stdout)
+	result.ExitCode = exitCode
+	if writeCtx.Err() != nil {
+		// 超时：远端 cat 可能已写出半份 tmp，甚至已被 mv 到正式路径。
+		// tmp 由下一次写前自愈清掉，但正式路径必须立刻还原，
+		// 否则任务被拒绝后节点还在跑一份平台不承认的脚本。
+		_, detail := restoreScriptAfterWriteFailure(b, s, ip, local, target, backup, marker)
+		return "script_write_failed", sshx.TruncateString(fmt.Sprintf("二进制传输超时（%s，%d 字节）%s",
+			logCollectScriptBinaryTimeout, len(variant.Content), detail), 560)
+	}
+	// exitCode<0 表示通道异常（会话断了/没拿到退出码）：此时 stdout 里的结论不可信，
+	// 不能因为"没看到失败标记"就当成功。
+	if exitCode < 0 {
+		_, detail := restoreScriptAfterWriteFailure(b, s, ip, local, target, backup, marker)
+		return "script_write_failed", sshx.TruncateString(fmt.Sprintf("二进制写入通道异常：%v%s", err, detail), 560)
+	}
+	if _, verifyErr := remote.VerifyWrite(spec, result); verifyErr != nil {
+		// 校验失败：把可能的正式文件换回原件，别留残片给 acli 执行。
+		if code, detail := restoreScriptAfterWriteFailure(b, s, ip, local, target, backup, marker); code != "" {
+			return "script_write_failed", fmt.Sprintf("%s；%s", verifyErr.Error(), detail)
+		}
+		return "script_write_failed", verifyErr.Error()
+	}
+	return "", ""
+}
+
+// restoreScriptAfterWriteFailure 在一次写入失败后立刻把该文件换回原件。
+//
+// 与任务终态还原复用同一条命令：写入失败的机器必须"看起来没写过"，
+// 否则任务被拒绝后节点上还留着平台内容，下次任务的备份会把平台内容当原件存下来。
+//
+// 同时清掉 `target.tmp`：二进制是流式写的，超时/断链会留下最多 4MB 的残片。
+// 只靠"下一次写前自愈"清理是不够的——如果这个脚本之后不再下发，残片会永久占盘，
+// 而插件目录所在分区正是历史上被写满过的那个分区。
+func restoreScriptAfterWriteFailure(b *session.Hub, s *sshx.SSHSession,
+	ip string, local bool, target, backup, marker string,
+) (string, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), spcRestoreActionBudget)
+	defer cancel()
+	command := fmt.Sprintf("%s; rm -f %s", buildScriptRestoreCommand(target, backup, marker),
+		remote.ShellQuote(target+".tmp"))
+	output, errOut, _, err := RunSpcOnHostStreams(s, ctx, ip, local, command)
+	if err != nil {
+		return "script_restore_failed", SpcOutputTail(SpcJoinDiag(output, errOut), 2, 200)
+	}
+	if !spcMarkerHas(output, "SCRIPT_RESTORE_OK") && !spcMarkerHas(output, "SCRIPT_RESTORE_SKIP") {
+		return "script_restore_failed", SpcOutputTail(SpcJoinDiag(output, errOut), 2, 200)
+	}
+	return "", ""
 }
 
 // scriptMarkerField 从 SCRIPT_ 开头的回显行里取 key=value。
@@ -334,7 +544,7 @@ func rollbackScriptAll(b *session.Hub, s *sshx.SSHSession, st *spcTaskState, tar
 	defer cancel()
 	results := restoreScriptHosts(b, ctx, s, spcRestorePlan{
 		Slot: st.Slot, Slots: st.Slots, TaskID: st.TaskID, Targets: targets,
-		LocalIPs: st.LocalIPs, Dirs: st.dirs(),
+		LocalIPs: st.LocalIPs, Dirs: st.dirs(), Archs: st.archs,
 	})
 	return spcCountRestore(results)
 }
@@ -368,6 +578,9 @@ func restoreScriptOnHost(b *session.Hub, ctx context.Context, s *sshx.SSHSession
 	firstErr := ""
 	for _, code := range codes {
 		fileState := restoreScriptFileOnHost(b, ctx, s, ip, local, dir, plan.TaskID, code)
+		if arch := plan.Archs[ip][code]; arch != "" {
+			fileState.Arch = arch
+		}
 		if len(codes) > 1 {
 			state.Slots = append(state.Slots, fileState)
 		}
@@ -508,7 +721,7 @@ func restoreScriptTask(b *session.Hub, s *sshx.SSHSession, st *spcTaskState, rea
 	// 按 created 语义会被当成平台新建文件删掉，那是误删用户文件。
 	results := restoreScriptHosts(b, ctx, s, spcRestorePlan{
 		Slots: st.Slots, TaskID: st.TaskID, Targets: st.writtenTargets(),
-		LocalIPs: st.LocalIPs, Dirs: st.dirs(),
+		LocalIPs: st.LocalIPs, Dirs: st.dirs(), Archs: st.archs,
 	})
 	restored, failed := spcCountRestore(results)
 	status := "success"
@@ -549,6 +762,7 @@ func handleScriptRestore(b *session.Hub, ctx context.Context, s *sshx.SSHSession
 		plan.Targets = state.writtenTargets()
 		plan.LocalIPs = state.LocalIPs
 		plan.Dirs = state.dirs()
+		plan.Archs = state.archs
 	}
 	if len(plan.Targets) == 0 {
 		var hosts []logCollectHostOption
@@ -584,6 +798,39 @@ func handleScriptRestore(b *session.Hub, ctx context.Context, s *sshx.SSHSession
 		return logData, "script_restore_failed", fmt.Sprintf("%d 台节点未能恢复原脚本，需人工核对节点上的备份文件", failed)
 	}
 	return logData, "", ""
+}
+
+// scriptArchMap 从逐台写入结果里提取「ip → (code → arch)」，供还原阶段回填证据。
+//
+// 只记写入成功的槽位：没用到的架构不该出现在还原证据里，否则"这台收的是哪份"
+// 会被未写入的候选架构污染。
+func scriptArchMap(hosts []spcHostState) map[string]map[string]string {
+	out := make(map[string]map[string]string, len(hosts))
+	for _, host := range hosts {
+		byCode := map[string]string{}
+		for _, slot := range host.Slots {
+			if slot.Written && slot.Arch != "" {
+				byCode[slot.Slot] = slot.Arch
+			}
+		}
+		// 单槽位通道的架构写在主机级字段上（Slots 为空）。
+		if len(byCode) == 0 && host.Written && host.Arch != "" {
+			byCode[scriptCodeOfPath(host.Path)] = host.Arch
+		}
+		if len(byCode) > 0 {
+			out[host.IP] = byCode
+		}
+	}
+	return out
+}
+
+// scriptCodeOfPath 从目标路径反取 code（还原证据只需要一个可读标识）。
+func scriptCodeOfPath(target string) string {
+	const prefix = "/script/"
+	if index := strings.Index(target, prefix); index >= 0 {
+		return target[index+len(prefix):]
+	}
+	return path.Base(target)
 }
 
 // scriptUsedCodes 是日志字段助手：nil 状态返回 nil，避免日志里出现 null 与 [] 两种空值。

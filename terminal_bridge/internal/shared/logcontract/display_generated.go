@@ -526,6 +526,14 @@ var contractErrors = map[string]contractError{
 		Component: "hci",
 		Stage:     "S3",
 	},
+	"LC-SCRIPT-006": {
+		Title:     "脚本缺少该架构变体",
+		Problem:   "脚本缺少目标节点架构对应的变体",
+		Action:    "同名脚本在平台上只有部分架构的版本，本次目标节点里存在没有对应变体的架构，无法选择要下发的文件。",
+		Layer:     "SCRIPT",
+		Component: "hci",
+		Stage:     "S3",
+	},
 	"LC-SPC-001": {
 		Title:     "场景清单目录缺失",
 		Problem:   "场景清单目录缺失",

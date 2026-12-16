@@ -386,13 +386,31 @@ export interface LogCollectTask {
   /**
    * 收集脚本：原文只在创建响应出现一次，前端纯透传给 bridge；
    * 客户侧永远不展示脚本内容与版本，只按场景展示采集项。
+   *
+   * `variants` 是同一 code 的架构变体（x86_64 / aarch64），由 bridge 按每台目标节点的
+   * `uname -m` 选一份写入；二进制正文走 `content_b64`（JSON 装不下任意字节）。
+   * 前端只负责原样透传，绝不裁剪字段——裁掉 variants 就等于让 bridge 只会写主变体。
    */
   script_files?: Array<{
     code: string
-    content: string
+    content?: string
+    content_b64?: string
     sha256: string
+    bytes?: number
     interpreter?: string
     revision?: number
+    arch?: string
+    binary?: boolean
+    variants?: Array<{
+      arch: string
+      content?: string
+      content_b64?: string
+      sha256: string
+      bytes?: number
+      interpreter?: string
+      revision?: number
+      binary?: boolean
+    }>
   }> | null
   script_codes?: string[] | null
   script_sha256?: Record<string, string> | null

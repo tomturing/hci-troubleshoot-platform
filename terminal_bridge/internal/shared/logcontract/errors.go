@@ -116,6 +116,10 @@ const (
 	ErrScriptWriteFailed   = "LC-SCRIPT-003"
 	ErrScriptRestoreFailed = "LC-SCRIPT-004"
 	ErrScriptAggregate     = "LC-SCRIPT-005"
+	// 同名脚本在平台上只上传了部分架构的变体，而本次目标节点里存在没有对应变体的
+	// 架构。绝不能退回别的架构：错架构的二进制在节点上只会得到 exec format error，
+	// 与"文件损坏"无法区分，处置动作也完全不同（补传变体 vs 查磁盘/查权限）。
+	ErrScriptArchMissing = "LC-SCRIPT-006"
 
 	ErrPlugInvalidTicket = "LC-PLUGIN-001"
 	ErrPlugInvalidModule = "LC-PLUGIN-002"
@@ -268,6 +272,7 @@ var logCollectErrorMeta = map[string]errorMeta{
 	ErrScriptWriteFailed:   {"SCRIPT", "customer", "manual", "create"},
 	ErrScriptRestoreFailed: {"SCRIPT", "customer", "manual", "create"},
 	ErrScriptAggregate:     {"SCRIPT", "customer", "manual", "create"},
+	ErrScriptArchMissing:   {"SCRIPT", "customer", "manual", "create"},
 
 	ErrSpcDirMissing:     {"SPC", "customer", "manual", "create"},
 	ErrSpcDirAmbiguous:   {"SPC", "customer", "manual", "create"},
@@ -369,6 +374,14 @@ func ValidationErrorCode(errType string) string {
 		return ErrScriptWriteFailed
 	case "script_restore_failed":
 		return ErrScriptRestoreFailed
+	// 缺架构变体不是写盘问题：节点与目录都正常，是平台脚本库没有这份架构的版本。
+	// 归到 003 会把用户引向"清磁盘/查权限"，而正确动作是补传变体。
+	case "script_arch_missing":
+		return ErrScriptArchMissing
+	case "script_arch_unsupported":
+		return ErrEnvArchUnsupported
+	case "script_arch_probe_failed":
+		return ErrEnvArchProbeFailed
 	case "script_hosts_unknown":
 		return ErrPlugInvalidIPs
 	case "spc_dir_missing":

@@ -872,10 +872,26 @@ export interface LogCollectMessageOptions {
    */
   scriptFiles?: Array<{
     code: string
-    content: string
+    content?: string
+    content_b64?: string
     sha256: string
+    bytes?: number
     interpreter?: string
     revision?: number
+    /** 主变体架构；variants 存在时由 bridge 按节点 uname 重新选。 */
+    arch?: string
+    binary?: boolean
+    /** 同一 code 的架构变体（x86_64 / aarch64），二进制正文在 content_b64。 */
+    variants?: Array<{
+      arch: string
+      content?: string
+      content_b64?: string
+      sha256: string
+      bytes?: number
+      interpreter?: string
+      revision?: number
+      binary?: boolean
+    }>
   }>
   /** 平台兜底 restore_script 要还原的脚本文件名集合。 */
   scriptCodes?: string[]

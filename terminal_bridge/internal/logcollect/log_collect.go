@@ -886,15 +886,21 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 				"acli_plugin_sync":     true,
 				// 平台据此决定是否下发 script_files：旧桥不认识会静默忽略，
 				// 那会让场景引用的脚本在节点上不存在，采集直接少采。
-				"platform_scripts":   true,
-				"runtime_state_push": true,
-				"inspect_active":     true,
+				"platform_scripts": true,
+				// 平台据此决定能否下发**多架构变体**：不认识 variants 的旧桥只会写
+				// 主变体（很可能是 x86_64），发到 aarch64 节点上就是 exec format error，
+				// 而错架构在执行期与"脚本内容坏"无法区分。缺这一位时必须 fail-closed
+				// （只允许单变体脚本 / 提示重装 exe），不能靠"大概没事"。
+				"platform_script_variants": true,
+				"runtime_state_push":       true,
+				"inspect_active":           true,
 			},
 			TraceID: traceID, CustomUI: cui,
 		})
 		evidence.Emit("INFO", "log_collect.capabilities", "日志收集能力探测", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
 			"multi_slot_spc": true, "spc_max_slots": len(logCollectModules),
 			"log_collect_evidence": true, "acli_plugin_sync": true,
+			"platform_scripts": true, "platform_script_variants": true,
 			"runtime_state_push": true, "inspect_active": true,
 		})
 

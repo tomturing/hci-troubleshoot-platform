@@ -7,6 +7,12 @@
  * 1. 脚本有完整版本历史（默认场景只留最新一版）；
  * 2. 允许新建平台自有脚本（设备上原本没有的文件）。
  *
+ * 双架构（2026-12）：同一个文件名可以同时存在 x86_64 与 aarch64 两份内容。
+ * 界面上仍然只显示一行——管理员的心智是"这个脚本有没有配齐两个架构"，
+ * 拆成两行会被误读成两个不同脚本；而场景清单只写一个 path。
+ * 架构不是文件名的一部分：节点上永远只有一个 `script/<code>`，
+ * bridge 按该节点 `uname -m` 选对应变体写入。
+ *
  * 为什么编辑用抽屉而不是弹窗：脚本动辄几百行，弹窗高度会把代码压到不可读。
  */
 import { computed, onMounted, reactive, ref } from 'vue'
@@ -23,13 +29,30 @@ import {
   resetScript,
   saveScript,
   setScriptEnabled,
+  uploadScriptBinary,
   validateScript,
+  type LogCollectScriptArch,
   type LogCollectScriptRevision,
   type LogCollectScriptSummary,
   type LogCollectScriptValidation,
+  type LogCollectScriptVariant,
 } from '@/api/logCollectScript'
 
 const emit = defineEmits<{ (event: 'changed'): void }>()
+
+const ARCH_ANY: LogCollectScriptArch = 'any'
+const ARCH_X86: LogCollectScriptArch = 'x86_64'
+const ARCH_ARM: LogCollectScriptArch = 'aarch64'
+const ARCH_OPTIONS: { value: LogCollectScriptArch; label: string }[] = [
+  { value: ARCH_ANY, label: '架构无关（文本脚本）' },
+  { value: ARCH_X86, label: 'x86_64（含海光 C86）' },
+  { value: ARCH_ARM, label: 'aarch64' },
+]
+const ARCH_LABEL: Record<string, string> = {
+  any: '通用',
+  x86_64: 'x86_64',
+  aarch64: 'aarch64',
+}
 
 const loading = ref(false)
 const saving = ref(false)
@@ -49,8 +72,12 @@ const form = reactive({
   change_note: '',
   interpreter: '',
   source: 'manual' as 'manual' | 'import',
+  // 本次编辑的架构维度：any=文本、x86_64/aarch64=该架构专属。
+  arch: ARCH_ANY as LogCollectScriptArch,
 })
 const pickedFile = ref<{ name: string; size: number } | null>(null)
+// 二进制不走 textarea：ELF 读成字符串会破坏字节，必须保留原始 File/ArrayBuffer。
+const pickedBinary = ref<{ file: File; name: string; size: number } | null>(null)
 const dragging = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const currentRow = ref<LogCollectScriptSummary | null>(null)
@@ -76,13 +103,32 @@ const dirOptions = computed(() => {
 const historyVisible = ref(false)
 const revisions = ref<LogCollectScriptRevision[]>([])
 const historyCode = ref('')
+const historyArch = ref<LogCollectScriptArch | string>(ARCH_ANY)
 const revisionViewer = reactive({ visible: false, title: '', content: '' })
 
 const editorTitle = computed(() => {
-  if (creating.value) return form.source === 'import' ? '导入脚本' : '新增脚本'
-  return `编辑脚本 · ${formCode.value}`
+  const archLabel = form.arch === ARCH_ANY ? '' : ` · ${ARCH_LABEL[form.arch] ?? form.arch}`
+  if (creating.value) return `${form.source === 'import' ? '导入脚本' : '新增脚本'}${archLabel}`
+  return `编辑脚本 · ${formCode.value}${archLabel}`
 })
 const customizedCount = computed(() => scripts.value.filter((row) => row.customized).length)
+
+/** 该 code 已有哪些架构变体；用于编辑器提示"已配齐/还缺哪个架构"。 */
+function variantsOf(row: LogCollectScriptSummary | null): LogCollectScriptVariant[] {
+  return row?.variants ?? []
+}
+
+function hasArch(row: LogCollectScriptSummary, arch: LogCollectScriptArch): boolean {
+  return variantsOf(row).some((variant) => variant.arch === arch)
+}
+
+/** 已配齐的架构标签集合（表格里只显示这一列，避免行高膨胀）。 */
+function archTags(row: LogCollectScriptSummary): string[] {
+  const seen = new Set<string>()
+  for (const variant of variantsOf(row)) seen.add(variant.arch)
+  if (!seen.size) seen.add(row.arch ?? ARCH_ANY)
+  return [...seen].sort((a, b) => (a === 'any' ? -1 : b === 'any' ? 1 : a.localeCompare(b)))
+}
 
 function formatBytes(value: number): string {
   if (!value) return '0 B'
@@ -119,7 +165,9 @@ function resetForm() {
   form.change_note = ''
   form.interpreter = ''
   form.source = 'manual'
+  form.arch = ARCH_ANY
   pickedFile.value = null
+  pickedBinary.value = null
   validation.value = null
   currentRow.value = null
 }
@@ -143,6 +191,24 @@ function triggerFilePick() {
   fileInput.value?.click()
 }
 
+/**
+ * 二进制识别：ELF 魔数是最硬的证据；NUL 与非 UTF-8 同样不可能是有意义的脚本。
+ *
+ * 为什么要在这里判一次：把 ELF 当文本读进 textarea 再发出去，平台只会看到
+ * 一堆替换字符，摘要也对不上原件——用户在"内容看起来正常"的情况下拿到坏文件。
+ */
+async function sniffBinary(file: File): Promise<boolean> {
+  const head = new Uint8Array(await file.slice(0, 4096).arrayBuffer())
+  if (head.length >= 4 && head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) return true
+  if (head.includes(0)) return true
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(head)
+    return false
+  } catch {
+    return true
+  }
+}
+
 async function applyFile(file: File) {
   if (file.size > 4 * 1024 * 1024) {
     ElMessage.error('脚本超过 4MB，不支持导入')
@@ -150,10 +216,24 @@ async function applyFile(file: File) {
   }
   // 不做后缀白名单：插件里大量脚本没有后缀（dpcollect / dpdoctor 之类），
   // 解释器由 shebang 或手选决定，而不是文件名猜。
+  if (await sniffBinary(file)) {
+    // 二进制必须保留原始字节：content 留空，提交时走专用二进制通道。
+    form.fileName = file.name
+    if (!form.name.trim()) form.name = file.name
+    form.content = ''
+    validation.value = null
+    pickedFile.value = null
+    pickedBinary.value = { file, name: file.name, size: file.size }
+    if (form.arch === ARCH_ANY) {
+      ElMessage.warning('检测到二进制内容，请选择它对应的架构（x86_64 或 aarch64）')
+    }
+    return
+  }
   const text = await file.text()
   form.fileName = file.name
   if (!form.name.trim()) form.name = file.name
   form.content = text
+  pickedBinary.value = null
   pickedFile.value = { name: file.name, size: file.size }
   validation.value = null
 }
@@ -173,10 +253,6 @@ async function onDrop(event: DragEvent) {
 }
 
 async function openEdit(row: LogCollectScriptSummary) {
-  if (row.binary) {
-    ElMessage.warning('该文件是二进制或子目录附件，不支持在线编辑')
-    return
-  }
   resetForm()
   creating.value = false
   currentRow.value = row
@@ -185,8 +261,15 @@ async function openEdit(row: LogCollectScriptSummary) {
   form.fileName = index > 0 ? row.code.slice(index + 1) : row.code
   form.name = row.name
   form.interpreter = row.interpreter
+  form.arch = (row.arch as LogCollectScriptArch) ?? ARCH_ANY
+  if (row.binary) {
+    // 二进制不支持在线编辑（没有可读的文本形态），但必须能看元数据与上传新版本。
+    editorVisible.value = true
+    ElMessage.info('该文件是二进制，不能用文本编辑；请重新上传对应架构的文件来更新')
+    return
+  }
   try {
-    const detail = await getScript(row.code)
+    const detail = await getScript(row.code, undefined, row.arch)
     form.content = detail.content ?? ''
     if (detail.content === null) {
       // 厂商源码不进平台（公开仓库合规），内置脚本只在库里留元数据；
@@ -199,11 +282,58 @@ async function openEdit(row: LogCollectScriptSummary) {
   }
 }
 
+/**
+ * 切到另一份架构继续编辑。
+ *
+ * 为什么需要它：同一个脚本的 x86 与 arm 版本互相独立（revision 各自递增），
+ * 要改 arm 那份必须显式切过去；不切就是"看着 x86 内容改 arm"，必然写坏。
+ */
+async function switchArch(arch: LogCollectScriptArch) {
+  if (creating.value || !currentRow.value) {
+    form.arch = arch
+    return
+  }
+  form.arch = arch
+  form.content = ''
+  pickedFile.value = null
+  pickedBinary.value = null
+  validation.value = null
+  const variant = variantsOf(currentRow.value).find((item) => item.arch === arch)
+  if (!variant) {
+    ElMessage.info(`该脚本还没有 ${ARCH_LABEL[arch]} 变体，上传或粘贴内容再保存即可新增`)
+    return
+  }
+  if (variant.binary) {
+    ElMessage.info(`${ARCH_LABEL[arch]} 变体是二进制，需重新上传文件更新`)
+    return
+  }
+  try {
+    const detail = await getScript(currentRow.value.code, undefined, arch)
+    form.content = detail.content ?? ''
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '读取该架构内容失败')
+  }
+}
+
 async function runValidate() {
+  if (pickedBinary.value) {
+    // 二进制没有可校验的文本语义：只确认体积，其余交给服务端的字节级判定。
+    validation.value = {
+      ok: true,
+      code: formCode.value,
+      interpreter: 'binary',
+      content_sha256: '',
+      content_bytes: pickedBinary.value.size,
+      issues: [],
+      warnings: ['二进制内容不做文本校验，将以原始字节保存'],
+    }
+    return validation.value
+  }
   validation.value = await validateScript({
     code: formCode.value,
     content: form.content,
     interpreter: form.interpreter || null,
+    arch: form.arch,
   })
   return validation.value
 }
@@ -213,7 +343,11 @@ async function submit() {
     ElMessage.warning('请填写文件名')
     return
   }
-  if (!form.content.trim()) {
+  if (pickedBinary.value && form.arch === ARCH_ANY) {
+    ElMessage.warning('二进制必须指定架构（x86_64 或 aarch64），否则无法在该架构的节点上下发')
+    return
+  }
+  if (!pickedBinary.value && !form.content.trim()) {
     ElMessage.warning('请导入或粘贴脚本内容')
     return
   }
@@ -223,20 +357,35 @@ async function submit() {
   }
   saving.value = true
   try {
-    const payload = {
-      code: formCode.value,
-      content: form.content,
-      name: form.name || null,
-      interpreter: form.interpreter || null,
-      change_note: form.change_note || null,
-    }
-    if (creating.value) {
-      if (form.source === 'import') await importScript({ ...payload, source: 'import' })
-      else await createScript(payload)
-      ElMessage.success('已导入脚本')
+    if (pickedBinary.value) {
+      // 二进制只能走原始字节通道：base64 走 JSON 会撞上网关请求体上限。
+      const buffer = await pickedBinary.value.file.arrayBuffer()
+      await uploadScriptBinary({
+        code: formCode.value,
+        arch: form.arch,
+        data: buffer,
+        mode: creating.value ? 'create' : 'save',
+        name: form.name || null,
+        change_note: form.change_note || null,
+      })
+      ElMessage.success(`${creating.value ? '已新增' : '已保存'} ${ARCH_LABEL[form.arch]} 变体`)
     } else {
-      await saveScript(payload)
-      ElMessage.success('已保存新版本')
+      const payload = {
+        code: formCode.value,
+        content: form.content,
+        name: form.name || null,
+        interpreter: form.interpreter || null,
+        change_note: form.change_note || null,
+        arch: form.arch,
+      }
+      if (creating.value) {
+        if (form.source === 'import') await importScript({ ...payload, source: 'import' })
+        else await createScript(payload)
+        ElMessage.success('已导入脚本')
+      } else {
+        await saveScript(payload)
+        ElMessage.success('已保存新版本')
+      }
     }
     editorVisible.value = false
     await load()
@@ -251,7 +400,7 @@ async function submit() {
 
 async function toggle(row: LogCollectScriptSummary) {
   try {
-    await setScriptEnabled(row.code, !row.enabled)
+    await setScriptEnabled(row.code, !row.enabled, row.arch)
     await load()
     emit('changed')
   } catch (error: any) {
@@ -270,7 +419,7 @@ async function restore(row: LogCollectScriptSummary) {
     return
   }
   try {
-    await resetScript(row.code)
+    await resetScript(row.code, row.arch)
     ElMessage.success('已恢复为平台默认')
     await load()
     emit('changed')
@@ -288,7 +437,7 @@ async function remove(row: LogCollectScriptSummary) {
     return
   }
   try {
-    await deleteScript(row.code)
+    await deleteScript(row.code, row.arch)
     ElMessage.success('已删除')
     await load()
     emit('changed')
@@ -299,10 +448,21 @@ async function remove(row: LogCollectScriptSummary) {
 
 async function openHistory(row: LogCollectScriptSummary) {
   historyCode.value = row.code
+  historyArch.value = row.arch ?? ARCH_ANY
   historyVisible.value = true
   revisions.value = []
   try {
-    revisions.value = await listScriptRevisions(row.code)
+    revisions.value = await listScriptRevisions(row.code, historyArch.value)
+  } catch (error: any) {
+    ElMessage.error(error?.response?.data?.detail || '读取版本历史失败')
+  }
+}
+
+async function switchHistoryArch(arch: LogCollectScriptArch) {
+  historyArch.value = arch
+  revisions.value = []
+  try {
+    revisions.value = await listScriptRevisions(historyCode.value, arch)
   } catch (error: any) {
     ElMessage.error(error?.response?.data?.detail || '读取版本历史失败')
   }
@@ -310,8 +470,8 @@ async function openHistory(row: LogCollectScriptSummary) {
 
 async function viewRevision(revision: LogCollectScriptRevision) {
   try {
-    const detail = await getScriptRevision(historyCode.value, revision.revision)
-    revisionViewer.title = `${historyCode.value} · v${revision.revision}`
+    const detail = await getScriptRevision(historyCode.value, revision.revision, revision.arch ?? historyArch.value)
+    revisionViewer.title = `${historyCode.value} · ${ARCH_LABEL[revision.arch ?? historyArch.value] ?? ''} · v${revision.revision}`
     revisionViewer.content = detail.content ?? ''
     revisionViewer.visible = true
   } catch (error: any) {
@@ -345,11 +505,25 @@ onMounted(load)
       <div class="sp-tip">
         内置脚本可编辑（覆写后下发时覆盖节点同名文件，任务结束还原）；恢复默认即退回随镜像发布的快照。
         场景清单里「动作=脚本」的路径从这里选择。
+        同一文件名可同时保存 x86_64 与 aarch64 两份内容，下发时按目标节点架构自动选对应那份。
       </div>
 
       <el-table :data="scripts" size="small" stripe max-height="620">
         <el-table-column prop="code" label="文件名" min-width="220" show-overflow-tooltip />
         <el-table-column prop="name" label="展示名" min-width="160" show-overflow-tooltip />
+        <el-table-column label="架构" width="150">
+          <template #default="{ row }">
+            <el-tag
+              v-for="arch in archTags(row)"
+              :key="arch"
+              size="small"
+              :type="arch === 'any' ? 'info' : 'success'"
+              class="sp-arch-tag"
+            >
+              {{ ARCH_LABEL[arch] ?? arch }}
+            </el-tag>
+          </template>
+        </el-table-column>
         <el-table-column prop="interpreter" label="解释器" width="90" />
         <el-table-column label="大小" width="100">
           <template #default="{ row }">{{ formatBytes(row.content_bytes) }}</template>
@@ -370,9 +544,7 @@ onMounted(load)
         </el-table-column>
         <el-table-column label="操作" width="250" fixed="right">
           <template #default="{ row }">
-            <el-button size="small" text type="primary" :disabled="row.binary" @click="openEdit(row)">
-              编辑
-            </el-button>
+            <el-button size="small" text type="primary" @click="openEdit(row)">编辑</el-button>
             <el-button size="small" text @click="openHistory(row)">版本历史</el-button>
             <el-button
               v-if="row.in_baseline"
@@ -414,6 +586,25 @@ onMounted(load)
             没有后缀也可以导入；带 pl_ 前缀可避免与内置脚本混淆。
           </div>
         </el-form-item>
+        <el-form-item label="架构">
+          <el-select
+            :model-value="form.arch"
+            class="sp-arch"
+            @change="(value: LogCollectScriptArch) => switchArch(value)"
+          >
+            <el-option v-for="item in ARCH_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
+          </el-select>
+          <div class="sp-hint">
+            节点上始终只有一个 <code>script/{{ formCode || '<文件名>' }}</code>：架构选哪份由该节点的
+            <code>uname -m</code> 决定，所以两份内容用同一个文件名分别保存。
+            <template v-if="currentRow && !creating">
+              当前已配：
+              <template v-for="arch in archTags(currentRow)" :key="arch">{{ ARCH_LABEL[arch] ?? arch }} </template>
+              <template v-if="!hasArch(currentRow, 'x86_64')">；还缺 x86_64</template>
+              <template v-if="!hasArch(currentRow, 'aarch64')">；还缺 aarch64</template>
+            </template>
+          </div>
+        </el-form-item>
         <el-form-item label="展示名">
           <el-input v-model="form.name" maxlength="64" placeholder="可选，便于识别" />
         </el-form-item>
@@ -444,18 +635,33 @@ onMounted(load)
         @dragleave.prevent="dragging = false"
         @drop.prevent="onDrop"
       >
-        <template v-if="pickedFile">
+        <template v-if="pickedBinary">
+          已选择二进制 <strong>{{ pickedBinary.name }}</strong>（{{ formatBytes(pickedBinary.size) }}），
+          将以原始字节保存为 {{ ARCH_LABEL[form.arch] ?? form.arch }} 变体；点击或拖拽可替换
+        </template>
+        <template v-else-if="pickedFile">
           已选择 <strong>{{ pickedFile.name }}</strong>（{{ formatBytes(pickedFile.size) }}）；点击或拖拽可替换内容
         </template>
-        <template v-else>点击选择文件，或把脚本拖到这里（不限后缀，最大 4MB）</template>
+        <template v-else>点击选择文件，或把脚本/二进制拖到这里（不限后缀，最大 4MB）</template>
       </div>
       <input ref="fileInput" type="file" class="sp-file-input" @change="onFileChange" />
 
-      <el-input v-model="form.content" type="textarea" :rows="24" class="sp-editor" spellcheck="false" />
+      <el-input
+        v-if="!pickedBinary"
+        v-model="form.content"
+        type="textarea"
+        :rows="24"
+        class="sp-editor"
+        spellcheck="false"
+      />
+      <div v-else class="sp-binary-note">
+        二进制内容不做文本编辑：保存时会原样上传原始字节，并按 sha256 复核落库。
+        需要更新内容请直接替换文件。
+      </div>
 
       <div v-if="validation" class="sp-validation" :class="{ ok: validation.ok }">
         <template v-if="validation.ok">
-          校验通过：{{ formatBytes(validation.content_bytes) }}，sha256 {{ validation.content_sha256.slice(0, 16) }}…
+          校验通过：{{ formatBytes(validation.content_bytes) }}<template v-if="validation.content_sha256">，sha256 {{ validation.content_sha256.slice(0, 16) }}…</template>
           <div v-for="(warn, index) in validation.warnings" :key="`w${index}`" class="sp-warn">{{ warn }}</div>
         </template>
         <template v-else>
@@ -473,6 +679,16 @@ onMounted(load)
     </el-drawer>
 
     <el-drawer v-model="historyVisible" :title="`版本历史 · ${historyCode}`" size="60%" destroy-on-close>
+      <el-radio-group
+        :model-value="historyArch"
+        size="small"
+        class="sp-history-arch"
+        @change="(value: string | number | boolean | undefined) => switchHistoryArch(value as LogCollectScriptArch)"
+      >
+        <el-radio-button v-for="item in ARCH_OPTIONS" :key="item.value" :value="item.value">
+          {{ ARCH_LABEL[item.value] }}
+        </el-radio-button>
+      </el-radio-group>
       <el-table :data="revisions" size="small" max-height="560">
         <el-table-column label="版本" width="80">
           <template #default="{ row }">v{{ row.revision }}</template>
@@ -493,7 +709,7 @@ onMounted(load)
           </template>
         </el-table-column>
       </el-table>
-      <div v-if="!revisions.length" class="sp-empty">该脚本仍是平台默认快照，尚无平台保存的版本。</div>
+      <div v-if="!revisions.length" class="sp-empty">该架构下还没有平台保存的版本。</div>
     </el-drawer>
 
     <el-dialog v-model="revisionViewer.visible" :title="revisionViewer.title" width="80%" destroy-on-close>
@@ -530,6 +746,24 @@ onMounted(load)
 }
 .sp-gap {
   margin-left: 6px;
+}
+.sp-arch-tag {
+  margin-right: 4px;
+}
+.sp-arch {
+  width: 240px;
+}
+.sp-history-arch {
+  margin-bottom: 10px;
+}
+.sp-binary-note {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  color: #475569;
+  font-size: 12px;
+  line-height: 1.7;
+  padding: 12px;
 }
 .sp-form {
   margin-bottom: 8px;
