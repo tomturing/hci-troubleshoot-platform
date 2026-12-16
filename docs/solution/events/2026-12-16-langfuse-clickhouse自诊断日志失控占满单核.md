@@ -1,0 +1,41 @@
+# 2026-12-16 Langfuse ClickHouse 自诊断日志失控占满单核
+
+## 现象
+
+宿主机（aihci，兼 GNOME 桌面）持续卡顿排查中发现 `clickhouse-server`（`hci-observability/langfuse-clickhouse`）长期占满 1 核 CPU（cgroup limit cpu=1），且与业务负载无关：
+
+- 业务数据仅约 17 MB（`observations` 15 MB / 15176 行 + `traces` 1.79 MB / 1349 行），最后一次业务写入停在 2026-11-11。
+- `system.text_log` 累积 **52.24 GiB / 8.6 亿行**（建库 186 天，无 TTL）。
+- `system.merges` 常驻 31 个并发合并，最长一个 `metric_log` 合并跑了 68 分钟 progress=0。
+- 另有 2026-11-12 发起的 `MATERIALIZE INDEX idx_created_at` mutation 在 `observations`/`traces` 上卡死 34 天，持续产生 "Not enough idle threads to apply mutations" 日志。
+
+## 根因（自放大循环）
+
+镜像默认 `logger.level=trace` 且 `text_log.level=trace`：
+
+1. 每次后台合并/TTL 重算/mutation 重试都写 Trace/Debug 日志进 `text_log`（实测 5 分钟 5.5 万行，约 93 行/秒）。
+2. `text_log` 自身是 MergeTree，新 part 又触发合并，合并再写日志 → **日志驱动合并、合并制造日志**的死循环。
+3. PVC `local-path` 声明 2Gi 但容量不强制，实际写到宿主共享盘 58 GiB（宿主盘 87% 使用率，与 2026-11-12 磁盘压力事故同源风险）。
+
+## 处置（2026-12-16 已在 staging 现场执行）
+
+1. 在线 DDL 给 `system.text_log` / `metric_log` / `asynchronous_metric_log` / `trace_log` 加 `TTL event_date + INTERVAL 3 DAY DELETE`（DDL 已持久化在数据目录，Pod 重建不丢）。
+2. `DROP PARTITION` 清掉 2026-06 ~ 2026-11 历史分区（仅 system 自诊断日志，业务表未动；`traces` 1349 行 / `observations` 15176 行复核完好）。text_log 52.24 GiB → 3.08 GiB，宿主盘余量 285G → 310G+。
+3. `KILL MUTATION` 终止卡死 34 天的两个 `MATERIALIZE INDEX`（数据仅 17 MB，索引物化无意义；Langfuse 若恢复使用会由 migration 重新发起）。
+4. 容器内热更 `config.d/zz-log-level.xml`：logger/text_log 降为 `warning`，metric_log 刷盘 30s、asynchronous_metric_log 60s。写入速率 6763 行/分 → 633 行/分（**-91%**）。
+
+## 本 PR 固化（防止 Pod 重建后配置丢失）
+
+- `deploy/helm/hci-platform-obs/templates/langfuse.yaml`：新增 ConfigMap `langfuse-clickhouse-config`（zz-log-level.xml），以 subPath 只读挂载到 `/etc/clickhouse-server/config.d/`；Pod 注解 `checksum/config` 绑定 `langfuse.clickhouse.logLevel`，改级别即触发重建生效。
+- `values.yaml`：新增 `langfuse.clickhouse.logLevel: warning`，排障可临时调回 `trace`。
+- 注意：该 Deployment 受 ArgoCD `hci-platform-obs-staging`（selfHeal=true）管控，容器内手工写入的 config.d 文件在 Pod 重建后会丢失，必须由本 chart 承载。
+
+## 验证
+
+- `helm lint` / `helm template` 通过；渲染产物确认 ConfigMap、subPath 挂载、checksum 注解齐全。
+- 现场 `SYSTEM RELOAD CONFIG` 后实测写入速率下降 91%；合并队列 31 → 10 并持续收敛（存量 part 消化需要时间，CPU 回落滞后于写入收敛）。
+
+## 遗留
+
+- `langfuse-minio` ImagePullBackOff 已 34 天，`langfuse-server` 持续 S3 上传失败（ECONNREFUSED）；Langfuse 追踪链路事实上不可用，是否修复或整体下线待决策。
+- 单节点 k3s + local-path PVC 无法把 ClickHouse 调度迁出本机；若未来要求物理隔离，需先加节点并改共享存储。
