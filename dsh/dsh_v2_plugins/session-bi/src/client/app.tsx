@@ -259,12 +259,14 @@ const reviewTextareaStyle: CSSProperties = { ...inputStyle(0), width: '100%', ma
 function ReviewEditor({ review, onChange }: { review: SessionReview; onChange: (value: SessionReview) => void }) {
   const [kbCaseIdKey, kbCaseIdLabel, kbCaseIdMaxLength] = REVIEW_TEXT_FIELDS[0]
   const [kbReasonKey, kbReasonLabel, kbReasonMaxLength] = REVIEW_TEXT_FIELDS[1]
+  const [issueLabelNoteKey, issueLabelNoteLabel, issueLabelNoteMaxLength] = REVIEW_TEXT_FIELDS[4]
   const [expandedKey, setExpandedKey] = useState<keyof SessionReview | undefined>()
   const expandedField = expandedKey === undefined ? undefined : REVIEW_TEXT_FIELDS.find(([key]) => key === expandedKey)
   const updateText = (key: keyof SessionReview, value: string) => onChange({ ...review, [key]: value })
   const textField = (key: keyof SessionReview, label: string, maxLength: number, rows = 2): React.ReactNode => <label style={reviewLabelStyle}>{label}<div style={{ position: 'relative' }}><textarea value={typeof review[key] === 'string' ? review[key] : ''} maxLength={maxLength} rows={rows} onChange={event => updateText(key, event.target.value)} style={reviewTextareaStyle} /><div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}><span style={{ color: colors.muted, fontSize: 10 }}>{(typeof review[key] === 'string' ? review[key] : '').length.toLocaleString()} / {maxLength.toLocaleString()} 字</span>{(typeof review[key] === 'string' ? review[key] : '').length > 120 && <button type="button" onClick={() => setExpandedKey(key)} style={{ border: 0, padding: 0, background: 'transparent', color: colors.blue, fontSize: 11 }}>展开全部内容 ↗</button>}</div></div></label>
   return <fieldset style={{ border: 0, borderTop: `1px solid ${colors.line}`, margin: '14px 0 0', padding: '14px 0 0' }}>
     <legend style={{ fontWeight: 750 }}>知识关联与首轮评价</legend>
+    <div style={{ ...reviewCardStyle, marginBottom: 10 }}>{textField(issueLabelNoteKey, issueLabelNoteLabel, issueLabelNoteMaxLength, 3)}</div>
     <div style={{ display: 'grid', gap: 10 }}>
       <div style={{ ...reviewCardStyle, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, alignItems: 'start', overflow: 'hidden' }}>
         <label style={{ ...reviewLabelStyle, minWidth: 0 }}>{kbCaseIdLabel}<input value={review[kbCaseIdKey] ?? ''} maxLength={kbCaseIdMaxLength} onChange={event => onChange({ ...review, [kbCaseIdKey]: event.target.value })} style={{ ...inputStyle(0), width: '100%', minWidth: 0, boxSizing: 'border-box' }} /></label>

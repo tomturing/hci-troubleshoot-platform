@@ -1,6 +1,7 @@
 export interface SessionReview {
   readonly kbCaseId?: string
   readonly kbCaseAssociationReason?: string
+  readonly issueLabelNote?: string
   readonly firstRootCauseAccurate?: boolean | null
   readonly rootCauseAccuracyReason?: string
   readonly firstSolutionAccurate?: boolean | null
@@ -12,6 +13,7 @@ export const REVIEW_TEXT_FIELDS = [
   ['kbCaseAssociationReason', 'KB案例关联原因', 4000],
   ['rootCauseAccuracyReason', '根因判断准确原因', 4000],
   ['solutionAccuracyReason', '解决方案判断准确原因', 4000],
+  ['issueLabelNote', '问题标签备注（记录选择原因）', 4000],
 ] as const
 
 export const REVIEW_ACCURACY_FIELDS = [

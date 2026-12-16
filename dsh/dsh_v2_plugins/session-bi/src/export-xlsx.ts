@@ -39,6 +39,7 @@ const COLUMNS: readonly LedgerColumn[] = [
   { header: '工单状态', width: 12, value: record => TICKET_STATUS_TEXT[record.ticketStatus] },
   { header: '企微反馈', width: 18, value: record => feedbackText(record) },
   { header: '问题标签', width: 26, value: record => record.issueLabels.map(key => LABEL_NAMES.get(key) ?? key).join('、') },
+  { header: '问题标签备注', width: 40, value: record => record.issueLabelNote },
   { header: '问题描述', width: 44, value: record => record.problemDescription },
   { header: 'KB案例ID', width: 18, value: record => record.kbCaseId },
   { header: 'KB案例关联原因', width: 40, value: record => record.kbCaseAssociationReason },
