@@ -68,19 +68,22 @@ spec:
               exec:
                 # system.* 日志表在每次启动时按配置重建，ALTER 加的 TTL 会随
                 # Pod 重建丢失（2026-12-16 实测），必须在启动后幂等重放。
-                # 后台等 /ping 就绪再执行，避免阻塞容器启动。
+                # 注意：SELECT 1 就绪 ≠ system 日志表已建全（首测 4 张只成功 1 张，
+                # UNKNOWN_TABLE 被吞），必须逐表带重试直到 TTL 真正落上。
                 command:
                   - /bin/bash
                   - -c
                   - |
-                    ( for i in $(seq 1 60); do
-                        clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT 1" >/dev/null 2>&1 && break
-                        sleep 2
-                      done
-                      for t in text_log metric_log asynchronous_metric_log trace_log; do
-                        clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" \
-                          --query "ALTER TABLE system.$t MODIFY TTL event_date + INTERVAL 3 DAY DELETE" || true
-                      done ) >/tmp/ttl-apply.log 2>&1 &
+                    ( for t in text_log metric_log asynchronous_metric_log trace_log; do
+                        for i in $(seq 1 60); do
+                          if clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" \
+                               --query "ALTER TABLE system.$t MODIFY TTL event_date + INTERVAL 3 DAY DELETE" 2>>/tmp/ttl-apply.log; then
+                            echo "$t TTL applied (attempt $i)" >>/tmp/ttl-apply.log
+                            break
+                          fi
+                          sleep 5
+                        done
+                      done ) >/dev/null 2>&1 &
       volumes:
         - name: clickhouse-data
           persistentVolumeClaim:
