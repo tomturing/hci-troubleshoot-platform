@@ -64,6 +64,7 @@ import {
   errorText as syncErrorText,
   fetchCleanupEvents,
   fetchSyncArtifacts,
+  formatVdiUploadFailure,
   mib,
   phaseText,
   uploadVdiArchive,
@@ -72,6 +73,7 @@ import {
   type CleanupThresholds,
   type SyncArtifact,
   type TicketMaterials,
+  type VdiUploadProgress,
 } from '@/api/ticketSync'
 
 const LIST_REFRESH_MS = 10_000
@@ -116,6 +118,19 @@ const vdiUploadBusy = ref(false)
 const vdiUploadTicketId = ref('')
 const vdiUploadFile = ref<File | null>(null)
 const vdiFileInput = ref<HTMLInputElement | null>(null)
+type VdiUploadPhase = 'idle' | 'uploading' | 'processing' | 'failed'
+const vdiUploadState = reactive({
+  phase: 'idle' as VdiUploadPhase,
+  loaded: 0,
+  total: 0,
+  percent: 0,
+  speedBytesPerSecond: 0,
+  etaSeconds: null as number | null,
+  elapsedSeconds: 0,
+  startedAt: 0,
+  error: '',
+})
+let vdiUploadTimer: number | null = null
 const guestDialogVisible = ref(false)
 const guestTicketId = ref('')
 const guestFiles = ref<File[]>([])
@@ -381,6 +396,7 @@ onUnmounted(() => {
   if (progressTimer) clearInterval(progressTimer)
   // 手动同步的轮询同样必须随页面卸载停掉，否则离开页面后仍在打同步服务。
   stopManualSyncPolling()
+  stopVdiUploadProgress()
   progressSeq += 1
 })
 
@@ -840,7 +856,68 @@ async function handleToolbarSync() {
 function openVdiUpload() {
   vdiUploadTicketId.value = filters.case_id.trim()
   vdiUploadFile.value = null
+  resetVdiUploadState()
   vdiUploadDialogVisible.value = true
+}
+
+function resetVdiUploadState() {
+  if (vdiUploadTimer) {
+    clearInterval(vdiUploadTimer)
+    vdiUploadTimer = null
+  }
+  Object.assign(vdiUploadState, {
+    phase: 'idle', loaded: 0, total: 0, percent: 0, speedBytesPerSecond: 0,
+    etaSeconds: null, elapsedSeconds: 0, startedAt: 0, error: '',
+  })
+}
+
+function refreshVdiUploadEstimate() {
+  const startedAt = vdiUploadState.startedAt
+  if (!startedAt) return
+  const elapsedSeconds = Math.max(0, (Date.now() - startedAt) / 1000)
+  vdiUploadState.elapsedSeconds = elapsedSeconds
+  if (vdiUploadState.loaded <= 0 || elapsedSeconds <= 0) return
+  vdiUploadState.speedBytesPerSecond = vdiUploadState.loaded / elapsedSeconds
+  if (vdiUploadState.total > vdiUploadState.loaded && vdiUploadState.speedBytesPerSecond > 0) {
+    vdiUploadState.etaSeconds = (vdiUploadState.total - vdiUploadState.loaded) / vdiUploadState.speedBytesPerSecond
+  } else {
+    vdiUploadState.etaSeconds = 0
+  }
+}
+
+function startVdiUploadProgress() {
+  resetVdiUploadState()
+  Object.assign(vdiUploadState, { phase: 'uploading', startedAt: Date.now() })
+  vdiUploadTimer = window.setInterval(refreshVdiUploadEstimate, 1000)
+}
+
+function updateVdiUploadProgress(progress: VdiUploadProgress) {
+  vdiUploadState.loaded = progress.loaded
+  vdiUploadState.total = progress.total
+  vdiUploadState.percent = progress.percent
+  if (progress.total > 0 && progress.loaded >= progress.total) {
+    vdiUploadState.phase = 'processing'
+    vdiUploadState.etaSeconds = null
+  }
+  refreshVdiUploadEstimate()
+}
+
+function stopVdiUploadProgress() {
+  if (vdiUploadTimer) {
+    clearInterval(vdiUploadTimer)
+    vdiUploadTimer = null
+  }
+}
+
+function vdiUploadSpeedText(): string {
+  return vdiUploadState.speedBytesPerSecond > 0 ? `${formatBytes(vdiUploadState.speedBytesPerSecond)}/秒` : '计算中'
+}
+
+function vdiUploadPhaseText(): string {
+  if (vdiUploadState.phase === 'uploading') return '正在上传压缩包'
+  if (vdiUploadState.phase === 'processing') return '上传完成，服务端正在校验、解压并发布'
+  if (vdiUploadState.phase === 'failed') return '上传失败，可修正后重试'
+  return ''
 }
 
 function chooseVdiFile() {
@@ -850,30 +927,41 @@ function chooseVdiFile() {
 function handleVdiFileChange(event: Event) {
   const input = event.target as HTMLInputElement
   vdiUploadFile.value = input.files?.[0] ?? null
+  resetVdiUploadState()
   input.value = ''
 }
 
 async function handleVdiUpload() {
   const ticketId = vdiUploadTicketId.value.trim()
   if (!TICKET_ID_PATTERN.test(ticketId)) {
-    ElMessage.warning('工单号格式错误，应为 Q + 13 位数字')
+    vdiUploadState.phase = 'failed'
+    vdiUploadState.error = '【规则校验失败】工单号格式错误，应为 Q + 13 位数字'
+    ElMessage.warning(vdiUploadState.error)
     return
   }
-  if (!vdiUploadFile.value) {
-    ElMessage.warning('请选择 VDI 压缩包')
+  const file = vdiUploadFile.value
+  if (!file) {
+    vdiUploadState.phase = 'failed'
+    vdiUploadState.error = '【规则校验失败】请选择 VDI 压缩包'
+    ElMessage.warning(vdiUploadState.error)
     return
   }
   vdiUploadBusy.value = true
+  startVdiUploadProgress()
   try {
-    const receipt = await uploadVdiArchive(ticketId, vdiUploadFile.value)
+    const receipt = await uploadVdiArchive(ticketId, file, updateVdiUploadProgress)
     ElMessage.success(`VDI 已解压到 ${ticketId}/vdi/，共 ${receipt.fileCount} 个文件`)
     vdiUploadDialogVisible.value = false
     vdiUploadFile.value = null
+    resetVdiUploadState()
     void loadSyncArtifacts()
   } catch (error: any) {
-    ElMessage.error(`VDI 上传失败：${error?.response?.data?.message ?? error?.message ?? error}`)
+    vdiUploadState.phase = 'failed'
+    vdiUploadState.error = formatVdiUploadFailure(error)
+    ElMessage.error(vdiUploadState.error)
   } finally {
     vdiUploadBusy.value = false
+    stopVdiUploadProgress()
   }
 }
 
@@ -1370,7 +1458,14 @@ const summaryCells = computed(() => [
         </template>
       </el-dialog>
 
-      <el-dialog v-model="vdiUploadDialogVisible" title="上传 VDI 日志压缩包" width="520px">
+      <el-dialog
+        v-model="vdiUploadDialogVisible"
+        title="上传 VDI 日志压缩包"
+        width="520px"
+        :show-close="!vdiUploadBusy"
+        :close-on-click-modal="!vdiUploadBusy"
+        :close-on-press-escape="!vdiUploadBusy"
+      >
         <div class="vdi-upload-form">
           <el-input v-model="vdiUploadTicketId" placeholder="工单号，例如 Q2026010100001" clearable>
             <template #prepend>工单号</template>
@@ -1380,11 +1475,30 @@ const summaryCells = computed(() => [
             <span class="upload-sub">{{ vdiUploadFile?.name ?? '尚未选择文件' }}</span>
           </div>
           <div class="upload-sub">
-            压缩包根目录必须为 vdi，上传后自动发布到“工单号/vdi/”；已有 HCI 目录和 VDI 批次会保留。
+            压缩包根目录必须为 vdi；macOS 元数据会忽略，vdi 下其它隐藏日志会保留。上传后自动发布到“工单号/vdi/”；已有 HCI 目录和 VDI 批次会保留。
+          </div>
+          <div v-if="vdiUploadState.phase !== 'idle'" class="vdi-upload-status">
+            <div class="vdi-upload-status-head">
+              <span>{{ vdiUploadPhaseText() }}</span>
+              <span v-if="vdiUploadState.phase === 'uploading'">{{ vdiUploadState.percent }}%</span>
+            </div>
+            <el-progress
+              :percentage="vdiUploadState.percent"
+              :status="vdiUploadState.phase === 'failed' ? 'exception' : undefined"
+              :indeterminate="vdiUploadState.phase === 'processing'"
+              :duration="2"
+            />
+            <div class="upload-sub vdi-upload-progress-detail">
+              <span>已上传 {{ formatBytes(vdiUploadState.loaded) }} / {{ formatBytes(vdiUploadState.total) }}</span>
+              <span v-if="vdiUploadState.phase === 'uploading'">速度 {{ vdiUploadSpeedText() }}</span>
+              <span v-if="vdiUploadState.phase === 'uploading'">预计剩余 {{ formatEta(vdiUploadState.etaSeconds) }}</span>
+              <span v-if="vdiUploadState.phase === 'processing'">服务端处理时间取决于文件数量和解压耗时</span>
+            </div>
+            <el-alert v-if="vdiUploadState.error" type="error" :closable="false" :title="vdiUploadState.error" />
           </div>
         </div>
         <template #footer>
-          <el-button @click="vdiUploadDialogVisible = false">取消</el-button>
+          <el-button :disabled="vdiUploadBusy" @click="vdiUploadDialogVisible = false">取消</el-button>
           <el-button type="primary" :loading="vdiUploadBusy" @click="handleVdiUpload">上传并解压</el-button>
         </template>
       </el-dialog>
@@ -1907,6 +2021,21 @@ const summaryCells = computed(() => [
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.vdi-upload-status {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+}
+.vdi-upload-status-head,
+.vdi-upload-progress-detail {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 .upload-toolbar-right .el-button + .el-button {
   margin-left: 0;

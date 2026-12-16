@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { errorText } from '@/api/ticketSync'
+import { errorText, formatVdiUploadFailure } from '@/api/ticketSync'
 
 describe('errorText', () => {
   it('服务端 message 重复结论时不把结论说两遍', () => {
@@ -61,5 +61,21 @@ describe('errorText', () => {
   it('未知错误码回退到服务端 message，再退到兜底文案', () => {
     expect(errorText('new-code', '服务端说明')).toBe('服务端说明')
     expect(errorText(null, '')).toBe('同步失败，请稍后重试')
+  })
+})
+
+describe('formatVdiUploadFailure', () => {
+  it('保留规则校验失败的服务端具体原因', () => {
+    expect(formatVdiUploadFailure({
+      response: { status: 400, data: { error: 'vdi-upload-invalid', message: '压缩包根目录必须为 vdi' } },
+    })).toBe('【规则或文件校验失败】压缩包根目录必须为 vdi')
+  })
+
+  it('区分网关、磁盘和网络失败', () => {
+    expect(formatVdiUploadFailure({ response: { status: 413, data: {} } })).toContain('网关拒绝')
+    expect(formatVdiUploadFailure({ response: { status: 507, data: { error: 'no-space', message: '磁盘不足' } } })).toBe(
+      '【磁盘空间不足】磁盘不足',
+    )
+    expect(formatVdiUploadFailure({ message: 'Network Error' })).toBe('【网络或连接失败】Network Error')
   })
 })

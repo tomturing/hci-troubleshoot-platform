@@ -131,6 +131,26 @@ class VdiUploadTest(unittest.TestCase):
         self.assertFalse((ticket / "hci").exists())
         self.assertEqual(ticket_materials(ticket)["vdi"]["batchCount"], 1)
 
+    def test_archive_upload_skips_macos_metadata_and_keeps_vdi_hidden_files(self) -> None:
+        archive = self.root / "vdi-hidden-files.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("__MACOSX/._vdi", b"resource fork")
+            package.writestr("vdi/.DS_Store", b"finder metadata")
+            package.writestr("vdi/._VDC日志", b"appledouble metadata")
+            package.writestr("vdi/VDC日志/.sangfor.id.file", b"sangfor id")
+            package.writestr("vdi/VDC日志/.gcs_activate_sync.sh", b"#!/bin/sh")
+            package.writestr("vdi/.hidden-directory/real.log", b"real log")
+
+        receipt = upload_archive(self.root, TICKET, archive, batch_id="archive-hidden-files")
+
+        ticket = self.root / TICKET / "vdi"
+        self.assertEqual(receipt["fileCount"], 3)
+        self.assertFalse((ticket / ".DS_Store").exists())
+        self.assertFalse((ticket / "._VDC日志").exists())
+        self.assertEqual((ticket / "VDC日志" / ".sangfor.id.file").read_bytes(), b"sangfor id")
+        self.assertEqual((ticket / "VDC日志" / ".gcs_activate_sync.sh").read_bytes(), b"#!/bin/sh")
+        self.assertEqual((ticket / ".hidden-directory" / "real.log").read_bytes(), b"real log")
+
     def test_archive_upload_keeps_hci_and_rejects_path_escape(self) -> None:
         ticket = self.root / TICKET
         hci = ticket / "hci" / "sp_10.0.0.1"
