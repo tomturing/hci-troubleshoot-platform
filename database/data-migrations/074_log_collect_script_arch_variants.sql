@@ -33,9 +33,22 @@ ALTER TABLE log_collect_script ADD COLUMN IF NOT EXISTS "binary" boolean;
 UPDATE log_collect_script SET arch = 'any' WHERE arch IS NULL;
 UPDATE log_collect_script SET "binary" = false WHERE "binary" IS NULL;
 
--- Step 3: 正文文本 → bytea（必须在收紧 NOT NULL 之前/之后都不影响，这里先做类型）
-ALTER TABLE log_collect_script
-    ALTER COLUMN content TYPE bytea USING convert_to(content, 'UTF8');
+-- Step 3: 正文文本 → bytea。两条路径都要能跑：
+--   - 存量库：data-migrations 跑在 Atlas 之前，content 仍是 text，需要 convert_to；
+--   - 空库 CI：Atlas 已按 desired_schema 把 content 建成 bytea，此时再 convert_to
+--     会报 convert_to(bytea, unknown) does not exist。故先判类型，仅 text 时转换。
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'log_collect_script'
+          AND column_name = 'content'
+          AND data_type = 'text'
+    ) THEN
+        ALTER TABLE log_collect_script
+            ALTER COLUMN content TYPE bytea USING convert_to(content, 'UTF8');
+    END IF;
+END $$;
 
 -- Step 4: 默认值与非空
 ALTER TABLE log_collect_script ALTER COLUMN arch SET DEFAULT 'any';
