@@ -63,27 +63,6 @@ spec:
               port: 8123
             initialDelaySeconds: 15
             periodSeconds: 10
-          lifecycle:
-            postStart:
-              exec:
-                # system.* 日志表在每次启动时按配置重建，ALTER 加的 TTL 会随
-                # Pod 重建丢失（2026-12-16 实测），必须在启动后幂等重放。
-                # 注意：SELECT 1 就绪 ≠ system 日志表已建全（首测 4 张只成功 1 张，
-                # UNKNOWN_TABLE 被吞），必须逐表带重试直到 TTL 真正落上。
-                command:
-                  - /bin/bash
-                  - -c
-                  - |
-                    ( for t in text_log metric_log asynchronous_metric_log trace_log; do
-                        for i in $(seq 1 60); do
-                          if clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" \
-                               --query "ALTER TABLE system.$t MODIFY TTL event_date + INTERVAL 3 DAY DELETE" 2>>/tmp/ttl-apply.log; then
-                            echo "$t TTL applied (attempt $i)" >>/tmp/ttl-apply.log
-                            break
-                          fi
-                          sleep 5
-                        done
-                      done ) >/dev/null 2>&1 &
       volumes:
         - name: clickhouse-data
           persistentVolumeClaim:
@@ -110,15 +89,29 @@ data:
         <logger>
             <level>{{ .Values.langfuse.clickhouse.logLevel | default "warning" }}</level>
         </logger>
+        <!-- system 日志表的 TTL 必须写在配置里：表每次启动按配置重建，
+             ALTER 加的 TTL 会丢（postStart 重放也与建表时序竞态，实测被覆盖）。
+             ttl_only_drop_parts=1 让过期整分区直接 DROP，避免逐行 mutation
+             在内存上限下 OOM 重试（2026-12-16 实测 5 分钟 394 次）。 -->
         <text_log>
             <level>{{ .Values.langfuse.clickhouse.logLevel | default "warning" }}</level>
+            <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+            <ttl_only_drop_parts>1</ttl_only_drop_parts>
         </text_log>
         <metric_log>
             <flush_interval_milliseconds>30000</flush_interval_milliseconds>
+            <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+            <ttl_only_drop_parts>1</ttl_only_drop_parts>
         </metric_log>
         <asynchronous_metric_log>
             <flush_interval_milliseconds>60000</flush_interval_milliseconds>
+            <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+            <ttl_only_drop_parts>1</ttl_only_drop_parts>
         </asynchronous_metric_log>
+        <trace_log>
+            <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+            <ttl_only_drop_parts>1</ttl_only_drop_parts>
+        </trace_log>
     </clickhouse>
 
 ---
