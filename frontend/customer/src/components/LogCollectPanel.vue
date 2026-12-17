@@ -51,6 +51,7 @@ import {
   canResumeDeliveryAfterReject,
   describeArchiveCheck,
   hasDeliveryEvidence,
+  hasP1UploadFailure,
   isStatusTransitionRejected,
   p1ArchiveCheckOf,
   type DeliverySubmitPayload,
@@ -392,6 +393,8 @@ interface ProgressSnapshot {
    */
   archive_residual?: boolean
   upload_state: string
+  /** 节点自报的上传失败原因原文（acli upload_error；可能为空） */
+  upload_error?: string
   /**
    * acli 自报的总耗时（`00:03:38.9` / `58:11`），bridge 已按 `总耗时`/`Total time` 归一。
    *
@@ -1757,7 +1760,9 @@ const canUploadFromNode = computed(() => {
   if (nodeAction.value) return false
   const task = resultTask.value
   if (!task || resultDelivered.value) return false
-  if (resultMode.value === 'acli_direct') return false
+  // P1 未交付（节点直传失败 / 归档未核验到）且节点上包仍在时同样提供补交付入口：
+  // 下载到平台经 P2 中转是比「重新收集」更省时的正解，点击时由 uploadExistingPackage
+  // 把 upload_mode 切到 bridge_relay 并留审计（Q2026121600687）。
   // 盘上只有上一批次的残留包时不提供补交付：上传它等于把上一批次的数据
   // 当成本次结果交出去（Q2026112700769）。
   if (progress.value?.archive_residual) return false
@@ -3491,6 +3496,63 @@ function applyTaskToForm(task: LogCollectTask) {
   }
 }
 
+/**
+ * 上一任务是否处于「采集已完成、尚未交付，且节点同路径压缩包仍在」的状态。
+ *
+ * 为什么要拦：节点压缩包按工单号固定路径（`<log_collect>/<case_id>.zip`），
+ * 重新收集会把上一批次未交付的包覆盖/替换掉，补交付入口随之失效；
+ * 此时应该先把已有包上传到平台，而不是重新采一遍（Q2026121600687）。
+ *
+ * 判据只认可证伪的事实：节点 stat 结论优先；尚无结论时用现有 SSH 会话探一次，
+ * 连不上或探测失败按「未确认」放行，绝不拿猜测阻断用户。
+ */
+async function priorUndeliveredPackageOnNode(task: LogCollectTask | null): Promise<boolean> {
+  if (!task || task.status !== 'completed' || hasDeliveryEvidence(task)) return false
+  if (progress.value?.archive_residual) return false
+  if (nodeAction.value === 'adopt' && nodeAdoptMode.value === 'deliver') return true
+  if (progress.value?.archive_exists === true) return true
+  if (progress.value?.archive_exists === false) return false
+  const path = nodeArchivePath.value || progress.value?.archive_path || task.archive_path || ''
+  if (!path) return false
+  let ws: WebSocket | null = null
+  try {
+    ws = await openSocket()
+    const outcome = await inspectArchiveOnNode(ws, path)
+    return outcome.exists === true
+  } catch {
+    return false
+  } finally {
+    try {
+      ws?.close()
+    } catch {
+      /* 关闭失败不影响判定 */
+    }
+  }
+}
+
+/**
+ * 结果态「重新收集」按钮：若有未交付的节点包仍压在目标路径上，先提示补交付/确认覆盖。
+ */
+async function handleRecollectClick() {
+  const task = resultTask.value
+  if (await priorUndeliveredPackageOnNode(task)) {
+    try {
+      await ElMessageBox.confirm(
+        '上一任务采集已完成但尚未交付，节点上的压缩包仍在原路径。直接重新收集会生成新任务并覆盖该路径上的旧包，之后将无法再补交付。建议先点「上传到平台」完成补交付；确定要覆盖并重新收集吗？',
+        '存在未交付的压缩包',
+        {
+          confirmButtonText: '确认重新收集',
+          cancelButtonText: '先去补交付',
+          type: 'warning',
+        },
+      )
+    } catch {
+      return
+    }
+  }
+  startRecollect(task)
+}
+
 function startRecollect(last: LogCollectTask | null = resultTask.value) {
   viewMode.value = 'form'
   stage.value = 'idle'
@@ -5003,11 +5065,15 @@ async function syncNodeState(
       !platformDelivered
     // 对账路径拿不到上传结束那一刻的快照，只能把体积按 observed 提交：
     // 偏小只做待核对，避免同工单重收时残留旧包的体积把新包判成截断。
+    const snapshotUploadFailed = classifyUploadState(snapshot.upload_state) === 'failed'
+    const uploadFailed = snapshotUploadFailed || hasP1UploadFailure(currentTask.value)
     const archiveVerified: ArchiveVerification = isP1Completed
       ? await verifyArchiveEvidence(
           currentTask.value!.task_id,
           observedArchiveSize.value || currentTask.value!.archive_size || null,
           'observed',
+          snapshot.upload_state || null,
+          snapshot.upload_error || null,
         )
       : 'none'
     const waitMs = isP1Completed ? deliveryWaitElapsed(currentTask.value) : 0
@@ -5019,6 +5085,8 @@ async function syncNodeState(
       archiveExists: snapshot.archive_exists,
       // 存在但"是上一批次残留"时不能补交付：判定层据此禁用上传入口
       archiveResidual: snapshot.archive_residual === true,
+      // 节点已明确报直传失败：不再等 10 分钟窗口，包在就立即给补交付入口
+      uploadFailed,
       nodeDelivered,
       progressTotal: snapshot.total,
       expectedHosts: expectedHostCount(),
@@ -5798,9 +5866,11 @@ async function verifyArchiveEvidence(
   taskId: string,
   size: number | null,
   basis: 'observed' | 'confirmed',
+  uploadState?: string | null,
+  uploadError?: string | null,
 ): Promise<ArchiveVerification> {
   try {
-    const verdict = await logCollectApi.verifyP1Archive(taskId, size, basis)
+    const verdict = await logCollectApi.verifyP1Archive(taskId, size, basis, uploadState, uploadError)
     if (verdict?.verified === true) return 'delivered'
     if (verdict?.verified === false) return 'failed'
   } catch {
@@ -5823,7 +5893,13 @@ async function finishP1(task: LogCollectTask, snapshot: ProgressSnapshot | null)
   // 可能是同工单上一批次残留在固定路径上的旧包（Q2026112700769），只做待核对。
   const archiveSizeBasis =
     uploadPhase === 'delivered' && archiveSize ? 'confirmed' : 'observed'
-  const evidence = await verifyArchiveEvidence(task.task_id, archiveSize, archiveSizeBasis)
+  const evidence = await verifyArchiveEvidence(
+    task.task_id,
+    archiveSize,
+    archiveSizeBasis,
+    uploadState || null,
+    snapshot?.upload_error || null,
+  )
   const nodeSuccess = uploadPhase === 'delivered'
   // 交付结论只有两个来源，且都必须经服务端落库：
   //   - 落盘侧核验通过（最强，与节点态无关）→ verify-archive 内部已写 delivered；
@@ -6175,6 +6251,25 @@ async function uploadExistingPackage(ws: WebSocket, task: LogCollectTask, token:
   // 且与 bridge 的判据必然分叉（Q2026102900165 的教训）。bridge 的 direct 路径
   // 有 EOCD 校验、collect 路径有 waitArchiveSettled，统一由它返回 LC-TRANSFER-010。
   const probe = await probeArchiveOnNode(ws, archivePath)
+
+  // P1 任务点「上传到平台」= 用户显式改为经平台中转补交付：先把交付路径切到
+  // bridge_relay 并留审计（与 P1 自动降级同一组字段），再复用既有的补交付流程。
+  // 不切模式会让任务行继续写着 acli_direct、字节却全走平台分片目录，库里与
+  // 界面都自相矛盾；reason 字段也回答清楚「为什么这单从直传变成了中转」。
+  if (task.upload_mode === 'acli_direct') {
+    const switched = await logCollectApi.patchTask(task.task_id, {
+      upload_mode: 'bridge_relay',
+      detail: {
+        upload_mode_switched_from: 'acli_direct',
+        upload_mode_switched_reason: 'P1 直传未交付，用户点「上传到平台」改为经平台中转补交付',
+        upload_mode_switched_source: 'manual_upload_from_node',
+        upload_mode_switched_at: new Date().toISOString(),
+      },
+    })
+    task = switched
+    currentTask.value = switched
+    if (resultTask.value?.task_id === switched.task_id) resultTask.value = switched
+  }
 
   // failed / cancelled → completed 在状态机里没有直连边，唯一合法出口是回到 collecting。
   // 这里走它只是为了"能落完成后态"，与重新采集无关：不发 create、不轮询 progress。
@@ -7784,7 +7879,7 @@ onBeforeUnmount(() => {
             </el-button>
             <el-button
               :type="canUploadFromNode || deliveryNeedsReauth ? 'default' : 'primary'"
-              @click="startRecollect()"
+              @click="handleRecollectClick"
             >
               重新收集
             </el-button>

@@ -270,6 +270,7 @@ class _FakeRuntimeSession:
         self.row = dict(row)
         self.active_client = active_client
         self.updates: list[dict] = []
+        self.upload_check_updates: list[dict] = []
         self.committed = False
 
     async def execute(self, stmt, params=None):
@@ -311,6 +312,11 @@ class _FakeRuntimeSession:
             self.row["archive_size"] = params["archive_size"]
             self.row["archive_sha256"] = params["archive_sha256"]
             self.row["detail"] = json.loads(params["detail"])
+            return MagicMock()
+        if "UPDATE log_collect_task" in sql and "p1_upload_check" in sql:
+            # 阶段/状态单调保护拒绝本次运行态时的定向证据写入（jsonb 合并语义）。
+            self.upload_check_updates.append(dict(params))
+            self.row.setdefault("detail", {})["p1_upload_check"] = json.loads(params["check"])
             return MagicMock()
         return MagicMock()
 
@@ -481,6 +487,143 @@ def test_runtime_state_accepts_size_when_task_already_has_own_artifact() -> None
 
     assert res.status_code == 200
     assert session.row["archive_size"] == 2000
+
+
+def test_runtime_state_persists_p1_upload_failure_evidence() -> None:
+    """节点自报 upload_state=失败 必须持久化到 detail.p1_upload_check（Q2026121600687）。
+
+    浏览器关闭时前端对账不会再调用 verify-archive，桥的后台运行态推送是唯一写入方；
+    失败原因里的凭据必须脱敏，不能让票据随 upload_error 落库。
+    """
+    tid = uuid4()
+    ticket = LogCollectEvidenceTicket().issue(str(tid))
+    session = _FakeRuntimeSession(
+        {
+            "task_id": str(tid),
+            "case_id": "Q2026121600687",
+            "status": "uploading",
+            "progress": 95,
+            "delivery_status": "none",
+            "current_stage": "S5",
+            "archive_path": "/sf/data/local/acli/tmp/data/log_collect/Q2026121600687.zip",
+            "archive_size": None,
+            "archive_sha256": None,
+            "detail": {},
+            "trace_id": "lc-Q2026121600687-1797490963925",
+        }
+    )
+    client = _build_evidence_client(session)
+
+    res = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": ticket},
+        json={
+            "stage": "S5",
+            "status": "completed",
+            "progress": 100,
+            "recoverable": True,
+            "upload_mode": "acli_direct",
+            "upload_state": "失败",
+            "upload_error": "401 Client Error: UNAUTHORIZED Bearer p1.v1.secretpayload",
+        },
+    )
+
+    assert res.status_code == 200
+    assert session.row["status"] == "completed"
+    check = session.row["detail"]["p1_upload_check"]
+    assert check["status"] == "failed"
+    assert check["upload_state"] == "失败"
+    assert check["source"] == "runtime_state"
+    assert check["observed_at"]
+    assert "p1.v1.secretpayload" not in check["upload_error"]
+    assert check["upload_error"].endswith("***")
+
+
+def test_runtime_state_upload_failure_survives_stage_regression_guard() -> None:
+    """平台已到 S6 时，迟到的 S5 失败自述虽被单调保护拦下，失败证据仍必须落库。
+
+    若随 ignored 一起丢弃，任务会停在「completed 未交付」且无任何上传失败证据，
+    展示层只能继续等 10 分钟窗口再错归因为 LC-5888-004。
+    """
+    tid = uuid4()
+    ticket = LogCollectEvidenceTicket().issue(str(tid))
+    session = _FakeRuntimeSession(
+        {
+            "task_id": str(tid),
+            "case_id": "Q2026121600688",
+            "status": "completed",
+            "progress": 100,
+            "delivery_status": "none",
+            "current_stage": "S6",
+            "archive_path": "/sf/data/local/acli/tmp/data/log_collect/Q2026121600688.zip",
+            "archive_size": None,
+            "archive_sha256": None,
+            "detail": {},
+            "trace_id": "trace-rt-regressed",
+        }
+    )
+    client = _build_evidence_client(session)
+
+    res = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": ticket},
+        json={
+            "stage": "S5",
+            "status": "completed",
+            "progress": 100,
+            "recoverable": True,
+            "upload_mode": "acli_direct",
+            "upload_state": "失败",
+            "upload_error": "connection reset",
+        },
+    )
+
+    assert res.status_code == 200
+    assert res.json()["ignored"] is True
+    assert res.json()["reason"] == "stage_regressed"
+    check = session.row["detail"]["p1_upload_check"]
+    assert check["status"] == "failed"
+    assert check["upload_error"] == "connection reset"
+    assert session.upload_check_updates
+
+
+def test_runtime_state_ignores_upload_failure_for_relay_task() -> None:
+    """P2 中转任务不接受 upload_state 失败证据：两套交付链路的判据不能串用。"""
+    tid = uuid4()
+    ticket = LogCollectEvidenceTicket().issue(str(tid))
+    session = _FakeRuntimeSession(
+        {
+            "task_id": str(tid),
+            "case_id": "Q2026121600689",
+            "status": "collecting",
+            "progress": 80,
+            "delivery_status": "none",
+            "current_stage": "S4",
+            "archive_path": None,
+            "archive_size": None,
+            "archive_sha256": None,
+            "upload_mode": "bridge_relay",
+            "detail": {},
+            "trace_id": "trace-rt-relay",
+        }
+    )
+    client = _build_evidence_client(session)
+
+    res = client.post(
+        f"/api/direct/log-collect/tasks/{tid}/runtime-state",
+        headers={"X-Evidence-Ticket": ticket},
+        json={
+            "stage": "S5",
+            "status": "completed",
+            "progress": 100,
+            "recoverable": True,
+            "upload_mode": "bridge_relay",
+            "upload_state": "失败",
+        },
+    )
+
+    assert res.status_code == 200
+    assert "p1_upload_check" not in session.row["detail"]
 
 
 # ── 4. sync_case_entry 对账状态机路径测试 ────────────────────────────────────

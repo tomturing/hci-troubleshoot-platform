@@ -970,3 +970,79 @@ describe('isDeterministicProgressError 进度查询失败分类', () => {
     }
   })
 })
+
+
+/**
+ * 节点已明确报告直传失败（Q2026121600687）：
+ * 上传已经结束且失败，5888 不会再出现归档件，不能再等满 10 分钟窗口。
+ */
+describe('节点直传失败直接收敛', () => {
+  const failed = {
+    platformStatus: 'completed' as const,
+    nodeState: 'completed' as const,
+    reportRefreshed: true,
+    platformDelivered: false,
+    uploadFailed: true,
+  }
+
+  it('上传失败 + 落盘核验否定 + 包仍在节点 → 立即给补交付入口，不进等待', () => {
+    const action = decideNodeSync({
+      ...failed,
+      archiveVerified: 'failed',
+      archiveExists: true,
+      deliveryWaitElapsedMs: 0,
+    })
+    expect(action.action).toBe('adopt')
+    expect(action.adoptMode).toBe('deliver')
+    expect(action.reason).toContain('节点直传日志服务器失败')
+    expect(action.reason).toContain('上传到平台')
+  })
+
+  it('上传失败 + 无核验结论 + 包仍在节点 → 同样直接给补交付入口', () => {
+    const action = decideNodeSync({ ...failed, archiveVerified: 'none', archiveExists: true })
+    expect(action.action).toBe('adopt')
+    expect(action.adoptMode).toBe('deliver')
+  })
+
+  it('上传失败 + 包已不在节点 → 立即收敛为结果未知，不等 10 分钟', () => {
+    const action = decideNodeSync({
+      ...failed,
+      archiveVerified: 'failed',
+      archiveExists: false,
+      deliveryWaitElapsedMs: 0,
+    })
+    expect(action.action).toBe('delivery_unknown')
+    expect(action.reason).toContain('节点直传日志服务器失败')
+    expect(action.reason).toContain('重新采集')
+  })
+
+  it('上传失败 + 只有上一批次残留包 → 结果未知且明确不能补交付', () => {
+    const action = decideNodeSync({
+      ...failed,
+      archiveExists: true,
+      archiveResidual: true,
+      deliveryWaitElapsedMs: 0,
+    })
+    expect(action.action).toBe('delivery_unknown')
+    expect(action.reason).toContain('残留压缩包')
+    expect(action.reason).not.toContain('可点「上传到平台」')
+  })
+
+  it('落盘核验已通过时已交付仍是更强事实', () => {
+    const action = decideNodeSync({ ...failed, archiveVerified: 'delivered' })
+    expect(action.action).toBe('patch_delivered')
+  })
+
+  it('未报上传失败时保持原有有界等待行为', () => {
+    const action = decideNodeSync({
+      platformStatus: 'completed',
+      nodeState: 'completed',
+      reportRefreshed: true,
+      platformDelivered: false,
+      uploadFailed: false,
+      archiveVerified: 'failed',
+      archiveExists: false,
+    })
+    expect(action.action).toBe('wait_delivery')
+  })
+})

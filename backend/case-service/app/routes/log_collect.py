@@ -23,7 +23,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from ..config import settings
-from ..domain.log_collect_archive import judge_archive
+from ..domain.log_collect_archive import (
+    build_p1_upload_check,
+    classify_upload_state,
+    judge_archive,
+)
 from ..domain.log_collect_capability import (
     capability_rejection_message,
     supported_modules_from_probe,
@@ -1573,6 +1577,7 @@ def _p1_verify_patch(
     verified: bool,
     check: dict,
     checked_at: datetime,
+    upload_check: dict | None = None,
 ) -> LogCollectTaskPatch:
     """把一次归档回查翻译成任务 patch：**只有核验通过才写交付终态**。
 
@@ -1606,54 +1611,35 @@ def _p1_verify_patch(
             detail=detail,
         )
 
+    # 节点已明确自报上传失败：落证据快照，展示层据此直接归因节点直传失败，
+    # 不再走 10 分钟等待窗口，也不再把处置方向甩给日志服务器（LC-5888-004）。
+    # 只在本次核验未通过时落：核验通过说明归档件已存在，旧的失败自述不再适用。
     # 已 delivered 的记录不被一次否定观测改写：交付事实不可逆，后续探测失败只当
     # 本次观测留档（可能是 5888 抖动，或归档件被人工挪走）。
     if task.delivery_status != "delivered":
         detail["delivery_evidence"] = "archive_unverified"
-        detail["delivery_evidence_note"] = (
-            f"P1 直传：本次回查未核验到归档件（{check.get('reason')}）；这只代表本次观测，"
-            "不代表上传失败——上传可能仍在进行，节点侧插件成功后自删压缩包，平台无独立回执"
-        )
+        if upload_check:
+            detail["p1_upload_check"] = upload_check
+            detail["delivery_evidence_note"] = (
+                f"P1 直传：节点明确报告上传失败（{upload_check.get('upload_state')}），"
+                f"且本次回查未核验到归档件（{check.get('reason')}）；"
+                "节点包仍在时可经平台中转补交付，包已不在时需重新收集"
+            )
+        else:
+            detail["delivery_evidence_note"] = (
+                f"P1 直传：本次回查未核验到归档件（{check.get('reason')}）；这只代表本次观测，"
+                "不代表上传失败——上传可能仍在进行，节点侧插件成功后自删压缩包，平台无独立回执"
+            )
     return LogCollectTaskPatch(detail=detail)
-
-
-_UPLOAD_STATE_FAILED_TOKENS = (
-    "失败",
-    "错误",
-    "异常",
-    "fail",
-    "error",
-    "unauthorized",
-    "timeout",
-    "abnormal",
-)
-_UPLOAD_STATE_DELIVERED_TOKENS = (
-    "成功",
-    "success",
-    "succeed",
-    "complete",
-    "finished",
-    "done",
-)
 
 
 def _classify_upload_state(raw: str | None) -> str:
     """把 acli 的 ``upload_state`` 原文归为 delivered / failed / unknown。
 
-    与前端 ``logCollectSync.classifyUploadState`` 同口径（先判失败再判成功、中英双语）。
-    为什么必须两端逐字对齐：判据一漂就会出现"界面说成功、平台说失败"的双源矛盾
-    （2026-11-06 英文环境 ``Status: Success`` 判不出已交付的现场）。
-    这里只区分"是否含成功语义"与"是否明确失败"，不引入第三套判定。
+    分类逻辑与写入证据共用 domain 层单一事实源（``log_collect_archive``），
+    这里保留同名入口兼容既有调用与单测。
     """
-    text = (raw or "").strip()
-    if not text:
-        return "unknown"
-    lower = text.lower()
-    if any(token in text or token in lower for token in _UPLOAD_STATE_FAILED_TOKENS):
-        return "failed"
-    if any(token in lower for token in _UPLOAD_STATE_DELIVERED_TOKENS):
-        return "delivered"
-    return "unknown"
+    return classify_upload_state(raw)
 
 
 @router.post("/{task_id}/p1-delivered", response_model=LogCollectTaskResponse)
@@ -1826,7 +1812,19 @@ async def verify_p1_archive(
         # 回执细节必须留档：事后要能回答"当时看到的是哪个会话、收了多少片"，
         # 而不是只有一句"未核验到归档件"。
         check.update(receipt_view["meta"])
-    patch = _p1_verify_patch(task, verified=verified, check=check, checked_at=checked_at)
+    upload_check = build_p1_upload_check(
+        getattr(payload, "upload_state", None),
+        getattr(payload, "upload_error", None),
+        source="verify_archive",
+        observed_at=checked_at,
+    )
+    patch = _p1_verify_patch(
+        task,
+        verified=verified,
+        check=check,
+        checked_at=checked_at,
+        upload_check=upload_check,
+    )
 
     # 交付终态只能由这个内部入口写：这是"经过独立事实核验"的权威调用，
     # 必须绕过公共 PATCH 的客户端写入拦截（single-writer）。

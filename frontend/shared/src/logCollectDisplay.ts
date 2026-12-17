@@ -464,6 +464,25 @@ export const FAULT_CATALOG = {
     "title_zh": "压缩包体积异常偏小",
     "tone": "error"
   },
+  "LC-ACLI-005": {
+    "action": "请点「上传到平台」经平台中转补交付；压缩包已不在节点时再重新收集",
+    "admin_detail": "节点自报 upload_state=失败（detail.p1_upload_check，来源 verify-archive 或 runtime-state），且日志服务器无归档件。常见于 acli 直传请求未携带认证头被 5888 以 401 拒绝（见 docs/solution/events/2026-12-17-acli-log_collect直传认证头修复说明.md）。节点已明确上传失败，直接归因本码，不走 10 分钟等待窗口，也不归因 LC-5888-004；节点包仍在时经平台中转补交付，包已不在时重新收集。",
+    "check": [],
+    "component": "acli",
+    "evidence": "detail.p1_upload_check.upload_state / upload_error / observed_at、detail.p1_archive_check.reason",
+    "fix": [],
+    "http_status": 200,
+    "kind": "signal",
+    "layer": "ATTRIBUTION",
+    "match_keywords": [],
+    "owner": "customer",
+    "problem": "节点直传日志服务器失败",
+    "retryable": "manual",
+    "scope": "intranet",
+    "stage": "S5",
+    "title_zh": "节点直传日志服务器失败",
+    "tone": "error"
+  },
   "LC-BRIDGE-001": {
     "action": "请确认本地桥接端已启动，刷新页面后重试",
     "admin_detail": "本地 WS 未监听或 exe 过旧；查 bridge_startup.service.version 与 capabilities.log_collect_evidence。",
@@ -3271,6 +3290,14 @@ export const FAULT_MATCHERS = [
       "metadata_only",
       "包内没有日志内容",
       "空壳包"
+    ]
+  },
+  {
+    "code": "LC-ACLI-005",
+    "keywords": [
+      "节点直传日志服务器失败",
+      "日志服务器上传失败",
+      "直传日志服务器失败"
     ]
   },
   {

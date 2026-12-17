@@ -70,6 +70,9 @@ func TestClassifyRuntimeFromProgressStages(t *testing.T) {
 		if p.ErrorMessage != "connection timeout" {
 			t.Fatalf("期望透传 UploadError，实际 %q", p.ErrorMessage)
 		}
+		if p.UploadState != "上传失败" || p.UploadError != "connection timeout" {
+			t.Fatalf("期望携带节点上传自述原文供平台持久化失败证据，实际 %+v", p)
+		}
 	})
 
 	t.Run("P2 节点打包完成归类为 S5 等待本地中转", func(t *testing.T) {
