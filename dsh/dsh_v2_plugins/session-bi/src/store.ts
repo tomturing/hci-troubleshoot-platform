@@ -10,6 +10,7 @@ import {
   baseRecord,
   cloneRecord,
   firstWecomSenderId,
+  isWeComGroupSession,
   SESSION_RECORD_VERSION,
   type MutableSessionOpsRecord,
   type SessionRegistration,
@@ -121,7 +122,12 @@ export class SessionOpsStore {
       const parsed = JSON.parse(await readFile(this.filePath, 'utf8')) as Partial<FileShape>
       if (parsed.version !== 1 || !Array.isArray(parsed.records)) return
       for (const record of parsed.records) {
-        if (isRecord(record)) this.setRecord(record.sessionId, normalizeRecord(record))
+        if (!isRecord(record)) continue
+        if (!isWeComGroupSession(record.sessionId)) {
+          this.removed.add(record.sessionId)
+          continue
+        }
+        this.setRecord(record.sessionId, normalizeRecord(record))
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
@@ -134,7 +140,12 @@ export class SessionOpsStore {
         const parsed = JSON.parse(await readFile(this.legacyFilePath, 'utf8')) as Partial<FileShape>
         if (parsed.version !== 1 || !Array.isArray(parsed.records)) return
         for (const record of parsed.records) {
-          if (isRecord(record)) this.setRecord(record.sessionId, normalizeRecord(record))
+          if (!isRecord(record)) continue
+          if (!isWeComGroupSession(record.sessionId)) {
+            this.removed.add(record.sessionId)
+            continue
+          }
+          this.setRecord(record.sessionId, normalizeRecord(record))
         }
       } catch (legacyError) {
         if ((legacyError as NodeJS.ErrnoException).code !== 'ENOENT') throw legacyError
@@ -145,6 +156,7 @@ export class SessionOpsStore {
   }
 
   private getRecord(sessionId: string): MutableSessionOpsRecord | undefined {
+    if (!isWeComGroupSession(sessionId)) return undefined
     const cached = this.records.get(sessionId)
     if (cached) return cached
     const row = this.archive?.prepare('SELECT record_json FROM session_ops WHERE session_id=?').get(sessionId)
@@ -155,6 +167,7 @@ export class SessionOpsStore {
     if (this.archive) {
       for (const row of this.archive.prepare('SELECT session_id,record_json FROM session_ops').iterate()) {
         const id = String(row.session_id)
+        if (!isWeComGroupSession(id)) continue
         yield this.records.get(id) ?? normalizeRecord(JSON.parse(String(row.record_json)))
       }
     }
@@ -165,6 +178,7 @@ export class SessionOpsStore {
   }
 
   private setRecord(sessionId: string, record: MutableSessionOpsRecord): void {
+    if (!isWeComGroupSession(sessionId)) return
     this.records.set(sessionId, record)
     this.dirty.add(sessionId)
   }
@@ -184,6 +198,7 @@ export class SessionOpsStore {
     events: readonly SessionEvent[],
     sync?: { revision?: string; version?: number },
   ): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const previous = this.getRecord(sessionId)
     const record = baseRecord(sessionId, header)
     for (const event of events) applyEvent(record, event)
@@ -205,6 +220,7 @@ export class SessionOpsStore {
     checkpoint: { revision?: string; version: number },
     options?: { persist?: boolean },
   ): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const record = this.getRecord(sessionId)
     if (record === undefined) return
     if (record.hydrationVersion === checkpoint.version && record.hydrationRevision === checkpoint.revision) return
@@ -216,6 +232,7 @@ export class SessionOpsStore {
   }
 
   async onCreated(sessionId: string, header: SessionHeader): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     if (this.getRecord(sessionId)) return
     this.setRecord(sessionId, baseRecord(sessionId, header))
     await this.persist()
@@ -236,7 +253,8 @@ export class SessionOpsStore {
     attempts?: number
     status?: 'active' | 'completed' | 'cancelled' | 'error'
     lastError?: string
-  }): Promise<SessionOpsRecord> {
+  }): Promise<SessionOpsRecord | undefined> {
+    if (!isWeComGroupSession(input.sessionId)) return undefined
     const now = Date.now()
     const existing = this.getRecord(input.sessionId)
     const record = existing ?? baseRecord(input.sessionId)
@@ -275,6 +293,7 @@ export class SessionOpsStore {
   }
 
   async onEvent(sessionId: string, event: SessionEvent): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     applyEvent(record, event)
     this.setRecord(sessionId, record)
@@ -282,6 +301,7 @@ export class SessionOpsStore {
   }
 
   async onDisposed(sessionId: string): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     if (this.getRecord(sessionId) === undefined) return
     // 会话关闭不是会话活动，不能把“最近活动”改成关闭时间；这里只负责把此前的增量刷盘。
     await this.persist()
@@ -308,6 +328,7 @@ export class SessionOpsStore {
     registration: SessionRegistration,
     options?: { persist?: boolean },
   ): Promise<boolean> {
+    if (!isWeComGroupSession(sessionId)) return false
     const record = this.getRecord(sessionId)
     if (record === undefined) return false
     let changed = false
@@ -379,6 +400,7 @@ export class SessionOpsStore {
   }
 
   async bindRegistration(sessionId: string, registration: { responsiblePerson?: string; responsibleGroup?: string; directory?: string; problemDescription?: string }): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.responsiblePerson = registration.responsiblePerson
     record.responsibleGroup = registration.responsibleGroup
@@ -396,6 +418,7 @@ export class SessionOpsStore {
     materializedPath?: string,
     materializationMode?: string,
   ): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.rulePackage = rulePackage
     if (materializedPath !== undefined) (record as MutableSessionOpsRecord & { ruleMaterializedPath?: string }).ruleMaterializedPath = materializedPath
@@ -430,6 +453,7 @@ export class SessionOpsStore {
   }
 
   async recordFeedback(sessionId: string, feedback: WeComFeedbackRecord): Promise<SessionOpsRecord> {
+    if (!isWeComGroupSession(sessionId)) throw new Error(`Session not found: ${sessionId}`)
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.feedbacks = [...record.feedbacks, {
       ...feedback,
@@ -560,6 +584,7 @@ export class SessionOpsStore {
         }
         this.archive.exec('BEGIN IMMEDIATE')
         try {
+          this.archive.exec("DELETE FROM session_ops WHERE session_id NOT LIKE 'wecom-v2-group-%'")
           const save = this.archive.prepare(this.migrating
             ? 'INSERT OR IGNORE INTO session_ops(session_id,record_json) VALUES(?,?)'
             : 'INSERT INTO session_ops(session_id,record_json) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record_json=excluded.record_json')

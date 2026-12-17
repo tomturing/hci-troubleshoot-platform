@@ -15,7 +15,7 @@ import { RulePackageStore, type PreparedRulePackage, type SessionOpsRuntime } fr
 import { SessionOpsStore, type FilterOptions, type QueryOptions } from './store.js'
 import { buildSessionLedgerXlsx } from './export-xlsx.js'
 import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
-import { isSubagentSession, shouldPrepareWebTask } from './parser.js'
+import { isSubagentSession, isWeComGroupSession, shouldPrepareWebTask } from './parser.js'
 import { TicketOwnerClient } from './ticket-owner.js'
 import { prepareSessionWorkspace } from './session-workspace.js'
 import { serializeConversationEvent } from './conversation-serialize.js'
@@ -132,17 +132,17 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
 
   ctx.on('session/created', session => {
     markLive(String(session.id))
-    if (isSubagentSession(session.header)) return
+    if (!isWeComGroupSession(String(session.id)) || isSubagentSession(session.header)) return
     void store.onCreated(String(session.id), session.header).catch(error => ctx.logger(name).warn('session create record failed: %s', String(error)))
   }, { global: true })
   ctx.on('session/event', (session, event) => {
     markLive(String(session.id))
-    if (isSubagentSession(session.header)) return
+    if (!isWeComGroupSession(String(session.id)) || isSubagentSession(session.header)) return
     void store.onEvent(String(session.id), event).catch(error => ctx.logger(name).warn('session event record failed: %s', String(error)))
   }, { global: true })
   ctx.on('session/disposed', session => {
     liveSessions.delete(String(session.id))
-    if (isSubagentSession(session.header)) return
+    if (!isWeComGroupSession(String(session.id)) || isSubagentSession(session.header)) return
     void store.onDisposed(String(session.id)).catch(error => ctx.logger(name).warn('session dispose record failed: %s', String(error)))
   }, { global: true })
 
@@ -459,6 +459,7 @@ export function createConversationRoute(
     fetch: async (request: Request): Promise<Response> => {
       const sessionId = new URL(request.url).searchParams.get('sessionId')?.trim()
       if (!sessionId) return new Response('sessionId is required', { status: 400 })
+      if (!isWeComGroupSession(sessionId)) return new Response('session not found', { status: 404 })
       try {
         const inspection = await inspectSession(persistence, sessionId as SessionId)
         if (options.store !== undefined) {

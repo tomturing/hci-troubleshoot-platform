@@ -15,7 +15,7 @@ it('手动批量同步接口按页从日志重建台账', async () => {
   const root = await mkdtemp(join(tmpdir(), 'session-bi-sync-route-'))
   try {
     const store = new SessionOpsStore(join(root, 'records.json'), 100)
-    const listed = ['s1', 's2'].map(id => ({ header: header(id), revision: `rev-${id}` }))
+    const listed = ['s1', 's2'].map(id => ({ header: header(`wecom-v2-group-${id}`), revision: `rev-${id}` }))
     const persistence: SessionPersistenceCompat = {
       list: async () => listed,
       inspect: async id => ({
@@ -34,10 +34,10 @@ it('手动批量同步接口按页从日志重建台账', async () => {
     const first = await post({ offset: 0, limit: 1, force: true })
     expect(first.status).toBe(200)
     expect(await first.json()).toMatchObject({ total: 2, processed: 1, hydrated: 1, nextOffset: 1, done: false })
-    expect(store.get('s1')).toMatchObject({ status: 'completed', turns: 1, updatedAt: 180 })
+    expect(store.get('wecom-v2-group-s1')).toMatchObject({ status: 'completed', turns: 1, updatedAt: 180 })
     const second = await post({ offset: 1, limit: 1, force: true })
     expect(await second.json()).toMatchObject({ total: 2, processed: 1, hydrated: 1, nextOffset: 2, done: true })
-    expect(store.get('s2')).toMatchObject({ status: 'completed', turns: 1, updatedAt: 180 })
+    expect(store.get('wecom-v2-group-s2')).toMatchObject({ status: 'completed', turns: 1, updatedAt: 180 })
   } finally {
     await rm(root, { recursive: true, force: true })
   }

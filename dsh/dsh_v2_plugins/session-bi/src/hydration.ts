@@ -1,6 +1,7 @@
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
   headerCreatedAt,
+  isWeComGroupSession,
   isSubagentSession,
   parseSessionRegistration,
   parseWeComTaskMessage,
@@ -165,7 +166,7 @@ export async function syncPersistedSessions(
       skipped += 1
       continue
     }
-    if (isSubagentSession(header)) {
+    if (!isWeComGroupSession(String(id)) || isSubagentSession(header)) {
       await store.remove(String(id), { persist: false })
       excluded += 1
       continue
