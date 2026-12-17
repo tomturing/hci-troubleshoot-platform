@@ -1,6 +1,6 @@
 import { parseSessionReview, type SessionReview } from './operations.js'
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -15,10 +15,16 @@ import { RulePackageStore, type PreparedRulePackage, type SessionOpsRuntime } fr
 import { SessionOpsStore, type FilterOptions, type QueryOptions } from './store.js'
 import { buildSessionLedgerXlsx } from './export-xlsx.js'
 import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
-import { shouldPrepareWebTask } from './parser.js'
+import { isSubagentSession, isWeComGroupSession, shouldPrepareWebTask } from './parser.js'
 import { TicketOwnerClient } from './ticket-owner.js'
 import { prepareSessionWorkspace } from './session-workspace.js'
 import { serializeConversationEvent } from './conversation-serialize.js'
+import {
+  inspectSession,
+  syncPersistedSessions,
+  type ProjectionCacheCompat,
+  type SessionPersistenceCompat,
+} from './hydration.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -34,21 +40,6 @@ export * from './parser.js'
 export { SessionOpsStore } from './store.js'
 export { RulePackageStore } from './rules.js'
 export type { PreparedRulePackage, RulePackageManifest, RulePackageSummary, SessionOpsRuntime } from './rules.js'
-
-interface ListedSession {
-  readonly header?: SessionHeader
-  readonly id?: SessionId
-}
-
-interface SessionPersistenceCompat {
-  list(): Promise<readonly (SessionHeader | ListedSession)[]>
-  inspect?(id: SessionId): Promise<{ meta: SessionHeader; events: readonly SessionEvent[] }>
-  open?(id: SessionId, access: 'read'): Promise<{
-    readonly header: SessionHeader
-    read(): Promise<{ readonly events: readonly SessionEvent[] }>
-    close(): Promise<void>
-  }>
-}
 
 export async function apply(ctx: Context, config: SessionBiConfig): Promise<void> {
   const applyStartedAt = Date.now()
@@ -131,28 +122,45 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
     })] }
   }, { global: true })
   const persistence = ctx.sessionPersistence as unknown as SessionPersistenceCompat
-  const hydrateStartedAt = Date.now()
-  const hydration = await hydratePersistedSessions(store, persistence)
-  const hydrateMs = Date.now() - hydrateStartedAt
+  // 记录当前仍由实时事件推进的会话：历史回放和详情页校验都不能回退它们的新值。
+  const liveSessions = new Set<string>()
+  const markLive = (sessionId: string) => {
+    liveSessions.add(sessionId)
+  }
   startupProbeActive = false
-  process.stderr.write(`dsh: Session BI: startup phases store=${storeMs}ms rules=${rulesMs}ms hydrate=${hydrateMs}ms sessions=${hydration.hydrated} skipped=${hydration.skipped} apply=${Date.now() - applyStartedAt}ms uptime_s=${process.uptime().toFixed(1)}\n`)
+  process.stderr.write(`dsh: Session BI: startup phases store=${storeMs}ms rules=${rulesMs}ms apply=${Date.now() - applyStartedAt}ms uptime_s=${process.uptime().toFixed(1)}\n`)
 
   ctx.on('session/created', session => {
+    markLive(String(session.id))
+    if (!isWeComGroupSession(String(session.id)) || isSubagentSession(session.header)) return
     void store.onCreated(String(session.id), session.header).catch(error => ctx.logger(name).warn('session create record failed: %s', String(error)))
   }, { global: true })
   ctx.on('session/event', (session, event) => {
+    markLive(String(session.id))
+    if (!isWeComGroupSession(String(session.id)) || isSubagentSession(session.header)) return
     void store.onEvent(String(session.id), event).catch(error => ctx.logger(name).warn('session event record failed: %s', String(error)))
   }, { global: true })
   ctx.on('session/disposed', session => {
+    liveSessions.delete(String(session.id))
+    if (!isWeComGroupSession(String(session.id)) || isSubagentSession(session.header)) return
     void store.onDisposed(String(session.id)).catch(error => ctx.logger(name).warn('session dispose record failed: %s', String(error)))
   }, { global: true })
 
   const route = createRecordsRoute(store, API_PATH)
   const disposer = ctx.connection.fetch.register(route)
   ctx.effect(() => disposer, `${name}: records API`)
+  const syncDisposer = ctx.connection.fetch.register(createRecordsSyncRoute(store, persistence, {
+    projectionCache: () => projectionCacheOf(ctx),
+    isLive: sessionId => liveSessions.has(sessionId),
+  }))
+  ctx.effect(() => syncDisposer, `${name}: records sync API`)
   const exportDisposer = ctx.connection.fetch.register(createRecordsExportRoute(store))
   ctx.effect(() => exportDisposer, `${name}: records export API`)
-  const conversationDisposer = ctx.connection.fetch.register(createConversationRoute(persistence, '/api/session-bi/conversation'))
+  const conversationDisposer = ctx.connection.fetch.register(createConversationRoute(persistence, '/api/session-bi/conversation', {
+    store,
+    isLive: sessionId => liveSessions.has(sessionId),
+    onRefreshError: error => ctx.logger(name).warn('conversation state refresh failed: %s', String(error)),
+  }))
   ctx.effect(() => conversationDisposer, `${name}: conversation API`)
   const rulesDisposer = ctx.connection.fetch.register({
     path: '/api/session-bi/rules',
@@ -237,6 +245,36 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
     },
   })
   ctx.effect(() => importDisposer, `${name}: rules import API`)
+
+  const historyStartedAt = Date.now()
+  const historyAbort = new AbortController()
+  process.stderr.write('dsh: Session BI: history sync started\n')
+  const history = syncPersistedSessions(store, persistence, {
+    projectionCache: () => projectionCacheOf(ctx),
+    signal: historyAbort.signal,
+    isLive: sessionId => liveSessions.has(sessionId),
+  }).then(result => {
+    process.stderr.write(`dsh: Session BI: history sync finished ms=${Date.now() - historyStartedAt} hydrated=${result.hydrated} skipped=${result.skipped} excluded=${result.excluded} backfilled=${result.backfilled} failed=${result.failed} uptime_s=${process.uptime().toFixed(1)}\n`)
+  }).catch(error => {
+    if (!historyAbort.signal.aborted) ctx.logger(name).warn('session history sync failed: %s', String(error))
+  })
+  ctx.effect(() => () => {
+    historyAbort.abort()
+    return history
+  }, `${name}: history sync`)
+}
+
+function projectionCacheOf(ctx: Context): ProjectionCacheCompat | undefined {
+  try {
+    const service = (ctx as unknown as { get?: (name: string) => unknown }).get?.call(ctx, 'sessionProjectionCache')
+    if (typeof service === 'object' && service !== null
+      && typeof (service as ProjectionCacheCompat).checkpointRowsForHeader === 'function') {
+      return service as ProjectionCacheCompat
+    }
+  } catch {
+    // 投影缓存是可选服务，缺失时仍通过 Session 日志同步历史。
+  }
+  return undefined
 }
 
 export function createTicketRoute(store: SessionOpsStore) {
@@ -280,6 +318,55 @@ function createRecordsRoute(store: SessionOpsStore, path: string) {
   }
 }
 
+/**
+ * 手动批量同步接口：按分页窗口从 Session 日志重建台账。
+ * 默认强制读取日志；仍会跳过正在接收实时事件的会话，避免旧快照覆盖新值。
+ */
+export function createRecordsSyncRoute(
+  store: SessionOpsStore,
+  persistence: SessionPersistenceCompat,
+  options: {
+    readonly projectionCache?: () => ProjectionCacheCompat | undefined
+    readonly isLive?: (sessionId: string) => boolean
+  } = {},
+) {
+  return {
+    path: '/api/session-bi/records/sync',
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    fetch: async (request: Request): Promise<Response> => {
+      let body: { offset?: unknown; limit?: unknown; force?: unknown } = {}
+      try {
+        body = await request.json() as { offset?: unknown; limit?: unknown; force?: unknown }
+      } catch {
+        // 空请求体使用默认分页参数。
+      }
+      const offset = typeof body.offset === 'number' && Number.isFinite(body.offset)
+        ? Math.max(0, Math.floor(body.offset)) : 0
+      const limit = typeof body.limit === 'number' && Number.isFinite(body.limit)
+        ? Math.min(200, Math.max(1, Math.floor(body.limit))) : 20
+      const force = body.force !== false
+      try {
+        const result = await syncPersistedSessions(store, persistence, {
+          force,
+          offset,
+          limit,
+          ...(options.projectionCache === undefined ? {} : { projectionCache: options.projectionCache }),
+          ...(options.isLive === undefined ? {} : { isLive: options.isLive }),
+        })
+        return new Response(JSON.stringify(result), {
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+      } catch (error) {
+        return new Response(JSON.stringify({ error: String(error) }), {
+          status: 500,
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+      }
+    },
+  }
+}
+
 /** 台账与导出共用同一套筛选参数解析，避免面板上与导出的过滤口径漂移。 */
 function recordFilterOptions(url: URL): FilterOptions {
   return {
@@ -288,6 +375,7 @@ function recordFilterOptions(url: URL): FilterOptions {
     group: optionalParam(url, 'group'),
     directory: optionalParam(url, 'directory'),
     ticketId: optionalParam(url, 'ticketId'),
+    rulePackage: optionalParam(url, 'rulePackage'),
     sessionType: url.searchParams.get('sessionType') === 'repair' ? 'repair' : 'log_analysis',
     status: optionalParam(url, 'status'),
     tag: optionalParam(url, 'tag'),
@@ -330,42 +418,6 @@ function exportTimestamp(value: number): string {
   }).format(new Date(value)).replaceAll(/[-: ]/gu, '').replace('T', '')
 }
 
-async function hydratePersistedSessions(store: SessionOpsStore, persistence: SessionPersistenceCompat): Promise<{ hydrated: number; skipped: number }> {
-  let hydrated = 0
-  let skipped = 0
-  for (const listed of await persistence.list()) {
-    const header = 'header' in listed ? listed.header : listed
-    const id = header?.id ?? ('id' in listed ? listed.id : undefined)
-    if (header === undefined || id === undefined) {
-      skipped += 1
-      continue
-    }
-    try {
-      const inspection = await inspectSession(persistence, id)
-      await store.hydrate(String(id), inspection.meta, inspection.events)
-      hydrated += 1
-    } catch {
-      // 启动期间列出的会话可能已经消失；实时事件会重建台账。
-      skipped += 1
-    }
-  }
-  return { hydrated, skipped }
-}
-
-async function inspectSession(
-  persistence: SessionPersistenceCompat,
-  id: SessionId,
-): Promise<{ meta: SessionHeader; events: readonly SessionEvent[] }> {
-  if (persistence.inspect !== undefined) return persistence.inspect(id)
-  if (persistence.open === undefined) throw new Error('session persistence does not support inspection')
-  const handle = await persistence.open(id, 'read')
-  try {
-    return { meta: handle.header, events: (await handle.read()).events }
-  } finally {
-    await handle.close()
-  }
-}
-
 function optionalParam(url: URL, key: string): string | undefined {
   const value = url.searchParams.get(key)?.trim()
   return value || undefined
@@ -391,7 +443,15 @@ export function isRecoverableRulePreparationError(error: unknown): boolean {
 }
 
 export default { name, inject, Config, apply }
-function createConversationRoute(persistence: SessionPersistenceCompat, path: string) {
+export function createConversationRoute(
+  persistence: SessionPersistenceCompat,
+  path: string,
+  options: {
+    readonly store?: SessionOpsStore
+    readonly isLive?: (sessionId: string) => boolean
+    readonly onRefreshError?: (error: unknown) => void
+  } = {},
+) {
   return {
     path,
     methods: ['GET'] as const,
@@ -399,8 +459,19 @@ function createConversationRoute(persistence: SessionPersistenceCompat, path: st
     fetch: async (request: Request): Promise<Response> => {
       const sessionId = new URL(request.url).searchParams.get('sessionId')?.trim()
       if (!sessionId) return new Response('sessionId is required', { status: 400 })
+      if (!isWeComGroupSession(sessionId)) return new Response('session not found', { status: 404 })
       try {
         const inspection = await inspectSession(persistence, sessionId as SessionId)
+        if (options.store !== undefined) {
+          try {
+            await options.store.refreshSessionRuntime(sessionId, inspection.meta, inspection.events, {
+              live: options.isLive?.(sessionId) === true,
+            })
+          } catch (error) {
+            // 详情展示不依赖台账回写成功；回写失败只告警，不把整个会话判为不存在。
+            options.onRefreshError?.(error)
+          }
+        }
         const events = inspection.events.map(event => serializeConversationEvent(event))
         return new Response(JSON.stringify({ sessionId, events }), {
           headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
@@ -411,4 +482,3 @@ function createConversationRoute(persistence: SessionPersistenceCompat, path: st
     },
   }
 }
-

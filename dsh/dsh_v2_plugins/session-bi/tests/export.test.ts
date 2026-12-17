@@ -20,8 +20,8 @@ describe('日志分析会话 Excel 导出', () => {
     try {
       const store = new SessionOpsStore(join(root, 'records.json'), 1000)
       for (let index = 0; index < 12; index += 1) {
-        await store.onCreated(`session-${index}`, header(`session-${index}`))
-        await store.bindRegistration(`session-${index}`, { directory: `/data/tickets/Q20261205000${index}`, problemDescription: `问题描述 ${index}` })
+        await store.onCreated(`wecom-v2-group-session-${index}`, header(`wecom-v2-group-session-${index}`))
+        await store.bindRegistration(`wecom-v2-group-session-${index}`, { directory: `/data/tickets/Q20261205000${index}`, problemDescription: `问题描述 ${index}` })
       }
       const route = createRecordsExportRoute(store)
       const response = await route.fetch(new Request('http://localhost/api/session-bi/records/export'))
@@ -45,16 +45,36 @@ describe('日志分析会话 Excel 导出', () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-export-filter-'))
     try {
       const store = new SessionOpsStore(join(root, 'records.json'), 1000)
-      await store.onCreated('log-1', header('log-1'))
-      await store.bindRegistration('log-1', { directory: 'Q2026120500001', problemDescription: '备份失败' })
-      await store.onCreated('log-2', header('log-2'))
-      await store.bindRegistration('log-2', { directory: 'Q2026120500002', problemDescription: '迁移失败' })
+      await store.onCreated('wecom-v2-group-log-1', header('wecom-v2-group-log-1'))
+      await store.bindRegistration('wecom-v2-group-log-1', { directory: 'Q2026120500001', problemDescription: '备份失败' })
+      await store.onCreated('wecom-v2-group-log-2', header('wecom-v2-group-log-2'))
+      await store.bindRegistration('wecom-v2-group-log-2', { directory: 'Q2026120500002', problemDescription: '迁移失败' })
       await store.recordRepairSession({ sessionId: 'repair-1', ticketId: 'Q2026120500003', groupId: 'wecom-group', message: '返修材料' })
       const route = createRecordsExportRoute(store)
       const sheet = unzipText(new Uint8Array(await (await route.fetch(new Request('http://localhost/api/session-bi/records/export?ticketId=Q2026120500001'))).arrayBuffer()), 'xl/worksheets/sheet1.xml')
-      expect(sheet).toContain('log-1')
-      expect(sheet).not.toContain('log-2')
+      expect(sheet).toContain('wecom-v2-group-log-1')
+      expect(sheet).not.toContain('wecom-v2-group-log-2')
       expect(sheet).not.toContain('repair-1')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('按规则包筛选导出，只保留命中该规则包的会话', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-export-rule-'))
+    try {
+      const store = new SessionOpsStore(join(root, 'records.json'), 1000)
+      await store.onCreated('wecom-v2-group-rule-a', header('wecom-v2-group-rule-a'))
+      await store.bindRegistration('wecom-v2-group-rule-a', { directory: 'Q2026120500001', problemDescription: '备份失败' })
+      await store.bindRulePackage('wecom-v2-group-rule-a', 'hci-diagnosis@1.0.0')
+      await store.onCreated('wecom-v2-group-rule-b', header('wecom-v2-group-rule-b'))
+      await store.bindRegistration('wecom-v2-group-rule-b', { directory: 'Q2026120500002', problemDescription: '迁移失败' })
+      await store.bindRulePackage('wecom-v2-group-rule-b', 'hci-diagnosis@2.0.0')
+      const route = createRecordsExportRoute(store)
+      const response = await route.fetch(new Request('http://localhost/api/session-bi/records/export?rulePackage=hci-diagnosis%401.0.0'))
+      const sheet = unzipText(new Uint8Array(await response.arrayBuffer()), 'xl/worksheets/sheet1.xml')
+      expect(sheet).toContain('wecom-v2-group-rule-a')
+      expect(sheet).not.toContain('wecom-v2-group-rule-b')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

@@ -9,7 +9,11 @@ import {
   applyEvent,
   baseRecord,
   cloneRecord,
+  firstWecomSenderId,
+  isWeComGroupSession,
+  SESSION_RECORD_VERSION,
   type MutableSessionOpsRecord,
+  type SessionRegistration,
   type SessionOpsRecord,
   type WeComFeedbackRecord,
   type OperationalQuality,
@@ -28,6 +32,7 @@ export interface FilterOptions {
   readonly group?: string
   readonly directory?: string
   readonly ticketId?: string
+  readonly rulePackage?: string
   readonly status?: string
   readonly tag?: string
   readonly from?: number
@@ -93,6 +98,7 @@ export class SessionOpsStore {
   private writeSequence = 0
   private archive?: DatabaseSync
   private readonly dirty = new Set<string>()
+  private readonly removed = new Set<string>()
   private pendingWrite?: Promise<void>
   private revision = 0
   private migrating = false
@@ -116,7 +122,12 @@ export class SessionOpsStore {
       const parsed = JSON.parse(await readFile(this.filePath, 'utf8')) as Partial<FileShape>
       if (parsed.version !== 1 || !Array.isArray(parsed.records)) return
       for (const record of parsed.records) {
-        if (isRecord(record)) this.setRecord(record.sessionId, normalizeRecord(record))
+        if (!isRecord(record)) continue
+        if (!isWeComGroupSession(record.sessionId)) {
+          this.removed.add(record.sessionId)
+          continue
+        }
+        this.setRecord(record.sessionId, normalizeRecord(record))
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
@@ -129,7 +140,12 @@ export class SessionOpsStore {
         const parsed = JSON.parse(await readFile(this.legacyFilePath, 'utf8')) as Partial<FileShape>
         if (parsed.version !== 1 || !Array.isArray(parsed.records)) return
         for (const record of parsed.records) {
-          if (isRecord(record)) this.setRecord(record.sessionId, normalizeRecord(record))
+          if (!isRecord(record)) continue
+          if (!isWeComGroupSession(record.sessionId)) {
+            this.removed.add(record.sessionId)
+            continue
+          }
+          this.setRecord(record.sessionId, normalizeRecord(record))
         }
       } catch (legacyError) {
         if ((legacyError as NodeJS.ErrnoException).code !== 'ENOENT') throw legacyError
@@ -140,6 +156,7 @@ export class SessionOpsStore {
   }
 
   private getRecord(sessionId: string): MutableSessionOpsRecord | undefined {
+    if (!isWeComGroupSession(sessionId)) return undefined
     const cached = this.records.get(sessionId)
     if (cached) return cached
     const row = this.archive?.prepare('SELECT record_json FROM session_ops WHERE session_id=?').get(sessionId)
@@ -150,6 +167,7 @@ export class SessionOpsStore {
     if (this.archive) {
       for (const row of this.archive.prepare('SELECT session_id,record_json FROM session_ops').iterate()) {
         const id = String(row.session_id)
+        if (!isWeComGroupSession(id)) continue
         yield this.records.get(id) ?? normalizeRecord(JSON.parse(String(row.record_json)))
       }
     }
@@ -160,6 +178,7 @@ export class SessionOpsStore {
   }
 
   private setRecord(sessionId: string, record: MutableSessionOpsRecord): void {
+    if (!isWeComGroupSession(sessionId)) return
     this.records.set(sessionId, record)
     this.dirty.add(sessionId)
   }
@@ -173,16 +192,47 @@ export class SessionOpsStore {
     this.archive = undefined
   }
 
-  async hydrate(sessionId: string, header: SessionHeader, events: readonly SessionEvent[]): Promise<void> {
+  async hydrate(
+    sessionId: string,
+    header: SessionHeader,
+    events: readonly SessionEvent[],
+    sync?: { revision?: string; version?: number },
+  ): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const previous = this.getRecord(sessionId)
     const record = baseRecord(sessionId, header)
     for (const event of events) applyEvent(record, event)
     if (previous !== undefined) preserveOperationalBindings(record, previous)
+    record.hydrationVersion = sync?.version ?? SESSION_RECORD_VERSION
+    if (sync?.revision !== undefined) record.hydrationRevision = sync.revision
+    else delete record.hydrationRevision
     this.setRecord(sessionId, record)
     await this.persist()
   }
 
+  /**
+   * 只登记当前同步基准，不读取会话日志。
+   * 用于升级前已入库、但没有同步元数据的旧记录：先接管版本与 revision，
+   * 运行态字段由实时事件和详情页按需校验维护，避免启动时全量回放历史会话。
+   */
+  async recordHydrationCheckpoint(
+    sessionId: string,
+    checkpoint: { revision?: string; version: number },
+    options?: { persist?: boolean },
+  ): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
+    const record = this.getRecord(sessionId)
+    if (record === undefined) return
+    if (record.hydrationVersion === checkpoint.version && record.hydrationRevision === checkpoint.revision) return
+    record.hydrationVersion = checkpoint.version
+    if (checkpoint.revision !== undefined) record.hydrationRevision = checkpoint.revision
+    else delete record.hydrationRevision
+    this.setRecord(sessionId, record)
+    if (options?.persist !== false) await this.persist()
+  }
+
   async onCreated(sessionId: string, header: SessionHeader): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     if (this.getRecord(sessionId)) return
     this.setRecord(sessionId, baseRecord(sessionId, header))
     await this.persist()
@@ -203,7 +253,8 @@ export class SessionOpsStore {
     attempts?: number
     status?: 'active' | 'completed' | 'cancelled' | 'error'
     lastError?: string
-  }): Promise<SessionOpsRecord> {
+  }): Promise<SessionOpsRecord | undefined> {
+    if (!isWeComGroupSession(input.sessionId)) return undefined
     const now = Date.now()
     const existing = this.getRecord(input.sessionId)
     const record = existing ?? baseRecord(input.sessionId)
@@ -242,6 +293,7 @@ export class SessionOpsStore {
   }
 
   async onEvent(sessionId: string, event: SessionEvent): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     applyEvent(record, event)
     this.setRecord(sessionId, record)
@@ -249,10 +301,86 @@ export class SessionOpsStore {
   }
 
   async onDisposed(sessionId: string): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
+    if (this.getRecord(sessionId) === undefined) return
+    // 会话关闭不是会话活动，不能把“最近活动”改成关闭时间；这里只负责把此前的增量刷盘。
+    await this.persist()
+  }
+
+  /** 删除不再属于日志分析台账的投影（例如历史遗留的子 Agent 会话）。 */
+  async remove(sessionId: string, options?: { persist?: boolean }): Promise<void> {
+    if (this.getRecord(sessionId) === undefined) return
+    this.records.delete(sessionId)
+    this.dirty.delete(sessionId)
+    this.removed.add(sessionId)
+    // 删除必须同步刷新兼容 JSON，避免重启迁移把旧投影重新写回 SQLite。
+    this.lastJsonWrite = -Infinity
+    if (options?.persist !== false) await this.persist()
+  }
+
+  /**
+   * 用轻量来源（例如投影缓存里的首条消息）补齐历史记录缺失的工单绑定。
+   * 只填空缺字段，不覆盖运营已维护的绑定；完整事件回放仍由 hydrate 负责
+   * 刷新状态和计数。
+   */
+  async backfillRegistration(
+    sessionId: string,
+    registration: SessionRegistration,
+    options?: { persist?: boolean },
+  ): Promise<boolean> {
+    if (!isWeComGroupSession(sessionId)) return false
     const record = this.getRecord(sessionId)
-    if (record === undefined) return
-    record.updatedAt = Date.now()
+    if (record === undefined) return false
+    let changed = false
+    if (record.responsiblePerson === undefined && registration.responsiblePerson !== undefined) {
+      record.responsiblePerson = registration.responsiblePerson
+      changed = true
+    }
+    if (record.responsibleGroup === undefined && registration.responsibleGroup !== undefined) {
+      record.responsibleGroup = registration.responsibleGroup
+      changed = true
+    }
+    if (record.directory === undefined && registration.directory !== undefined) {
+      record.directory = registration.directory
+      changed = true
+    }
+    if (record.problemDescription === undefined && registration.problemDescription !== undefined) {
+      record.problemDescription = registration.problemDescription
+      changed = true
+    }
+    if (record.rawFirstMessage === undefined && registration.rawMessage) {
+      record.rawFirstMessage = registration.rawMessage
+      changed = true
+    }
+    if (record.firstWecomSenderId === undefined && record.rawFirstMessage !== undefined) {
+      const sender = firstWecomSenderId(record.rawFirstMessage)
+      if (sender !== undefined) {
+        record.firstWecomSenderId = sender
+        changed = true
+      }
+    }
+    if (record.directory !== undefined && record.problemDescription !== undefined) {
+      if (record.registrationStatus !== 'registered') {
+        record.registrationStatus = 'registered'
+        changed = true
+      }
+      if (record.ticketStatus === 'new' || record.ticketStatus === 'waiting-material') {
+        record.ticketStatus = 'analyzing'
+        changed = true
+      }
+      if (record.labelSource === 'system' && record.issueLabels.includes('INFO_MISSING')) {
+        record.issueLabels = validIssueLabels(record.issueLabels.filter(label => label !== 'INFO_MISSING'))
+        changed = true
+      }
+    }
+    if (!changed) return false
     this.setRecord(sessionId, record)
+    if (options?.persist !== false) await this.persist()
+    return true
+  }
+
+  /** 落盘以 `persist: false` 批量累积的台账更新。 */
+  async flush(): Promise<void> {
     await this.persist()
   }
 
@@ -272,6 +400,7 @@ export class SessionOpsStore {
   }
 
   async bindRegistration(sessionId: string, registration: { responsiblePerson?: string; responsibleGroup?: string; directory?: string; problemDescription?: string }): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.responsiblePerson = registration.responsiblePerson
     record.responsibleGroup = registration.responsibleGroup
@@ -289,6 +418,7 @@ export class SessionOpsStore {
     materializedPath?: string,
     materializationMode?: string,
   ): Promise<void> {
+    if (!isWeComGroupSession(sessionId)) return
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.rulePackage = rulePackage
     if (materializedPath !== undefined) (record as MutableSessionOpsRecord & { ruleMaterializedPath?: string }).ruleMaterializedPath = materializedPath
@@ -323,15 +453,52 @@ export class SessionOpsStore {
   }
 
   async recordFeedback(sessionId: string, feedback: WeComFeedbackRecord): Promise<SessionOpsRecord> {
+    if (!isWeComGroupSession(sessionId)) throw new Error(`Session not found: ${sessionId}`)
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.feedbacks = [...record.feedbacks, {
       ...feedback,
       reasons: [...feedback.reasons],
     }].slice(-100)
-    record.updatedAt = Math.max(record.updatedAt, feedback.createdAt)
+    // 日志分析会话的“最近活动”只表示最后一条会话事件；修复会话仍按运营活动推进。
+    if (record.sessionType === 'repair') record.updatedAt = Math.max(record.updatedAt, feedback.createdAt)
     this.setRecord(sessionId, record)
     await this.persist()
     return cloneRecord(record)
+  }
+
+  /**
+   * 用完整会话日志重算台账中的运行态字段。
+   * 细节页只在按需读取 zstd 后调用，因此不需要为历史会话常驻回放日志。
+   */
+  async refreshSessionRuntime(
+    sessionId: string,
+    header: SessionHeader,
+    events: readonly SessionEvent[],
+    options?: { readonly live?: boolean },
+  ): Promise<boolean> {
+    const record = this.getRecord(sessionId)
+    if (record === undefined || record.sessionType !== 'log_analysis') return false
+    const derived = baseRecord(sessionId, header)
+    for (const event of events) applyEvent(derived, event)
+    // 实时事件可能已经产生比这份日志快照更新的活动，不能用旧快照回退。
+    if (options?.live === true && record.updatedAt > derived.updatedAt) return false
+    let changed = false
+    if (record.status !== derived.status) {
+      record.status = derived.status
+      changed = true
+    }
+    if (record.turns !== derived.turns) {
+      record.turns = derived.turns
+      changed = true
+    }
+    if (record.updatedAt !== derived.updatedAt) {
+      record.updatedAt = derived.updatedAt
+      changed = true
+    }
+    if (!changed) return false
+    this.setRecord(sessionId, record)
+    await this.persist()
+    return true
   }
 
   /**
@@ -417,15 +584,19 @@ export class SessionOpsStore {
         }
         this.archive.exec('BEGIN IMMEDIATE')
         try {
+          this.archive.exec("DELETE FROM session_ops WHERE session_id NOT LIKE 'wecom-v2-group-%'")
           const save = this.archive.prepare(this.migrating
             ? 'INSERT OR IGNORE INTO session_ops(session_id,record_json) VALUES(?,?)'
             : 'INSERT INTO session_ops(session_id,record_json) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record_json=excluded.record_json')
+          const remove = this.archive.prepare('DELETE FROM session_ops WHERE session_id=?')
+          for (const id of this.removed) remove.run(id)
           for (const id of this.dirty) {
             const record = this.records.get(id)
             if (record) save.run(id, JSON.stringify(record))
           }
           this.archive.exec('COMMIT')
           this.dirty.clear()
+          this.removed.clear()
           if (this.migrating) {
             for (const id of this.records.keys()) {
               const row = this.archive.prepare('SELECT record_json FROM session_ops WHERE session_id=?').get(id)
@@ -468,7 +639,8 @@ function preserveOperationalBindings(record: MutableSessionOpsRecord, previous: 
   record.feedbacks = previous.feedbacks.map(feedback => ({ ...feedback, reasons: [...feedback.reasons] }))
   if (previous.registrationStatus === 'registered' && previous.directory && previous.problemDescription) {
     record.registrationStatus = 'registered'
-    if (record.ticketStatus === 'waiting-material') record.ticketStatus = previous.ticketStatus
+    // 工单状态是运营跟进字段，日志回放只重建运行态，不能覆盖运营维护的结果。
+    record.ticketStatus = previous.ticketStatus
     if (record.labelSource === 'system') {
       record.issueLabels = validIssueLabels(record.issueLabels.filter(label => label !== 'INFO_MISSING'))
     }
@@ -579,6 +751,7 @@ function matches(record: SessionOpsRecord, options: FilterOptions, q: string | u
   if (options.owner !== undefined && (record.sessionType === 'repair' ? record.firstWecomSenderId : record.responsiblePerson) !== options.owner) return false
   if (options.group !== undefined && (record.sessionType === 'repair' ? record.repairGroupId : record.responsibleGroup) !== options.group) return false
   if (options.directory !== undefined && record.directory !== options.directory) return false
+  if (options.rulePackage !== undefined && record.rulePackage !== options.rulePackage) return false
   if (options.status !== undefined && record.status !== options.status) return false
   if (options.tag !== undefined && !record.issueLabels.includes(options.tag)) return false
   if (options.from !== undefined && record.createdAt < options.from) return false
