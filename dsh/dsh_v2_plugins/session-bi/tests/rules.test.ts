@@ -24,16 +24,16 @@ describe('RulePackageStore', () => {
       await records.initialize()
       const rules = new RulePackageStore(join(root, 'packages'), workspace, join(root, 'analysis'), records)
       await rules.initialize()
-      const prepared = await rules.prepareWebSession('web-session', '目录：Q2026112601073；问题：备份失败')
+      const prepared = await rules.prepareWebSession('wecom-v2-group-web-session', '目录：Q2026112601073；问题：备份失败')
       expect(prepared?.materializationMode).toBe('linked')
-      expect(rules.sessionTask('web-session')).toMatchObject({ directory: await realpath(task), materializedPath: prepared?.materializedPath })
+      expect(rules.sessionTask('wecom-v2-group-web-session')).toMatchObject({ directory: await realpath(task), materializedPath: prepared?.materializedPath })
       // 提示词必须讲清 rule_inventory / rule_read 以 knowledge/ 为根，避免 agent 把
       // knowledge/ 再拼一遍，读出 knowledge/knowledge/logs/INDEX.md 这类不存在的路径。
       expect(prepared?.prompt).toContain('rule_inventory / rule_read 的路径已经以该 knowledge/ 目录为根')
       expect(prepared?.prompt).toContain('不要再写 knowledge/ 前缀')
       expect(await readFile(join(prepared!.materializedPath!, 'AGENTS.md'), 'utf8')).toContain('# Rules')
-      await expect(rules.prepareWebSession('outside', '目录：Q2026112601074；问题：备份失败')).rejects.toThrow()
-      expect(records.get('outside')).toBeUndefined()
+      await expect(rules.prepareWebSession('wecom-v2-group-outside', '目录：Q2026112601074；问题：备份失败')).rejects.toThrow()
+      expect(records.get('wecom-v2-group-outside')).toBeUndefined()
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -55,16 +55,16 @@ describe('RulePackageStore', () => {
       )
       await rules.initialize()
 
-      await rules.prepareWebSession('owner-session', '目录：Q2026091200031；问题：scp 网口未连接')
+      await rules.prepareWebSession('wecom-v2-group-owner-session', '目录：Q2026091200031；问题：scp 网口未连接')
 
-      expect(records.get('owner-session')).toMatchObject({
+      expect(records.get('wecom-v2-group-owner-session')).toMatchObject({
         directory: await realpath(task),
         problemDescription: 'scp 网口未连接',
         responsiblePerson: '陈怀86893',
         registrationStatus: 'registered',
       })
-      await records.hydrate('owner-session', { id: 'owner-session', createdAt: 1 } as never, [])
-      expect(records.get('owner-session')).toMatchObject({
+      await records.hydrate('wecom-v2-group-owner-session', { id: 'wecom-v2-group-owner-session', createdAt: 1 } as never, [])
+      expect(records.get('wecom-v2-group-owner-session')).toMatchObject({
         responsiblePerson: '陈怀86893',
         registrationStatus: 'registered',
       })
@@ -92,26 +92,26 @@ describe('RulePackageStore', () => {
       const rules = new RulePackageStore(packageRoot, workspace, analysisRoot, records)
       await rules.initialize()
 
-      const prepared = await rules.prepareSession('session-test', undefined, task)
+      const prepared = await rules.prepareSession('wecom-v2-group-session-test', undefined, task)
       expect(prepared.key).toBe('workspace-default@1.0.0')
       expect(prepared.materializationMode).toBe('linked')
       expect(await readFile(join(packageRoot, 'workspace-default', '1.0.0', 'AGENTS.md'), 'utf8')).toContain('# Rules')
       expect(await readFile(join(packageRoot, 'workspace-default', '1.0.0', 'workflows', '01-identify.md'), 'utf8')).toContain('# Identify')
-      expect(records.get('session-test')?.rulePackage).toBe('workspace-default@1.0.0')
-      await records.bindRegistration('session-test', {
+      expect(records.get('wecom-v2-group-session-test')?.rulePackage).toBe('workspace-default@1.0.0')
+      await records.bindRegistration('wecom-v2-group-session-test', {
         responsiblePerson: '张三', responsibleGroup: 'HCI 二组', directory: task,
         problemDescription: 'Nacos 服务器迁移失败',
       })
-      await records.onEvent('session-test', {
+      await records.onEvent('wecom-v2-group-session-test', {
         type: 'user/message', time: Date.now(),
         data: {
           content: [{ type: 'text', text: '[WeCom log task directory: "Q2026010100001"]\nNacos 服务器迁移失败' }],
           source: { kind: 'user', rpcId: 'wecom' },
         },
       } as never)
-      expect(records.get('session-test')?.registrationStatus).toBe('registered')
-      await records.hydrate('session-test', {
-        id: 'session-test', version: 4, createdAt: 1, isSeeded: false,
+      expect(records.get('wecom-v2-group-session-test')?.registrationStatus).toBe('registered')
+      await records.hydrate('wecom-v2-group-session-test', {
+        id: 'wecom-v2-group-session-test', version: 4, createdAt: 1, isSeeded: false,
       } as never, [{
         type: 'user/message', time: 2,
         data: {
@@ -119,7 +119,7 @@ describe('RulePackageStore', () => {
           source: { kind: 'user', rpcId: 'wecom-replay' },
         },
       }] as never)
-      expect(records.get('session-test')).toMatchObject({
+      expect(records.get('wecom-v2-group-session-test')).toMatchObject({
         registrationStatus: 'registered', responsiblePerson: '张三',
         responsibleGroup: 'HCI 二组', directory: task,
         rulePackage: 'workspace-default@1.0.0',
@@ -148,9 +148,9 @@ describe('RulePackageStore', () => {
       })
       const summary = await rules.importZipRulePackage('hci-diagnosis', '2.0.0', zip, 'uploaded')
       expect(summary.source).toBe('zip-upload')
-      const prepared = await rules.prepareSession('session-zip', 'hci-diagnosis@2.0.0')
+      const prepared = await rules.prepareSession('wecom-v2-group-session-zip', 'hci-diagnosis@2.0.0')
       expect(prepared.prompt).toContain('# Uploaded rules')
-      expect(records.get('session-zip')?.rulePackage).toBe('hci-diagnosis@2.0.0')
+      expect(records.get('wecom-v2-group-session-zip')?.rulePackage).toBe('hci-diagnosis@2.0.0')
       expect((await rules.updateRulePackageDescription('hci-diagnosis@2.0.0', 'edited')).description).toBe('edited')
       const archive = await rules.exportRulePackage('hci-diagnosis@2.0.0')
       expect(Object.keys(unzipSync(archive))).toEqual(expect.arrayContaining(['AGENTS.md', 'workflows/01-identify.md', 'knowledge/logs/INDEX.md', 'assets/fixed.py', 'assets/diskchecker.py', 'assets/raidfw.json', 'manifest.json']))
@@ -179,8 +179,8 @@ describe('RulePackageStore', () => {
         }))
       }
       await rules.setDefaultRulePackage('hci-diagnosis@1.7.0-rc.1')
-      const first = await rules.prepareSession('session-v161', 'hci-diagnosis@1.6.1-rc.1', task)
-      const second = await rules.prepareSession('session-v170', undefined, task)
+      const first = await rules.prepareSession('wecom-v2-group-session-v161', 'hci-diagnosis@1.6.1-rc.1', task)
+      const second = await rules.prepareSession('wecom-v2-group-session-v170', undefined, task)
       expect(first.key).toBe('hci-diagnosis@1.6.1-rc.1')
       expect(second.key).toBe('hci-diagnosis@1.7.0-rc.1')
       expect(first.materializedPath).not.toBe(second.materializedPath)

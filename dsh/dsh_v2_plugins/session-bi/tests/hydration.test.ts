@@ -50,10 +50,10 @@ describe('syncPersistedSessions', () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-sync-revision-'))
     const store = new SessionOpsStore(join(root, 'records.json'), 10)
     try {
-      await store.hydrate('s1', header('s1'), [], { revision: 'rev-1', version: SESSION_RECORD_VERSION })
+      await store.hydrate('wecom-v2-group-s1', header('wecom-v2-group-s1'), [], { revision: 'rev-1', version: SESSION_RECORD_VERSION })
       let inspectCalls = 0
       const persistence: SessionPersistenceCompat = {
-        list: async () => [{ header: header('s1'), revision: 'rev-1' }],
+        list: async () => [{ header: header('wecom-v2-group-s1'), revision: 'rev-1' }],
         inspect: async () => {
           inspectCalls += 1
           return { meta: header('s1'), events: [] }
@@ -62,10 +62,10 @@ describe('syncPersistedSessions', () => {
       const unchanged = await syncPersistedSessions(store, persistence)
       expect(unchanged).toMatchObject({ hydrated: 0, skipped: 1, failed: 0 })
       expect(inspectCalls).toBe(0)
-      expect(store.get('s1')?.hydrationRevision).toBe('rev-1')
+      expect(store.get('wecom-v2-group-s1')?.hydrationRevision).toBe('rev-1')
 
       const changed = await syncPersistedSessions(store, {
-        list: async () => [{ header: header('s1'), revision: 'rev-2' }],
+        list: async () => [{ header: header('wecom-v2-group-s1'), revision: 'rev-2' }],
         inspect: async () => {
           inspectCalls += 1
           return { meta: header('s1'), events: [{ type: 'turn/start', time: 20, data: { turn: 1 } }] as never }
@@ -73,7 +73,7 @@ describe('syncPersistedSessions', () => {
       })
       expect(changed).toMatchObject({ hydrated: 1, skipped: 0, failed: 0 })
       expect(inspectCalls).toBe(1)
-      expect(store.get('s1')).toMatchObject({ hydrationRevision: 'rev-2', turns: 1, updatedAt: 20 })
+      expect(store.get('wecom-v2-group-s1')).toMatchObject({ hydrationRevision: 'rev-2', turns: 1, updatedAt: 20 })
     } finally {
       await store.close()
       await rm(root, { recursive: true, force: true })
@@ -84,10 +84,10 @@ describe('syncPersistedSessions', () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-sync-version-'))
     const store = new SessionOpsStore(join(root, 'records.json'), 10)
     try {
-      await store.hydrate('s1', header('s1'), [], { revision: 'rev-1', version: SESSION_RECORD_VERSION - 1 })
+      await store.hydrate('wecom-v2-group-s1', header('wecom-v2-group-s1'), [], { revision: 'rev-1', version: SESSION_RECORD_VERSION - 1 })
       let inspectCalls = 0
       const result = await syncPersistedSessions(store, {
-        list: async () => [{ header: header('s1'), revision: 'rev-1' }],
+        list: async () => [{ header: header('wecom-v2-group-s1'), revision: 'rev-1' }],
         inspect: async () => {
           inspectCalls += 1
           return { meta: header('s1'), events: [] }
@@ -95,7 +95,7 @@ describe('syncPersistedSessions', () => {
       })
       expect(result).toMatchObject({ hydrated: 1, skipped: 0 })
       expect(inspectCalls).toBe(1)
-      expect(store.get('s1')?.hydrationVersion).toBe(SESSION_RECORD_VERSION)
+      expect(store.get('wecom-v2-group-s1')?.hydrationVersion).toBe(SESSION_RECORD_VERSION)
     } finally {
       await store.close()
       await rm(root, { recursive: true, force: true })
@@ -108,7 +108,7 @@ describe('syncPersistedSessions', () => {
     await writeFile(file, JSON.stringify({
       version: 1,
       records: [{
-        sessionId: 'legacy', sessionType: 'log_analysis',
+        sessionId: 'wecom-v2-group-legacy', sessionType: 'log_analysis',
         createdAt: 1, updatedAt: 100, status: 'completed',
         registrationStatus: 'invalid', ticketStatus: 'waiting-material',
         issueLabels: ['INFO_MISSING'], labelSource: 'system', feedbacks: [],
@@ -121,7 +121,7 @@ describe('syncPersistedSessions', () => {
       await store.initialize()
       let inspectCalls = 0
       const result = await syncPersistedSessions(store, {
-        list: async () => [{ header: header('legacy'), revision: 'rev-1' }],
+        list: async () => [{ header: header('wecom-v2-group-legacy'), revision: 'rev-1' }],
         inspect: async () => {
           inspectCalls += 1
           throw new Error('log unavailable')
@@ -129,7 +129,7 @@ describe('syncPersistedSessions', () => {
       }, { projectionCache: cacheWithFirstMessage(WECOM_TEXT) })
       expect(result).toMatchObject({ hydrated: 0, skipped: 1, backfilled: 1, failed: 0 })
       expect(inspectCalls).toBe(0)
-      expect(store.get('legacy')).toMatchObject({
+      expect(store.get('wecom-v2-group-legacy')).toMatchObject({
         directory: '/data/tickets/Q2026121600818',
         problemDescription: '备份失败',
         registrationStatus: 'registered',
@@ -153,11 +153,11 @@ describe('syncPersistedSessions', () => {
     try {
       let inspectCalls = 0
       const result = await syncPersistedSessions(store, {
-        list: async () => [{ header: header('new'), revision: 'rev-new' }],
+        list: async () => [{ header: header('wecom-v2-group-new'), revision: 'rev-new' }],
         inspect: async () => {
           inspectCalls += 1
           return {
-            meta: header('new'),
+            meta: header('wecom-v2-group-new'),
             events: [
               { type: 'turn/start', time: 100, data: { turn: 1 } },
               { type: 'turn/end', time: 180, data: { reason: { kind: 'completed' } } },
@@ -167,7 +167,7 @@ describe('syncPersistedSessions', () => {
       })
       expect(result).toMatchObject({ hydrated: 1, skipped: 0, failed: 0 })
       expect(inspectCalls).toBe(1)
-      expect(store.get('new')).toMatchObject({ status: 'completed', turns: 1, updatedAt: 180 })
+      expect(store.get('wecom-v2-group-new')).toMatchObject({ status: 'completed', turns: 1, updatedAt: 180 })
     } finally {
       await store.close()
       await rm(root, { recursive: true, force: true })
@@ -178,28 +178,28 @@ describe('syncPersistedSessions', () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-sync-force-'))
     const store = new SessionOpsStore(join(root, 'records.json'), 10)
     try {
-      await store.onCreated('s1', header('s1'))
-      await store.bindRegistration('s1', { directory: '/data/tickets/Q1', problemDescription: '备份失败' })
-      await store.updateTicket('s1', { status: 'resolved', nextAction: '继续观察' })
-      await store.recordFeedback('s1', { rating: 'accurate', reasons: [], createdAt: 50 })
+      await store.onCreated('wecom-v2-group-s1', header('wecom-v2-group-s1'))
+      await store.bindRegistration('wecom-v2-group-s1', { directory: '/data/tickets/Q1', problemDescription: '备份失败' })
+      await store.updateTicket('wecom-v2-group-s1', { status: 'resolved', nextAction: '继续观察' })
+      await store.recordFeedback('wecom-v2-group-s1', { rating: 'accurate', reasons: [], createdAt: 50 })
       // 模拟数据库里已有同步基准，但运行态仍为空/过期的旧记录。
-      await store.hydrate('s1', header('s1'), [], { revision: 'rev-1', version: SESSION_RECORD_VERSION })
-      expect(store.get('s1')).toMatchObject({ status: 'active', turns: 0, updatedAt: 1 })
+      await store.hydrate('wecom-v2-group-s1', header('wecom-v2-group-s1'), [], { revision: 'rev-1', version: SESSION_RECORD_VERSION })
+      expect(store.get('wecom-v2-group-s1')).toMatchObject({ status: 'active', turns: 0, updatedAt: 1 })
       const events = [
         { type: 'turn/start', time: 100, data: { turn: 1 } },
         { type: 'turn/end', time: 180, data: { reason: { kind: 'completed' } } },
       ] as never
       const result = await syncPersistedSessions(store, {
-        list: async () => [{ header: header('s1'), revision: 'rev-1' }],
+        list: async () => [{ header: header('wecom-v2-group-s1'), revision: 'rev-1' }],
         inspect: async () => ({ meta: header('s1'), events }),
       }, { force: true })
       expect(result).toMatchObject({ hydrated: 1, skipped: 0, total: 1, processed: 1, nextOffset: 1, done: true })
-      expect(store.get('s1')).toMatchObject({
+      expect(store.get('wecom-v2-group-s1')).toMatchObject({
         status: 'completed', turns: 1, updatedAt: 180,
         directory: '/data/tickets/Q1', problemDescription: '备份失败',
         ticketStatus: 'resolved', nextAction: '继续观察',
       })
-      expect(store.get('s1')?.feedbacks).toHaveLength(1)
+      expect(store.get('wecom-v2-group-s1')?.feedbacks).toHaveLength(1)
     } finally {
       await store.close()
       await rm(root, { recursive: true, force: true })
@@ -210,12 +210,12 @@ describe('syncPersistedSessions', () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-sync-page-'))
     const store = new SessionOpsStore(join(root, 'records.json'), 10)
     try {
-      const listed = ['a', 'b', 'c'].map(id => ({ header: header(id), revision: `rev-${id}` }))
+      const listed = ['a', 'b', 'c'].map(id => ({ header: header(`wecom-v2-group-${id}`), revision: `rev-${id}` }))
       const inspected: string[] = []
       const persistence: SessionPersistenceCompat = {
         list: async () => listed,
         inspect: async id => {
-          inspected.push(String(id))
+          inspected.push(String(id).replace('wecom-v2-group-', ''))
           return { meta: header(String(id)), events: [] }
         },
       }
@@ -236,16 +236,16 @@ describe('syncPersistedSessions', () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-sync-live-'))
     const store = new SessionOpsStore(join(root, 'records.json'), 10)
     try {
-      await store.onCreated('live', header('live'))
+      await store.onCreated('wecom-v2-group-live', header('wecom-v2-group-live'))
       const result = await syncPersistedSessions(store, {
-        list: async () => [{ header: header('live'), revision: 'rev-live' }],
+        list: async () => [{ header: header('wecom-v2-group-live'), revision: 'rev-live' }],
         inspect: async () => ({
           meta: header('live'),
           events: [{ type: 'turn/start', time: 100, data: { turn: 1 } }] as never,
         }),
-      }, { force: true, isLive: sessionId => sessionId === 'live' })
+      }, { force: true, isLive: sessionId => sessionId === 'wecom-v2-group-live' })
       expect(result).toMatchObject({ hydrated: 0, skipped: 1, done: true })
-      expect(store.get('live')).toMatchObject({ status: 'active', turns: 0, updatedAt: 1 })
+      expect(store.get('wecom-v2-group-live')).toMatchObject({ status: 'active', turns: 0, updatedAt: 1 })
     } finally {
       await store.close()
       await rm(root, { recursive: true, force: true })
@@ -256,13 +256,13 @@ describe('syncPersistedSessions', () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-sync-subagent-'))
     const store = new SessionOpsStore(join(root, 'records.json'), 10)
     try {
-      await store.onCreated('parent', header('parent'))
-      await store.onCreated('child', header('child', { origin: 'subagent', delegationDepth: 1 }))
+      await store.onCreated('wecom-v2-group-parent', header('wecom-v2-group-parent'))
+      await store.onCreated('wecom-v2-group-child', header('wecom-v2-group-child', { origin: 'subagent', delegationDepth: 1 }))
       const inspected: string[] = []
       const result = await syncPersistedSessions(store, {
         list: async () => [
-          { header: header('parent'), revision: 'rev-parent' },
-          { header: header('child', { origin: 'subagent', delegationDepth: 1 }), revision: 'rev-child' },
+          { header: header('wecom-v2-group-parent'), revision: 'rev-parent' },
+          { header: header('wecom-v2-group-child', { origin: 'subagent', delegationDepth: 1 }), revision: 'rev-child' },
         ],
         inspect: async id => {
           inspected.push(String(id))
@@ -271,8 +271,8 @@ describe('syncPersistedSessions', () => {
       })
       expect(result).toMatchObject({ hydrated: 0, skipped: 1, excluded: 1, failed: 0 })
       expect(inspected).toEqual([])
-      expect(store.get('child')).toBeUndefined()
-      expect(store.get('parent')).toBeDefined()
+      expect(store.get('wecom-v2-group-child')).toBeUndefined()
+      expect(store.get('wecom-v2-group-parent')).toBeDefined()
     } finally {
       await store.close()
       await rm(root, { recursive: true, force: true })

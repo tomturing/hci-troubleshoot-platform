@@ -96,6 +96,13 @@ const SEARCH_SETTING = /^(?:开启|关闭|true|false|yes|no|on|off|是|否|开|�
  */
 export const SESSION_RECORD_VERSION = 2
 
+/** 会话运营台账只接收企微群根会话及其同群 successor。 */
+export const WECOM_GROUP_SESSION_PREFIX = 'wecom-v2-group-'
+
+export function isWeComGroupSession(sessionId: string): boolean {
+  return sessionId.startsWith(WECOM_GROUP_SESSION_PREFIX)
+}
+
 export interface TaskEnvelope {
   readonly directory: string
   readonly problemDescription: string
