@@ -40,7 +40,7 @@ var contractErrors = map[string]contractError{
 	},
 	"LC-COLLECT-003": {
 		Title:     "打包命令未成功结束",
-		Problem:   "采集已完成，但打包命令未正常结束（退出码非 0）；是否已生成可交付的压缩包，以任务详情中的产物状态为准",
+		Problem:   "采集已完成，但打包命令未正常结束（退出码非 0，常见于节点磁盘写满 ENOSPC/权限不足 EPERM 或 zip 写盘失败）；是否已生成可交付的压缩包，以任务详情中的产物状态为准",
 		Action:    "先在任务详情查看「产物状态」：若显示压缩包已生成且可读，无需重新采集，请按交付环节的提示处理；若确实没有产物，再精简所选专项后重新收集",
 		Layer:     "COLLECT",
 		Component: "acli",
@@ -73,7 +73,7 @@ var contractErrors = map[string]contractError{
 	"LC-ENV-004": {
 		Title:     "磁盘空间不足",
 		Problem:   "磁盘空间不足",
-		Action:    "/sf/data/local 空间不足（采集要求每节点 ≥6GB），请清理后重试。",
+		Action:    "/sf/data/local 空间不足（平台按目标节点数 × 天数 × 专项数保守估算，且不低于 acli 的 6GB 下限），请清理后重试或减少采集范围。",
 		Layer:     "ENV",
 		Component: "hci",
 		Stage:     "S1",
@@ -137,7 +137,7 @@ var contractErrors = map[string]contractError{
 	"LC-EXEC-003": {
 		Title:     "命令返回非零",
 		Problem:   "命令返回非零退出码",
-		Action:    "本次下发被节点拒绝，任务没有开始采集。",
+		Action:    "节点明确拒绝了本次命令（参数/版本类），任务没有开始采集；进度查询的瞬态非零已自动重试，不直接落本码。",
 		Layer:     "EXEC",
 		Component: "acli",
 		Stage:     "S3",

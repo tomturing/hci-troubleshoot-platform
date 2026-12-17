@@ -116,6 +116,7 @@ import {
   hashReport,
   interpretArchiveProbe,
   isP1UploadDelivered,
+  isDeterministicProgressError,
   parseAcliTotalTime,
   type ArchiveVerification,
   type NodeState,
@@ -165,6 +166,10 @@ function normalizeProbe(raw: Partial<ProbeResult> | null | undefined): ProbeResu
 // 前端等待必须覆盖它，否则慢链路下会先报“create 超时”。
 const LOG_COLLECT_CREATE_TIMEOUT_MS = 960000
 const POLL_INTERVAL = 5000
+// 进度查询瞬态失败的容忍上限：连续失败 3 次才判失败，单次失败不写终态。
+const PROGRESS_QUERY_MAX_CONSECUTIVE_ERRORS = 3
+// 每次重试前的退避（毫秒），按连续失败次数取，最后一次直接失败。
+const PROGRESS_QUERY_RETRY_DELAYS_MS = [2000, 5000]
 // 终态任务的低频对账间隔：failed 的节点侧任务可能仍在跑（需要「接管」），
 // 完全停轮询会让接管入口再也不出现；但每 5s 打一次 SSH 也没有必要。
 const TERMINAL_POLL_INTERVAL = 30000
@@ -5662,6 +5667,8 @@ async function pollUntilCollected(
   let baselineHash = baseline
   // 最后一次成功采到的快照：到点后要据此决定"还能不能下结论"，而不是凭空宣布失败。
   let lastSnapshot: ProgressSnapshot | null = null
+  // 进度查询连续失败计数：单次瞬态失败不写终态，连续超过上限才上抛。
+  let consecutiveProgressErrors = 0
   // 预算按**真实时钟**算，把每次 RPC 自己的耗时也算进去。
   // 旧实现是「720 次 × 5s」的想象值，实测每次 `sendAndWait` 约 1~6s，
   // 于是在 72~76 分钟才耗尽，既不是注释写的 1 小时，也没有任何确定性。
@@ -5674,20 +5681,48 @@ async function pollUntilCollected(
       // 这里刻意**不看** sshSessionLost / sshConnected：shell EOF 后 bridge 保留会话，
       // 进度查询仍可用，此时终止轮询等于把能跑完的采集判死。
       if (ws.readyState !== WebSocket.OPEN) throw new Error(BRIDGE_CHANNEL_LOST)
-      const result = await sendAndWait(ws, 'progress', {}, 60000)
-      // bridge 明确报错（如会话已断开）必须立刻上抛：
-      // 早先这里只读 log_data，错误结果会被当成"还没有进度"，面板空转一小时仍显示 0%。
-      if (result.status === 'error') {
-        // 与 create 失败同样处理：先把规范码留住，再由 catch 统一写库。
-        lastNodeErrorCode = String(result.error_code || '')
-        // 会话缺失必须说出真因与正确处置（重连后接管），只回显 bridge 的简短 message
-        // 会把用户推向"重新采集"，而插件单任务互斥必然拒绝。
-        throw new Error(
-          lastNodeErrorCode === 'LC-ENV-006'
-            ? SSH_LOST_MESSAGE
-            : result.message || '节点侧进度查询失败',
-        )
+      let result: any
+      try {
+        result = await sendAndWait(ws, 'progress', {}, 60000)
+      } catch (queryError: any) {
+        // 通道断开属于「结果未知」，交给上层按 outcomeUnknown 处理，不能写成 failed。
+        if (
+          ws.readyState !== WebSocket.OPEN ||
+          String(queryError?.message || '').includes(BRIDGE_CHANNEL_LOST_MESSAGE)
+        ) {
+          throw queryError
+        }
+        // 单次等待超时/发送失败按瞬态进度查询失败进入重试。
+        result = {
+          status: 'error',
+          error_code: 'LC-EXEC-002',
+          message: String(queryError?.message || '节点侧进度查询超时'),
+        }
       }
+      if (result.status === 'error') {
+        const errorCode = String(result.error_code || '')
+        const queryMessage = String(result.message || '节点侧进度查询失败')
+        // 确定性根因（会话缺失/磁盘不足/打包写盘失败/插件执行失败）立即上抛，
+        // 不能拿重试掩盖；其余非零/超时按瞬态失败退避重试（Q2026121600183）。
+        if (isDeterministicProgressError(errorCode)) {
+          lastNodeErrorCode = errorCode
+          throw new Error(errorCode === 'LC-ENV-006' ? SSH_LOST_MESSAGE : queryMessage)
+        }
+        consecutiveProgressErrors++
+        if (consecutiveProgressErrors >= PROGRESS_QUERY_MAX_CONSECUTIVE_ERRORS) {
+          lastNodeErrorCode = errorCode
+          throw new Error(queryMessage)
+        }
+        nodeSyncHint.value = `节点侧进度查询暂时失败（${queryMessage}），正在重试（第 ${consecutiveProgressErrors}/${
+          PROGRESS_QUERY_MAX_CONSECUTIVE_ERRORS - 1
+        } 次）`
+        const retryDelay =
+          PROGRESS_QUERY_RETRY_DELAYS_MS[consecutiveProgressErrors - 1] ?? POLL_INTERVAL
+        await sleep(retryDelay)
+        continue
+      }
+      consecutiveProgressErrors = 0
+      nodeSyncHint.value = ''
       const snapshot = result.log_data as ProgressSnapshot | null
       if (snapshot) {
         // 主流程自己直连 sendAndWait，不走 readNodeSnapshot：这里单独记一次大小。
@@ -5840,9 +5875,16 @@ async function finishP1(task: LogCollectTask, snapshot: ProgressSnapshot | null)
     // 此时既不能说"已归档"（平台没有记录），也不能让用户点重传（包已被插件删除），
     // 只能如实说"正在确认"，把人工核验入口留着。
     deliveryWaitStartedAt = Date.now()
+    const missingArtifactWithoutEvidence =
+      !delivered &&
+      snapshot?.archive_exists === false &&
+      !uploadSeenOf() &&
+      !nodeSuccess
     nodeSyncHint.value = delivered
       ? '采集已完成；节点报告已发送成功，但平台尚未登记交付记录，正在确认日志服务器归档件（最多等待 10 分钟）'
-      : '采集已完成，正在确认日志服务器归档件（最多等待 10 分钟）；压缩包仍在节点时可直接点「上传到平台」经平台中转补交付'
+      : missingArtifactWithoutEvidence
+        ? '采集已结束，但节点上未找到压缩包且没有直传成功证据；正在确认日志服务器归档件（最多等待 10 分钟），核验到前不会标记为已交付'
+        : '采集已完成，正在确认日志服务器归档件（最多等待 10 分钟）；压缩包仍在节点时可直接点「上传到平台」经平台中转补交付'
     startAutoSync(POLL_INTERVAL)
     ElMessage.info(
       delivered ? '节点报告已发送成功，正在等待平台登记交付记录' : '采集已完成，正在确认日志服务器归档件',

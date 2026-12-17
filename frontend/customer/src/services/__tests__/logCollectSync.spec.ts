@@ -10,6 +10,7 @@ import {
   fallbackNodeState,
   hashReport,
   interpretArchiveProbe,
+  isDeterministicProgressError,
   isP1UploadDelivered,
   parseAcliTotalTime,
   resolveOwnership,
@@ -23,7 +24,6 @@ describe('hashReport', () => {
   it('同一份报告指纹稳定', () => {
     expect(hashReport(STALE_REPORT)).toBe(hashReport(STALE_REPORT))
   })
-
   it('报告内容变化即指纹变化（归属判定依赖这一点）', () => {
     expect(hashReport(STALE_REPORT)).not.toBe(hashReport(FRESH_REPORT))
   })
@@ -954,5 +954,19 @@ describe('isP1UploadDelivered P1 收尾放行', () => {
     // 空 upload_state 在证据不足时进入有界等待（见「交付证据有界等待」）。
     expect(isP1UploadDelivered('')).toBe(true)
     expect(isP1UploadDelivered(undefined)).toBe(true)
+  })
+})
+
+describe('isDeterministicProgressError 进度查询失败分类', () => {
+  it('会话缺失/磁盘不足/打包写盘失败/插件执行失败属确定性失败，立即上抛', () => {
+    for (const code of ['LC-ENV-004', 'LC-ENV-006', 'LC-COLLECT-003', 'LC-PLUGIN-010']) {
+      expect(isDeterministicProgressError(code)).toBe(true)
+    }
+  })
+
+  it('泛化非零/超时/空码属瞬态，交给轮询重试而不是立刻写 failed', () => {
+    for (const code of ['LC-EXEC-003', 'LC-EXEC-002', 'LC-EXEC-005', '', null, undefined]) {
+      expect(isDeterministicProgressError(code)).toBe(false)
+    }
   })
 })

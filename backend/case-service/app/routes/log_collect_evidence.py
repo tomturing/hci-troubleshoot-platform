@@ -458,34 +458,77 @@ async def _sync_collect_alerts(
         node_ip=payload.host,
     )
     session = service.repository.session
-    row = await session.execute(
-        text("SELECT detail FROM log_collect_task WHERE task_id = :task_id"),
-        {"task_id": str(task_id)},
-    )
-    raw_detail = row.scalar()
+    row = (
+        await session.execute(
+            text("SELECT detail, error_code, status FROM log_collect_task WHERE task_id = :task_id"),
+            {"task_id": str(task_id)},
+        )
+    ).first()
+    raw_detail = row[0] if row is not None else None
+    existing_error_code = str(row[1] or "") if row is not None else ""
+    existing_status = str(row[2] or "") if row is not None else ""
     detail = dict(raw_detail) if isinstance(raw_detail, dict) else {}
     merged = merge_collect_alerts(
         detail.get("collect_alerts"), fresh, source=path, node_ip=str(payload.host or "")
     )
     previous = detail.get("collect_alerts")
-    if previous == merged or (not previous and not merged):
+    # 节点日志已证明打包写盘失败（非信号中断）时，若任务仍是泛化的 LC-EXEC-003
+    # 或失败但无码，主码应订正为 LC-COLLECT-003：进度查询失败只是症状，根因是
+    # 磁盘/打包失败（Q2026121600183）。只订正这两类，不覆盖其它更具体的上游码。
+    package_failed = any(
+        isinstance(item, dict)
+        and str(item.get("code") or "") == "LC-COLLECT-003"
+        and item.get("interrupted") is not True
+        for item in merged
+    )
+    alerts_unchanged = previous == merged or (not previous and not merged)
+    needs_reconcile = package_failed and (
+        existing_error_code == "LC-EXEC-003"
+        or (existing_status == "failed" and existing_error_code == "")
+    )
+    # 告警未变化但主码仍需订正时必须继续落库：旧任务的历史告警早已入库，
+    # 重传同一份日志会命中 merged == previous，不能因此跳过订正。
+    if alerts_unchanged and not needs_reconcile:
         return
+    reconcile_condition = (
+        ":package_failed AND (error_code = 'LC-EXEC-003' OR "
+        "(status = 'failed' AND COALESCE(error_code, '') = ''))"
+    )
     await session.execute(
         text(
-            """
+            f"""
             UPDATE log_collect_task
-            SET detail = COALESCE(detail, '{}'::jsonb) || jsonb_build_object(
-                    'collect_alerts', CAST(:alerts AS jsonb)),
+            SET detail = COALESCE(detail, '{{}}'::jsonb) || jsonb_build_object(
+                    'collect_alerts', CAST(:alerts AS jsonb))
+                || CASE WHEN {reconcile_condition}
+                    THEN jsonb_build_object('error_code_reconciliation', jsonb_build_object(
+                        'from', COALESCE(error_code, ''),
+                        'to', 'LC-COLLECT-003',
+                        'source', 'collect_alerts',
+                        'at', CURRENT_TIMESTAMP))
+                    ELSE '{{}}'::jsonb END,
+                error_code = CASE WHEN {reconcile_condition}
+                    THEN 'LC-COLLECT-003' ELSE error_code END,
+                error_message = CASE WHEN {reconcile_condition}
+                    THEN :package_failed_message ELSE error_message END,
                 updated_at = CURRENT_TIMESTAMP
             WHERE task_id = :task_id
             """
         ),
-        {"task_id": str(task_id), "alerts": json.dumps(merged, ensure_ascii=False)},
+        {
+            "task_id": str(task_id),
+            "alerts": json.dumps(merged, ensure_ascii=False),
+            "package_failed": package_failed,
+            "package_failed_message": (
+                "节点采集日志显示打包写盘失败（磁盘空间不足/权限不足或压缩包未能生成）；"
+                "请按 LC-COLLECT-003 处置：精简所选专项或清理节点空间后重新收集。"
+            ),
+        },
     )
     await session.commit()
     logger.info(
-        "log_collect.collect_alerts task_id=%s source=%s alert_count=%s trace_id=%s",
-        task_id, path, len(merged), trace_id,
+        "log_collect.collect_alerts task_id=%s source=%s alert_count=%s package_failed=%s trace_id=%s",
+        task_id, path, len(merged), package_failed, trace_id,
     )
 
 

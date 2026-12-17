@@ -221,7 +221,7 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 		// + 插件目录所在分区还有没有空间」。Q2026120200926 的 192.168.20.3 只过了
 		// 前两项，spc 目录是空的，失败被推迟到写入阶段并误报成「专项名不一致」。
 		preflightCfg, _ := EvidenceFor(msg.ExecID)
-		if findings, checked := preflightLogCollectPlugin(ctx, s, preflightCfg, msg.IPs, msg.Modules); len(findings) > 0 {
+		if findings, checked := preflightLogCollectPlugin(ctx, s, preflightCfg, msg.IPs, msg.Modules, msg.DateFrom, msg.DateTo); len(findings) > 0 {
 			code, errType, message := classifyPluginFindings(findings)
 			reportFailureSnapshot(ctx, s, preflightCfg, errType)
 			rejectConfigWithCode(errType, code, message, map[string]any{
@@ -381,6 +381,10 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 				failure = firstNonEmpty(detLine, failure)
 			} else if logCollectModuleMissing(output) {
 				code = logcontract.ErrPlugModuleMissing
+			} else if knownCode, knownReason := classifyLogCollectFailureText(output); knownCode != "" {
+				// create 输出里出现 ENOSPC/EPERM/zip 打包失败等明确根因时，同样不能落成泛化 LC-EXEC-003。
+				code = knownCode
+				failure = firstNonEmpty(knownReason, failure)
 			}
 		} else if detCode, detLine, matched := detectLogCollectCreateOutputError(output); matched {
 			// 第一性原理：acli create 存在「打印明确拒绝原因却返回 exit_code=0」的缺陷
@@ -633,9 +637,17 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 		}
 		status := "ok"
 		code := ""
+		errMsg := errString(err)
 		if err != nil || exitCode != 0 {
 			status = "error"
-			code = logcontract.ExecErrorCode(err, exitCode)
+			var reason string
+			code, reason = classifyLogCollectCommandFailure(output, exitCode, err)
+			if code == "" {
+				code = logcontract.ExecErrorCode(err, exitCode)
+			}
+			if reason != "" {
+				errMsg = reason
+			}
 		} else {
 			outcome = "ok"
 			if !progress.ParseOK {
@@ -658,7 +670,7 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 		models.SendMsg(ws, models.OutMessage{
 			Type: "log_collect_result", CaseID: msg.CaseID, LogAction: action,
 			Status: status, ExitCode: exitCode, LogData: progress, Raw: output, ErrorCode: code,
-			Message: errString(err), TraceID: traceID, CustomUI: cui,
+			Message: errMsg, TraceID: traceID, CustomUI: cui,
 			TicketNo: msg.TicketNo,
 		})
 		// 探测结论必须随进度一起落库：现场问"为什么面板不给上传入口"时，
@@ -687,8 +699,8 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 			// ticket_no 必须落事件：acli 是节点级单任务，同一节点可能同时挂着
 			// 别的工单的采集，事后只能靠它判断这份进度属于谁。
 			"ticket_no": msg.TicketNo, "task_id": msg.ExecID,
-			"exit_code": exitCode,
-			"error":     errString(err), "raw_len": len(output),
+			"exit_code": exitCode, "error_code": code,
+			"error": errMsg, "raw_len": len(output),
 		}
 		// diag 只在探测失败时非空：空值不写，避免每条进度都多一个无意义键。
 		// 走兜底成功时 diag 里仍保留失败那一级的 exit/stderr（形如 stat:exit=127），

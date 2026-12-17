@@ -613,6 +613,28 @@ class TestScopeComponentAttribution:
         # 不再停留在"核验中"
         assert display["phase"] != "verifying"
 
+    def test_package_failure_beats_legacy_exec_003(self):
+        """历史任务仍带泛化 LC-EXEC-003 时，S4 打包失败必须压过 S3 旧归因。"""
+        task = make_task(
+            status="failed",
+            error_code="LC-EXEC-003",
+            error_message="命令返回非零退出码",
+            detail={
+                "collect_alerts": [
+                    {
+                        "code": "LC-COLLECT-003",
+                        "line": "use zip compress dir: /sf/data/x/Q2026121600183, code: 15",
+                        "exit_code": 15,
+                    }
+                ]
+            },
+        )
+        display = derive(task, now=NOW)["display"]
+
+        assert display["fault_attribution"]["code"] == "LC-COLLECT-003"
+        assert display["fault_attribution"]["stage"] == "S4"
+        assert next(s for s in display["stages"] if s["key"] == "S4")["status"] == "failed"
+
     def test_timeout_alert_with_existing_artifact_does_not_break_s4(self):
         """Q2026121000717：zip 143 超时但包已落盘，S4 不能被判失败。
 
