@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 from app.routes.log_collect import _active_task_summary, _owned_task, create_task
 from app.schemas.log_collect import LogCollectTaskCreate
+from app.services.log_collect_script_service import ScriptError
 from app.services.log_collect_service import TaskConflictError
 from fastapi import HTTPException
 
@@ -94,3 +95,54 @@ async def test_create_task_conflict_returns_redacted_active_task():
     assert active_summary["created_by_me"] is True
     assert "origin_node_ip" not in active_summary
     assert "ips" not in active_summary
+
+
+@pytest.mark.asyncio
+async def test_create_task_scans_unmodified_default_scenario_scripts():
+    """未覆写默认场景不下发 spc，但脚本扫描仍必须收到镜像快照条目。"""
+    captured: dict = {}
+
+    class _FakeManifestService:
+        def __init__(self, _session):
+            pass
+
+        async def build_spc_files(self, _modules):
+            return []
+
+        async def effective_items(self, _modules):
+            return [{"action": "script", "path": "asyscol.py", "interpreter": "python"}]
+
+    class _FakeScriptService:
+        def __init__(self, _session):
+            pass
+
+        async def build_script_files(self, spc_files, *, extra_items=None):
+            captured["spc_files"] = spc_files
+            captured["extra_items"] = extra_items
+            raise ScriptError("脚本已停用：asyscol", "conflict")
+
+    payload = LogCollectTaskCreate(
+        case_id="Q2026110302166",
+        origin_node_ip="172.28.24.4",
+        modules=["asyscol"],
+        date_from=date(2026, 11, 18),
+        date_to=date(2026, 11, 18),
+        probe={"catalog_source": "acli_help", "node_modules": ["asyscol"]},
+    )
+    service = SimpleNamespace(
+        repository=SimpleNamespace(session=AsyncMock()),
+        create_task=AsyncMock(),
+    )
+
+    with patch("app.routes.log_collect.verify_case_exists", new=AsyncMock()), patch(
+        "app.routes.log_collect.LogCollectDefaultScenarioService", _FakeManifestService
+    ), patch("app.routes.log_collect.LogCollectScriptService", _FakeScriptService):
+        with pytest.raises(HTTPException) as exc:
+            await create_task(payload, client_id="client-a", service=service)
+
+    assert exc.value.status_code == 409
+    assert captured["spc_files"] == []
+    assert captured["extra_items"] == [
+        {"action": "script", "path": "asyscol.py", "interpreter": "python"}
+    ]
+    service.create_task.assert_not_awaited()

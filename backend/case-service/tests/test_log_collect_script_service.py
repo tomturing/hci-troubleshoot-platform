@@ -15,6 +15,7 @@ from app.services.log_collect_script_service import (
     LogCollectScriptService,
     ScriptError,
     _items_reference,
+    _script_companion_codes,
     _variant_payload,
     baseline_content,
     baseline_scripts,
@@ -131,6 +132,23 @@ def test_items_reference_only_matches_script_action() -> None:
     assert _items_reference(items, "pl_a.py") is True
     assert _items_reference(items, "pl_c.py") is False
     assert _items_reference(None, "pl_a.py") is False
+
+
+def test_items_reference_matches_companion_for_wrapper_script() -> None:
+    """场景只声明 asyscol.py，库里的配套二进制 asyscol 也算被引用与下发。"""
+    items = [{"action": "script", "path": "asyscol.py"}]
+    assert _items_reference(items, "asyscol.py") is True
+    assert _items_reference(items, "asyscol") is True
+    assert _items_reference(items, "asyscol-2.6.8") is False
+    # 只有 action=script 才算脚本引用。
+    assert _items_reference([{"action": "copy", "path": "asyscol.py"}], "asyscol") is False
+
+
+def test_script_companion_codes_derives_same_dir_stem() -> None:
+    assert _script_companion_codes("asyscol.py") == ["asyscol"]
+    assert _script_companion_codes("nested/collect.py") == ["nested/collect"]
+    assert _script_companion_codes("dpcollect") == []
+    assert _script_companion_codes(".hidden.py") == []
 
 
 class _ExplodingSession:
@@ -271,6 +289,77 @@ async def test_build_script_files_does_not_duplicate_binary_payload(monkeypatch)
     blobs = [v for v in (entry.get("content_b64"),) if v]
     blobs += [v["content_b64"] for v in entry["variants"] if v.get("content_b64")]
     assert len(blobs) == 2
+
+
+@pytest.mark.asyncio
+async def test_build_script_files_scans_extra_items_and_companion(monkeypatch) -> None:
+    """未覆写的默认场景不下发 spc，也必须按快照条目扫描脚本与配套二进制。"""
+    import base64
+
+    elf = b"\x7fELF\x02\x01" + b"x" * 100
+
+    class _Row:
+        code = "asyscol"
+        arch = ARCH_X86
+        content = elf
+        content_sha256 = sha256_of(elf)
+        content_bytes = len(elf)
+        revision = 1
+        interpreter = "binary"
+        binary = True
+        name = "asyscol-2.6.8-1217-linux-amd64"
+        enabled = True
+
+    latest = {("asyscol", ARCH_X86): _Row()}
+
+    async def _fake_latest(self):
+        return latest
+
+    monkeypatch.setattr(LogCollectScriptService, "_latest_rows", _fake_latest)
+    service = LogCollectScriptService(session=object())
+    files = await service.build_script_files(
+        [],
+        extra_items=[{"action": "script", "path": "asyscol.py", "interpreter": "python"}],
+    )
+    assert [item["code"] for item in files] == ["asyscol"]
+    assert files[0]["binary"] is True
+    assert base64.b64decode(files[0]["variants"][0]["content_b64"]) == elf
+
+
+@pytest.mark.asyncio
+async def test_assert_scenario_items_rejects_disabled_companion(monkeypatch) -> None:
+    class _Row:
+        code = "asyscol"
+        arch = ARCH_X86
+        enabled = False
+
+    async def _fake_latest(self):
+        return {("asyscol", ARCH_X86): _Row()}
+
+    monkeypatch.setattr(LogCollectScriptService, "_latest_rows", _fake_latest)
+    service = LogCollectScriptService(session=object())
+    with pytest.raises(ScriptError) as exc:
+        await service.assert_scenario_items([{"action": "script", "path": "asyscol.py"}])
+    assert "配套" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_references_include_unmodified_default_snapshot_companion() -> None:
+    """默认场景快照 asyscol.json 引用 asyscol.py，删除库中 asyscol 前必须能反查到。"""
+    class _EmptyResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
+    class _EmptySession:
+        async def execute(self, *_args, **_kwargs):
+            return _EmptyResult()
+
+    service = LogCollectScriptService(session=_EmptySession())  # type: ignore[arg-type]
+    refs = await service.references("asyscol")
+    assert {"kind": "default", "target": "asyscol", "revision": 0} in refs
 
 
 def test_script_max_size_is_8mib_for_text_and_binary() -> None:

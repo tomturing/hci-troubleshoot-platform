@@ -844,13 +844,27 @@ class LogCollectScriptService:
     # ---------- 引用与下发 ----------
 
     async def references(self, code: str) -> list[dict[str, Any]]:
-        """反查引用：默认场景覆写行 + 各自定义场景的最新版本。"""
+        """反查引用：默认场景（覆写行 + 镜像快照）+ 各自定义场景的最新版本。
+
+        ``asyscol`` 这类配套二进制被 ``asyscol.py`` 包装器引用时，按配套关系
+        也算被引用：否则管理员能把正在生效的二进制删掉，下一次任务静默退回旧版。
+        """
         refs: list[dict[str, Any]] = []
 
+        # 局部导入避免与默认场景服务形成模块级环（路由同时导入两者）。
+        from .log_collect_default_scenario_service import catalog_items
+        from .log_collect_spc_catalog import M_WHITELIST
+
         default_rows = (await self.session.execute(select(LogCollectDefaultScenario))).scalars().all()
+        overridden_modules: set[str] = set()
         for row in default_rows:
+            overridden_modules.add(row.module_code)
             if _items_reference(row.items, code):
                 refs.append({"kind": "default", "target": row.module_code, "revision": int(row.revision)})
+        # 未覆写模块走镜像快照：快照同样可能引用脚本（如 asyscol.json → asyscol.py → asyscol）。
+        for module in sorted(M_WHITELIST - overridden_modules):
+            if _items_reference(catalog_items(module), code):
+                refs.append({"kind": "default", "target": module, "revision": 0})
 
         custom_rows = (await self.session.execute(select(LogCollectCustomScenario))).scalars().all()
         latest_custom: dict[str, LogCollectCustomScenario] = {}
@@ -890,6 +904,17 @@ class LogCollectScriptService:
             variants = [row for (row_code, _arch), row in latest.items() if row_code == path]
             if variants and not any(row.enabled for row in variants):
                 raise ScriptError(f"脚本已停用：{path}，请在收集脚本页启用或改选其它脚本", "conflict")
+            # 包装脚本的同目录同名附件（如 asyscol.py 调用同目录 asyscol 二进制）
+            # 同样受启停约束：停用后场景能保存但任务建不出来，问题会被推迟到运行期。
+            for companion in _script_companion_codes(path):
+                companion_variants = [
+                    row for (row_code, _arch), row in latest.items() if row_code == companion
+                ]
+                if companion_variants and not any(row.enabled for row in companion_variants):
+                    raise ScriptError(
+                        f"脚本已停用：{companion}（{path} 的配套文件），请在收集脚本页启用或移除",
+                        "conflict",
+                    )
             if not variants and str(path) not in baseline:
                 free_inputs.append(str(path))
             # 解释器缺省时回填库/基线值：spc 的 interpreter 空着会让 acli 按后缀猜，
@@ -910,14 +935,27 @@ class LogCollectScriptService:
                     item["interpreter"] = interpreter
         return free_inputs
 
-    async def build_script_files(self, spc_files: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """按本次 spc 内容生成需要下发的脚本文件。
+    async def build_script_files(
+        self,
+        spc_files: list[dict[str, Any]],
+        *,
+        extra_items: Iterable[Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """按本次待执行清单与额外条目生成需要下发的脚本文件。
+
+        ``extra_items`` 用于未覆写的默认场景：它们不下发 spc 文件，但场景条目
+        仍然引用了脚本（如 ``asyscol.json`` → ``asyscol.py``），必须与覆写场景
+        走同一套脚本解析与下发规则。
 
         规则（与默认场景同构）：
         - 命中库中最新版本（被覆写的内置脚本 / 平台新增脚本）→ 下发；
         - 未覆写的内置脚本 → **不下发**（节点上本来就是原件，零行为变化）；
         - 未命中库 → 用户自由输入的路径，原样交给 acli，不下发；
-        - 命中但已停用 → 抛错，由调用方挡住任务创建。
+        - 命中但已停用 → 抛错，由调用方挡住任务创建；
+        - 包装脚本的**配套文件**（同目录同名去扩展名，如 ``asyscol.py`` →
+          ``asyscol``）在库中命中时一并下发：节点上 ``asyscol.py`` 只是包装器，
+          真正执行采集的是同目录 ``asyscol`` 二进制，只按 spc 的 path 精确匹配
+          会让云端更新永远落不到节点。
 
         架构变体的下发语义（这是本次新增的核心）：
         同一个 code 的所有架构变体都放进 ``variants``，由 bridge 按**每台目标节点**
@@ -930,6 +968,12 @@ class LogCollectScriptService:
         正文只在 ``variants`` 里出现一次，避免同一批字节重复编码撑大 WS 帧。
         """
         paths: list[str] = []
+
+        def _remember(path: Any) -> None:
+            value = str(path or "").strip()
+            if value and value not in paths:
+                paths.append(value)
+
         for spc in spc_files or []:
             try:
                 parsed = json.loads(str(spc.get("content") or "[]"))
@@ -938,13 +982,29 @@ class LogCollectScriptService:
             if not isinstance(parsed, list):
                 continue
             for entry in parsed:
-                if not isinstance(entry, dict) or entry.get("action") != "script":
-                    continue
-                path = str(entry.get("path") or "").strip()
-                if path and path not in paths:
-                    paths.append(path)
+                if isinstance(entry, dict) and entry.get("action") == "script":
+                    _remember(entry.get("path"))
+        for entry in extra_items or []:
+            action = getattr(entry, "action", None) or (
+                entry.get("action") if isinstance(entry, dict) else None
+            )
+            if action != "script":
+                continue
+            path = getattr(entry, "path", None) or (
+                entry.get("path") if isinstance(entry, dict) else None
+            )
+            _remember(path)
         if not paths:
             return []
+        # 场景清单只声明包装脚本 path，配套二进制在脚本库里以独立 code 维护；
+        # 把同目录同名附件补进下发集合，顺序保持「直接引用脚本在前、配套文件在后」。
+        companion_of: dict[str, str] = {}
+        for path in list(paths):
+            for companion in _script_companion_codes(path):
+                if companion in paths or companion in companion_of:
+                    continue
+                companion_of[companion] = path
+                paths.append(companion)
         latest = await self._latest_rows()
         files: list[dict[str, Any]] = []
         for path in paths:
@@ -956,7 +1016,8 @@ class LogCollectScriptService:
                 continue
             disabled = [row for row in rows if not row.enabled]
             if disabled and len(disabled) == len(rows):
-                raise ScriptError(f"脚本已停用：{path}，无法下发", "conflict")
+                suffix = f"（{companion_of[path]} 的配套文件）" if path in companion_of else ""
+                raise ScriptError(f"脚本已停用：{path}{suffix}，无法下发", "conflict")
             # 任一启用的架构变体被停用都要报出来：静默跳过会让「x86 已停用、
             # arm 仍启用」这种半停用状态在混部集群上变成"部分节点跑旧内容"。
             for row in disabled:
@@ -1019,10 +1080,31 @@ def _variant_payload(row: LogCollectScript) -> dict[str, Any]:
     return payload
 
 
+def _script_companion_codes(path: str) -> list[str]:
+    """包装脚本配套文件的推导：同目录、去掉最后一个扩展名后的同名文件。
+
+    节点上的 ``asyscol.py`` 只是包装器，它调用同目录的 ``asyscol`` 二进制完成采集；
+    场景清单只写 ``action=script path=asyscol.py``，不会声明配套二进制。
+    配套文件的 code 与包装脚本 stem 相同（``asyscol.py`` → ``asyscol``），
+    平台按这个规则把它纳入引用反查与下发集合，避免云端更新被静默忽略。
+    无扩展名的脚本（如 ``dpcollect``）不会推出配套 code。
+    """
+    directory, _, filename = path.rpartition("/")
+    if "." not in filename:
+        return []
+    stem = filename.rsplit(".", 1)[0]
+    if not stem or stem.startswith("."):
+        return []
+    return [f"{directory}/{stem}" if directory else stem]
+
+
 def _items_reference(items: Any, code: str) -> bool:
     if not isinstance(items, list):
         return False
     for item in items:
-        if isinstance(item, dict) and item.get("action") == "script" and str(item.get("path") or "") == code:
+        if not isinstance(item, dict) or item.get("action") != "script":
+            continue
+        path = str(item.get("path") or "")
+        if path == code or code in _script_companion_codes(path):
             return True
     return False

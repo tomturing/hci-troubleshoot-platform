@@ -995,6 +995,9 @@ async def create_task(
     custom_scenario: tuple[UUID, int] | None = None
     config_plan: tuple[str, str, int] | None = None
     config_kind: str | None = None
+    # 脚本引用扫描用的场景条目：未覆写的默认场景不下发 spc 文件，
+    # 但仍必须按平台快照解析 action=script（否则脚本库更新永远到不了节点）。
+    scenario_scan_items: list[dict[str, Any]] = []
     # 「用户选了什么」必须与 modules 分开记录：自定义场景要求 acli `-m core`，
     # modules 会被覆写，再拿它展示就等于把实现细节当用户语义。
     scenario_snapshot: dict[str, Any] | None = None
@@ -1017,6 +1020,7 @@ async def create_task(
             "item_count": int(scenario.item_count or 0),
         }
         items = [item.model_dump() for item in scenario.items]
+        scenario_scan_items = list(items)
         if scenario.source == "spc":
             # spc 不做 {date} 展开：插件按 date_placeholders 与 -d 自行处理。
             # extra_paths 在这里转成 copy 条目，与清单一起下发（不能再走 -p）。
@@ -1095,6 +1099,7 @@ async def create_task(
         try:
             manifest_service = LogCollectDefaultScenarioService(service.repository.session)
             spc_files = await manifest_service.build_spc_files(payload.modules)
+            scenario_scan_items = await manifest_service.effective_items(payload.modules)
         except Exception as exc:  # noqa: BLE001 - 清单读取失败只降级，不能挡住采集
             manifest_degraded = True
             logger.warning(
@@ -1103,8 +1108,11 @@ async def create_task(
                 exc,
             )
             spc_files = []
+            scenario_scan_items = []
 
-    # 脚本库：从即将下发的 spc 里挑出 action=script 的引用，取库中最新版本冻结成本次下发内容。
+    # 脚本库：从本次待执行清单（含未覆写默认场景的镜像快照）里挑出 action=script
+    # 的引用，取库中最新版本冻结成本次下发内容；包装脚本还会带上同目录配套文件
+    # （如 asyscol.py → asyscol），避免只按 path 精确匹配导致云端更新被静默忽略。
     # 未覆写的内置脚本、自由输入路径都不下发（节点上本来就有），与默认场景"零行为变化"一致。
     script_files: list[dict] = []
     try:
@@ -1112,7 +1120,10 @@ async def create_task(
         scan_files = list(spc_files)
         if config_plan and config_kind == "spc":
             scan_files.append({"slot": "core", "content": config_plan[0]})
-        script_files = await script_service.build_script_files(scan_files)
+        script_files = await script_service.build_script_files(
+            scan_files,
+            extra_items=scenario_scan_items,
+        )
     except ScriptError as exc:
         raise HTTPException(
             status_code=409,
