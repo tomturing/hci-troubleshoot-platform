@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, baseRecord, eventText, isDirectUserMessage, parseSessionRegistration, parseTaskEnvelope, shouldPrepareWebTask } from '../src/parser.js'
+import { applyEvent, baseRecord, eventText, isDirectUserMessage, isSubagentSession, parseSessionRegistration, parseTaskEnvelope, parseWeComTaskMessage, shouldPrepareWebTask } from '../src/parser.js'
 
 describe('parseSessionRegistration', () => {
   it('首轮企微发送人 ID 从真实消息恢复且后续发送人不能覆盖', () => {
@@ -44,6 +44,47 @@ describe('parseSessionRegistration', () => {
 })
 
 describe('applyEvent', () => {
+  it('从企微持久目录标记恢复历史会话的工单绑定', () => {
+    const record = baseRecord('wecom-v2-group-legacy')
+    applyEvent(record, {
+      type: 'user/message', time: 100,
+      data: {
+        source: { kind: 'user' },
+        content: [{
+          type: 'text',
+          text: '[WeCom group message from WeCom user abc]\n[WeCom log task directory: "Q2026121600818"; absolute path: "/data/tickets/Q2026121600818"]\n备份失败查原因',
+        }],
+      },
+    } as never)
+    expect(record).toMatchObject({
+      registrationStatus: 'registered',
+      ticketStatus: 'analyzing',
+      directory: '/data/tickets/Q2026121600818',
+      problemDescription: '备份失败查原因',
+    })
+  })
+
+  it('识别带远端区域的企微目录标记并使用本地绝对目录', () => {
+    expect(parseWeComTaskMessage(
+      '[WeCom log task directory: "Q2026121600818"; absolute path: "/data/tickets/Q2026121600818"; region: "my"; remote path: "/sf/tickets/Q2026121600818"]\n备份失败',
+    )).toMatchObject({
+      directory: '/data/tickets/Q2026121600818',
+      problemDescription: '备份失败',
+    })
+    expect(parseWeComTaskMessage('[WeCom log task directory: "Q2026121600818"]\n迁移失败')).toMatchObject({
+      directory: 'Q2026121600818',
+      problemDescription: '迁移失败',
+    })
+    expect(parseWeComTaskMessage('[WeCom log task directory: "Q2026121600818"]')).toBeUndefined()
+  })
+
+  it('子 Agent 会话不作为独立日志分析会话进入台账', () => {
+    expect(isSubagentSession({ origin: 'subagent', delegationDepth: 1 } as never)).toBe(true)
+    expect(isSubagentSession({ delegationDepth: 1 } as never)).toBe(true)
+    expect(isSubagentSession({ delegationDepth: 0 } as never)).toBe(false)
+    expect(isSubagentSession(undefined)).toBe(false)
+  })
+
   it('restores a durable WeCom registration from the Session header', () => {
     const record = baseRecord('session-header', {
       createdAt: 1,
