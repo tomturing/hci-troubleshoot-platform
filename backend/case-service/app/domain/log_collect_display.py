@@ -782,9 +782,12 @@ def archive_verify_state(task: Any, *, now: datetime) -> str:
     # （Q2026121600687）。无论有没有核验快照，都直接判 upload_failed。
     if check is not None and not isinstance(check, Mapping):
         check = None
-    if check is None or check.get("verified") is not True:
-        if not _package_failed_on_node(task) and p1_upload_failed(task):
-            return "upload_failed"
+    if (
+        (check is None or check.get("verified") is not True)
+        and not _package_failed_on_node(task)
+        and p1_upload_failed(task)
+    ):
+        return "upload_failed"
     if check is None:
         return "none"
     if check.get("verified") is True:
