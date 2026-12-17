@@ -71,6 +71,7 @@ export interface LogCollectScriptRevision {
   name: string
   interpreter: string
   content_sha256: string
+  content_md5?: string
   content_bytes: number
   binary?: boolean
   change_note?: string | null
