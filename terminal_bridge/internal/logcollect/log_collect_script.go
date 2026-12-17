@@ -10,7 +10,7 @@ package logcollect
 // 与 spc 的三处差异（这是独立文件而不是复用 slot 抽象的原因）：
 //  1. 目录不同：script/ 与 spc/ 并列，绝不互相覆盖；
 //  2. 文件名不同：spc 是 <slot>.json，脚本是平台给的带扩展名文件名（code）；
-//  3. 体积不同：脚本最大 4MB，超过 argv 单参数 128KB 上限，必须分块追加写入。
+//  3. 体积不同：脚本最大 8MB，超过 argv 单参数 128KB 上限，必须走 stdin 写入。
 //
 // 双架构（2026-12 新增）：同一个 code 可能带 x86_64 与 aarch64 两份二进制。
 // 节点上 `script/<code>` 只有一个路径，因此**每台节点只能收到一份**，
@@ -31,12 +31,8 @@ import (
 )
 
 const (
-	// logCollectScriptMaxBytes 与服务端上限同口径。
-	logCollectScriptMaxBytes = 4 << 20
-	// logCollectScriptChunkBytes 是单次 argv 追加的**原文**字节上限。
-	// MAX_ARG_STRLEN 是 128KB；单引号转义最坏膨胀 4 倍（' → '\''），
-	// 16KB × 4 = 64KB，加上命令外壳仍安全。不要凭"一般脚本没有单引号"调大。
-	logCollectScriptChunkBytes = 16 << 10
+	// logCollectScriptMaxBytes 与服务端上限同口径（8 MiB）。
+	logCollectScriptMaxBytes = 8 << 20
 
 	// 架构常量必须与平台 `ARCH_*` 完全一致（x86_64 / aarch64 / any）。
 	scriptArchAny   = "any"
@@ -80,7 +76,6 @@ type scriptVariant struct {
 type scriptFile struct {
 	Code        string
 	Variant     scriptVariant
-	Content     string
 	SHA256      string
 	Interpreter string
 	Revision    int
@@ -216,43 +211,13 @@ func buildScriptRestoreCommand(target, backup, marker string) string {
 		remote.ShellQuote(marker), remote.ShellQuote(target), remote.ShellQuote(marker))
 }
 
-// buildScriptWriteCommands 生成文本写入命令序列（分块追加 + 校验 + 原子替换）。
+// scriptBinaryWriteSpec 构造脚本写入规格：`cat > tmp` 收 stdin（文本与二进制共用）。
 //
-// 每条命令都包在子 shell 里并带同一套回滚：任一块失败立刻用备份还原，
-// 绝不让"写到一半的脚本"留在节点上（acli 会把它当正常脚本执行）。
-func buildScriptWriteCommands(target, backup, marker, content string) []string {
-	spec := remote.WriteSpec{
-		Path:    target,
-		TmpPath: target + ".tmp",
-		Data:    []byte(content),
-		Size:    int64(len(content)),
-		SHA256:  spcSHA256(content),
-		// 脚本必须可执行：spc 的 0644 是清单文件语义，不能照抄。
-		Mode: "0755",
-	}
-	raw := remote.BuildChunkedArgvWriteCommands(spec, logCollectScriptChunkBytes)
-	// 回滚走脚本自己的还原语义：节点原本没有该文件（created 场景）时，
-	// 备份不存在，必须删掉可能已经 mv 出来的新文件，而不是"什么都不做"。
-	rollback := fmt.Sprintf("%s 2>/dev/null", buildScriptRestoreCommand(target, backup, marker))
-	commands := make([]string, 0, len(raw))
-	for index, command := range raw {
-		step := "write"
-		if index == len(raw)-1 {
-			step = "verify"
-		}
-		commands = append(commands, fmt.Sprintf(
-			"( %s ) || { %s; printf 'SCRIPT_WRITE_FAIL reason=%s_failed\\n'; exit 0; }", command, rollback, step))
-	}
-	return commands
-}
-
-// scriptBinaryWriteSpec 构造二进制写入规格：`cat > tmp` 收 stdin。
-//
-// 为什么二进制绝不能走 printf 分块：BuildChunkedArgvWriteCommands 按 UTF-8
-// **字符**边界切分，ELF 的字节序列不是合法 UTF-8，切分与 shell 引号转义都会
-// 破坏内容；而且 HCI 宿主机是极简系统（无 base64/python3），也没有可用的
-// argv 级转义路径。stdin 是唯一可靠通道，且已有成熟原语（remote.BuildWriteCommand）
-// 与安装包/插件脚本共用同一套「填充 → 校验 → 原子 mv」协议。
+// 为什么脚本统一走 stdin 而不是 printf 分块：8 MiB 文本按 16 KiB 分块会拆成
+// 512 条远端命令，慢链路下必然超出动作预算；二进制更不能走 argv 分块
+// （BuildChunkedArgvWriteCommands 按 UTF-8 字符边界切分，会破坏 ELF 字节序列）。
+// stdin 是唯一可靠通道，且已有成熟原语（remote.BuildWriteCommand）与
+// 安装包/插件脚本共用同一套「填充 → 校验 → 原子 mv」协议。
 //
 // MD5 必须一起算：远端协议的 sha256sum 缺失时会降级到 md5sum，并把比较基线换成
 // 期望 MD5。只填 SHA256 时基线是空串，任何非空摘要都判 digest_mismatch ——
@@ -270,7 +235,7 @@ func scriptBinaryWriteSpec(target, tmpPath string, data []byte) remote.WriteSpec
 	}
 }
 
-// buildScriptBinaryWriteCommand 生成二进制写入的单条远端命令。
+// buildScriptBinaryWriteCommand 生成脚本写入的单条远端命令（文本与二进制共用）。
 func buildScriptBinaryWriteCommand(target, tmpPath string, data []byte) string {
 	return remote.BuildWriteCommand(scriptBinaryWriteSpec(target, tmpPath, data))
 }
@@ -448,7 +413,6 @@ func parseScriptFiles(msg models.InMessage) ([]scriptFile, *spcRejection) {
 		files = append(files, scriptFile{
 			Code:        code,
 			Variant:     primary,
-			Content:     string(primary.Content),
 			SHA256:      primary.SHA256,
 			Interpreter: primary.Interpreter,
 			Revision:    primary.Revision,

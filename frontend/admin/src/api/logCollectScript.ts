@@ -129,12 +129,18 @@ export async function listScripts(): Promise<LogCollectScriptList> {
   }
 }
 
+// 读取详情/历史版本会内联 8MB 级脚本正文，默认 30s 在慢链路上会误判超时。
+const SCRIPT_READ_TIMEOUT_MS = 120_000
+
 export async function getScript(
   code: string,
   revision?: number,
   arch?: LogCollectScriptArch | string,
 ): Promise<LogCollectScriptDetail> {
-  const { data } = await client.get(`${BASE}/detail`, { params: { code, revision, arch } })
+  const { data } = await client.get(`${BASE}/detail`, {
+    params: { code, revision, arch },
+    timeout: SCRIPT_READ_TIMEOUT_MS,
+  })
   return data
 }
 
@@ -151,27 +157,32 @@ export async function getScriptRevision(
   revision: number,
   arch?: LogCollectScriptArch | string,
 ): Promise<LogCollectScriptRevision> {
-  const { data } = await client.get(`${BASE}/revision`, { params: { code, revision, arch } })
+  const { data } = await client.get(`${BASE}/revision`, {
+    params: { code, revision, arch },
+    timeout: SCRIPT_READ_TIMEOUT_MS,
+  })
   return data
 }
 
+const SCRIPT_WRITE_TIMEOUT_MS = 120_000
+
 export async function validateScript(payload: LogCollectScriptSavePayload): Promise<LogCollectScriptValidation> {
-  const { data } = await client.post(`${BASE}/validate`, payload)
+  const { data } = await client.post(`${BASE}/validate`, payload, { timeout: SCRIPT_WRITE_TIMEOUT_MS })
   return data
 }
 
 export async function createScript(payload: LogCollectScriptSavePayload) {
-  const { data } = await client.post(`${BASE}/create`, payload)
+  const { data } = await client.post(`${BASE}/create`, payload, { timeout: SCRIPT_WRITE_TIMEOUT_MS })
   return data
 }
 
 export async function importScript(payload: LogCollectScriptSavePayload) {
-  const { data } = await client.post(`${BASE}/import`, { ...payload, source: 'import' })
+  const { data } = await client.post(`${BASE}/import`, { ...payload, source: 'import' }, { timeout: SCRIPT_WRITE_TIMEOUT_MS })
   return data
 }
 
 export async function saveScript(payload: LogCollectScriptSavePayload) {
-  const { data } = await client.post(`${BASE}/save`, payload)
+  const { data } = await client.post(`${BASE}/save`, payload, { timeout: SCRIPT_WRITE_TIMEOUT_MS })
   return data
 }
 
@@ -179,7 +190,8 @@ export async function saveScript(payload: LogCollectScriptSavePayload) {
  * 二进制变体上传：请求体是原始字节，不是 JSON。
  *
  * 为什么不走 base64 JSON：网关控制面有 1MiB 量级的请求体上限，base64 还要再膨胀
- * 约 1.37 倍，"4MB 以内的 ELF"会在门口就被 413 拦掉，而且报错发生在离事实最远的地方。
+ * 约 1.37 倍，大体积 ELF 会在门口就被 413 拦掉，而且报错发生在离事实最远的地方。
+ * 当前单脚本上限 8MB，网关对 /api/v1/log-collect-scripts/ 整族豁免到 32MB。
  */
 export async function uploadScriptBinary(options: {
   code: string
@@ -198,6 +210,7 @@ export async function uploadScriptBinary(options: {
       change_note: options.change_note ?? undefined,
     },
     headers: { 'Content-Type': 'application/octet-stream' },
+    timeout: SCRIPT_WRITE_TIMEOUT_MS,
   })
   return data
 }

@@ -161,6 +161,9 @@ function normalizeProbe(raw: Partial<ProbeResult> | null | undefined): ProbeResu
     http_code: typeof code === 'number' && Number.isFinite(code) ? code : 0,
   }
 }
+// bridge create 动作预算 900s（多节点 8MiB 脚本写入 + acli 下发接单），
+// 前端等待必须覆盖它，否则慢链路下会先报“create 超时”。
+const LOG_COLLECT_CREATE_TIMEOUT_MS = 960000
 const POLL_INTERVAL = 5000
 // 终态任务的低频对账间隔：failed 的节点侧任务可能仍在跑（需要「接管」），
 // 完全停轮询会让接管入口再也不出现；但每 5s 打一次 SSH 也没有必要。
@@ -4073,7 +4076,7 @@ async function handleStart() {
         // bridge 会把它注入成 `-L 0:Authorization:Bearer <ticket>`
         uploadTicket: p1Ticket || undefined,
       },
-      180000,
+      LOG_COLLECT_CREATE_TIMEOUT_MS,
     )
     // 无论 status 是否 ok 都要留证：exit_code=0 但节点没接单时，
     // 这份输出是唯一能定位 acli 侧真因的物证。兼容旧版 bridge：

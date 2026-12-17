@@ -222,8 +222,8 @@ def test_variant_payload_encodes_binary_as_base64() -> None:
 async def test_build_script_files_does_not_duplicate_binary_payload(monkeypatch) -> None:
     """二进制正文只在 variants 里编码一次：外层重复会让 WS 帧翻倍。
 
-    双架构 4MiB 时，外层 + 两份 variants 共编码三次约为 16MiB，正好顶到
-    uvicorn 默认 ws_max_size，连 JSON 其余字段一起必然超限。
+    双架构 8MiB 时，外层 + 两份 variants 共编码三次约为 32MiB，超过 bridge
+    x/net 默认 32MiB 帧上限；只在 variants 里编码后可压到约 21.4MiB。
     """
     import base64
 
@@ -270,3 +270,17 @@ async def test_build_script_files_does_not_duplicate_binary_payload(monkeypatch)
     blobs = [v for v in (entry.get("content_b64"),) if v]
     blobs += [v["content_b64"] for v in entry["variants"] if v.get("content_b64")]
     assert len(blobs) == 2
+
+
+def test_script_max_size_is_8mib_for_text_and_binary() -> None:
+    """单脚本上限 8MiB：文本与二进制同口径，精确边界通过、+1 拒绝。"""
+    assert MAX_SCRIPT_BYTES == 8 * 1024 * 1024
+    text = "x" * MAX_SCRIPT_BYTES
+    assert len(normalize_content(text).encode("utf-8")) == MAX_SCRIPT_BYTES
+    with pytest.raises(ScriptError):
+        normalize_content("x" * (MAX_SCRIPT_BYTES + 1))
+
+    binary = b"\x7fELF" + b"\x00" * (MAX_SCRIPT_BYTES - 4)
+    assert len(normalize_binary(binary)) == MAX_SCRIPT_BYTES
+    with pytest.raises(ScriptError):
+        normalize_binary(binary + b"\x00")

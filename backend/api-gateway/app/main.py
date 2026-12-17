@@ -151,20 +151,40 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
     """
 
     MAX_REQUEST_SIZE = 1 * 1024 * 1024  # 1MB
+    # 豁免路径默认请求体上限；单个路径可在 EXEMPT_MAX_SIZES 里覆盖。
+    EXEMPT_DEFAULT_MAX_SIZE = 10 * 1024 * 1024  # 10MB
+    # 收集脚本库：单个脚本上限 8MB（与 case-service MAX_SCRIPT_BYTES 同口径），
+    # 文本 create/import/save 走 JSON body（转义后最坏约 2 倍）、二进制变体走原始字节，
+    # 整族豁免到 32MB，避免 8MB 文本在 1MB 默认门禁处被 413 拦掉。
+    SCRIPT_LIBRARY_PREFIX = "/api/v1/log-collect-scripts/"
+    SCRIPT_LIBRARY_MAX_SIZE = 32 * 1024 * 1024  # 32MB
     EXEMPT_PATHS = [
         "/api/conversations/",
         "/api/terminal/",
         # acli 插件规格含完整脚本与附加文件（如 netdoctor 近 1MB 脚本），
         # 保存规格是管理员操作，走管理端 JWT；整族放行到 10MB 上限。
         "/api/v1/acli-plugins/",
-        # 收集脚本的架构二进制变体（x86_64/aarch64）：单个上限 4MB，
-        # 默认 1MB 会先被这里拦掉，表现为"上传二进制变体 413"。
-        "/api/v1/log-collect-scripts/binary",
+        # 收集脚本库（list/detail/create/save/import/binary 整族）：
+        # 单个脚本上限 8MB，默认 1MB 会先被这里拦掉，表现为"保存/上传脚本 413"。
+        SCRIPT_LIBRARY_PREFIX,
         # DSH 技能文件同样是管理员操作（require_admin）：单个技能文件上限 2MB，
         # 默认 1MB 会先被这里拦掉，表现为"保存大脚本 413"。
         "/api/dsh/skills/",
         "/api/dsh-offline/skills/",
     ]
+    EXEMPT_MAX_SIZES = {
+        SCRIPT_LIBRARY_PREFIX: SCRIPT_LIBRARY_MAX_SIZE,
+    }
+
+    @classmethod
+    def _max_request_size(cls, path: str) -> int:
+        """按路径返回请求体上限：默认 1MB、豁免 10MB、收集脚本库 32MB。"""
+        if not any(path.startswith(prefix) for prefix in cls.EXEMPT_PATHS):
+            return cls.MAX_REQUEST_SIZE
+        for prefix, limit in cls.EXEMPT_MAX_SIZES.items():
+            if path.startswith(prefix):
+                return limit
+        return cls.EXEMPT_DEFAULT_MAX_SIZE
 
     async def dispatch(self, request: Request, call_next):
         is_exempt = any(request.url.path.startswith(path) for path in self.EXEMPT_PATHS)
@@ -188,7 +208,7 @@ class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
         if content_length:
             try:
                 size = int(content_length)
-                max_size = 10 * 1024 * 1024 if is_exempt else self.MAX_REQUEST_SIZE
+                max_size = self._max_request_size(request.url.path)
 
                 if size > max_size:
                     logger.warning(

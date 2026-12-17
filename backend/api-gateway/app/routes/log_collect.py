@@ -31,6 +31,9 @@ logger = get_logger("gateway-log-collect")
 
 MAX_CONTROL_PLANE_BODY_BYTES = 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 30.0
+# 创建任务响应会内联 script_files（双架构 8MiB base64 ≈ 21.4MiB），
+# 慢链路上 30s 会把正常创建误判成 503；与前端 createTask 保持 120s。
+CREATE_TASK_TIMEOUT_SECONDS = 120.0
 # 分片合并是 case-service 内的流式落盘，20 GiB 远超声网默认控制面超时。
 MERGE_TIMEOUT_SECONDS = 600.0
 FORWARDED_REQUEST_HEADERS = (
@@ -46,9 +49,13 @@ FORWARDED_REQUEST_HEADERS = (
 FORWARDED_RESPONSE_HEADERS = ("content-type", "cache-control", "etag")
 
 
-def _upstream_timeout(path: str) -> float:
-    """按端点选择超时：仅分片合并需要长超时，其余保持快速失败。"""
-    return MERGE_TIMEOUT_SECONDS if path.endswith("/uploads/complete") else DEFAULT_TIMEOUT_SECONDS
+def _upstream_timeout(path: str, method: str = "GET") -> float:
+    """按端点选择超时：分片合并、任务创建与 21MiB 级响应需要长超时，其余保持快速失败。"""
+    if path.endswith("/uploads/complete"):
+        return MERGE_TIMEOUT_SECONDS
+    if method.upper() == "POST" and path in ("", "/"):
+        return CREATE_TASK_TIMEOUT_SECONDS
+    return DEFAULT_TIMEOUT_SECONDS
 
 
 def _signed_headers(request: Request, client_id: str) -> dict[str, str]:
@@ -91,7 +98,7 @@ async def proxy_log_collect(
 
     url = f"{settings.CASE_SERVICE_URL.rstrip('/')}/api/log-collect/tasks{path}"
     try:
-        async with httpx.AsyncClient(timeout=_upstream_timeout(path)) as client:
+        async with httpx.AsyncClient(timeout=_upstream_timeout(path, request.method)) as client:
             upstream = await client.request(
                 request.method,
                 url,

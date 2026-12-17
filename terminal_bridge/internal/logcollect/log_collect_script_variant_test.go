@@ -226,3 +226,39 @@ func TestScriptArchMapCarriesWrittenVariant(t *testing.T) {
 		t.Fatalf("单槽位架构应从主机级字段回填，实际 %q", got)
 	}
 }
+
+// 8MiB 边界：文本与二进制同口径，精确边界通过、+1 拒绝。
+func TestValidateScriptContentAndBinaryBoundary8MiB(t *testing.T) {
+	if logCollectScriptMaxBytes != 8<<20 {
+		t.Fatalf("脚本上限应为 8MiB，实际 %d", logCollectScriptMaxBytes)
+	}
+	text := "x" + strings.Repeat("a", logCollectScriptMaxBytes-1)
+	if err := validateScriptContent(text); err != nil {
+		t.Fatalf("恰好 8MiB 文本应通过：%v", err)
+	}
+	if err := validateScriptContent(text + "a"); err == nil {
+		t.Fatal("8MiB+1 文本必须拒绝")
+	}
+	binary := append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, logCollectScriptMaxBytes-4)...)
+	if err := validateScriptBinary(binary); err != nil {
+		t.Fatalf("恰好 8MiB 二进制应通过：%v", err)
+	}
+	if err := validateScriptBinary(append(binary, 0)); err == nil {
+		t.Fatal("8MiB+1 二进制必须拒绝")
+	}
+}
+
+// 8MiB 文本脚本走 stdin 单命令，而不是拆成数百条 argv 分块命令。
+func TestScriptWriteUsesStdinSingleCommandForLargeText(t *testing.T) {
+	content := "#!/bin/sh\n" + strings.Repeat("echo a\n", 1<<20)
+	if len(content) < 6<<20 {
+		t.Fatalf("测试样本应大于 6MiB，实际 %d", len(content))
+	}
+	command := buildScriptBinaryWriteCommand("/sf/script/x.sh", "/sf/script/x.sh.tmp", []byte(content))
+	if !strings.Contains(command, "cat > ") {
+		t.Fatal("文本脚本必须走 cat > tmp 的 stdin 通道")
+	}
+	if strings.Contains(command, "printf '%s' ") {
+		t.Fatal("文本脚本不得再走 argv printf 分块")
+	}
+}

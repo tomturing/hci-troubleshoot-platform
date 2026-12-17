@@ -8,6 +8,9 @@
 import { createApiClient } from '@hci/shared'
 
 const client = createApiClient('/api')
+// 创建任务响应可能内联 8MB 级收集脚本（双架构 base64 约 21MB），
+// 默认 30s 在慢链路上会把正常创建误判成超时。
+const CREATE_TASK_TIMEOUT_MS = 120_000
 
 export type LogCollectModule =
   | 'other'
@@ -701,7 +704,7 @@ export const logCollectApi = {
   },
 
   async createTask(payload: LogCollectTaskCreate): Promise<LogCollectTask> {
-    const { data } = await client.post('/log-collect/tasks', payload)
+    const { data } = await client.post('/log-collect/tasks', payload, { timeout: CREATE_TASK_TIMEOUT_MS })
     return data
   },
 

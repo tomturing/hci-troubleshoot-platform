@@ -257,13 +257,16 @@ apiGateway:
     expertReviewerActorId: bundle-factory-expert-reviewer
     securityActorId: bundle-factory-security
     publisherActorId: bundle-factory-publisher
+  # 收集脚本库建任务响应会内联 script_files（双架构 8MiB base64 ≈ 21.4MiB），
+  # 网关需同时缓冲上游响应并回写客户端，256Mi 边际过紧；提到 512Mi 留出
+  # JSON 序列化与并发请求余量。
   resources:
     requests:
       cpu: "50m"
-      memory: "96Mi"
+      memory: "128Mi"
     limits:
       cpu: "500m"
-      memory: "256Mi"
+      memory: "512Mi"
 
 # ======================== Case Service ======================================
 caseService:
@@ -622,13 +625,16 @@ terminalBridge:
     enabled: true
     storageClass: local-path
     size: 512Mi
+  # 接收双架构 8MiB 脚本帧（base64 + JSON ≈ 21.4MiB）时，WS 读取缓冲、
+  # 反序列化字符串与解码字节会叠加 60-100MiB 峰值；128Mi 上限在并发连接下
+  # 有 OOM 风险，提到 256Mi。
   resources:
     requests:
       cpu: "10m"
-      memory: "16Mi"
+      memory: "32Mi"
     limits:
       cpu: "200m"
-      memory: "128Mi"
+      memory: "256Mi"
 
 # ======================== Admin UI ==========================================
 adminUI:

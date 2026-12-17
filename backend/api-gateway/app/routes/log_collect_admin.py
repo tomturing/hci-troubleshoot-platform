@@ -29,9 +29,11 @@ router = APIRouter(
 logger = get_logger("gateway-log-collect-scenarios")
 
 TIMEOUT_SECONDS = 15.0
-# 二进制脚本变体上传：单个上限 4MB（与 case-service 的 MAX_SCRIPT_BYTES 同口径），
-# 传输 + 入库给 60s，避免把大文件上传误判成超时。
-BINARY_UPLOAD_TIMEOUT_SECONDS = 60.0
+# 收集脚本库写入：单个上限 8MB（与 case-service 的 MAX_SCRIPT_BYTES 同口径），
+# 文本 JSON 触发网关豁免上限 32MB；解析 + 入库给 60s，二进制传输 + 入库给 120s，
+# 避免把大文件上传误判成超时。
+SCRIPT_WRITE_TIMEOUT_SECONDS = 60.0
+BINARY_UPLOAD_TIMEOUT_SECONDS = 120.0
 UPSTREAM_PREFIX = "/internal/log-collect/scenarios"
 
 
@@ -331,7 +333,12 @@ async def list_scripts(request: Request) -> Response:
 @script_router.get("/detail")
 async def get_script(request: Request) -> Response:
     return await _request_upstream(
-        "GET", "/detail", request, prefix=SCRIPT_UPSTREAM_PREFIX, query=_raw_query(request)
+        "GET",
+        "/detail",
+        request,
+        prefix=SCRIPT_UPSTREAM_PREFIX,
+        query=_raw_query(request),
+        timeout=SCRIPT_WRITE_TIMEOUT_SECONDS,
     )
 
 
@@ -345,7 +352,12 @@ async def list_script_revisions(request: Request) -> Response:
 @script_router.get("/revision")
 async def get_script_revision(request: Request) -> Response:
     return await _request_upstream(
-        "GET", "/revision", request, prefix=SCRIPT_UPSTREAM_PREFIX, query=_raw_query(request)
+        "GET",
+        "/revision",
+        request,
+        prefix=SCRIPT_UPSTREAM_PREFIX,
+        query=_raw_query(request),
+        timeout=SCRIPT_WRITE_TIMEOUT_SECONDS,
     )
 
 
@@ -359,25 +371,53 @@ async def list_script_references(request: Request) -> Response:
 @script_router.post("/validate")
 async def validate_script(request: Request) -> Response:
     payload = await request.json()
-    return await _request_upstream("POST", "/validate", request, payload, prefix=SCRIPT_UPSTREAM_PREFIX)
+    return await _request_upstream(
+        "POST",
+        "/validate",
+        request,
+        payload,
+        prefix=SCRIPT_UPSTREAM_PREFIX,
+        timeout=SCRIPT_WRITE_TIMEOUT_SECONDS,
+    )
 
 
 @script_router.post("/create", status_code=201)
 async def create_script(request: Request) -> Response:
     payload = await request.json()
-    return await _request_upstream("POST", "/create", request, payload, prefix=SCRIPT_UPSTREAM_PREFIX)
+    return await _request_upstream(
+        "POST",
+        "/create",
+        request,
+        payload,
+        prefix=SCRIPT_UPSTREAM_PREFIX,
+        timeout=SCRIPT_WRITE_TIMEOUT_SECONDS,
+    )
 
 
 @script_router.post("/import", status_code=201)
 async def import_script(request: Request) -> Response:
     payload = await request.json()
-    return await _request_upstream("POST", "/import", request, payload, prefix=SCRIPT_UPSTREAM_PREFIX)
+    return await _request_upstream(
+        "POST",
+        "/import",
+        request,
+        payload,
+        prefix=SCRIPT_UPSTREAM_PREFIX,
+        timeout=SCRIPT_WRITE_TIMEOUT_SECONDS,
+    )
 
 
 @script_router.post("/save")
 async def save_script(request: Request) -> Response:
     payload = await request.json()
-    return await _request_upstream("POST", "/save", request, payload, prefix=SCRIPT_UPSTREAM_PREFIX)
+    return await _request_upstream(
+        "POST",
+        "/save",
+        request,
+        payload,
+        prefix=SCRIPT_UPSTREAM_PREFIX,
+        timeout=SCRIPT_WRITE_TIMEOUT_SECONDS,
+    )
 
 
 @script_router.post("/binary", status_code=201)
@@ -385,7 +425,7 @@ async def upload_script_binary(request: Request) -> Response:
     """二进制变体上传：原样转发原始字节。
 
     为什么单独一个端点：上游要的是裸字节（ELF），这里绝不能 `request.json()`
-    ——那会把二进制解析失败或改写成 JSON。体积由上游按 4MB 校验，
+    ——那会把二进制解析失败或改写成 JSON。体积由上游按 8MB 校验，
     网关这边走管理端前缀所以不受 1MiB 的全局限制（该限制只作用于非豁免路径，
     而本路由是独立注册的 bin 路由，见 ``BinaryBodyLimitMiddleware`` 的豁免）。
     """
@@ -398,7 +438,7 @@ async def upload_script_binary(request: Request) -> Response:
         query=_raw_query(request),
         raw_body=body,
         content_type=request.headers.get("content-type") or "application/octet-stream",
-        # 上传几 MB 的二进制 + 上游入库，30s 超时偏紧但足够；给足 60s 避免大文件误判。
+        # 上传最大 8MB 的二进制 + 上游入库，给足 120s 避免大文件误判超时。
         timeout=BINARY_UPLOAD_TIMEOUT_SECONDS,
     )
 
