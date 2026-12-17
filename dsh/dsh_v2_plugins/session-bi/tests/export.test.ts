@@ -60,6 +60,26 @@ describe('日志分析会话 Excel 导出', () => {
     }
   })
 
+  it('按规则包筛选导出，只保留命中该规则包的会话', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-export-rule-'))
+    try {
+      const store = new SessionOpsStore(join(root, 'records.json'), 1000)
+      await store.onCreated('rule-a', header('rule-a'))
+      await store.bindRegistration('rule-a', { directory: 'Q2026120500001', problemDescription: '备份失败' })
+      await store.bindRulePackage('rule-a', 'hci-diagnosis@1.0.0')
+      await store.onCreated('rule-b', header('rule-b'))
+      await store.bindRegistration('rule-b', { directory: 'Q2026120500002', problemDescription: '迁移失败' })
+      await store.bindRulePackage('rule-b', 'hci-diagnosis@2.0.0')
+      const route = createRecordsExportRoute(store)
+      const response = await route.fetch(new Request('http://localhost/api/session-bi/records/export?rulePackage=hci-diagnosis%401.0.0'))
+      const sheet = unzipText(new Uint8Array(await response.arrayBuffer()), 'xl/worksheets/sheet1.xml')
+      expect(sheet).toContain('rule-a')
+      expect(sheet).not.toContain('rule-b')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('转义 XML 保留字符并写入数值列', () => {
     const archive = buildSessionLedgerXlsx([{
       sessionId: 'session-1', sessionType: 'log_analysis', createdAt: Date.UTC(2026, 11, 10, 1, 2, 3), updatedAt: Date.UTC(2026, 11, 10, 2, 3, 4),

@@ -375,6 +375,7 @@ function recordFilterOptions(url: URL): FilterOptions {
     group: optionalParam(url, 'group'),
     directory: optionalParam(url, 'directory'),
     ticketId: optionalParam(url, 'ticketId'),
+    rulePackage: optionalParam(url, 'rulePackage'),
     sessionType: url.searchParams.get('sessionType') === 'repair' ? 'repair' : 'log_analysis',
     status: optionalParam(url, 'status'),
     tag: optionalParam(url, 'tag'),
