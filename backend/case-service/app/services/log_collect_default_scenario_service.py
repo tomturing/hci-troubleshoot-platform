@@ -112,6 +112,34 @@ class LogCollectDefaultScenarioService:
             manifests.append(row)
         return manifests
 
+    @staticmethod
+    def _selected_modules(modules: list[str] | None) -> list[str]:
+        """按白名单去重保序，保证清单签发与脚本扫描看到同一组模块。"""
+        selected: list[str] = []
+        for raw in modules or []:
+            module = str(raw).strip()
+            if module in M_WHITELIST and module not in selected:
+                selected.append(module)
+        return selected
+
+    async def effective_items(self, modules: list[str] | None) -> list[dict[str, Any]]:
+        """返回勾选模块的生效清单（有覆写用覆写，否则用镜像快照）。
+
+        为什么不能拿 ``build_spc_files()`` 的返回值作为脚本引用的唯一来源：
+        未覆写的默认场景不下发 spc 文件，但脚本库里的覆写与配套文件仍必须生效。
+        否则 ``asyscol`` 这类默认场景永远拿不到云端最新脚本（历史任务
+        Q2026110302166 即因此仍跑 acli 插件自带的旧 ``asyscol`` 二进制）。
+        """
+        selected = self._selected_modules(modules)
+        if not selected:
+            return []
+        overrides = await self._overrides()
+        items: list[dict[str, Any]] = []
+        for module in selected:
+            module_items, _, _ = self._items(module, overrides.get(module))
+            items.extend(module_items)
+        return items
+
     async def build_spc_files(self, modules: list[str] | None) -> list[dict[str, Any]]:
         """任一勾选模块被覆写 → 所有勾选模块都按平台清单下发。
 
@@ -120,11 +148,7 @@ class LogCollectDefaultScenarioService:
 
         每项带 revision：任务证据据此回答「当时用的是哪一版覆写」。
         """
-        selected: list[str] = []
-        for raw in modules or []:
-            module = str(raw).strip()
-            if module in M_WHITELIST and module not in selected:
-                selected.append(module)
+        selected = self._selected_modules(modules)
         if not selected:
             return []
         overrides = await self._overrides()

@@ -107,3 +107,18 @@ def test_build_spc_files_ignores_unsupported_modules():
     service = LogCollectDefaultScenarioService(_FakeSession([_override("vm_start", items)]))
     files = asyncio.run(service.build_spc_files(["vm_start", "compute", "not_a_module"]))
     assert [entry["slot"] for entry in files] == ["vm_start"]
+
+
+def test_effective_items_reads_snapshot_when_no_override():
+    """未覆写的默认场景不下发清单，但脚本扫描仍必须拿到快照条目。"""
+    service = LogCollectDefaultScenarioService(_FakeSession([]))
+    items = asyncio.run(service.effective_items(["asyscol"]))
+    assert any(item.get("action") == "script" and item.get("path") == "asyscol.py" for item in items)
+
+
+def test_effective_items_prefers_override_and_ignores_unsupported():
+    override_items = [{"action": "script", "path": "custom.py", "category": "log"}]
+    service = LogCollectDefaultScenarioService(_FakeSession([_override("vm_start", override_items)]))
+    items = asyncio.run(service.effective_items(["vm_start", "compute", "not_a_module"]))
+    assert any(item.get("path") == "custom.py" for item in items)
+    assert all(item.get("path") != "get_gpuinfo.py" for item in items)
