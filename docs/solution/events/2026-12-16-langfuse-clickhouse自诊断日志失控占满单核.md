@@ -50,8 +50,13 @@
   `Memory limit (total) exceeded: would use 3.60 GiB ... maximum: 3.60 GiB`。
 - 根因：容器 limit 4GiB × `max_server_memory_usage_to_ram_ratio` 默认 0.9 = 3.6GiB，
   后台合并一次需 3.6GiB+ → OOM → 重试 → 再 OOM 的死循环。
-- 修法：`values.yaml` 中 clickhouse limits.memory 4Gi → **8Gi**；加 `checksum/resources`
-  注解确保变更触发 Pod 重建。实测新实例 CPU 回到 5%、合并队列归零。
+- **错误尝试已回滚**：曾把 limits.memory 提到 8Gi，但 namespace LimitRange
+  `hci-obs-container-limits` 的 `max.memory=4Gi` 拒绝创建 Pod（
+  `forbidden: maximum memory usage per Container is 4Gi, but limit is 8Gi`），
+  服务中断。所谓"8Gi 后 CPU 回落"是旧进程退出后新 Pod 未起来的假象。
+  已回滚到 4Gi。
+- 4Gi 内根治 OOM 的正确方向：减少后台并发合并数（background_pool_size）
+  或让大合并落盘（max_bytes_before_external_sort），而非提高 limit。
 - 注意：判断「当前是否仍在 OOM」必须看 Error 的最新时间戳是否随时间推进，
   不能只看条数（历史日志会干扰统计）。
 
