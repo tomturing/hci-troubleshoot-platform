@@ -46,6 +46,12 @@ export interface SessionOpsRecord extends SessionReview {
   readonly registrationStatus: RegistrationStatus
   readonly responsiblePerson?: string
   readonly responsibleGroup?: string
+  readonly productLine?: string
+  readonly problemStatus?: string
+  readonly handlingDurationRange?: string
+  readonly hardwareAssistance?: string
+  readonly researchEscalation?: string
+  readonly repair?: string
   readonly directory?: string
   readonly problemDescription?: string
   readonly rawFirstMessage?: string
