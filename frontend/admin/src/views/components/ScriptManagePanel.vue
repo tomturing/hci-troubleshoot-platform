@@ -106,7 +106,7 @@ const historyVisible = ref(false)
 const revisions = ref<LogCollectScriptRevision[]>([])
 const historyCode = ref('')
 const historyArch = ref<LogCollectScriptArch | string>(ARCH_ANY)
-const revisionViewer = reactive({ visible: false, title: '', content: '' })
+const revisionViewer = reactive({ visible: false, title: '', content: '', binary: false })
 
 const editorTitle = computed(() => {
   const archLabel = form.arch === ARCH_ANY ? '' : ` · ${ARCH_LABEL[form.arch] ?? form.arch}`
@@ -143,6 +143,21 @@ function rowState(row: LogCollectScriptSummary): { text: string; type: 'info' | 
   if (!row.in_baseline) return { text: `平台新增 · v${row.revision}`, type: 'success' }
   if (row.customized) return { text: `已自定义 · v${row.revision}`, type: 'warning' }
   return { text: '平台默认快照', type: 'info' }
+}
+
+/** 摘要缩略展示：完整值放 tooltip，点击可复制，避免列宽被 64 位十六进制撑爆。 */
+function shortDigest(value?: string | null): string {
+  return value ? `${value.slice(0, 16)}…` : '—'
+}
+
+async function copyDigest(label: string, value?: string | null) {
+  if (!value) return
+  try {
+    await navigator.clipboard.writeText(value)
+    ElMessage.success(`${label} 已复制`)
+  } catch {
+    ElMessage.warning('浏览器不允许复制，请悬停查看完整值后手动复制')
+  }
 }
 
 async function load() {
@@ -474,6 +489,7 @@ async function viewRevision(revision: LogCollectScriptRevision) {
   try {
     const detail = await getScriptRevision(historyCode.value, revision.revision, revision.arch ?? historyArch.value)
     revisionViewer.title = `${historyCode.value} · ${ARCH_LABEL[revision.arch ?? historyArch.value] ?? ''} · v${revision.revision}`
+    revisionViewer.binary = Boolean(detail.binary)
     revisionViewer.content = detail.content ?? ''
     revisionViewer.visible = true
   } catch (error: any) {
@@ -705,6 +721,26 @@ onMounted(load)
         <el-table-column label="大小" width="90">
           <template #default="{ row }">{{ formatBytes(row.content_bytes) }}</template>
         </el-table-column>
+        <el-table-column label="MD5 / SHA256" min-width="240">
+          <template #default="{ row }">
+            <div class="sp-digest-line">
+              <span class="sp-digest-label">MD5</span>
+              <el-tooltip :content="row.content_md5 || '—'" placement="top">
+                <span class="sp-digest-value" @click="copyDigest('MD5', row.content_md5)">
+                  {{ shortDigest(row.content_md5) }}
+                </span>
+              </el-tooltip>
+            </div>
+            <div class="sp-digest-line">
+              <span class="sp-digest-label">SHA</span>
+              <el-tooltip :content="row.content_sha256" placement="top">
+                <span class="sp-digest-value" @click="copyDigest('SHA256', row.content_sha256)">
+                  {{ shortDigest(row.content_sha256) }}
+                </span>
+              </el-tooltip>
+            </div>
+          </template>
+        </el-table-column>
         <el-table-column label="操作" width="90">
           <template #default="{ row }">
             <el-button size="small" text type="primary" @click="viewRevision(row)">查看</el-button>
@@ -715,7 +751,10 @@ onMounted(load)
     </el-drawer>
 
     <el-dialog v-model="revisionViewer.visible" :title="revisionViewer.title" width="80%" destroy-on-close>
-      <pre class="sp-preview">{{ revisionViewer.content }}</pre>
+      <div v-if="revisionViewer.binary" class="sp-binary-note">
+        该版本为二进制脚本，不支持在线查看原文；可按版本历史中的 MD5 / SHA256 摘要核对文件。
+      </div>
+      <pre v-else class="sp-preview">{{ revisionViewer.content }}</pre>
       <template #footer>
         <el-button @click="revisionViewer.visible = false">关闭</el-button>
       </template>
@@ -823,6 +862,27 @@ onMounted(load)
   color: #909399;
   font-size: 13px;
   padding: 12px 4px;
+}
+.sp-digest-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: 'JetBrains Mono', Consolas, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.sp-digest-label {
+  color: #909399;
+  width: 28px;
+  flex: none;
+}
+.sp-digest-value {
+  cursor: pointer;
+  border-bottom: 1px dashed #c0c4cc;
+}
+.sp-digest-value:hover {
+  color: #409eff;
+  border-bottom-color: #409eff;
 }
 .sp-preview {
   max-height: 480px;

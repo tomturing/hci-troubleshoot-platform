@@ -145,6 +145,12 @@ def sha256_of(data: str | bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def md5_of(data: str | bytes) -> str:
+    """MD5 摘要：供版本历史展示与现场 md5sum 对账，与 content_sha256 同源计算。"""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return hashlib.md5(raw, usedforsecurity=False).hexdigest()
+
+
 # 内部沿用短名，避免几十处调用点噪声。
 _sha256 = sha256_of
 
@@ -577,6 +583,7 @@ class LogCollectScriptService:
                 "name": row.name,
                 "interpreter": row.interpreter,
                 "content_sha256": row.content_sha256,
+                "content_md5": md5_of(bytes(row.content or b"")),
                 "content_bytes": int(row.content_bytes),
                 "binary": bool(row.binary),
                 "change_note": row.change_note,
@@ -588,17 +595,36 @@ class LogCollectScriptService:
             for row in rows
         ]
 
+    async def _load_revision(
+        self, script_id: uuid.UUID, arch: str, revision: int
+    ) -> LogCollectScript | None:
+        """按 (script_id, arch, revision) 精确取一行。
+
+        不用 ``session.get`` 复合主键元组：ORM 主键列顺序是 ``(script_id, revision, arch)``，
+        与数据库物理主键 ``(script_id, arch, revision)`` 不一致，按元组传参会把 arch
+        绑到 revision 整型列上（asyncpg DataError → 500）。显式 where 条件不依赖顺序。
+        """
+        result = await self.session.execute(
+            select(LogCollectScript).where(
+                LogCollectScript.script_id == script_id,
+                LogCollectScript.arch == arch,
+                LogCollectScript.revision == revision,
+            )
+        )
+        return result.scalars().first()
+
     async def get_revision(self, code: str, revision: int, arch: str | None = None) -> dict[str, Any] | None:
         script_id = await self._script_id(code)
-        arch_value = normalize_arch(arch)
-        row = await self.session.get(LogCollectScript, (script_id, arch_value, revision))
-        if row is None and arch is None:
+        if arch is None:
             # 未指定架构时逐个尝试：界面上「查看版本」不带架构，但同一 revision 号
             # 可能同时存在于多个变体，取 any → x86_64 → aarch64 的第一份即可。
+            row = None
             for candidate in ARCHES:
-                row = await self.session.get(LogCollectScript, (script_id, candidate, revision))
+                row = await self._load_revision(script_id, candidate, revision)
                 if row is not None:
                     break
+        else:
+            row = await self._load_revision(script_id, normalize_arch(arch), revision)
         if row is None:
             return None
         content = bytes(row.content or b"")
@@ -613,6 +639,7 @@ class LogCollectScriptService:
             # 前端据 binary=true 显示"二进制，不可在线查看原文"。
             "content": None if row.binary else content.decode("utf-8", errors="replace"),
             "content_sha256": row.content_sha256,
+            "content_md5": md5_of(content),
             "content_bytes": int(row.content_bytes),
             "change_note": row.change_note,
             "source": row.source,

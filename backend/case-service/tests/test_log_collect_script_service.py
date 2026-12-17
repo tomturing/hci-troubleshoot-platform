@@ -20,6 +20,7 @@ from app.services.log_collect_script_service import (
     baseline_scripts,
     infer_interpreter,
     looks_binary,
+    md5_of,
     normalize_arch,
     normalize_binary,
     normalize_content,
@@ -284,3 +285,142 @@ def test_script_max_size_is_8mib_for_text_and_binary() -> None:
     assert len(normalize_binary(binary)) == MAX_SCRIPT_BYTES
     with pytest.raises(ScriptError):
         normalize_binary(binary + b"\x00")
+
+
+# ── 版本历史：按 (script_id, arch, revision) 取版本 + 摘要展示 ──────────────────
+
+
+class _FakeResult:
+    def __init__(self, *, scalar=None, rows=None) -> None:
+        self._scalar = scalar
+        self._rows = rows or []
+
+    def scalar_one_or_none(self):
+        return self._scalar
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return list(self._rows)
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+
+class _FakeRevisionRow:
+    def __init__(self, *, arch: str, revision: int, content: bytes, binary: bool) -> None:
+        self.code = "asyscol"
+        self.arch = arch
+        self.revision = revision
+        self.name = f"asyscol-{arch}"
+        self.interpreter = "binary" if binary else "python"
+        self.content = content
+        self.content_sha256 = sha256_of(content)
+        self.content_bytes = len(content)
+        self.binary = binary
+        self.change_note = "初始版本"
+        self.source = "import"
+        self.enabled = True
+        self.created_by = "admin"
+        self.created_at = None
+
+
+class _FakeRevisionSession:
+    """按编译后的绑定参数分派：把参数错位（arch 绑到 revision）直接暴露出来。"""
+
+    def __init__(self, script_id, rows: list[_FakeRevisionRow]) -> None:
+        self.script_id = script_id
+        self.rows = rows
+        self.statements: list[dict] = []
+
+    async def execute(self, stmt):
+        params = stmt.compile().params
+        self.statements.append(params)
+        if "code_1" in params:
+            return _FakeResult(scalar=self.script_id)
+        arch = next((value for key, value in params.items() if key.startswith("arch_")), None)
+        revision = next((value for key, value in params.items() if key.startswith("revision_")), None)
+        # 与真实 asyncpg 一样：revision 必须能按整型编码，否则直接抛错。
+        if not isinstance(revision, int) or isinstance(revision, bool):
+            raise TypeError("revision 参数必须是整数")
+        matched = [row for row in self.rows if row.arch == arch and row.revision == revision]
+        return _FakeResult(rows=matched)
+
+
+@pytest.mark.asyncio
+async def test_get_revision_binds_arch_and_revision_to_correct_columns() -> None:
+    """按显式 arch 查看版本不能 500：之前 session.get 复合元组把类型顺序传反。"""
+    import uuid as _uuid
+
+    elf = b"\x7fELF\x02\x01\x01\x00binary"
+    rows = [_FakeRevisionRow(arch=ARCH_X86, revision=1, content=elf, binary=True)]
+    session = _FakeRevisionSession(_uuid.uuid4(), rows)
+    service = LogCollectScriptService(session)  # type: ignore[arg-type]
+
+    detail = await service.get_revision("asyscol", 1, ARCH_X86)
+
+    assert detail is not None
+    assert detail["arch"] == ARCH_X86
+    assert detail["binary"] is True
+    assert detail["content"] is None
+    assert detail["content_md5"] == md5_of(elf)
+    assert detail["content_sha256"] == sha256_of(elf)
+    revision_params = [params for params in session.statements if "revision_1" in params]
+    assert revision_params, "未发出按 revision 过滤的查询"
+    for params in revision_params:
+        assert isinstance(params["arch_1"], str)
+        assert isinstance(params["revision_1"], int)
+
+
+@pytest.mark.asyncio
+async def test_get_revision_without_arch_falls_back_in_arch_order() -> None:
+    """未指定架构时按 any → x86_64 → aarch64 取第一份，并返回对应摘要。"""
+    import uuid as _uuid
+
+    text = b"print('ok')\n"
+    rows = [_FakeRevisionRow(arch=ARCH_X86, revision=2, content=text, binary=False)]
+    session = _FakeRevisionSession(_uuid.uuid4(), rows)
+    service = LogCollectScriptService(session)  # type: ignore[arg-type]
+
+    detail = await service.get_revision("asyscol", 2)
+
+    assert detail is not None
+    assert detail["arch"] == ARCH_X86
+    assert detail["content"] == "print('ok')\n"
+    assert detail["content_md5"] == md5_of(text)
+    # any 查不到才会继续尝试 x86_64；说明顺序是确定性的。
+    queried_arches = [
+        params["arch_1"] for params in session.statements if "arch_1" in params
+    ]
+    assert queried_arches[:2] == [ARCH_ANY, ARCH_X86]
+
+
+@pytest.mark.asyncio
+async def test_list_revisions_includes_md5_and_sha256_for_every_arch() -> None:
+    """版本历史列表必须同时给出 MD5 与 SHA256，供现场对账。"""
+    import uuid as _uuid
+
+    x86 = b"\x7fELF-x86"
+    arm = b"\x7fELF-arm"
+    rows = [
+        _FakeRevisionRow(arch=ARCH_X86, revision=1, content=x86, binary=True),
+        _FakeRevisionRow(arch=ARCH_ARM, revision=1, content=arm, binary=True),
+    ]
+    session = _FakeRevisionSession(_uuid.uuid4(), rows)
+    # list_revisions 直接返回全部行（不经过 arch/revision 过滤）。
+    async def _execute_all(stmt):
+        params = stmt.compile().params
+        session.statements.append(params)
+        return _FakeResult(rows=rows)
+
+    session.execute = _execute_all  # type: ignore[method-assign]
+    service = LogCollectScriptService(session)  # type: ignore[arg-type]
+
+    revisions = await service.list_revisions("asyscol", ARCH_X86)
+
+    by_arch = {item["arch"]: item for item in revisions}
+    assert by_arch[ARCH_X86]["content_md5"] == md5_of(x86)
+    assert by_arch[ARCH_X86]["content_sha256"] == sha256_of(x86)
+    assert by_arch[ARCH_ARM]["content_md5"] == md5_of(arm)
+    assert by_arch[ARCH_ARM]["content_sha256"] == sha256_of(arm)

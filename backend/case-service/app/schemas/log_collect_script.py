@@ -104,6 +104,7 @@ class LogCollectScriptRevision(BaseModel):
     name: str
     interpreter: str
     content_sha256: str
+    content_md5: str = ""
     content_bytes: int
     change_note: str | None = None
     source: str = "manual"
