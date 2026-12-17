@@ -49,6 +49,74 @@ spec:
                 name: langfuse-server
                 port:
                   number: 3000
+          # Langfuse 镜像的 Next.js 运行时 basePath 实际为空（required-server-files.json
+          # 中 basePath=""），NEXT_PUBLIC_BASE_PATH 不会让客户端路由自动带 /langfuse
+          # 前缀。点击项目/组织/追踪等链接后浏览器地址会变成 /project/... 等根路径，
+          # 刷新或分享深链接时必须能继续命中 Langfuse，否则会掉到管理端 SPA。
+          # 下列前缀与管理端路由（/dashboard、/cases、/tools 等）无冲突。
+          - path: /account
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          - path: /auth
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          - path: /en
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          - path: /onboarding
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          - path: /organization
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          - path: /project
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          - path: /public
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          - path: /setup
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          - path: /trace
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
           # Next.js static files and other assets
           - path: /_next
             pathType: Prefix
@@ -80,6 +148,14 @@ spec:
                 port:
                   number: 3000
           - path: /api/trpc
+            pathType: Prefix
+            backend:
+              service:
+                name: langfuse-server
+                port:
+                  number: 3000
+          # 项目首页会 POST /api/project/<projectId>/visit，补齐避免 404
+          - path: /api/project
             pathType: Prefix
             backend:
               service:
