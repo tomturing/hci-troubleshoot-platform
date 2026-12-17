@@ -9,11 +9,113 @@ package logcollect
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
 	"strings"
 
 	"terminal_bridge/internal/shared/logcontract"
 	"terminal_bridge/internal/sshx"
 )
+
+// logCollectZipFailLineRe 匹配插件打包失败行（sfd_main.py 的固定文案）。
+// 只用于失败归因，不参与正常进度解析。
+var logCollectZipFailLineRe = regexp.MustCompile(`(?i)use zip compress dir:\s*\S+,\s*code:\s*(-?\d+)`)
+
+// classifyLogCollectFailureText 从命令输出中识别已知的采集/磁盘/打包根因。
+//
+// 为什么需要它：旧实现把 acli 的非零退出统一落成 LC-EXEC-003（「命令返回非零 /
+// 本次下发被节点拒绝」），但进度查询失败的真实原因可能是节点磁盘写满
+// （ENOSPC/EPERM）或插件打包写盘失败（zip 15 / LC-COLLECT-003）。把根因说成
+// 「命令被拒绝」会把用户引向改参数/换专项，而真正要处理的是磁盘与产物。
+//
+// 返回空码表示输出里没有可识别的专门语义，由调用方回退到通用执行错误码。
+func classifyLogCollectFailureText(output string) (code, reason string) {
+	cleaned := stripAnsi(output)
+	lines := strings.Split(strings.ReplaceAll(cleaned, "\r\n", "\n"), "\n")
+	// 打包失败优先：zip 非零退出与随后的 chmod cannot access 是「包没生成」的直接证据，
+	// 即使同屏还有磁盘不足，也应归到产物失败而不是泛化的命令退出。
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "lc-collect-003") {
+			return logcontract.ErrCollectPackageFailed, sshx.TruncateString(line, 300)
+		}
+		if strings.Contains(line, "use zip compress dir") {
+			// 信号类退出（130/137/143）只是命令被中断，不能断言包未生成；
+			// 但输出里既然出现打包失败行，也不再是泛化的「命令被拒绝」。
+			if match := logCollectZipFailLineRe.FindStringSubmatch(line); match != nil {
+				var exitCode int
+				if _, scanErr := fmt.Sscan(match[1], &exitCode); scanErr == nil &&
+					(exitCode == 130 || exitCode == 137 || exitCode == 143) {
+					return logcontract.ErrPlugCollectFailed, sshx.TruncateString(line, 300)
+				}
+			}
+			return logcontract.ErrCollectPackageFailed, sshx.TruncateString(line, 300)
+		}
+		if strings.Contains(lower, "chmod") && strings.Contains(lower, "cannot access") &&
+			strings.Contains(lower, ".zip") {
+			return logcontract.ErrCollectPackageFailed, sshx.TruncateString(line, 300)
+		}
+	}
+	// 磁盘写满：ENOSPC / No space left on device / 中文可用空间不足。
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "no space left on device") ||
+			strings.Contains(lower, "enospc") ||
+			strings.Contains(lower, "disk full") ||
+			strings.Contains(line, "磁盘空间不足") ||
+			(strings.Contains(line, "可用空间") && (strings.Contains(line, "不足") || strings.Contains(line, "小于"))) {
+			return logcontract.ErrEnvDiskLow, sshx.TruncateString(line, 300)
+		}
+	}
+	// 写文件被拒（EPERM / permission denied）：不是命令参数被拒，而是插件执行/落盘失败。
+	// 与 LC-ENV-004 区分：没有 ENOSPC 证据时不能断言磁盘空间不足；与 LC-EXEC-003
+	// 区分：处置方向是检查节点权限/文件系统，不是改采集配置。
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "operation not permitted") ||
+			strings.Contains(lower, "eperm") ||
+			(strings.Contains(lower, "permission denied") &&
+				(strings.Contains(lower, "progress.json") ||
+					strings.Contains(lower, "result") ||
+					strings.Contains(lower, "collect") ||
+					strings.Contains(lower, ".tar") ||
+					strings.Contains(lower, ".zip"))) {
+			return logcontract.ErrPlugCollectFailed, sshx.TruncateString(line, 300)
+		}
+	}
+	return "", ""
+}
+
+// classifyLogCollectCommandFailure 归类一次 acli 命令失败：已知根因优先，未知回退执行错误码。
+func classifyLogCollectCommandFailure(output string, exitCode int, err error) (code, reason string) {
+	code = logcontract.ExecErrorCode(err, exitCode)
+	if code == "" {
+		return "", ""
+	}
+	if err != nil && errors.Is(err, context.DeadlineExceeded) {
+		return code, "命令执行超时"
+	}
+	if detected, detail := classifyLogCollectFailureText(output); detected != "" {
+		return detected, detail
+	}
+	reason = firstNonEmpty(logCollectFailureLine(output), errString(err))
+	if reason == "" && exitCode != 0 {
+		reason = fmt.Sprintf("命令返回非零退出码（%d）", exitCode)
+	}
+	return code, reason
+}
 
 // SpcErrorTitle 给出可直接展示的中文短语。
 //

@@ -44,7 +44,7 @@ const HINTS: Record<string, LogCollectErrorHint> = {
   "LC-ENV-004": {
     title: "磁盘空间不足",
     check: ["按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"],
-    fix: ["/sf/data/local 空间不足（采集要求每节点 ≥6GB），请清理后重试。"],
+    fix: ["/sf/data/local 空间不足（平台按目标节点数 × 天数 × 专项数保守估算，且不低于 acli 的 6GB 下限），请清理后重试或减少采集范围。"],
   },
   "LC-ENV-005": {
     title: "日志服务器直连不可用",

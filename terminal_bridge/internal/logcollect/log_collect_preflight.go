@@ -44,6 +44,18 @@ const (
 	// 高于它但仍不足 700MB 的情况交给 acli 自己拒绝，避免平台误拦正常采集。
 	logCollectPluginMinFreeMB int64 = 200
 
+	// 采集期空间保守估算：不再只依赖 acli 的固定 6GB 阈值。
+	//
+	// 第一性原理：采集要落盘的体积由「目标节点数 × 天数 × 专项数」决定，
+	// 固定阈值既拦不住 26 节点 × 2 天 × 2 专项把 21GB 写满（Q2026121600183），
+	// 也会在单节点任务上误报。这里按 staging 历史产物体量分位做保守估算：
+	// 每节点/专项/天 p50≈97MB、p90≈297MB，取 320MB 覆盖 p90；另加 1GB 固定余量，
+	// 且不低于 acli 自身要求的 6GB（避免比上游更宽松导致下发后必败）。
+	logCollectMinFreeMB                int64 = 6144
+	logCollectEstimateBaseMB           int64 = 1024
+	logCollectEstimatePerHostModuleDay int64 = 320
+	logCollectEstimateMaxDays                = 30
+
 	// 运行时产物：progress.json 不是安装包自带的静态文件，而是节点
 	// sfd_main.py 在采集任务启动（create 之后）用 echo 覆盖写入的进度文件，
 	// 采集结束时再更新。create 之前不存在是正常状态，绝不能当安装缺陷。
@@ -74,7 +86,14 @@ type logCollectHostFinding struct {
 	// AvailableMB 是 /sf/data/local 的可用空间；-1 表示探测失败（不参与判定）。
 	AvailableMB int64 `json:"available_mb"`
 	DiskProbed  bool  `json:"disk_probed"`
-	DiskLow     bool  `json:"disk_low"`
+	// DiskLow 是安装期下限（<200MB，插件可能解不开）；CollectionDiskLow 是
+	// 本次采集范围的保守估算不足（>=200MB 但低于按节点/天数/专项估算的所需空间）。
+	DiskLow           bool  `json:"disk_low"`
+	CollectionDiskLow bool  `json:"collection_disk_low,omitempty"`
+	RequiredMB        int64 `json:"required_mb,omitempty"`
+	EstimateHosts     int   `json:"estimate_hosts,omitempty"`
+	EstimateDays      int   `json:"estimate_days,omitempty"`
+	EstimateModules   int   `json:"estimate_modules,omitempty"`
 	// SSHError 是预检阶段就建立了不了可用 SSH 连接的确定性原因（当前只有 host_auth_failed）。
 	//
 	// 为什么它必须和「插件不完整」分开成两个字段：后者修法是重装插件，前者修法是补免密。
@@ -109,6 +128,9 @@ func (f logCollectHostFinding) code() string {
 	}
 	if f.DiskLow {
 		return logcontract.ErrInstallPluginDiskLow
+	}
+	if f.CollectionDiskLow {
+		return logcontract.ErrEnvDiskLow
 	}
 	if f.broken() {
 		return logcontract.ErrInstallPluginIncomplete
@@ -199,6 +221,63 @@ func parseHostHealthOutput(ip, output string) logCollectHostFinding {
 	return finding
 }
 
+// logCollectEstimateDays 计算采集天数（含首尾），非法/倒置回退 1 天，上限 30 天。
+func logCollectEstimateDays(dateFrom, dateTo string) int {
+	from, fromErr := time.Parse("2006-01-02", strings.TrimSpace(dateFrom))
+	to, toErr := time.Parse("2006-01-02", strings.TrimSpace(dateTo))
+	if fromErr != nil || toErr != nil {
+		return 1
+	}
+	days := int(to.Sub(from).Hours()/24) + 1
+	if days < 1 {
+		return 1
+	}
+	if days > logCollectEstimateMaxDays {
+		return logCollectEstimateMaxDays
+	}
+	return days
+}
+
+// estimateLogCollectRequiredMB 按目标规模给出保守所需空间（MB）。
+//
+// 参数先归一化：hosts/modules 至少 1、days 1..30，避免调用方传空导致估算为 0
+// 而放行；结果不低于 acli 自身要求的 6GB 下限。
+func estimateLogCollectRequiredMB(hosts, days, modules int) int64 {
+	if hosts < 1 {
+		hosts = 1
+	}
+	if days < 1 {
+		days = 1
+	}
+	if days > logCollectEstimateMaxDays {
+		days = logCollectEstimateMaxDays
+	}
+	if modules < 1 {
+		modules = 1
+	}
+	need := logCollectEstimateBaseMB +
+		int64(hosts)*int64(days)*int64(modules)*logCollectEstimatePerHostModuleDay
+	if need < logCollectMinFreeMB {
+		need = logCollectMinFreeMB
+	}
+	return need
+}
+
+// applyLogCollectDiskEstimate 把估算结论写入单台 finding。
+// 探测失败/无 df 结果时不做猜测（保持原语义：不阻断）。
+func applyLogCollectDiskEstimate(finding *logCollectHostFinding, requiredMB int64, hosts, days, modules int) {
+	if finding == nil || !finding.DiskProbed || finding.SSHError != "" || requiredMB <= 0 {
+		return
+	}
+	finding.RequiredMB = requiredMB
+	finding.EstimateHosts = hosts
+	finding.EstimateDays = days
+	finding.EstimateModules = modules
+	if finding.AvailableMB < requiredMB {
+		finding.CollectionDiskLow = true
+	}
+}
+
 // preflightTargetHosts 确定本次 create 前置插件校验的目标节点集合。
 //
 // 第一性原理：用户明确点名采集特定节点（如 10.124.1.20,10.124.1.22）时，
@@ -220,26 +299,28 @@ func preflightTargetHosts(requestedIPs string, clusterHosts []string) ([]string,
 //
 // slots 为本次勾选的专项：没有原件就写不进平台清单，必须在 create 前拦下。
 // 返回 (有问题的节点结论, 是否真的枚举到了目标节点)。
-func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg EvidenceConfig, requestedIPs string, slots []string) ([]logCollectHostFinding, bool) {
+func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg EvidenceConfig, requestedIPs string, slots []string, dateFrom, dateTo string) ([]logCollectHostFinding, bool) {
 	command := buildHostHealthCommand(slots)
-	// 发起节点必查（只查插件壳）：acli 命令本身在这里执行，插件坏了连 create 都会失败。
+	// 发起节点必查（只查插件壳 + 分区余量）：acli 命令本身在这里执行，
+	// 采集临时目录/产物默认也落在 /sf/data/local，不能像旧实现那样忽略它的磁盘。
 	// 它不一定是采集目标，所以不拿本次场景原件去要求它。
 	localCommand := buildHostHealthCommand(nil)
 	findings := make([]logCollectHostFinding, 0, 4)
+	localFinding := logCollectHostFinding{IP: cfg.NodeIP, AvailableMB: -1}
+	hasLocal := false
 	if output, _, _, err := cluster.RunOnHostStreams(s, ctx, "", true, localCommand); err == nil {
-		// 发起节点的磁盘余量不参与阻断：采集产物落盘位置与插件目录可能不同分区，
-		// acli 自己会在 create 时按 6GB 阈值拒绝。这里只报缺失文件。
-		finding := parseHostHealthOutput(cfg.NodeIP, output)
-		finding.DiskLow = false
-		if finding.broken() {
-			findings = append(findings, finding)
-		}
+		localFinding = parseHostHealthOutput(cfg.NodeIP, output)
+		hasLocal = true
 	}
 	selected := expectedHostsFromIPs(requestedIPs)
 	var clusterIPs []string
 	if len(selected) == 0 {
 		hosts := cluster.NodeList(s, ctx)
 		if len(hosts) == 0 {
+			// 枚举不到目标：保留发起节点的文件缺失结论，不编造规模估算。
+			if hasLocal && localFinding.broken() {
+				findings = append(findings, localFinding)
+			}
 			return findings, false
 		}
 		clusterIPs = make([]string, 0, len(hosts))
@@ -248,6 +329,28 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 		}
 	}
 	targets, scope := preflightTargetHosts(requestedIPs, clusterIPs)
+	days := logCollectEstimateDays(dateFrom, dateTo)
+	modules := len(normalizePluginProbeSlots(slots))
+	if modules == 0 {
+		modules = 1
+	}
+	requiredMB := estimateLogCollectRequiredMB(len(targets), days, modules)
+	if hasLocal {
+		applyLogCollectDiskEstimate(&localFinding, requiredMB, len(targets), days, modules)
+		if localFinding.broken() || localFinding.DiskLow || localFinding.CollectionDiskLow {
+			findings = append(findings, localFinding)
+		}
+	}
+	upsertFinding := func(finding logCollectHostFinding) {
+		for index := range findings {
+			if findings[index].IP == finding.IP {
+				// 目标探测含所选槽位，信息更完整，覆盖同 IP 的本地简版 finding。
+				findings[index] = finding
+				return
+			}
+		}
+		findings = append(findings, finding)
+	}
 	// 预检只是 create 的前置一步：create 的总预算是 180s，这里最多占 60s。
 	// 节点大面积 SSH 不通时回传已探到的结论，剩下的交给 spc 写入阶段各自的码。
 	preflightCtx, cancelPreflight := context.WithTimeout(ctx, 60*time.Second)
@@ -275,7 +378,9 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 				detail:  detail,
 			}}
 		}
-		return reconcile.HostResult{Host: ip, Value: probeResult{finding: parseHostHealthOutput(ip, output)}}
+		finding := parseHostHealthOutput(ip, output)
+		applyLogCollectDiskEstimate(&finding, requiredMB, len(targets), days, modules)
+		return reconcile.HostResult{Host: ip, Value: probeResult{finding: finding}}
 	})
 	unreachable := 0
 	authFailed := make([]string, 0, 2)
@@ -300,24 +405,37 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 			})
 			continue
 		}
-		if value.finding.broken() || value.finding.DiskLow {
-			findings = append(findings, value.finding)
+		if value.finding.broken() || value.finding.DiskLow || value.finding.CollectionDiskLow {
+			upsertFinding(value.finding)
 		}
 	}
 	sort.Slice(findings, func(i, j int) bool { return findings[i].IP < findings[j].IP })
 	sort.Strings(authFailed)
 	// 事件里显式区分「阻断判据」与「仅观测项」以及预检范围：事后可直接核对
-	// 为什么只检选定节点或全集群、以及每台的可用空间。
+	// 为什么只检选定节点或全集群、以及每台的可用空间与本次估算依据。
 	evidence.Emit("INFO", "log_collect.plugin_preflight", "发起采集前校验内置插件与场景原件", cfg.TraceID, cfg.CaseID, cfg.NodeIP, cfg.CustomUI, map[string]any{
-		"hosts":                  len(targets),
-		"scope":                  scope,
-		"slots":                  normalizePluginProbeSlots(slots),
-		"findings":               findings,
-		"unreachable":            unreachable,
-		"ssh_auth_failed":        authFailed,
-		"task_id":                cfg.TaskID,
-		"blocking_paths":         append(logCollectInstallArtifacts(), logCollectPluginSpcDir+"/<slot>.json"),
-		"observation_only_paths": []string{logCollectRuntimeProgress},
+		"hosts":                 len(targets),
+		"scope":                 scope,
+		"slots":                 normalizePluginProbeSlots(slots),
+		"findings":              findings,
+		"unreachable":           unreachable,
+		"ssh_auth_failed":       authFailed,
+		"estimated_required_mb": requiredMB,
+		"estimate_basis": map[string]any{
+			"hosts":                  len(targets),
+			"days":                   days,
+			"modules":                modules,
+			"base_mb":                logCollectEstimateBaseMB,
+			"per_host_module_day_mb": logCollectEstimatePerHostModuleDay,
+			"min_free_mb":            logCollectMinFreeMB,
+		},
+		"local_available_mb":        localFinding.AvailableMB,
+		"local_disk_probed":         localFinding.DiskProbed,
+		"local_disk_low":            localFinding.DiskLow,
+		"local_collection_disk_low": localFinding.CollectionDiskLow,
+		"task_id":                   cfg.TaskID,
+		"blocking_paths":            append(logCollectInstallArtifacts(), logCollectPluginSpcDir+"/<slot>.json"),
+		"observation_only_paths":    []string{logCollectRuntimeProgress},
 	})
 	return findings, true
 }
@@ -333,6 +451,7 @@ func preflightLogCollectPlugin(ctx context.Context, s *sshx.SSHSession, cfg Evid
 func classifyPluginFindings(findings []logCollectHostFinding) (code, errType, message string) {
 	authFailed := make([]logCollectHostFinding, 0, len(findings))
 	diskLow := make([]logCollectHostFinding, 0, len(findings))
+	collectLow := make([]logCollectHostFinding, 0, len(findings))
 	broken := make([]logCollectHostFinding, 0, len(findings))
 	for _, finding := range findings {
 		if finding.sshBlocked() {
@@ -341,6 +460,9 @@ func classifyPluginFindings(findings []logCollectHostFinding) (code, errType, me
 		}
 		if finding.DiskLow {
 			diskLow = append(diskLow, finding)
+		}
+		if finding.CollectionDiskLow {
+			collectLow = append(collectLow, finding)
 		}
 		if finding.broken() {
 			broken = append(broken, finding)
@@ -360,7 +482,18 @@ func classifyPluginFindings(findings []logCollectHostFinding) (code, errType, me
 	describeDisk := func(list []logCollectHostFinding) string {
 		parts := make([]string, 0, len(list))
 		for _, finding := range list {
-			parts = append(parts, fmt.Sprintf("%s 剩余 %dMB（低于 %dMB）", finding.IP, finding.AvailableMB, logCollectPluginMinFreeMB))
+			extra := ""
+			if finding.RequiredMB > 0 {
+				extra = fmt.Sprintf("，本次采集保守估算需 %dMB", finding.RequiredMB)
+			}
+			parts = append(parts, fmt.Sprintf("%s 剩余 %dMB（低于 %dMB%s）", finding.IP, finding.AvailableMB, logCollectPluginMinFreeMB, extra))
+		}
+		return joinLimited(parts, 3)
+	}
+	describeCollectLow := func(list []logCollectHostFinding) string {
+		parts := make([]string, 0, len(list))
+		for _, finding := range list {
+			parts = append(parts, fmt.Sprintf("%s 剩余 %dMB，估算需 %dMB", finding.IP, finding.AvailableMB, finding.RequiredMB))
 		}
 		return joinLimited(parts, 3)
 	}
@@ -385,6 +518,19 @@ func classifyPluginFindings(findings []logCollectHostFinding) (code, errType, me
 			message += "同时这些节点插件文件不完整：" + describeBroken(broken)
 		}
 		return logcontract.ErrInstallPluginDiskLow, "plugin_disk_low", message
+	}
+	if len(collectLow) > 0 {
+		first := collectLow[0]
+		message = fmt.Sprintf("节点分区可用空间不足以完成本次日志收集（%d 台）：%s。"+
+			"本次按 %d 台目标 × %d 天 × %d 个专项保守估算至少需要 %dMB（每节点/专项/天 %dMB，且不低于 acli 下限 %dMB）；"+
+			"请清理 /sf/data/local 或减少采集节点/天数/专项后重试，平台不提供删除命令。",
+			len(collectLow), describeCollectLow(collectLow),
+			first.EstimateHosts, first.EstimateDays, first.EstimateModules, first.RequiredMB,
+			logCollectEstimatePerHostModuleDay, logCollectMinFreeMB)
+		if len(broken) > 0 {
+			message += "同时这些节点插件文件不完整：" + describeBroken(broken)
+		}
+		return logcontract.ErrEnvDiskLow, "collect_disk_low", message
 	}
 	message = fmt.Sprintf("节点日志收集插件不完整（%d 台异常）：%s。请点「重新安装」用平台版本覆盖安装后再采集。",
 		len(broken), describeBroken(broken))

@@ -918,12 +918,15 @@ def _build_stages(
     # 只有桥明确上报过失败才归因；「暂时没收到」不是失败（见 EVIDENCE_ARRIVAL_WINDOW）。
     if _evidence_error(detail):
         signals.append(("S7", "LC-BRIDGE-005", True))
-    if error_code in FAULT_CATALOG:
+    # 节点已证明打包写盘失败时，历史遗留的泛化 LC-EXEC-003 只是旧归因，
+    # 不能抢在 S4 真实打包失败之前把首个异常点落到 S3（Q2026121600183）。
+    if error_code in FAULT_CATALOG and not (package_failed and error_code == "LC-EXEC-003"):
         signals.append((FAULT_CATALOG[error_code]["stage"], error_code, True))
     if error_message:
         classified = classify_fault(error_message)
         if classified != FAULT_DEFAULT_CODE:
-            signals.append((FAULT_CATALOG[classified]["stage"], classified, True))
+            if not (package_failed and classified == "LC-EXEC-003"):
+                signals.append((FAULT_CATALOG[classified]["stage"], classified, True))
         else:
             # 只作兜底：任何更靠前的具体异常都会先被选中。
             signals.append(("S8", FAULT_DEFAULT_CODE, False))

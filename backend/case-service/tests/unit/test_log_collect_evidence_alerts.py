@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from app.routes import log_collect_evidence as evidence_routes
 from app.routes.log_collect_evidence import _sync_collect_alerts
 
 # 与生产路径一致：只有 collection_log.log 会触发告警派生
@@ -35,13 +36,17 @@ def _payload() -> MagicMock:
     return payload
 
 
+def _select_result(detail, error_code: str = "", status: str = "failed") -> MagicMock:
+    result = MagicMock()
+    result.first.return_value = (detail, error_code, status)
+    return result
+
+
 @pytest.mark.asyncio
 async def test_sync_collect_alerts_reaches_update_without_shadowing_text() -> None:
     """正常路径必须真的执行到 UPDATE，而不是在 SELECT 处抛 TypeError。"""
     session = AsyncMock()
-    row = MagicMock()
-    row.scalar.return_value = {"collect_alerts": None}
-    session.execute.return_value = row
+    session.execute.return_value = _select_result({"collect_alerts": None})
     service = MagicMock()
     service.repository.session = session
 
@@ -65,6 +70,116 @@ async def test_sync_collect_alerts_reaches_update_without_shadowing_text() -> No
     # 第一参数必须是 SQLAlchemy 的 TextClause（被遮蔽时会退化成 str，这里就红）
     assert hasattr(update_stmt, "compile"), "SQL 必须是 TextClause，不能是 str"
     assert "UPDATE log_collect_task" in str(update_stmt)
+
+
+@pytest.mark.asyncio
+async def test_sync_collect_alerts_marks_package_failure_for_reconciliation() -> None:
+    """节点日志证明打包写盘失败时，SQL 必须把泛化 LC-EXEC-003 订正为 LC-COLLECT-003。"""
+    session = AsyncMock()
+    session.execute.return_value = _select_result(
+        {"collect_alerts": None}, error_code="LC-EXEC-003"
+    )
+    service = MagicMock()
+    service.repository.session = session
+
+    content = gzip.compress(
+        b"use zip compress dir: /sf/data/local/acli/tmp/data/log_collect/Q2026121600183, "
+        b"code: 15, error: Permission denied\n"
+    )
+    await _sync_collect_alerts(
+        service,
+        task_id=uuid4(),
+        path=PATH,
+        payload=_payload(),
+        content=content,
+        trace_id=TRACE,
+    )
+
+    assert session.execute.await_count == 2
+    update_stmt, params = session.execute.await_args_list[1].args
+    assert params["package_failed"] is True
+    sql = str(update_stmt)
+    assert "LC-COLLECT-003" in sql
+    assert "LC-EXEC-003" in sql
+    assert "error_code_reconciliation" in sql
+
+
+@pytest.mark.asyncio
+async def test_sync_collect_alerts_interrupted_zip_does_not_reconcile() -> None:
+    """zip 143 只是超时中断，不证明包未生成，不能把主码改成 LC-COLLECT-003。"""
+    session = AsyncMock()
+    session.execute.return_value = _select_result(
+        {"collect_alerts": None}, error_code="LC-EXEC-003"
+    )
+    service = MagicMock()
+    service.repository.session = session
+
+    content = gzip.compress(
+        b"use zip compress dir: /sf/data/local/acli/tmp/data/log_collect/Q1, code: 143, error: timeout\n"
+    )
+    await _sync_collect_alerts(
+        service,
+        task_id=uuid4(),
+        path=PATH,
+        payload=_payload(),
+        content=content,
+        trace_id=TRACE,
+    )
+
+    params = session.execute.await_args_list[1].args[1]
+    assert params["package_failed"] is False
+
+
+@pytest.mark.asyncio
+async def test_sync_collect_alerts_reconciles_when_alerts_unchanged(monkeypatch) -> None:
+    """历史告警早已入库时，重传同一份日志也必须继续把 LC-EXEC-003 订正。"""
+    alert = {"code": "LC-COLLECT-003", "interrupted": False, "line": "zip code: 15"}
+    monkeypatch.setattr(evidence_routes, "extract_collect_alerts", lambda *a, **k: [alert])
+    monkeypatch.setattr(evidence_routes, "merge_collect_alerts", lambda *a, **k: [alert])
+    session = AsyncMock()
+    session.execute.return_value = _select_result(
+        {"collect_alerts": [alert]}, error_code="LC-EXEC-003"
+    )
+    service = MagicMock()
+    service.repository.session = session
+
+    await _sync_collect_alerts(
+        service,
+        task_id=uuid4(),
+        path=PATH,
+        payload=_payload(),
+        content=gzip.compress(b"same log"),
+        trace_id=TRACE,
+    )
+
+    assert session.execute.await_count == 2
+    params = session.execute.await_args_list[1].args[1]
+    assert params["package_failed"] is True
+
+
+@pytest.mark.asyncio
+async def test_sync_collect_alerts_skips_unchanged_reconciled(monkeypatch) -> None:
+    """告警未变化且主码已是 LC-COLLECT-003 时不再重复 UPDATE。"""
+    alert = {"code": "LC-COLLECT-003", "interrupted": False, "line": "zip code: 15"}
+    monkeypatch.setattr(evidence_routes, "extract_collect_alerts", lambda *a, **k: [alert])
+    monkeypatch.setattr(evidence_routes, "merge_collect_alerts", lambda *a, **k: [alert])
+    session = AsyncMock()
+    session.execute.return_value = _select_result(
+        {"collect_alerts": [alert]}, error_code="LC-COLLECT-003"
+    )
+    service = MagicMock()
+    service.repository.session = session
+
+    await _sync_collect_alerts(
+        service,
+        task_id=uuid4(),
+        path=PATH,
+        payload=_payload(),
+        content=gzip.compress(b"same log"),
+        trace_id=TRACE,
+    )
+
+    assert session.execute.await_count == 1
 
 
 @pytest.mark.asyncio

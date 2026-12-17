@@ -29,6 +29,12 @@ class TestDeriveErrorCode:
             # 节点磁盘（ENV）与客户机磁盘（TRANSFER）必须分开：
             # 前者清 /sf/data/local，后者清 %TEMP%，处置动作完全不同。
             ("/sf/data/local 分区可用空间 3GB 小于 6GB", "LC-ENV-004"),
+            ("write /sf/data/local/acli/plugins/log_collect/progress.json.tmp: No space left on device", "LC-ENV-004"),
+            ("write progress.json.tmp: ENOSPC", "LC-ENV-004"),
+            ("use zip compress dir: /sf/data/local/acli/tmp/data/log_collect/Q2026121600183, code: 15, error: Permission denied", "LC-COLLECT-003"),
+            ("chmod 777 '/sf/data/local/acli/tmp/data/log_collect/Q2026121600183.zip': cannot access", "LC-COLLECT-003"),
+            ("write progress.json.tmp: Operation not permitted", "LC-PLUGIN-010"),
+            ("write progress.json.tmp: EPERM", "LC-PLUGIN-010"),
             ("客户机磁盘空间不足，需要 8GB", "LC-TRANSFER-008"),
             ("客户机还有其它交付任务在跑，并发容量不足", "LC-TRANSFER-009"),
             # 通道断开是独立语义：节点侧没有留下任务，重连后重试安全。

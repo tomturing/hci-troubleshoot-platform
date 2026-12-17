@@ -3892,6 +3892,115 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
   })
 
   /**
+   * Q2026121600183：节点磁盘写满时单次 progress 退出 1（parse_ok=false）只是瞬态
+   * 查询失败，旧实现立刻写 failed + LC-EXEC-003；现在必须退避重试且不写终态。
+   */
+  it('主流程进度查询单次瞬态失败只重试，不写 failed', async () => {
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '172.28.25.3', port: 22, username: 'root' }
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const created = taskFixture({
+      task_id: 'task-transient-progress-error',
+      status: 'pending',
+      progress: 0,
+      finished_at: null,
+      archive_path: null,
+      upload_mode: 'acli_direct',
+      remote_url: 'http://acli.sangfor.com.cn:5888',
+      p1_ticket: 'p1-ticket-transient',
+      p1_ticket_expires_at: 4102444800,
+      delivery_status: 'none',
+      relay_status: 'none',
+      ips: ['172.28.25.3'],
+      detail: {},
+    })
+    vi.mocked(logCollectApi.createTask).mockResolvedValue(created)
+    vi.mocked(logCollectApi.patchTask).mockImplementation(async (_id, body: any) => applyPatch(created, body))
+    const wrapper = mountPanel()
+    try {
+      await vi.advanceTimersByTimeAsync(5)
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result',
+          log_action: 'probe',
+          status: 'ok',
+          log_data: {
+            architecture: 'x86_64',
+            acli_installed: true,
+            acli_version: '1.0.1',
+            available_mb: 20480,
+            log_server_reachable: true,
+            http_code: 200,
+            catalog_source: 'acli_help',
+            modules: [{ value: 'network', label: '网络专项' }],
+            hosts: [{ ip: '172.28.25.3', name: 'node-1', master: true }],
+          },
+        }),
+      })
+      await flushPromises()
+      const start = wrapper.findAll('button').find((item) => item.text() === '开始收集')
+      expect(start).toBeTruthy()
+      await start!.trigger('click')
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result',
+          log_action: 'progress',
+          status: 'ok',
+          log_data: {
+            status: '空闲', percent: 0, done: 0, total: 0, node_state: 'none',
+            archive_path: '', hosts: [], raw: '状态：节点上没有采集任务',
+          },
+        }),
+      })
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({ type: 'log_collect_result', log_action: 'create', status: 'ok', log_data: {} }),
+      })
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result',
+          log_action: 'progress',
+          status: 'error',
+          error_code: 'LC-EXEC-003',
+          message: '节点侧进度查询失败',
+          log_data: {},
+        }),
+      })
+      await flushPromises()
+      expect(
+        vi.mocked(logCollectApi.patchTask).mock.calls.some(([, body]: any) => patchStatus(body) === 'failed'),
+      ).toBe(false)
+      // 退避 2s 后自动重试；第二次查询成功则流程继续，仍不得写 failed。
+      await vi.advanceTimersByTimeAsync(2100)
+      await flushPromises()
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'log_collect_result',
+          log_action: 'progress',
+          status: 'ok',
+          log_data: {
+            status: '收集任务进行中！', percent: 20, done: 1, total: 5, node_state: 'running',
+            archive_path: '',
+            hosts: [{ ip: '172.28.25.3', status: '收集中', percent: '20%' }],
+            raw: '状态：收集任务进行中！\n总进度：20% - 1/5',
+          },
+        }),
+      })
+      await flushPromises()
+      expect(
+        vi.mocked(logCollectApi.patchTask).mock.calls.some(([, body]: any) => patchStatus(body) === 'failed'),
+      ).toBe(false)
+      expect(wrapper.text()).not.toContain('日志收集失败')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  /**
    * 主流程（finishP1）回归：upload_state 为空时绝不能写 delivered。
    * acli 某些版本不打印该字段，且完成报告可以早于打包/上传；证据不足只能等待。
    */
@@ -3996,6 +4105,9 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
     // 采集结论照常写；交付结论既不能是 delivered（假成功）也不能是 failed（假失败）
     expect(completed.delivery_status).toBeUndefined()
     expect(wrapper.text()).toContain('正在确认')
+    // Q2026121600183：无压缩包且无直传证据时不能静默呈现为成功，必须明说未找到产物与未标记交付。
+    expect(wrapper.text()).toContain('未找到压缩包')
+    expect(wrapper.text()).toContain('不会标记为已交付')
     wrapper.unmount()
   })
 

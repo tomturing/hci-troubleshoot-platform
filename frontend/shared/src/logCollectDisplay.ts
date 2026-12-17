@@ -669,7 +669,7 @@ export const FAULT_CATALOG = {
   },
   "LC-COLLECT-003": {
     "action": "先在任务详情查看「产物状态」：若显示压缩包已生成且可读，无需重新采集，请按交付环节的提示处理；若确实没有产物，再精简所选专项后重新收集",
-    "admin_detail": "节点 collection_log.log 出现 `use zip compress dir: <dir>, code: <n>, error:` 且 code 非 0，须按退出码分流：① 写盘类 14=ZE_WRITE（磁盘满/配额/只读）、15=ZE_CREAT（父目录缺失或权限）、18=ZE_READ（读源失败），紧随的 `chmod ... <case>.zip` 报 cannot access 是第二处证据，此时确实没有产物（2026-12-03 Q2026120301306）；② 信号类 143=SIGTERM（插件 zip 1000 秒超时）、137=SIGKILL、130=SIGINT，只是命令被中断，**不代表包未生成**——Q2026121000717 的 zip 143 之后包照样落盘 25 GB、19 条目可读，真正卡点在客户机临时目录仅余 38 MiB（需 24.4 GiB）与 nodeIP 为空导致重连失败。判定产物是否存在一律以 archive_bytes / artifact_manifest 为准，不得仅凭退出码。证据原文见 log_collect_process_log.content_gz 的 collection_log.log 终态快照。",
+    "admin_detail": "节点 collection_log.log 出现 `use zip compress dir: <dir>, code: <n>, error:` 且 code 非 0，须按退出码分流：① 写盘类 14=ZE_WRITE（磁盘满/配额/只读）、15=ZE_CREAT（父目录缺失或权限）、18=ZE_READ（读源失败），紧随的 `chmod ... <case>.zip` 报 cannot access 是第二处证据，此时确实没有产物（2026-12-03 Q2026120301306）；② 信号类 143=SIGTERM（插件 zip 1000 秒超时）、137=SIGKILL、130=SIGINT，只是命令被中断，**不代表包未生成**——Q2026121000717 的 zip 143 之后包照样落盘 25 GB、19 条目可读，真正卡点在客户机临时目录仅余 38 MiB（需 24.4 GiB）与 nodeIP 为空导致重连失败。判定产物是否存在一律以 archive_bytes / artifact_manifest 为准，不得仅凭退出码。证据原文见 log_collect_process_log.content_gz 的 collection_log.log 终态快照。 进度查询输出含 ENOSPC/EPERM/zip code 14/15/18 或 LC-COLLECT-003 时，桥侧按本码/LC-ENV-004 归因，不再压成 LC-EXEC-003；已失败任务在采集告警到达后由证据旁路把 LC-EXEC-003 订正为本码。",
     "business_stage": "package",
     "check": [
       "查看任务详情的「采集告警」一行，确认退出码：14/15/18 属写盘类失败，143/137/130 属超时或被中断。",
@@ -693,7 +693,7 @@ export const FAULT_CATALOG = {
       "code: 14"
     ],
     "owner": "customer",
-    "problem": "采集已完成，但打包命令未正常结束（退出码非 0）；是否已生成可交付的压缩包，以任务详情中的产物状态为准",
+    "problem": "采集已完成，但打包命令未正常结束（退出码非 0，常见于节点磁盘写满 ENOSPC/权限不足 EPERM 或 zip 写盘失败）；是否已生成可交付的压缩包，以任务详情中的产物状态为准",
     "retryable": "manual",
     "scope": "intranet",
     "stage": "S4",
@@ -779,8 +779,8 @@ export const FAULT_CATALOG = {
     "tone": "error"
   },
   "LC-ENV-004": {
-    "action": "/sf/data/local 空间不足（采集要求每节点 ≥6GB），请清理后重试。",
-    "admin_detail": "df -P -m /sf/data/local；安装阈值默认 100MB，采集阈值 6GB。",
+    "action": "/sf/data/local 空间不足（平台按目标节点数 × 天数 × 专项数保守估算，且不低于 acli 的 6GB 下限），请清理后重试或减少采集范围。",
+    "admin_detail": "df -P -m /sf/data/local；安装下限 200MB（LC-INSTALL-011），采集按 320MB/节点/专项/天 + 1GB 固定余量且不低于 6GB 保守估算（preflight 事件含 estimated_required_mb 与 estimate_basis）。进度查询输出含 ENOSPC/EPERM/zip 失败时由桥侧按真实根因归类，不再落 LC-EXEC-003。",
     "business_stage": "probe",
     "check": [
       "按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"
@@ -788,7 +788,7 @@ export const FAULT_CATALOG = {
     "component": "hci",
     "evidence": "detail.spc_hosts / bridge_execution_logs（ENV 层原始输出）",
     "fix": [
-      "/sf/data/local 空间不足（采集要求每节点 ≥6GB），请清理后重试。"
+      "/sf/data/local 空间不足（平台按目标节点数 × 天数 × 专项数保守估算，且不低于 acli 的 6GB 下限），请清理后重试或减少采集范围。"
     ],
     "http_status": 507,
     "kind": "runtime",
@@ -992,8 +992,8 @@ export const FAULT_CATALOG = {
     "tone": "error"
   },
   "LC-EXEC-003": {
-    "action": "本次下发被节点拒绝，任务没有开始采集。",
-    "admin_detail": "保留 exit_code 与 stderr/stdout 摘要；上层按 plugin 语义再分类。",
+    "action": "节点明确拒绝了本次命令（参数/版本类），任务没有开始采集；进度查询的瞬态非零已自动重试，不直接落本码。",
+    "admin_detail": "仅用于无磁盘/打包/权限等已知根因的确定性非零退出；ENOSPC 归 LC-ENV-004、EPERM 归 LC-PLUGIN-010、zip 写盘失败归 LC-COLLECT-003；前端对单次进度查询失败最多重试 2 次后再判失败。",
     "business_stage": "exec",
     "check": [
       "在任务详情查看节点返回的原始输出。",
@@ -2110,7 +2110,7 @@ export const FAULT_CATALOG = {
   },
   "LC-PLUGIN-010": {
     "action": "日志采集执行失败，请结合节点状态排查。",
-    "admin_detail": "插件返回非零；常见于磁盘不足、目标节点离线、专项脚本异常。",
+    "admin_detail": "插件返回非零；常见于磁盘不足、目标节点离线、专项脚本异常；写入 progress.json/result 等被 EPERM 拒绝也归本码。",
     "business_stage": "collect",
     "check": [
       "按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"

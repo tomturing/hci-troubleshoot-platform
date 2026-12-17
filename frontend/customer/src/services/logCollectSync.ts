@@ -92,6 +92,31 @@ export const SESSION_ADOPT_GRACE_MS = 10 * 60 * 1000
 export const CREATE_ACK_GRACE_MS = 90 * 1000
 
 /**
+ * 进度查询错误码分类：确定性失败立即上抛，其余（含未知非零/超时）按瞬态重试。
+ *
+ * 第一性原理：一次 `acli log_collect progress` 非零退出只证明「这一次查询没拿到结果」，
+ * 不证明采集已经失败——节点磁盘写满时 progress.json 写失败会让单次查询退出 1，
+ * 但随后可能仍能读到完成报告（Q2026121600183）。相反，会话缺失（ENV-006）、
+ * 磁盘不足（ENV-004）、打包写盘失败（COLLECT-003）、插件执行失败（PLUGIN-010）
+ * 是节点侧已给出的确定性根因，继续轮询只会拖延用户看到真因。
+ *
+ * 泛化的 LC-EXEC-003（命令返回非零）在进度查询语境下不携带根因，必须按瞬态处理；
+ * 桥侧已把可识别的 ENOSPC/EPERM/zip 失败拆到上面的专门码。
+ */
+export const DETERMINISTIC_PROGRESS_ERROR_CODES: ReadonlySet<string> = new Set([
+  'LC-ENV-004',
+  'LC-ENV-006',
+  'LC-ENV-007',
+  'LC-COLLECT-003',
+  'LC-PLUGIN-010',
+  'LC-PLUGIN-016',
+])
+
+export function isDeterministicProgressError(code?: string | null): boolean {
+  return DETERMINISTIC_PROGRESS_ERROR_CODES.has(String(code ?? '').trim())
+}
+
+/**
  * `Total time` 否决的时钟松弛（秒）。
  *
  * 平台的 `created_at` 与 acli 内部计时起点之间隔着"命令下发 → 插件接单"的几秒到几十秒，
