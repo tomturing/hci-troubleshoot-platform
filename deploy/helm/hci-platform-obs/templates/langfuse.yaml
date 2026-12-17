@@ -181,7 +181,7 @@ spec:
           image: {{ .Values.langfuse.minio.image }}
           imagePullPolicy: {{ .Values.langfuse.minio.imagePullPolicy | default .Values.imagePullPolicy | default "IfNotPresent" }}
           command: ["sh"]
-          args: ["-c", "mkdir -p /data/langfuse && minio server --address ':9000' --console-address ':9001' /data"]
+          args: ["-c", "mkdir -p /data/langfuse && exec minio server --address ':9000' --console-address ':9001' /data"]
           ports:
             - containerPort: 9000
               name: s3
