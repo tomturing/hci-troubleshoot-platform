@@ -94,10 +94,15 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), logCollectCancelTimeout)
-	defer cancel()
-
 	action := strings.TrimSpace(msg.LogAction)
+	actionTimeout := logCollectCancelTimeout
+	if action == "create" {
+		// create 包含逐台脚本/场景写入与 acli 下发 + 接单确认，8MB 脚本在慢链路上
+		// 可能耗时数分钟，不能沿用 cancel/progress 的 180s 动作预算。
+		actionTimeout = logCollectCreateActionTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), actionTimeout)
+	defer cancel()
 	startedAt := time.Now()
 	outcome := "error"
 	// 终态证据采集轮次：由各分支设置，defer 统一触发。

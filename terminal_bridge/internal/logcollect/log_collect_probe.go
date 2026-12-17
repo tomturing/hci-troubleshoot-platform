@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	logCollectDefaultLogServer = "http://acli.sangfor.com.cn:5888/"
-	logCollectProbeTimeout     = 40 * time.Second
-	logCollectCreateTimeout    = 180 * time.Second
-	logCollectProgressTimeout  = 30 * time.Second
-	logCollectCancelTimeout    = 180 * time.Second
+	logCollectDefaultLogServer    = "http://acli.sangfor.com.cn:5888/"
+	logCollectProbeTimeout        = 40 * time.Second
+	logCollectCreateTimeout       = 180 * time.Second
+	logCollectCreateActionTimeout = 900 * time.Second
+	logCollectProgressTimeout     = 30 * time.Second
+	logCollectCancelTimeout       = 180 * time.Second
 	// acli log_collect -d 最多 30 天（插件与后端双重约束）。
 	logCollectMaxRangeDays = 30
 )

@@ -32,11 +32,11 @@ import (
 // 与 spc 的目录探测同量级：一条 uname 而已，探不动就是节点不通，不能拖住整单。
 const logCollectScriptArchProbeTimeout = 20 * time.Second
 
-// logCollectScriptBinaryTimeout 是单份二进制走 stdin 的上传预算。
+// logCollectScriptWriteTimeout 是单份脚本走 stdin 的上传预算。
 //
-// 与文本分块写入（每条命令 30s）分开给预算：二进制是一次性流式传输，
-// 4MB 在慢链路上可能要几分钟，套 30s 会把"传得慢"误判成"写坏了"。
-const logCollectScriptBinaryTimeout = 300 * time.Second
+// 文本与二进制共用 stdin 流式写入：8MB 在慢链路上可能要几分钟，
+// 套 30s 会把"传得慢"误判成"写坏了"。
+const logCollectScriptWriteTimeout = 300 * time.Second
 
 // scriptApplySpec 是写入所需的全部输入。
 type scriptApplySpec struct {
@@ -175,7 +175,7 @@ func prepareScriptScenario(b *session.Hub,
 	for _, file := range files {
 		codes = append(codes, file.Code)
 		digests = append(digests, file.Code+":"+file.SHA256)
-		totalBytes += len(file.Content)
+		totalBytes += len(file.Variant.Content)
 	}
 	// Slot/Slots 复用 spcTaskState 的槽位字段承载脚本文件名：
 	// 还原时按同一字段逐份重放，不必为脚本再定义一套状态机。
@@ -389,35 +389,12 @@ func applyScriptFileToHost(b *session.Hub,
 	}
 	state.OriginalSHA = scriptMarkerField(prepareOut, "orig")
 
-	// 二进制与文本是两条物理通道：文本走 argv 分块（内容可读、可 diff），
-	// 二进制只能走 stdin（argv 通道按 UTF-8 字符切分，会破坏 ELF 字节序列）。
-	if variant.Binary {
-		state.Binary = true
-		if code, detail := writeScriptBinaryToHost(b, ctx, s, ip, local, target, backup, marker, variant); code != "" {
-			state.ErrorCode, state.ErrorDetail = code, detail
-			return state
-		}
-	} else {
-		commands := buildScriptWriteCommands(target, backup, marker, string(variant.Content))
-		for index, command := range commands {
-			writeOut, writeErrOut, _, writeErr := RunSpcOnHostStreams(s, ctx, ip, local, command)
-			if writeErr != nil {
-				state.ErrorCode, state.ErrorDetail = ClassifySpcCommandError(writeErr, SpcJoinDiag(writeOut, writeErrOut), SpcStepWrite)
-				state.ErrorCode = "script_write_failed"
-				return state
-			}
-			if reason := scriptFailureReason(writeOut); reason != "" {
-				state.ErrorCode = "script_write_failed"
-				state.ErrorDetail = fmt.Sprintf("第 %d/%d 块 %s；%s", index+1, len(commands), reason,
-					SpcOutputTail(SpcJoinDiag(writeOut, writeErrOut), 2, 200))
-				return state
-			}
-			if index == len(commands)-1 && !spcMarkerHas(writeOut, "__ACLI_WRITE_OK") {
-				state.ErrorCode = "script_write_failed"
-				state.ErrorDetail = "落盘校验未通过（未拿到写入成功标记）"
-				return state
-			}
-		}
+	// 文本与二进制统一走 stdin：8MB 文本若按 argv 分块会拆成数百条远端命令，
+	// 慢链路下必然超时；stdin 单次命令完成「cat > tmp → 校验 → 原子 mv → 0755」。
+	state.Binary = variant.Binary
+	if code, detail := writeScriptToHost(b, ctx, s, ip, local, target, backup, marker, variant); code != "" {
+		state.ErrorCode, state.ErrorDetail = code, detail
+		return state
 	}
 	state.Written = true
 	// 只有真正写成功才进入可回滚集合：备份名按任务隔离。
@@ -425,7 +402,7 @@ func applyScriptFileToHost(b *session.Hub,
 	return state
 }
 
-// writeScriptBinaryToHost 用 stdin 通道把二进制落到节点，失败返回 (根因码, 明细)。
+// writeScriptToHost 用 stdin 通道把脚本（文本或二进制）落到节点，失败返回 (根因码, 明细)。
 //
 // 为什么必须包 cluster.BuildSSHCommand：stdin 通道属于**当前会话**，远端节点要靠
 // 跳板侧那条 ssh 把 stdin 原样转发给远端 cat。不包 ssh 就只写到发起节点自己身上，
@@ -433,7 +410,7 @@ func applyScriptFileToHost(b *session.Hub,
 //
 // 校验协议与安装包/插件脚本同源（填充 → 摘要/体积校验 → 原子 mv → 0755），
 // 因此结论仍是可机器判定的 WriteResult，而不是靠人看文案猜成没成。
-func writeScriptBinaryToHost(b *session.Hub, ctx context.Context, s *sshx.SSHSession,
+func writeScriptToHost(b *session.Hub, ctx context.Context, s *sshx.SSHSession,
 	ip string, local bool, target, backup, marker string, variant scriptVariant,
 ) (string, string) {
 	tmpPath := target + ".tmp"
@@ -442,7 +419,7 @@ func writeScriptBinaryToHost(b *session.Hub, ctx context.Context, s *sshx.SSHSes
 	if !local {
 		command = cluster.BuildSSHCommand(ip, command)
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, logCollectScriptBinaryTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, logCollectScriptWriteTimeout)
 	defer cancel()
 	stdout, exitCode, err := sshx.NewSSHRunner(s).WriteStdin(writeCtx, command, bytes.NewReader(variant.Content))
 	result := remote.ParseWriteOutput(stdout)
@@ -452,14 +429,14 @@ func writeScriptBinaryToHost(b *session.Hub, ctx context.Context, s *sshx.SSHSes
 		// tmp 由下一次写前自愈清掉，但正式路径必须立刻还原，
 		// 否则任务被拒绝后节点还在跑一份平台不承认的脚本。
 		_, detail := restoreScriptAfterWriteFailure(b, s, ip, local, target, backup, marker)
-		return "script_write_failed", sshx.TruncateString(fmt.Sprintf("二进制传输超时（%s，%d 字节）%s",
-			logCollectScriptBinaryTimeout, len(variant.Content), detail), 560)
+		return "script_write_failed", sshx.TruncateString(fmt.Sprintf("脚本传输超时（%s，%d 字节）%s",
+			logCollectScriptWriteTimeout, len(variant.Content), detail), 560)
 	}
 	// exitCode<0 表示通道异常（会话断了/没拿到退出码）：此时 stdout 里的结论不可信，
 	// 不能因为"没看到失败标记"就当成功。
 	if exitCode < 0 {
 		_, detail := restoreScriptAfterWriteFailure(b, s, ip, local, target, backup, marker)
-		return "script_write_failed", sshx.TruncateString(fmt.Sprintf("二进制写入通道异常：%v%s", err, detail), 560)
+		return "script_write_failed", sshx.TruncateString(fmt.Sprintf("脚本写入通道异常：%v%s", err, detail), 560)
 	}
 	if _, verifyErr := remote.VerifyWrite(spec, result); verifyErr != nil {
 		// 校验失败：把可能的正式文件换回原件，别留残片给 acli 执行。
@@ -476,7 +453,7 @@ func writeScriptBinaryToHost(b *session.Hub, ctx context.Context, s *sshx.SSHSes
 // 与任务终态还原复用同一条命令：写入失败的机器必须"看起来没写过"，
 // 否则任务被拒绝后节点上还留着平台内容，下次任务的备份会把平台内容当原件存下来。
 //
-// 同时清掉 `target.tmp`：二进制是流式写的，超时/断链会留下最多 4MB 的残片。
+// 同时清掉 `target.tmp`：流式写入超时/断链会留下最多 8MB 的残片。
 // 只靠"下一次写前自愈"清理是不够的——如果这个脚本之后不再下发，残片会永久占盘，
 // 而插件目录所在分区正是历史上被写满过的那个分区。
 func restoreScriptAfterWriteFailure(b *session.Hub, s *sshx.SSHSession,
@@ -507,29 +484,6 @@ func scriptMarkerField(output, key string) string {
 			if parts := strings.SplitN(field, "=", 2); len(parts) == 2 && parts[0] == key {
 				return parts[1]
 			}
-		}
-	}
-	return ""
-}
-
-// scriptFailureReason 汇总写入失败原因：既认本层 SCRIPT_WRITE_FAIL，也认 remote 写入协议的标记。
-func scriptFailureReason(output string) string {
-	for _, line := range strings.Split(strings.ReplaceAll(output, "\r", ""), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.Contains(line, "SCRIPT_WRITE_FAIL") {
-			for _, field := range strings.Fields(line) {
-				if strings.HasPrefix(field, "reason=") {
-					return strings.TrimPrefix(field, "reason=")
-				}
-			}
-			return "write_failed"
-		}
-		if strings.Contains(line, "__ACLI_WRITE_FAIL") {
-			reason := strings.TrimSpace(line[strings.Index(line, "__ACLI_WRITE_FAIL")+len("__ACLI_WRITE_FAIL"):])
-			if reason == "" {
-				reason = "write_failed"
-			}
-			return reason
 		}
 	}
 	return ""

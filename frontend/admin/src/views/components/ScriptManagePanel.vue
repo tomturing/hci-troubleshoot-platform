@@ -40,6 +40,8 @@ import {
 
 const emit = defineEmits<{ (event: 'changed'): void }>()
 
+// 单脚本上限：与 case-service MAX_SCRIPT_BYTES 和服务端 8MB 口径保持一致。
+const MAX_SCRIPT_BYTES = 8 * 1024 * 1024
 const ARCH_ANY: LogCollectScriptArch = 'any'
 const ARCH_X86: LogCollectScriptArch = 'x86_64'
 const ARCH_ARM: LogCollectScriptArch = 'aarch64'
@@ -210,8 +212,8 @@ async function sniffBinary(file: File): Promise<boolean> {
 }
 
 async function applyFile(file: File) {
-  if (file.size > 4 * 1024 * 1024) {
-    ElMessage.error('脚本超过 4MB，不支持导入')
+  if (file.size > MAX_SCRIPT_BYTES) {
+    ElMessage.error('脚本超过 8MB，不支持导入')
     return
   }
   // 不做后缀白名单：插件里大量脚本没有后缀（dpcollect / dpdoctor 之类），
@@ -642,7 +644,7 @@ onMounted(load)
         <template v-else-if="pickedFile">
           已选择 <strong>{{ pickedFile.name }}</strong>（{{ formatBytes(pickedFile.size) }}）；点击或拖拽可替换内容
         </template>
-        <template v-else>点击选择文件，或把脚本/二进制拖到这里（不限后缀，最大 4MB）</template>
+        <template v-else>点击选择文件，或把脚本/二进制拖到这里（不限后缀，最大 8MB）</template>
       </div>
       <input ref="fileInput" type="file" class="sp-file-input" @change="onFileChange" />
 

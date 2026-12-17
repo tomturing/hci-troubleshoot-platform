@@ -163,3 +163,18 @@ async def test_merge_complete_uses_long_timeout():
         assert mock_client_cls.call_args.kwargs["timeout"] == 600.0
 
     assert captured["url"].endswith("/uploads/complete")
+
+
+@pytest.mark.asyncio
+async def test_create_task_uses_long_timeout():
+    """创建任务响应内联 8MiB 级脚本（双架构约 21.4MiB），不能沿用 30s 超时。"""
+    client = build_client()
+    patch_target, captured, fake_request = patch_upstream(mock_upstream(content=b"{}"))
+
+    with patch_target as mock_client_cls:
+        _install(mock_client_cls, fake_request)
+        client.post("/api/log-collect/tasks", json={"case_id": "Q2026102200001"})
+        assert mock_client_cls.call_args.kwargs["timeout"] == 120.0
+        assert mock_client_cls.call_args.kwargs["timeout"] > 30.0
+
+    assert captured["method"] == "POST"

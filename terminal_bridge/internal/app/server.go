@@ -14,6 +14,13 @@ import (
 	bruntime "terminal_bridge/internal/shared/runtime"
 )
 
+// wsMaxPayloadBytes 是单条 WebSocket 帧上限。
+//
+// 双架构 8MiB 二进制脚本经 base64 与 JSON 包装后约 21.4MiB，x/net 默认
+// 32MiB 在叠加场景清单/证据字段或第二份脚本时会触发 ErrFrameTooLarge 并断连；
+// 提到 64MiB 给单脚本与多脚本组合留余量。
+const wsMaxPayloadBytes = 64 << 20
+
 func (b *Bridge) corsWebSocketHandler(config runtimeConfig) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -67,15 +74,28 @@ func (b *Bridge) corsWebSocketHandler(config runtimeConfig) http.Handler {
 			return
 		}
 		log.Printf("[Bridge] WebSocket 请求: origin=%s method=%s", responseOrigin, r.Method)
-		wsHandler := websocket.Handler(func(ws *websocket.Conn) {
-			atomic.AddInt64(&activeWebSockets, 1)
-			defer atomic.AddInt64(&activeWebSockets, -1)
-			WSHandlerFunc(b, ws, responseOrigin, WSAuthInfo{
-				PairingVerified:     pairingVerified,
-				SensitiveRestricted: config.Mode == bruntime.DesktopMode,
-			})
-		})
-		wsHandler.ServeHTTP(w, r)
+		wsServer := websocket.Server{
+			Handshake: func(cfg *websocket.Config, req *http.Request) error {
+				// 与 websocket.Handler 默认行为保持一致：解析并拒绝空 Origin。
+				// Origin/Host/配对令牌的准入校验已在上方三层完成。
+				var err error
+				cfg.Origin, err = websocket.Origin(cfg, req)
+				if err == nil && cfg.Origin == nil {
+					return fmt.Errorf("null origin")
+				}
+				return err
+			},
+			Handler: websocket.Handler(func(ws *websocket.Conn) {
+				ws.MaxPayloadBytes = wsMaxPayloadBytes
+				atomic.AddInt64(&activeWebSockets, 1)
+				defer atomic.AddInt64(&activeWebSockets, -1)
+				WSHandlerFunc(b, ws, responseOrigin, WSAuthInfo{
+					PairingVerified:     pairingVerified,
+					SensitiveRestricted: config.Mode == bruntime.DesktopMode,
+				})
+			}),
+		}
+		wsServer.ServeHTTP(w, r)
 	})
 }
 

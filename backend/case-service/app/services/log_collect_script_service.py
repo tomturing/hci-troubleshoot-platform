@@ -23,7 +23,7 @@
 
 1. ``code`` 是节点上的文件路径，最多三层子目录，禁止 ``/`` 开头、``..`` 与反斜杠；
 2. 顶层文件才能被场景引用（spc 的 ``action=script`` 的 path 不允许斜杠）；
-3. 单文件字节上限 4MB（文本与二进制同口径）；
+3. 单文件字节上限 8MB（文本与二进制同口径）；
 4. 文本只接受 UTF-8；二进制（ELF 等）只允许导入、不可在线编辑；
 5. 文本内容禁止 NUL，CRLF 归一化为 LF（保证 sha256 与节点写入内容稳定）。
 """
@@ -65,8 +65,8 @@ BASELINE_ENV = "LOG_COLLECT_SCRIPT_BASELINE_INDEX"
 # 内容在编辑时由管理员导入，绝不把厂商源码复制进仓库/镜像。
 BASELINE_INDEX = Path(__file__).resolve().parent.parent / "data" / "script_catalog" / "index.json"
 
-# 1.84MB 的 tierd.check 已接近上限；4MB 留出编辑余量，同时挡住误传大文件。
-MAX_SCRIPT_BYTES = 4 * 1024 * 1024
+# 1.84MB 的 tierd.check 已接近上限；8MB 留出编辑余量（现场已有 >6MB 单脚本），同时挡住误传大文件。
+MAX_SCRIPT_BYTES = 8 * 1024 * 1024
 MAX_NAME_LENGTH = 64
 MAX_NOTE_LENGTH = 200
 
@@ -953,8 +953,8 @@ class LogCollectScriptService:
             variants = [_variant_payload(row) for row in active]
             if primary.binary:
                 # 外层不再重复带 content_b64：每份变体已各带一份，外层那份是
-                # 同一批字节的第二次编码。双架构 4MiB 时省下 ~5.3MiB，把 WS
-                # 帧从 ~16MiB（顶到 uvicorn 16MiB 上限）压回 ~10.7MiB。
+                # 同一批字节的第二次编码。双架构 8MiB 时省下 ~10.7MiB，把 WS
+                # 帧从 ~32MiB（超过 x/net 默认 32MiB 帧上限）压回 ~21.4MiB。
                 # 兼容旧协议：旧桥不认 variants 也不认 content_b64，本就收不了
                 # 二进制；新桥在 variants 非空时只读 variants。故此处留空安全。
                 entry["content"] = ""
