@@ -25,6 +25,7 @@ spec:
       annotations:
         # 配置变更时触发 Pod 重建，使 config.d 降载配置在启动即生效
         checksum/config: {{ .Values.langfuse.clickhouse.logLevel | default "warning" | sha256sum }}
+        checksum/resources: {{ .Values.langfuse.clickhouse.resources.limits.memory }}
     spec:
       containers:
         - name: clickhouse
