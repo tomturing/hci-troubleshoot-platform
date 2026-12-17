@@ -1323,14 +1323,14 @@ func watchSpcRestore(b *session.Hub, s *sshx.SSHSession, st *spcTaskState, trace
 			}
 			// 采集期间键盘零输入，不打戳会被 TMOUT=600 踢掉（与 create/progress 同因）。
 			s.MarkBusy()
-			pollCtx, cancel := context.WithTimeout(context.Background(), logCollectProgressTimeout)
-			output, exitCode, err := s.RunQuickCommand(pollCtx, logCollectAcliInvoke("log_collect progress"))
-			cancel()
+			// 与脚本恢复同因：acli 插件命令必须经 PTY，否则恒定 exit 1 并放弃还原。
+			output, exitCode, err := pollLogCollectProgressForRestore(s)
 			if err != nil || exitCode != 0 {
 				failPolls++
 				if failPolls >= spcRestoreFailPolls {
 					evidence.Emit("WARN", "log_collect.spc_restore_abandon", "进度连续不可用，恢复交给平台兜底", traceID, caseID, nodeIP, customUI, map[string]any{
 						"task_id": st.TaskID, "error": errString(err), "exit_code": exitCode,
+						"output_preview": stripAnsi(sshx.TruncateString(output, 256)),
 					})
 					return
 				}
