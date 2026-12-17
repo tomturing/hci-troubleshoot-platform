@@ -1211,3 +1211,42 @@ func TestConfirmLogCollectCreate(t *testing.T) {
 		}
 	})
 }
+
+// fakeRestoreProgressRunner 记录恢复轮询实际走的通道与参数。
+type fakeRestoreProgressRunner struct {
+	calls   int
+	command string
+	timeout time.Duration
+	output  string
+	exit    int
+	err     error
+}
+
+func (f *fakeRestoreProgressRunner) RunCommandPty(_ context.Context, command string, timeout time.Duration) (string, int, error) {
+	f.calls++
+	f.command = command
+	f.timeout = timeout
+	return f.output, f.exit, f.err
+}
+
+// TestPollLogCollectProgressForRestoreUsesPty 钉死终态恢复轮询必须走 PTY。
+//
+// 回归：acli 插件命令要求 stdin 为 tty，非 PTY 会恒定 exit 1，导致脚本/场景恢复
+// 协程误判「进度连续不可用」而放弃还原（Q2026110302166）。
+func TestPollLogCollectProgressForRestoreUsesPty(t *testing.T) {
+	runner := &fakeRestoreProgressRunner{output: "状态：收集任务已完成！"}
+	output, exitCode, err := pollLogCollectProgressForRestore(runner)
+	if err != nil || exitCode != 0 || runner.calls != 1 {
+		t.Fatalf("轮询失败：err=%v exit=%d calls=%d", err, exitCode, runner.calls)
+	}
+	if output == "" || !strings.Contains(runner.command, "log_collect progress") {
+		t.Fatalf("命令构造异常：command=%q output=%q", runner.command, output)
+	}
+	if runner.timeout != logCollectProgressTimeout {
+		t.Fatalf("超时预算 = %v，期望 %v", runner.timeout, logCollectProgressTimeout)
+	}
+
+	if _, code, err := pollLogCollectProgressForRestore(nil); err != sshx.ErrNoSession || code != -1 {
+		t.Fatalf("空会话应返回 ErrNoSession，实际 err=%v code=%d", err, code)
+	}
+}

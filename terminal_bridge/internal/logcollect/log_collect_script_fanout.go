@@ -630,14 +630,15 @@ func watchScriptRestore(b *session.Hub, s *sshx.SSHSession, st *spcTaskState, tr
 				return
 			}
 			s.MarkBusy()
-			pollCtx, cancel := context.WithTimeout(context.Background(), logCollectProgressTimeout)
-			output, exitCode, err := s.RunQuickCommand(pollCtx, logCollectAcliInvoke("log_collect progress"))
-			cancel()
+			// 必须走 PTY：acli 插件命令要求 stdin 为 tty，非 PTY 会恒定 exit 1，
+			// 恢复协程因此误判进度不可用并放弃还原（Q2026110302166）。
+			output, exitCode, err := pollLogCollectProgressForRestore(s)
 			if err != nil || exitCode != 0 {
 				failPolls++
 				if failPolls >= spcRestoreFailPolls {
 					evidence.Emit("WARN", "log_collect.script_restore_abandon", "进度连续不可用，脚本恢复交给平台兜底", traceID, caseID, nodeIP, customUI, map[string]any{
 						"task_id": st.TaskID, "error": errString(err), "exit_code": exitCode,
+						"output_preview": stripAnsi(sshx.TruncateString(output, 256)),
 					})
 					return
 				}
