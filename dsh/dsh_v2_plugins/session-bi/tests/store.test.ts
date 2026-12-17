@@ -50,6 +50,25 @@ describe('SessionOpsStore persistence', () => {
     } finally { await restored?.close(); await store.close(); await rm(root, { recursive: true, force: true }) }
   })
 
+  it('移除历史子 Agent 投影后查询和重启都不再返回', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-remove-'))
+    const file = join(root, 'records.json')
+    const store = new SessionOpsStore(file, 10)
+    let restored: SessionOpsStore | undefined
+    try {
+      await store.onCreated('ticket-session', header('ticket-session'))
+      await store.onCreated('child-session', header('child-session'))
+      await store.remove('child-session')
+      expect(store.query({ limit: 10, offset: 0 }).total).toBe(1)
+      expect(JSON.parse(await readFile(file, 'utf8')).records.map((row: { sessionId: string }) => row.sessionId)).toEqual(['ticket-session'])
+      await store.close()
+      restored = new SessionOpsStore(file, 10)
+      await restored.initialize()
+      expect(restored.get('child-session')).toBeUndefined()
+      expect(restored.query({ limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['ticket-session'])
+    } finally { await restored?.close(); await store.close(); await rm(root, { recursive: true, force: true }) }
+  })
+
   it('lets two processes share one records file without colliding on the temp file', async () => {
     // Reproduces the rolling-update window where the old and the new DSH pod
     // both mount the same home volume and write the same records.json.
@@ -135,6 +154,56 @@ describe('会话运营复盘持久化', () => {
       await expect(restored.updateTicket('legacy', { kbCaseId: 'KB456', firstRootCauseAccurate: 'false' as unknown as boolean })).rejects.toThrow()
       expect(restored.get('legacy')).toMatchObject({ kbCaseId: 'KB123', firstRootCauseAccurate: true })
       expect(await readFile(file, 'utf8')).toBe(before)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('实时运行态与详情校验', () => {
+  it('实时事件写入状态、轮次和最近活动，关闭会话和反馈不回退最近活动', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-runtime-'))
+    try {
+      const store = new SessionOpsStore(join(root, 'records.json'), 100)
+      await store.onCreated('s1', header('s1'))
+      await store.onEvent('s1', { type: 'turn/start', time: 100, data: { turn: 1 } } as never)
+      expect(store.get('s1')).toMatchObject({ status: 'active', turns: 1, updatedAt: 100 })
+      await store.onEvent('s1', { type: 'turn/end', time: 180, data: { reason: { kind: 'completed' } } } as never)
+      expect(store.get('s1')).toMatchObject({ status: 'completed', turns: 1, updatedAt: 180 })
+      await store.onDisposed('s1')
+      expect(store.get('s1')?.updatedAt).toBe(180)
+      await store.recordFeedback('s1', { rating: 'accurate', reasons: [], createdAt: 500 })
+      expect(store.get('s1')?.updatedAt).toBe(180)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('按完整日志修复过期的运行态，保留运营绑定，且不覆盖实时更新的更晚状态', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-refresh-'))
+    try {
+      const store = new SessionOpsStore(join(root, 'records.json'), 100)
+      await store.onCreated('s1', header('s1'))
+      await store.bindRegistration('s1', { directory: '/data/tickets/Q1', problemDescription: '备份失败' })
+      const events = [
+        { type: 'turn/start', time: 100, data: { turn: 1 } },
+        { type: 'turn/end', time: 180, data: { reason: { kind: 'completed' } } },
+      ]
+      // 模拟旧版本只留下初始化状态，但运营绑定仍在的记录。
+      await store.hydrate('s1', header('s1'), [])
+      expect(store.get('s1')).toMatchObject({ status: 'active', turns: 0, updatedAt: 1 })
+      expect(await store.refreshSessionRuntime('s1', header('s1'), events as never, { live: false })).toBe(true)
+      expect(store.get('s1')).toMatchObject({
+        status: 'completed', turns: 1, updatedAt: 180,
+        directory: '/data/tickets/Q1', problemDescription: '备份失败',
+      })
+      expect(await store.refreshSessionRuntime('s1', header('s1'), events as never, { live: false })).toBe(false)
+
+      // 实时事件已推进到更晚的轮次，旧日志快照不能把它回退。
+      await store.onEvent('s1', { type: 'turn/start', time: 300, data: { turn: 2 } } as never)
+      expect(store.get('s1')).toMatchObject({ status: 'active', turns: 2, updatedAt: 300 })
+      expect(await store.refreshSessionRuntime('s1', header('s1'), events as never, { live: true })).toBe(false)
+      expect(store.get('s1')).toMatchObject({ status: 'active', turns: 2, updatedAt: 300 })
     } finally {
       await rm(root, { recursive: true, force: true })
     }
