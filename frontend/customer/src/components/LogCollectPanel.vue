@@ -679,6 +679,11 @@ const spcPendingRestore = ref(false)
 // 逐台写入证据：还原只能靠 backup 名（<file>.platform.<task_id>.bak）重放，
 // 因此这几项必须随任务落库并展示，否则换端后无法判断哪台残留平台清单。
 const spcHosts = ref<Array<{ ip: string; backup?: string; error?: string }>>([])
+// 收集脚本：与 spc 清单是两条独立还原通道。脚本覆写同样需要随任务落库并
+// 在终态用平台兜底 restore_script 重放，避免 bridge 恢复协程退出后节点残留平台脚本。
+const scriptPendingRestore = ref(false)
+const scriptHosts = ref<Array<{ ip: string; backup?: string; error?: string }>>([])
+const scriptCodes = ref<string[]>([])
 // 面板视图：form = 新建收集；result = 该工单已完成收集的只读结果
 const viewMode = ref<'form' | 'result'>('form')
 const resultTask = ref<LogCollectTask | null>(null)
@@ -2069,6 +2074,44 @@ const spcRestoreCard = computed(() => {
   return { label, tone, tip, canRetry: status !== 'success' }
 })
 
+/**
+ * 收集脚本的还原状态卡片。
+ *
+ * 只展示与采集结论独立的生命周期事实：脚本残留在节点上不会阻止本次采集成功，
+ * 但会让下一次采集继续使用平台覆写的脚本。历史任务可能只有 script_codes 而
+ * 没有 script_hosts（修复前未落库回执），此时同样要给出「未确认还原 + 重试」入口。
+ */
+const scriptRestoreCard = computed(() => {
+  const task = resultTask.value
+  if (!task) return null
+  const status = task.script_restore_status ?? 'none'
+  const hosts = task.script_hosts ?? []
+  const codes = task.script_codes ?? []
+  if (status === 'none' && hosts.length === 0 && codes.length === 0) return null
+  const written = hosts.filter((host) => !host.error)
+  const rejected = hosts.filter((host) => host.error)
+  const label =
+    status === 'success'
+      ? '已还原为节点原脚本'
+      : status === 'failed'
+        ? '还原未完成'
+        : status === 'pending'
+          ? '待还原'
+          : '未确认还原'
+  const tone = status === 'success' ? 'success' : status === 'failed' ? 'error' : 'warning'
+  const tip = [
+    codes.length ? `涉及 ${codes.length} 份平台脚本` : '',
+    written.length ? `${written.length} 台节点使用过平台脚本` : '',
+    rejected.length ? `${rejected.length} 台写入失败` : '',
+    status === 'success'
+      ? '节点已回到采集前状态'
+      : '备份仍在节点上，可重试还原',
+  ]
+    .filter(Boolean)
+    .join('；')
+  return { label, tone, tip, canRetry: status !== 'success' }
+})
+
 const spcRetrying = ref(false)
 
 /**
@@ -2094,6 +2137,41 @@ async function retrySpcRestore(): Promise<void> {
     ElMessage.warning(error?.message || '还原请求未能发出，请确认桥连接正常')
   } finally {
     spcRetrying.value = false
+    try {
+      ws?.close()
+    } catch {
+      /* 关闭失败不影响结论 */
+    }
+  }
+}
+
+const scriptRetrying = ref(false)
+
+/**
+ * 重试还原收集脚本：与场景清单同一条兜底语义，备份名自描述，重复调用幂等。
+ */
+async function retryScriptRestore(): Promise<void> {
+  const task = resultTask.value ?? currentTask.value
+  if (!task || scriptRetrying.value) return
+  scriptRetrying.value = true
+  let ws: WebSocket | null = null
+  try {
+    ws = await openSocket()
+    const codes = task.script_codes ?? []
+    await restoreScriptSlot(ws, task.task_id, codes)
+    // 回读平台记录：还原结论要由服务端确认，不能用本地 ref 自证。
+    const fresh = await logCollectApi.getTask(task.task_id).catch(() => null)
+    if (fresh) {
+      resultTask.value = fresh
+      if (currentTask.value?.task_id === fresh.task_id) currentTask.value = fresh
+      scriptHosts.value = fresh.script_hosts ?? scriptHosts.value
+      scriptCodes.value = fresh.script_codes ?? scriptCodes.value
+      scriptPendingRestore.value = fresh.script_restore_status === 'pending'
+    }
+  } catch (error: any) {
+    ElMessage.warning(error?.message || '还原请求未能发出，请确认桥连接正常')
+  } finally {
+    scriptRetrying.value = false
     try {
       ws?.close()
     } catch {
@@ -2792,6 +2870,8 @@ function sendAndWait(
     | 'acli_sync'
     // 平台兜底还原 spc 槽位：bridge 后台协程会做一次，这里用于重放（幂等）
     | 'restore_spc'
+    // 平台兜底还原收集脚本：bridge 恢复协程退出/重启后按备份名重放
+    | 'restore_script'
     // 能力探测：旧桥不认识 spc_files，必须先确认再启用平台清单
     | 'capabilities'
     // 三域状态机 S4/S5 阶段探测与后台持续上报接管
@@ -2884,7 +2964,8 @@ function sendAndWait(
             | 'cancel'
             | 'stat'
             | 'transfer'
-            | 'restore_spc',
+            | 'restore_spc'
+            | 'restore_script',
           {
             ...(options as any),
             nodeIp: nodeIp.value,
@@ -2991,6 +3072,9 @@ async function resumeTask(taskId: string) {
     // 若这里默认 false，界面会显示"已还原"而节点上还留着平台清单。
     spcPendingRestore.value = task.restore_status === 'pending'
     spcHosts.value = task.spc_hosts ?? []
+    scriptPendingRestore.value = task.script_restore_status === 'pending'
+    scriptHosts.value = task.script_hosts ?? []
+    scriptCodes.value = task.script_codes ?? []
     // 关键：把"这次下发到底收了什么"回填到表单。
     // 平台记录里一直有 modules / 时间范围 / 目标主机，但旧实现接管时只更新进度，
     // 表单仍是空白默认值 → 用户只能看到"采集 0%"，看不到收集内容。
@@ -3762,6 +3846,9 @@ async function handleStart() {
   // 对着新任务发 restore_spc，把"根本没动过清单"的任务标成 pending/success。
   spcPendingRestore.value = false
   spcHosts.value = []
+  scriptPendingRestore.value = false
+  scriptHosts.value = []
+  scriptCodes.value = []
 
   // 自定义模式没选场景时不能静默回落到"只跑 other"：那会让用户以为
   // 自己指定的路径被收了，实际一条都没下发。
@@ -4207,6 +4294,37 @@ async function handleStart() {
       }
     }
 
+    // 脚本回执：与 spc 同构，逐台写入证据与待还原状态必须落库，
+    // 否则换端/关页面后无法回答「改了哪几台、备份叫什么、是否已还原」。
+    const scriptReceipt = (created.log_data ?? {}) as {
+      script_codes?: string[]
+      script_sha256?: Record<string, string>
+      script_hosts?: Array<{ ip: string; backup?: string; error?: string }>
+      script_restore_status?: string
+    }
+    if (scriptReceipt.script_codes?.length || scriptReceipt.script_hosts?.length) {
+      scriptPendingRestore.value = true
+      scriptCodes.value = scriptReceipt.script_codes ?? []
+      scriptHosts.value = scriptReceipt.script_hosts ?? []
+      try {
+        await logCollectApi.patchTask(task.task_id, {
+          script_codes: scriptReceipt.script_codes ?? [],
+          ...(scriptReceipt.script_sha256 ? { script_sha256: scriptReceipt.script_sha256 } : {}),
+          script_hosts: scriptReceipt.script_hosts ?? [],
+          script_restore_status: scriptReceipt.script_restore_status ?? 'pending',
+        })
+      } catch (patchError: any) {
+        // 证据丢失不改变采集事实，但恢复要靠它：必须可见，不能静默吞掉。
+        console.warn('[log-collect] 脚本回执落库失败', patchError?.message || patchError)
+      }
+      const missing = (scriptReceipt.script_hosts ?? []).filter((host) => host.error)
+      if (missing.length) {
+        ElMessage.warning(
+          `有 ${missing.length} 台节点未能写入收集脚本，已在发起节点前中止本次采集`,
+        )
+      }
+    }
+
     // 失败回包也要留证：spc 逐台结果（哪台哪个槽位、备份命令的真实 stderr）
     // 只在这次回包里出现过一次，抛错前不落库就永久丢失（Q2026112300134）。
     if (created.status !== 'ok') {
@@ -4301,6 +4419,13 @@ async function handleStart() {
       // 旧流程（token 已换代）不得插手新任务的节点状态。
       if (token === runToken && spcPendingRestore.value && currentTask.value) {
         void restoreSpcSlot(ws, currentTask.value.task_id)
+      }
+      if (token === runToken && scriptPendingRestore.value && currentTask.value) {
+        void restoreScriptSlot(
+          ws,
+          currentTask.value.task_id,
+          currentTask.value.script_codes ?? scriptCodes.value,
+        )
       }
     }
   }
@@ -5711,6 +5836,57 @@ async function restoreSpcSlot(ws: WebSocket, taskId: string): Promise<void> {
     }
   } catch (error: any) {
     console.warn('[log-collect] 场景槽位还原请求异常', error?.message || error)
+  }
+}
+
+/**
+ * 收尾还原收集脚本（平台兜底 restore_script）。
+ *
+ * 与 restoreSpcSlot 同构：bridge 恢复协程可能已退出/重启，备份名自描述，
+ * 按任务逐份重放即可还原；备份不存在返回 skipped 仍按 success 记。
+ */
+async function restoreScriptSlot(ws: WebSocket, taskId: string, codes: string[]): Promise<void> {
+  if (ws.readyState !== WebSocket.OPEN) return
+  try {
+    const result = await sendAndWait(
+      ws,
+      'restore_script',
+      {
+        ticketNo: props.caseId,
+        execId: taskId,
+        scriptCodes: codes,
+      },
+      200000,
+    )
+    const data = (result.log_data ?? {}) as {
+      script_restore_status?: string
+      script_hosts?: Array<{ ip: string; backup?: string; error?: string }>
+    }
+    const status = result.status === 'ok' ? String(data.script_restore_status || 'success') : ''
+    if (!status) {
+      console.warn('[log-collect] 收集脚本还原失败', result.message || result.error_code)
+      return
+    }
+    scriptPendingRestore.value = status !== 'success'
+    if (data.script_hosts?.length) scriptHosts.value = data.script_hosts
+    const patched = await logCollectApi
+      .patchTask(taskId, {
+        script_restore_status: status,
+        script_hosts: scriptHosts.value,
+      })
+      .catch((error: any) => {
+        console.warn('[log-collect] 脚本还原结果落库失败', error?.message || error)
+        return null
+      })
+    if (patched) {
+      if (resultTask.value?.task_id === taskId) resultTask.value = patched
+      if (currentTask.value?.task_id === taskId) currentTask.value = patched
+    }
+    if (status !== 'success') {
+      ElMessage.warning('收集脚本未能完整还原，可在任务详情里重试还原')
+    }
+  } catch (error: any) {
+    console.warn('[log-collect] 收集脚本还原请求异常', error?.message || error)
   }
 }
 
@@ -7372,6 +7548,20 @@ onBeforeUnmount(() => {
                 size="small"
                 :loading="spcRetrying"
                 @click="retrySpcRestore"
+              >
+                重试还原
+              </el-button>
+            </div>
+          </el-descriptions-item>
+          <el-descriptions-item v-if="scriptRestoreCard" label="收集脚本" :span="descColumns">
+            <div class="lc-spc-restore">
+              <el-tag :type="scriptRestoreCard.tone" size="small">{{ scriptRestoreCard.label }}</el-tag>
+              <span class="lc-hint">{{ scriptRestoreCard.tip }}</span>
+              <el-button
+                v-if="scriptRestoreCard.canRetry"
+                size="small"
+                :loading="scriptRetrying"
+                @click="retryScriptRestore"
               >
                 重试还原
               </el-button>

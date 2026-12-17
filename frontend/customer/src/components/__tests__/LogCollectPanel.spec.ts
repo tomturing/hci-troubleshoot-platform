@@ -2254,6 +2254,45 @@ describe('LogCollectPanel', () => {
     expect(wrapper.findAll('button').map((button) => button.text())).toContain('重试还原')
   })
 
+  // 收集脚本与场景清单是两条独立还原通道：历史任务可能只有 script_codes
+  // 而没有逐台回执（修复前未落库），也必须显示未确认状态并允许重试还原。
+  it('结果页展示收集脚本还原态与历史缺失回执的重试入口', async () => {
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          script_codes: ['asyscol'],
+          script_restore_status: 'pending',
+          script_hosts: [
+            { ip: '172.28.25.1', backup: '/sf/x/script/asyscol.platform.task-1.bak' },
+          ],
+        }),
+      ],
+    })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await flushPromises()
+
+    const result = wrapper.find('.lc-result')
+    expect(result.exists()).toBe(true)
+    expect(result.text()).toContain('待还原')
+    expect(result.text()).toContain('1 台节点使用过平台脚本')
+    expect(wrapper.findAll('button').map((button) => button.text())).toContain('重试还原')
+    wrapper.unmount()
+
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [taskFixture({ script_codes: ['asyscol'], script_restore_status: 'none' })],
+    })
+    const legacy = mountPanel()
+    await flushPromises()
+    await flushPromises()
+    expect(legacy.find('.lc-result').text()).toContain('未确认还原')
+    expect(legacy.findAll('button').map((button) => button.text())).toContain('重试还原')
+    legacy.unmount()
+  })
+
   // 涉及不到节点清单的普通收集不该平白多出一行"待还原"，否则用户会怀疑平台改过文件。
   it('普通 -c 场景不展示场景清单还原行', async () => {
     vi.mocked(logCollectApi.listTasks).mockResolvedValue({
@@ -3417,6 +3456,15 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
       actual.buildLogCollectMessage('Q2026110302155', 'capabilities', {}),
     )
     expect(capabilities.log_action).toBe('capabilities')
+    const restoreScript = JSON.parse(
+      actual.buildLogCollectMessage('Q2026110302155', 'restore_script', {
+        execId: 'task-1',
+        scriptCodes: ['asyscol'],
+      }),
+    )
+    expect(restoreScript.log_action).toBe('restore_script')
+    expect(restoreScript.exec_id).toBe('task-1')
+    expect(restoreScript.script_codes).toEqual(['asyscol'])
   })
 
   /**

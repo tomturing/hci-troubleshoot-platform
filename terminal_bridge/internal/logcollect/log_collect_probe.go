@@ -94,6 +94,26 @@ func logCollectAcliInvoke(args string) string {
 	return aclibin.Invoke(args)
 }
 
+// logCollectProgressRunner 是终态恢复轮询所需的最小能力面。
+//
+// 单独抽出接口而不是直接传 *sshx.SSHSession：恢复轮询必须走 PTY，
+// 用接口后单测能直接断言它只调用 RunCommandPty，不会再退回非 PTY 通道。
+type logCollectProgressRunner interface {
+	RunCommandPty(ctx context.Context, command string, timeout time.Duration) (string, int, error)
+}
+
+// pollLogCollectProgressForRestore 用 PTY 查询一次节点采集进度。
+//
+// 第一性原理：acli 插件命令在容器内要求 stdin 是 tty，非 PTY 必然失败
+// （见 2026-10-22-terminal-bridge强制PTY.md）。后台恢复协程过去用 RunQuickCommand，
+// 导致脚本/场景恢复轮询连续 exit 1 后放弃，节点文件留在被覆写状态（Q2026110302166）。
+func pollLogCollectProgressForRestore(r logCollectProgressRunner) (string, int, error) {
+	if r == nil {
+		return "", -1, sshx.ErrNoSession
+	}
+	return r.RunCommandPty(context.Background(), logCollectAcliInvoke("log_collect progress"), logCollectProgressTimeout)
+}
+
 func builtinLogCollectModules() []logCollectModuleOption {
 	options := make([]logCollectModuleOption, 0, len(logCollectModuleCatalogOrder))
 	for _, value := range logCollectModuleCatalogOrder {
