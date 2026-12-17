@@ -30,6 +30,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .log_collect_alerts import CODE_PACKAGE_FAILED, primary_collect_alert
+from .log_collect_archive import p1_upload_failed
 from .log_collect_display_generated import (
     ARCHIVE_VERIFY_WAIT_MINUTES,
     ARTIFACT_QUALITY_LABELS,
@@ -762,7 +763,7 @@ def _collect_interrupted_on_node(task: Any, *, detail: Mapping[str, Any] | None 
 def archive_verify_state(task: Any, *, now: datetime) -> str:
     """P1 归档核验的等待态判定（唯一判据）。
 
-    返回 ``waiting`` / ``expired`` / ``mismatch`` / ``verified`` / ``none``。
+    返回 ``waiting`` / ``expired`` / ``mismatch`` / ``verified`` / ``upload_failed`` / ``none``。
 
     一次 ``archive_missing`` 只说明「这一刻没查到」：5888 收完包才发布规范归档名
     （现场实测约 31 秒）。有界窗口内结论必须是「结果未知」，既不能写 delivered，
@@ -775,7 +776,19 @@ def archive_verify_state(task: Any, *, now: datetime) -> str:
         return "none"
     detail = _detail(task)
     check = detail.get("p1_archive_check")
-    if not isinstance(check, Mapping):
+    # 节点已明确自报上传失败（service 端分类后落 detail.p1_upload_check）：
+    # 上传已经结束且失败，5888 不会再出现归档件。继续按 archive_missing 走 10 分钟
+    # 等待窗口只会让用户对着已知失败干等，再把结论错归因为 LC-5888-004
+    # （Q2026121600687）。无论有没有核验快照，都直接判 upload_failed。
+    if check is not None and not isinstance(check, Mapping):
+        check = None
+    if (
+        (check is None or check.get("verified") is not True)
+        and not _package_failed_on_node(task)
+        and p1_upload_failed(task)
+    ):
+        return "upload_failed"
+    if check is None:
         return "none"
     if check.get("verified") is True:
         return "verified"
@@ -911,6 +924,10 @@ def _build_stages(
     # 不再作为异常信号；S5 阶段状态仍由 delivery_status / relay_status 独立判定。
     if log_server_down and not delivered:
         signals.append(("S5", "LC-5888-002", True))
+    # 节点已明确上报直传失败：直接归因节点直传失败（S5），不再等窗口、不再报
+    # LC-5888-004；放在 log_server 不可达之后，避免把网络故障说成上传失败。
+    if archive_state == "upload_failed":
+        signals.append(("S5", "LC-ACLI-005", True))
     if probe.get("acli_installed") is False:
         signals.append(("S2", "LC-ACLI-002", True))
     if detail.get("bridge_outdated") or capabilities.get("log_collect_evidence") is False:
@@ -976,6 +993,9 @@ def _build_stages(
 
     if delivery_status == "delivered" or relay_status == "success":
         statuses["S5"] = "success"
+    elif archive_state == "upload_failed":
+        # 节点已明确报告上传失败：S5 不是「等待中」，而是确定的失败。
+        statuses["S5"] = "failed"
     elif delivery_status in {"pulling", "uploading", "relaying"}:
         statuses["S5"] = "running"
     elif delivery_status == "failed":

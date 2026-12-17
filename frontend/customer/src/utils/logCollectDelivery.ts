@@ -1,4 +1,5 @@
 import type { UploadInitResult } from '@/api/logCollect'
+import { classifyUploadState } from '@/services/logCollectSync'
 import { UI_TEXT } from '@hci/shared'
 
 /**
@@ -292,6 +293,37 @@ export function p1ArchiveCheckOf(task: DeliveryEvidenceTask | null | undefined):
   const raw = task?.detail?.['p1_archive_check']
   if (!raw || typeof raw !== 'object') return null
   return raw as ArchiveCheckView
+}
+
+/** 节点自报 P1 直传失败证据（后端写在 `task.detail.p1_upload_check`）。 */
+export interface P1UploadCheckView {
+  status?: string | null
+  upload_state?: string | null
+  upload_error?: string | null
+  source?: string | null
+  observed_at?: string | null
+}
+
+/** 取出节点自报上传失败快照；结构不对一律当"没有快照"，不猜。 */
+export function p1UploadCheckOf(task: DeliveryEvidenceTask | null | undefined): P1UploadCheckView | null {
+  const raw = task?.detail?.['p1_upload_check']
+  if (!raw || typeof raw !== 'object') return null
+  return raw as P1UploadCheckView
+}
+
+/**
+ * 平台是否已有「节点明确报告直传失败」的证据。
+ *
+ * 只认服务端分类后写的 status=failed；历史/手工快照缺 status 时按 upload_state 原文
+ * 同口径兜底分类。它是终止等待窗口的依据：上传已结束且失败，5888 不会再出现归档件。
+ */
+export function hasP1UploadFailure(task: DeliveryEvidenceTask | null | undefined): boolean {
+  const check = p1UploadCheckOf(task)
+  if (!check) return false
+  const status = String(check.status ?? '').trim().toLowerCase()
+  if (status === 'failed') return true
+  if (status) return false
+  return classifyUploadState(check.upload_state) === 'failed'
 }
 
 /** 体积展示：与结果态其他行一致（GB 保留两位、MB 保留一位）。 */

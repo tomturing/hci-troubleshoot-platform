@@ -41,6 +41,11 @@ type RuntimeStatePayload struct {
 	Source       string           `json:"source"`
 	HostsDetail  []map[string]any `json:"hosts_detail,omitempty"`
 	ObservedAt   string           `json:"observed_at,omitempty"`
+	// UploadState / UploadError 是节点 acli progress 的上传自述原文。
+	// 平台据此持久化 detail.p1_upload_check：浏览器关闭时也能把「节点已明确
+	// 上传失败」落库，直接归因节点直传失败而不必等 10 分钟归档核验窗口。
+	UploadState string `json:"upload_state,omitempty"`
+	UploadError string `json:"upload_error,omitempty"`
 }
 
 // InspectActiveResult 是 `log_action=inspect_active` 的响应结构，用于在 HTP 显示
@@ -129,6 +134,18 @@ func isAcliUploadFailed(uploadState string) bool {
 		strings.Contains(lower, "error")
 }
 
+// truncateRunes 按字符截断，避免超长原文触发平台运行态端点 422 校验失败。
+func truncateRunes(value string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
+	}
+	return string(runes[:max])
+}
+
 func serializeHostsDetail(hosts []acliout.Host) []map[string]any {
 	if len(hosts) == 0 {
 		return nil
@@ -176,6 +193,8 @@ func ClassifyRuntimeFromProgress(
 		Source:      source,
 		HostsDetail: serializeHostsDetail(progress.Hosts),
 		ObservedAt:  time.Now().UTC().Format(time.RFC3339),
+		UploadState: truncateRunes(strings.TrimSpace(progress.UploadState), 100),
+		UploadError: truncateRunes(strings.TrimSpace(progress.UploadError), 300),
 	}
 	if progress.ArchiveSize > 0 && !progress.ArchiveResidual {
 		payload.ArchiveSize = int64Ptr(progress.ArchiveSize)

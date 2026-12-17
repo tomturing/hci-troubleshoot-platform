@@ -644,3 +644,47 @@ class TestVerifyArchiveTransactionalBoundary:
         )
 
         assert events == ["update", "commit", "manifest"]
+
+
+class TestUploadFailureEvidence:
+    """节点自报上传失败随核验落 detail.p1_upload_check（Q2026121600687）。"""
+
+    def test_negative_verify_records_upload_failure_evidence(self):
+        upload_check = {
+            "status": "failed",
+            "upload_state": "失败",
+            "upload_error": "401 Client Error",
+            "source": "verify_archive",
+            "observed_at": datetime.now(UTC).isoformat(),
+        }
+        patch = _p1_verify_patch(
+            _task(),
+            verified=False,
+            check={"verified": False, "reason": "archive_missing"},
+            checked_at=datetime.now(UTC),
+            upload_check=upload_check,
+        )
+        assert patch.delivery_status is None
+        assert patch.detail["p1_upload_check"] == upload_check
+        assert "节点明确报告上传失败" in patch.detail["delivery_evidence_note"]
+
+    def test_positive_verify_does_not_keep_stale_upload_failure(self):
+        patch = _p1_verify_patch(
+            _task(),
+            verified=True,
+            check={"verified": True, "reason": "verified"},
+            checked_at=datetime.now(UTC),
+            upload_check={"status": "failed", "upload_state": "失败"},
+        )
+        assert patch.delivery_status == "delivered"
+        assert "p1_upload_check" not in patch.detail
+
+    def test_delivered_task_is_not_given_failure_evidence(self):
+        patch = _p1_verify_patch(
+            _task(delivery_status="delivered"),
+            verified=False,
+            check={"verified": False, "reason": "archive_missing"},
+            checked_at=datetime.now(UTC),
+            upload_check={"status": "failed", "upload_state": "失败"},
+        )
+        assert "p1_upload_check" not in patch.detail

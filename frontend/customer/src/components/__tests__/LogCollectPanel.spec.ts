@@ -5766,6 +5766,171 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
 
     expect(wrapper.text()).toContain('虚拟机挂起专项')
   })
+
+  it('P1 直传失败但节点包仍在：上传到平台入口可见，点击先切中转模式并留审计', async () => {
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '10.5.34.110', port: 22, username: 'root' }
+    const archivePath = '/sf/data/local/acli/tmp/data/log_collect/Q2026121600687.zip'
+    const done = taskFixture({
+      task_id: 'task-p1-upload-failed',
+      case_id: 'Q2026121600687',
+      status: 'completed',
+      progress: 100,
+      archive_path: archivePath,
+      archive_size: 1350230572,
+      upload_mode: 'acli_direct',
+      remote_url: 'http://acli.sangfor.com.cn:5888',
+      relay_status: 'none',
+      delivery_status: 'none',
+      ips: ['10.5.34.110'],
+      detail: {},
+    } as any)
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 1, items: [done] })
+    vi.mocked(logCollectApi.getTask).mockResolvedValue(done)
+    vi.mocked(logCollectApi.patchTask).mockImplementation(async (_id, body: any) => applyPatch(done, body))
+    // 5888 没有归档件：旧逻辑会因此进入 10 分钟等待，把补交付入口藏掉
+    vi.mocked(logCollectApi.verifyP1Archive).mockResolvedValue({
+      verified: false,
+      reason: 'archive_missing',
+    } as any)
+    vi.mocked(logCollectApi.deliverTask).mockRejectedValue(new Error('测试提前结束，不真正上传'))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    await flushPromises()
+
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'progress',
+        status: 'ok',
+        log_data: {
+          status: '收集任务已完成！',
+          percent: 100,
+          done: 1,
+          total: 1,
+          node_state: 'completed',
+          archive_path: archivePath,
+          archive_exists: true,
+          upload_state: '失败',
+          upload_error: '401 Client Error: UNAUTHORIZED',
+          hosts: [{ ip: '10.5.34.110', status: '收集完成', percent: 100 }],
+          raw: '状态：收集任务已完成！\n归档状态：失败',
+        },
+      }),
+    })
+    await flushPromises()
+
+    // 核验请求必须带上节点自报的上传状态，让服务端持久化失败证据
+    await vi.waitFor(() => expect(logCollectApi.verifyP1Archive).toHaveBeenCalled())
+    const verifyArgs = vi.mocked(logCollectApi.verifyP1Archive).mock.calls[0]
+    expect(verifyArgs[3]).toBe('失败')
+    expect(verifyArgs[4]).toBe('401 Client Error: UNAUTHORIZED')
+
+    const upload = wrapper.findAll('button').find((item) => item.text() === '上传到平台')
+    expect(upload).toBeTruthy()
+    vi.mocked(logCollectApi.patchTask).mockClear()
+    await upload!.trigger('click')
+    await flushPromises()
+
+    // 先探包存在性（补交付的物理前提）
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'stat',
+        status: 'ok',
+        log_data: { size: 1350230572, exists: true },
+      }),
+    })
+    await flushPromises()
+
+    // 切到平台中转并留下审计字段，再走既有 direct 补交付
+    await vi.waitFor(() =>
+      expect(
+        vi
+          .mocked(logCollectApi.patchTask)
+          .mock.calls.some(
+            ([, body]: any) =>
+              body?.upload_mode === 'bridge_relay' &&
+              body?.detail?.upload_mode_switched_from === 'acli_direct' &&
+              body?.detail?.upload_mode_switched_source === 'manual_upload_from_node',
+          ),
+      ).toBe(true),
+    )
+    wrapper.unmount()
+  })
+
+  it('未交付且节点包仍在同路径时，重新收集前先提示补交付/确认覆盖', async () => {
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '10.5.34.110', port: 22, username: 'root' }
+    const archivePath = '/sf/data/local/acli/tmp/data/log_collect/Q2026121600688.zip'
+    const done = taskFixture({
+      task_id: 'task-recollect-guard',
+      case_id: 'Q2026121600688',
+      status: 'completed',
+      progress: 100,
+      archive_path: archivePath,
+      archive_size: 104857600,
+      upload_mode: 'acli_direct',
+      remote_url: 'http://acli.sangfor.com.cn:5888',
+      relay_status: 'none',
+      delivery_status: 'none',
+      ips: ['10.5.34.110'],
+      detail: { p1_upload_check: { status: 'failed', upload_state: '失败' } },
+    } as any)
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 1, items: [done] })
+    vi.mocked(logCollectApi.getTask).mockResolvedValue(done)
+    vi.mocked(logCollectApi.patchTask).mockImplementation(async (_id, body: any) => applyPatch(done, body))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    await flushPromises()
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'progress',
+        status: 'ok',
+        log_data: {
+          status: '收集任务已完成！',
+          percent: 100,
+          done: 1,
+          total: 1,
+          node_state: 'completed',
+          archive_path: archivePath,
+          archive_exists: true,
+          upload_state: '失败',
+          hosts: [{ ip: '10.5.34.110', status: '收集完成', percent: 100 }],
+          raw: '状态：收集任务已完成！\n归档状态：失败',
+        },
+      }),
+    })
+    await flushPromises()
+
+    const recollect = wrapper.findAll('button').find((item) => item.text() === '重新收集')
+    expect(recollect).toBeTruthy()
+
+    // 用户选「先去补交付」：停留在结果态，不进入表单
+    const cancelSpy = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
+    await recollect!.trigger('click')
+    await flushPromises()
+    expect(cancelSpy).toHaveBeenCalledOnce()
+    expect(String(cancelSpy.mock.calls[0][0])).toContain('覆盖')
+    expect(wrapper.find('.lc-result').exists()).toBe(true)
+    cancelSpy.mockRestore()
+
+    // 用户确认覆盖：照常回到表单重新收集
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as any)
+    await recollect!.trigger('click')
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledOnce()
+    expect(wrapper.find('.lc-result').exists()).toBe(false)
+    confirmSpy.mockRestore()
+    wrapper.unmount()
+  })
 })
 
 /**

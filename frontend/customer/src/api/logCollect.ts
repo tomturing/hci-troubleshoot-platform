@@ -782,10 +782,16 @@ export const logCollectApi = {
     taskId: string,
     archiveSize?: number | null,
     archiveSizeBasis?: 'observed' | 'confirmed' | null,
+    uploadState?: string | null,
+    uploadError?: string | null,
   ): Promise<P1ArchiveVerifyResult> {
     const { data } = await client.post(`/log-collect/tasks/${taskId}/verify-archive`, {
       archive_size: archiveSize ?? null,
       archive_size_basis: archiveSizeBasis ?? null,
+      // 节点自报的上传状态原文随核验上报：服务端分类后落 detail.p1_upload_check，
+      // 使「节点明确上传失败且无归档件」直接归因节点直传失败，不再空等 10 分钟窗口。
+      upload_state: uploadState ?? null,
+      upload_error: uploadError ?? null,
     })
     return data
   },

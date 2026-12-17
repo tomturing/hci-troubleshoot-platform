@@ -8,6 +8,7 @@ O(1) 可得的落盘事实（存在、体积、mtime），不回摘要——大�
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -161,3 +162,103 @@ def resolve_delivery_mode_write(
     if str(switched_from or "").strip():
         return False, "switched_recorded"
     return True, "no_conflict"
+
+
+# ── P1 直传失败证据（节点自报 upload_state）──────────────────────────────────
+# 为什么要落证据：节点 acli 明确报「upload_state=失败」时上传已经结束且失败，
+# 5888 永远不会再出现归档件。旧实现只认 archive_missing 快照并等满 10 分钟窗口，
+# 把结论归因到 LC-5888-004（「等待10分钟后日志服务器仍未发布归档件」），
+# 让用户对着一条已知失败干等，还把处置方向甩给管理员核对 5888
+# （2026-12-17 Q2026121600687：acli 直传未携带认证头被 5888 401 拒绝）。
+# 与前端 logCollectSync.classifyUploadState 同口径：先判失败再判成功、中英双语。
+_UPLOAD_STATE_FAILED_TOKENS = (
+    "失败",
+    "错误",
+    "异常",
+    "fail",
+    "error",
+    "unauthorized",
+    "timeout",
+    "abnormal",
+)
+_UPLOAD_STATE_DELIVERED_TOKENS = (
+    "成功",
+    "success",
+    "succeed",
+    "complete",
+    "finished",
+    "done",
+)
+# 凭据脱敏：票据/Authorization 值绝不能随 upload_error 落进任务 detail 或展示层。
+_SECRET_TOKEN_PATTERN = re.compile(
+    r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+|(p1\.v1\.)[A-Za-z0-9._~+/=-]+"
+)
+_UPLOAD_STATE_RAW_MAX_LEN = 200
+_UPLOAD_ERROR_MAX_LEN = 300
+
+
+def classify_upload_state(raw: str | None) -> str:
+    """把 acli 的 ``upload_state`` 原文归为 delivered / failed / unknown。
+
+    与前端 ``logCollectSync.classifyUploadState`` 同口径：先判失败再判成功、
+    中英双语。判据一漂就会出现「界面说成功、平台说失败」的双源矛盾
+    （2026-11-06 英文环境 ``Status: Success`` 判不出已交付的现场）。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return "unknown"
+    lower = text.lower()
+    if any(token in text or token in lower for token in _UPLOAD_STATE_FAILED_TOKENS):
+        return "failed"
+    if any(token in lower for token in _UPLOAD_STATE_DELIVERED_TOKENS):
+        return "delivered"
+    return "unknown"
+
+
+def sanitize_upload_error(raw: str | None) -> str:
+    """压缩空白、脱敏凭据并截断节点上传失败原因，保证可展示可留档。"""
+    text = " ".join((raw or "").split())
+    if not text:
+        return ""
+    text = _SECRET_TOKEN_PATTERN.sub(lambda m: f"{m.group(1) or m.group(2)}***", text)
+    return text[:_UPLOAD_ERROR_MAX_LEN]
+
+
+def build_p1_upload_check(
+    upload_state: str | None,
+    upload_error: str | None,
+    *,
+    source: str,
+    observed_at: datetime,
+) -> dict[str, Any] | None:
+    """节点自报上传失败时构造证据快照；非明确失败返回 None（不写库）。
+
+    只由服务端分类落库：前端/桥只能转述 ``upload_state`` 原文，不能直接声称失败；
+    ``source`` 记录证据入口（verify_archive / runtime_state），便于事后追责。
+    """
+    if classify_upload_state(upload_state) != "failed":
+        return None
+    return {
+        "status": "failed",
+        "upload_state": " ".join((upload_state or "").split())[:_UPLOAD_STATE_RAW_MAX_LEN],
+        "upload_error": sanitize_upload_error(upload_error),
+        "source": str(source or "")[:32],
+        "observed_at": observed_at.isoformat(),
+    }
+
+
+def p1_upload_failed(task: Any) -> bool:
+    """任务详情里是否已有节点自报 P1 上传失败的证据。"""
+    detail = task.get("detail") if isinstance(task, Mapping) else getattr(task, "detail", None)
+    if not isinstance(detail, Mapping):
+        return False
+    check = detail.get("p1_upload_check")
+    if not isinstance(check, Mapping):
+        return False
+    status = str(check.get("status") or "").strip().lower()
+    if status == "failed":
+        return True
+    if status:
+        return False
+    # 兼容缺 status 的历史/手工快照：按原始 upload_state 同口径分类。
+    return classify_upload_state(str(check.get("upload_state") or "")) == "failed"

@@ -157,6 +157,19 @@ class RuntimeStateIn(BaseModel):
     archive_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     error_code: str | None = Field(default=None, max_length=64)
     error_message: str | None = Field(default=None, max_length=1024)
+    upload_state: str | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "节点 acli progress 的 upload_state 原文；P1 任务由服务端分类后"
+            "落 detail.p1_upload_check，浏览器关闭时也能持久化上传失败证据"
+        ),
+    )
+    upload_error: str | None = Field(
+        default=None,
+        max_length=500,
+        description="节点自报的上传失败原因（脱敏截断后落库）",
+    )
     source: Literal["acli_progress", "bridge_relay", "inspect_active", "bridge_runner"] = "acli_progress"
     hosts_detail: list[dict[str, Any]] | None = Field(default=None, max_length=256)
     observed_at: str | None = Field(default=None, max_length=64)

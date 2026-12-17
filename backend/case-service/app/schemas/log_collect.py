@@ -491,6 +491,20 @@ class P1ArchiveVerifyRequest(BaseModel):
             "因此不可信来源只做待核对，不判 size_mismatch。"
         ),
     )
+    upload_state: str | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "节点 acli progress 里 upload_state 的原文（中英文均可），随核验一起上报。"
+            "服务端先做失败语义分类再落 detail.p1_upload_check，"
+            "使「节点已明确上传失败且无归档件」直接归因为节点直传失败，不再等 10 分钟窗口。"
+        ),
+    )
+    upload_error: str | None = Field(
+        default=None,
+        max_length=500,
+        description="节点自报的上传失败原因（脱敏截断后落 detail.p1_upload_check.upload_error）",
+    )
 
 
 class P1DeliveryAttestRequest(BaseModel):

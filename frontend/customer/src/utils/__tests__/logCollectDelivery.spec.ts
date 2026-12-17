@@ -6,6 +6,7 @@ import {
   describeUploadProgress,
   formatFailureReason,
   hasDeliveryEvidence,
+  hasP1UploadFailure,
   isStatusTransitionRejected,
   buildResultHeadline,
   canResumeDeliveryAfterReject,
@@ -677,5 +678,36 @@ describe('平台派生结论优先', () => {
       },
     })
     expect(headline.description).not.toContain('平台未记录到可定位的错误码')
+  })
+})
+
+
+describe('hasP1UploadFailure 节点上传失败证据', () => {
+  it('服务端分类 status=failed 才算失败', () => {
+    expect(
+      hasP1UploadFailure({
+        detail: { p1_upload_check: { status: 'failed', upload_state: '失败' } },
+      }),
+    ).toBe(true)
+    expect(
+      hasP1UploadFailure({
+        detail: { p1_upload_check: { status: 'delivered', upload_state: '成功' } },
+      }),
+    ).toBe(false)
+  })
+
+  it('缺 status 的历史快照按 upload_state 原文同口径兜底', () => {
+    expect(
+      hasP1UploadFailure({ detail: { p1_upload_check: { upload_state: 'Failed' } } }),
+    ).toBe(true)
+    expect(
+      hasP1UploadFailure({ detail: { p1_upload_check: { upload_state: 'Success' } } }),
+    ).toBe(false)
+  })
+
+  it('无快照或结构异常一律当没有证据', () => {
+    expect(hasP1UploadFailure(null)).toBe(false)
+    expect(hasP1UploadFailure({ detail: {} })).toBe(false)
+    expect(hasP1UploadFailure({ detail: { p1_upload_check: 'failed' } })).toBe(false)
   })
 })

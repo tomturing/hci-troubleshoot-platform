@@ -242,6 +242,14 @@ export interface SyncInput {
    */
   archiveVerified?: ArchiveVerification
   /**
+   * 节点是否已明确报告 P1 直传失败（`upload_state` 归一化为 failed，或平台已持久化
+   * `detail.p1_upload_check.status=failed`）。
+   *
+   * 上传已经结束且失败，5888 不会再出现归档件：不再走 10 分钟等待窗口。
+   * 包仍在节点时直接给补交付入口；包已不在时直接收敛到结果未知并引导重采。
+   */
+  uploadFailed?: boolean
+  /**
    * 自「采集完成」起已等待的毫秒数。仅用于 `platformStatus === 'completed'` 的收敛判定，
    * 由调用方从单调起点计算，纯数据入参便于穷举测试边界。
    */
@@ -506,11 +514,6 @@ function decideNodeSyncUnchecked(input: SyncInput): SyncAction {
             ownership,
           }
 
-    // 落盘侧明确否定：也不能立刻写 failed。大包可能还在打包/上传途中，
-    // 此刻"服务器上没有"只是瞬时观测（Q2026101201081：16:17 判完成、16:18 包才落盘）。
-    if (!input.platformDelivered && input.archiveVerified === 'failed') {
-      return waitForEvidence('日志服务器上暂未查到归档件，正在等待上传/归档确认')
-    }
     // 落盘侧确认存在：最强证据，与节点态无关
     if (!input.platformDelivered && input.archiveVerified === 'delivered') {
       return {
@@ -557,6 +560,39 @@ function decideNodeSyncUnchecked(input: SyncInput): SyncAction {
     // 并且"在"还不等于"能交付"：盘上可能只有上一批次的残留包（archiveResidual），
     // 传它等于交付错数据，因此这两种情况必须分开。
     const archiveUsable = input.archiveExists === true && input.archiveResidual !== true
+    // 节点明确报告直传失败：上传已结束且失败，5888 不会再出现归档件，必须跳过
+    // 10 分钟等待窗口（Q2026121600687：节点 401 上传失败后界面仍等 10 分钟才报
+    // 「日志服务器未发布归档件」）。包仍在节点时直接给补交付入口；否则立刻收敛未知。
+    if (!input.platformDelivered && input.uploadFailed === true) {
+      if (nodeState === 'completed' && archiveUsable) {
+        return {
+          action: 'adopt',
+          reason: '节点直传日志服务器失败，但压缩包仍在节点；可点「上传到平台」经平台中转补交付，不会重新采集',
+          ownership,
+          adoptMode: 'deliver',
+        }
+      }
+      if (nodeState === 'completed' && input.archiveResidual === true) {
+        return {
+          action: 'delivery_unknown',
+          reason: '节点直传日志服务器失败，且节点上只有同工单上一批次的残留压缩包（不是本次产物），不能补交付；如需产物请重新采集',
+          ownership,
+        }
+      }
+      return {
+        action: 'delivery_unknown',
+        reason:
+          input.archiveExists === false
+            ? '节点直传日志服务器失败，压缩包已不在节点且日志服务器无归档件；结果未知，如需产物请重新采集'
+            : '节点直传日志服务器失败，尚未确认节点上仍有可交付的压缩包；请刷新进度或重新采集',
+        ownership,
+      }
+    }
+    // 落盘侧明确否定：也不能立刻写 failed。大包可能还在打包/上传途中，
+    // 此刻"服务器上没有"只是瞬时观测（Q2026101201081：16:17 判完成、16:18 包才落盘）。
+    if (!input.platformDelivered && input.archiveVerified === 'failed') {
+      return waitForEvidence('日志服务器上暂未查到归档件，正在等待上传/归档确认')
+    }
     if (!input.platformDelivered) {
       if (nodeState === 'completed' && archiveUsable) {
         return {

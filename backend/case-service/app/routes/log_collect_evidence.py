@@ -31,7 +31,11 @@ from ..domain.log_collect_alerts import (
     is_collect_alert_source,
     merge_collect_alerts,
 )
-from ..domain.log_collect_archive import is_size_only_backfill, resolve_delivery_mode_write
+from ..domain.log_collect_archive import (
+    build_p1_upload_check,
+    is_size_only_backfill,
+    resolve_delivery_mode_write,
+)
 from ..domain.log_collect_display_generated import (
     NETWORK_GRADE_LABELS,
     THRESHOLDS,
@@ -742,6 +746,29 @@ async def put_failure_snapshot(
     return EvidenceAck(task_id=task_id)
 
 
+
+
+async def _persist_p1_upload_check(session: Any, task_id: UUID, check: dict[str, Any]) -> None:
+    """在阶段/状态单调保护拒绝本次运行态时，仍把节点自报的上传失败证据落库。
+
+    上传失败证据是「节点已说完、不会再有后续」的一次性事实，不属于进度投影；
+    被 S6 单调保护拦住不写反而会让任务永远停在结果未知（Q2026121600687）。
+    """
+    await session.execute(
+        text(
+            """
+            UPDATE log_collect_task
+            SET detail = COALESCE(detail, '{}'::jsonb)
+                    || jsonb_build_object('p1_upload_check', CAST(:check AS jsonb)),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE task_id = :task_id
+            """
+        ),
+        {"task_id": str(task_id), "check": json.dumps(check, ensure_ascii=False)},
+    )
+    await session.commit()
+
+
 @router.post("/tasks/{task_id}/runtime-state", response_model=EvidenceAck)
 async def put_runtime_state(
     task_id: UUID,
@@ -840,6 +867,20 @@ async def put_runtime_state(
         )
         return EvidenceAck(task_id=task_id, ignored=True, reason="stale_observation")
 
+    # 节点自报上传失败证据：只在 P1（acli_direct）任务上落，且只认服务端分类出的
+    # 明确失败；即使后续阶段/状态单调保护拒绝本次快照，也必须把这份一次性事实落库。
+    effective_mode = str(next_upload_mode or row.get("upload_mode") or "")
+    upload_check = (
+        build_p1_upload_check(
+            payload.upload_state,
+            payload.upload_error,
+            source="runtime_state",
+            observed_at=incoming_observed,
+        )
+        if effective_mode == "acli_direct"
+        else None
+    )
+
     next_stage, regressed = resolve_runtime_stage(
         current_stage=str(row["current_stage"] or ""),
         incoming_stage=payload.stage,
@@ -847,6 +888,14 @@ async def put_runtime_state(
         recoverable=payload.recoverable,
     )
     if regressed and payload.status != "failed":
+        if upload_check is not None:
+            await _persist_p1_upload_check(session, task_id, upload_check)
+            logger.info(
+                "log_collect.runtime_state_upload_failed task_id=%s upload_state=%r source=runtime_state trace_id=%s ignored=stage_regressed",
+                task_id,
+                upload_check.get("upload_state"),
+                trace_id,
+            )
         logger.info(
             "log_collect.runtime_state_regressed task_id=%s current=%s incoming=%s trace_id=%s",
             task_id,
@@ -862,6 +911,14 @@ async def put_runtime_state(
         recoverable=payload.recoverable,
     )
     if status_regressed:
+        if upload_check is not None:
+            await _persist_p1_upload_check(session, task_id, upload_check)
+            logger.info(
+                "log_collect.runtime_state_upload_failed task_id=%s upload_state=%r source=runtime_state trace_id=%s ignored=status_regressed",
+                task_id,
+                upload_check.get("upload_state"),
+                trace_id,
+            )
         logger.info(
             "log_collect.runtime_state_status_regressed task_id=%s current=%s incoming=%s stage=%s trace_id=%s",
             task_id,
@@ -883,6 +940,8 @@ async def put_runtime_state(
     }
     if payload.hosts_detail is not None:
         detail["hosts"] = payload.hosts_detail
+    if upload_check is not None:
+        detail["p1_upload_check"] = upload_check
 
     # 计算目标状态与进度（单调不回退；可自愈错误不置 failed）
     next_status = resolved_status
@@ -978,6 +1037,13 @@ async def put_runtime_state(
         },
     )
     await session.commit()
+    if upload_check is not None:
+        logger.info(
+            "log_collect.runtime_state_upload_failed task_id=%s upload_state=%r source=runtime_state trace_id=%s",
+            task_id,
+            upload_check.get("upload_state"),
+            trace_id,
+        )
     logger.info(
         "log_collect.runtime_state task_id=%s stage=%s status=%s progress=%s recoverable=%s source=%s trace_id=%s",
         task_id,

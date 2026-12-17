@@ -1121,3 +1121,79 @@ class TestDeliveryZeroByteStalled:
         keys = key_list(derive(task, now=NOW))
         assert "delivery_stalled" in keys
         assert "handoff_pending" in keys
+
+
+class TestUploadFailureAttribution:
+    """节点自报直传失败：直接归因 LC-ACLI-005，不再等窗口/不报 LC-5888-004。"""
+
+    def _task(self, **detail_overrides) -> dict:
+        detail = {
+            "p1_upload_check": {
+                "status": "failed",
+                "upload_state": "失败",
+                "upload_error": "401 Client Error: UNAUTHORIZED",
+                "source": "runtime_state",
+                "observed_at": NOW.isoformat(),
+            },
+            "p1_archive_check": {
+                "verified": False,
+                "reason": "archive_missing",
+                "checked_at": NOW.isoformat(),
+                "first_checked_at": NOW.isoformat(),
+            },
+        }
+        detail.update(detail_overrides)
+        return make_task(
+            upload_mode="acli_direct",
+            archive_size=1350230572,
+            trace_id="lc-Q2026121600687-1797490963925",
+            detail=detail,
+        )
+
+    def test_upload_failure_attributes_to_node_direct_upload(self):
+        payload = derive(self._task(), now=NOW)
+        display = payload["display"]
+
+        assert display["phase"] == "settled"
+        assert display["conclusion"] == "failed"
+        assert display["conclusion_label"] == "失败"
+        assert display["fault_attribution"]["code"] == "LC-ACLI-005"
+        assert "节点直传日志服务器失败" in display["fault_attribution"]["customer_text"]
+        s5 = next(stage for stage in display["stages"] if stage["key"] == "S5")
+        assert s5["status"] == "failed"
+        assert s5["fault_code"] == "LC-ACLI-005"
+        assert "verifying_archive" not in key_list(payload)
+        assert "handoff_pending" in key_list(payload)
+
+    def test_upload_failure_is_not_waiting_even_after_window(self):
+        """挂了两小时的 archive_missing 也只是背景观测：归因仍是节点直传失败。"""
+        task = self._task()
+        task["detail"]["p1_archive_check"]["first_checked_at"] = (
+            NOW - timedelta(hours=2)
+        ).isoformat().replace("+00:00", "Z")
+        display = derive(task, now=NOW)["display"]
+
+        assert display["phase"] != "verifying"
+        assert display["conclusion"] == "failed"
+        assert display["fault_attribution"]["code"] == "LC-ACLI-005"
+        assert display["fault_attribution"]["code"] != "LC-5888-004"
+
+    def test_upload_failure_without_archive_check_still_attributes(self):
+        """桥侧运行态先落证据、尚未核验归档时也要能归因节点直传失败。"""
+        task = make_task(
+            upload_mode="acli_direct",
+            archive_size=1350230572,
+            detail={
+                "p1_upload_check": {
+                    "status": "failed",
+                    "upload_state": "Failed",
+                    "source": "runtime_state",
+                    "observed_at": NOW.isoformat(),
+                }
+            },
+        )
+        display = derive(task, now=NOW)["display"]
+
+        assert display["fault_attribution"]["code"] == "LC-ACLI-005"
+        s5 = next(stage for stage in display["stages"] if stage["key"] == "S5")
+        assert s5["status"] == "failed"
