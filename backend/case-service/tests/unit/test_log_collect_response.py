@@ -45,3 +45,26 @@ def test_origin_node_ip_serialized_as_string(raw, expected):
 
     assert resp.origin_node_ip == expected
     assert isinstance(resp.origin_node_ip, str)
+
+
+def test_script_evidence_fields_preserved():
+    """脚本覆写/还原证据必须原样出现在响应里。
+
+    回归背景：响应模型漏声明 script_codes/script_sha256/script_hosts/
+    script_restore_status，真实 API 响应里没有这些字段，前端
+    `scriptRestoreCard` 判空后整行「收集脚本」消失（任务 97fc5701）。
+    """
+    task = make_task("10.0.0.3")
+    hosts = [{"ip": "10.0.0.3", "backup": "/tmp/asyscol.bak", "status": "pending"}]
+    task.script_codes = ["asyscol"]
+    task.script_sha256 = {"asyscol": "a" * 64}
+    task.script_hosts = hosts
+    task.script_restore_status = "pending"
+
+    resp = LogCollectTaskResponse.model_validate(task)
+    dumped = resp.model_dump()
+
+    assert dumped["script_codes"] == ["asyscol"]
+    assert dumped["script_sha256"] == {"asyscol": "a" * 64}
+    assert dumped["script_hosts"] == hosts
+    assert dumped["script_restore_status"] == "pending"
