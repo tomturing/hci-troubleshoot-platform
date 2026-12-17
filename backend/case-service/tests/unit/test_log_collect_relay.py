@@ -23,6 +23,7 @@ from app.services.log_collect_relay_service import (
     drain_requested,
     reset_drain,
 )
+from app.services.p1_ticket import P1TicketService
 
 CHUNK = 8
 
@@ -1760,3 +1761,119 @@ async def test_run_fails_on_duplicate_with_size_mismatch(storage, monkeypatch):
 
     assert finished.get("status") == "failed"
     assert "落盘=999" in (finished.get("error") or "")
+
+
+# ── 代传票据 jti 与旧会话恢复 ────────────────────────────────────────────────
+
+
+async def test_relay_ticket_jti_is_stable_per_task_and_distinct_across_tasks(storage):
+    """跨重试签发的 P2 票据必须复用稳定 jti，否则 5888 会话一致性校验必 403。"""
+
+    tickets = P1TicketService("0" * 64, ttl_seconds=3600)
+    service = LogCollectRelayService(
+        make_factory(_FakeResult(scalar=None)),
+        storage,
+        SangforRelayClient("http://relay"),
+        ticket_service=tickets,
+    )
+    task = SimpleNamespace(case_id="Q2026110302177")
+    task_id = uuid4()
+    other_task_id = uuid4()
+
+    first = service._issue_relay_ticket(task, task_id, "Q2026110302177.zip", "a" * 64)
+    second = service._issue_relay_ticket(task, task_id, "Q2026110302177.zip", "a" * 64)
+    other = service._issue_relay_ticket(task, other_task_id, "Q2026110302177.zip", "a" * 64)
+
+    assert first and second and other
+    first_claims = tickets.verify(first, filename="Q2026110302177.zip")
+    second_claims = tickets.verify(second, filename="Q2026110302177.zip")
+    other_claims = tickets.verify(other, filename="Q2026110302177.zip")
+    assert first_claims.ticket_id == second_claims.ticket_id
+    assert first_claims.ticket_id != other_claims.ticket_id
+    assert first_claims.task_id == str(task_id)
+    assert first_claims.channel == "p2_relay"
+    assert first_claims.expected_sha256 == "a" * 64
+
+
+async def test_run_recovers_from_ticket_session_mismatch_and_forces_new_session(storage, monkeypatch):
+    """旧 upload_id 的 auth_jti 与现签票据不符时：丢弃旧会话并 force 新建，不能永久 403。
+
+    覆盖 Q2026110302177：5888 严格票据模式下，旧会话绑定旧随机 jti，复用它会
+    卡在 upload_status 403；新票据必须能重建会话继续上传并最终收敛 success。
+    """
+
+    case_id = "Q2026102700003"
+    task, _ = _make_task(storage, case_id, b"01234567")
+    task.relay_upload_id = "u-old"
+    task.relay_chunk_size = CHUNK
+    task.relay_chunk_total = 1
+    task.relay_chunk_index = 0
+    tickets = P1TicketService("0" * 64, ttl_seconds=3600)
+    seen: list[tuple[str, str, bool]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        auth = request.headers.get("authorization", "")
+        body = request.content
+        if path == "/upload_status/u-old":
+            seen.append((path, auth, False))
+            return httpx.Response(403, json={"error": "Forbidden", "reason": "ticket_session_mismatch"})
+        if path == "/init_upload":
+            forced = b'name="force"' in body
+            seen.append((path, auth, forced))
+            if not forced:
+                return httpx.Response(403, json={"error": "Forbidden", "reason": "ticket_session_mismatch"})
+            return httpx.Response(200, json={"upload_id": "u-new", "chunk_size": CHUNK})
+        if path == "/upload_chunk":
+            seen.append((path, auth, b"u-new" in body))
+            return httpx.Response(200, json={"status": "complete"})
+        if path == "/upload_status/u-new":
+            seen.append((path, auth, False))
+            return httpx.Response(404, json={"error": "Invalid or expired upload ID"})
+        if path == "/archive_status":
+            return httpx.Response(200, json={"found": True, "size": 8})
+        return httpx.Response(500)
+
+    _patch_http_transport(monkeypatch, handler)
+    service = LogCollectRelayService(
+        make_factory(_FakeResult(scalar=task)),
+        storage,
+        SangforRelayClient("http://relay"),
+        ticket_service=tickets,
+    )
+    finished: dict = {}
+    service._finish = AsyncMock(
+        side_effect=lambda task_id, status, error=None, archive_confirmation=None, **kw: finished.update(
+            status=status, error=error, archive_confirmation=archive_confirmation
+        )
+    )
+
+    await service.run(task.task_id)
+
+    assert finished["status"] == "success"
+    assert finished["archive_confirmation"]["verified"] is True
+    jtis = {
+        tickets.verify(auth.removeprefix("Bearer "), filename=f"{case_id}.zip").ticket_id
+        for _, auth, _ in seen
+        if auth.startswith("Bearer p1.v1.")
+    }
+    assert len(jtis) == 1, "同一任务跨请求与重试必须复用稳定 jti"
+    # 旧会话 403 -> 无 force init 403 -> force init 成功 -> 分片 -> 新会话状态 404
+    assert seen[0][0] == "/upload_status/u-old"
+    assert [forced for path, _, forced in seen if path == "/init_upload"] == [False, True]
+    assert any(path == "/upload_chunk" and flag for path, _, flag in seen)
+
+
+def test_ticket_session_mismatch_detection_is_narrow(storage):
+    """只有明确的 ticket_session_mismatch 才触发重建，其余 403 原样上抛。"""
+
+    import httpx as _httpx
+
+    def make_exc(reason: str, status_code: int = 403):
+        request = _httpx.Request("GET", "http://relay/upload_status/u-1")
+        response = _httpx.Response(status_code, json={"error": "Forbidden", "reason": reason}, request=request)
+        return _httpx.HTTPStatusError("forbidden", request=request, response=response)
+
+    assert LogCollectRelayService._is_ticket_session_mismatch(make_exc("ticket_session_mismatch")) is True
+    assert LogCollectRelayService._is_ticket_session_mismatch(make_exc("ticket_required")) is False
+    assert LogCollectRelayService._is_ticket_session_mismatch(make_exc("ticket_session_mismatch", 500)) is False

@@ -153,3 +153,18 @@ def test_archive_filename_matches_5888_contract() -> None:
     """产物名是两侧唯一的对账键，形状必须与 5888 的文件名校验一致。"""
 
     assert archive_filename_for("Q2026110300278") == "Q2026110300278.zip"
+
+
+def test_issue_reuses_explicit_jti_with_fresh_expiry() -> None:
+    """P2 代传跨重试复用会话时：jti 稳定，但每次仍重新签发并刷新有效期。"""
+
+    service = make_service()
+    first = service.issue(CASE_ID, FILENAME, now=1_800_000_000, jti="a" * 32)
+    second = service.issue(CASE_ID, FILENAME, now=1_800_000_100, jti="a" * 32)
+
+    assert first != second
+    first_claims = service.verify(first, filename=FILENAME, now=1_800_000_010)
+    second_claims = service.verify(second, filename=FILENAME, now=1_800_000_110)
+    assert first_claims.ticket_id == "a" * 32
+    assert second_claims.ticket_id == "a" * 32
+    assert second_claims.expires_at == first_claims.expires_at + 100
