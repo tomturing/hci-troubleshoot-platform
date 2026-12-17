@@ -14,6 +14,7 @@ import { API_PATH, Config, LEGACY_DATA_FILE, type Config as SessionBiConfig } fr
 import { RulePackageStore, type PreparedRulePackage, type SessionOpsRuntime } from './rules.js'
 import { SessionOpsStore, type FilterOptions, type QueryOptions } from './store.js'
 import { buildSessionLedgerXlsx } from './export-xlsx.js'
+import { parseIssueImportWorkbook } from './issue-import.js'
 import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
 import { isSubagentSession, isWeComGroupSession, shouldPrepareWebTask } from './parser.js'
 import { TicketOwnerClient } from './ticket-owner.js'
@@ -156,6 +157,8 @@ export async function apply(ctx: Context, config: SessionBiConfig): Promise<void
   ctx.effect(() => syncDisposer, `${name}: records sync API`)
   const exportDisposer = ctx.connection.fetch.register(createRecordsExportRoute(store))
   ctx.effect(() => exportDisposer, `${name}: records export API`)
+  const recordsImportDisposer = ctx.connection.fetch.register(createRecordsImportRoute(store))
+  ctx.effect(() => recordsImportDisposer, `${name}: records import API`)
   const conversationDisposer = ctx.connection.fetch.register(createConversationRoute(persistence, '/api/session-bi/conversation', {
     store,
     isLive: sessionId => liveSessions.has(sessionId),
@@ -407,6 +410,34 @@ export function createRecordsExportRoute(store: SessionOpsStore, path = `${API_P
           'cache-control': 'no-store',
         },
       })
+    },
+  }
+}
+
+export function createRecordsImportRoute(store: SessionOpsStore, path = `${API_PATH}/import`) {
+  return {
+    path,
+    methods: ['POST'] as const,
+    requestBody: 'buffered' as const,
+    fetch: async (request: Request): Promise<Response> => {
+      try {
+        const form = await request.formData()
+        const file = form.get('file')
+        if (typeof file !== 'object' || file === null || typeof (file as { arrayBuffer?: unknown }).arrayBuffer !== 'function') {
+          return new Response(JSON.stringify({ error: '请选择 .xlsx 文件' }), { status: 400, headers: { 'content-type': 'application/json; charset=utf-8' } })
+        }
+        const bytes = new Uint8Array(await (file as { arrayBuffer: () => Promise<ArrayBuffer> }).arrayBuffer())
+        const workbook = parseIssueImportWorkbook(bytes)
+        const result = await store.importIssueRows(workbook.rows)
+        return new Response(JSON.stringify({ ...result, sourceSheet: workbook.sourceSheet }), {
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
+      } catch (error) {
+        return new Response(JSON.stringify({ error: String(error instanceof Error ? error.message : error) }), {
+          status: 400,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        })
+      }
     },
   }
 }

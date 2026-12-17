@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import type { IssueImportRow } from './issue-import.js'
 import { ISSUE_LABELS, validIssueLabels, type TicketStatus } from './labels.js'
 import {
   applyEvent,
@@ -412,6 +413,65 @@ export class SessionOpsStore {
     await this.persist()
   }
 
+  /** 按问题编号覆盖 Excel 指定字段；Excel 未指定的列不参与台账更新。 */
+  async importIssueRows(rows: readonly IssueImportRow[]): Promise<{
+    readonly sourceRows: number
+    readonly matchedRows: number
+    readonly updatedRecords: number
+    readonly unmatchedIssueNumbers: readonly string[]
+  }> {
+    const byIssueNumber = new Map<string, IssueImportRow>()
+    for (const row of rows) byIssueNumber.set(normalizeIssueNumber(row.issueNumber), row)
+    const matchedIssueNumbers = new Set<string>()
+    let updatedRecords = 0
+    for (const record of this.allRecords()) {
+      if (record.sessionType !== 'log_analysis') continue
+      const issueNumber = ticketIdOf(record.directory)
+      if (issueNumber === undefined) continue
+      const row = byIssueNumber.get(normalizeIssueNumber(issueNumber))
+      if (row === undefined) continue
+      matchedIssueNumbers.add(normalizeIssueNumber(row.issueNumber))
+      const before = JSON.stringify({
+        productLine: record.productLine,
+        problemStatus: record.problemStatus,
+        responsiblePerson: record.responsiblePerson,
+        responsibleGroup: record.responsibleGroup,
+        handlingDurationRange: record.handlingDurationRange,
+        hardwareAssistance: record.hardwareAssistance,
+        researchEscalation: record.researchEscalation,
+        repair: record.repair,
+      })
+      overwriteImportedField(record, 'productLine', row.productLine)
+      overwriteImportedField(record, 'problemStatus', row.problemStatus)
+      overwriteImportedField(record, 'responsiblePerson', row.responsiblePerson)
+      overwriteImportedField(record, 'responsibleGroup', row.responsibleGroup)
+      overwriteImportedField(record, 'handlingDurationRange', row.handlingDurationRange)
+      overwriteImportedField(record, 'hardwareAssistance', row.hardwareAssistance)
+      overwriteImportedField(record, 'researchEscalation', row.researchEscalation)
+      overwriteImportedField(record, 'repair', row.repair)
+      if (before !== JSON.stringify({
+        productLine: record.productLine,
+        problemStatus: record.problemStatus,
+        responsiblePerson: record.responsiblePerson,
+        responsibleGroup: record.responsibleGroup,
+        handlingDurationRange: record.handlingDurationRange,
+        hardwareAssistance: record.hardwareAssistance,
+        researchEscalation: record.researchEscalation,
+        repair: record.repair,
+      })) {
+        updatedRecords += 1
+        this.setRecord(record.sessionId, record)
+      }
+    }
+    await this.persist()
+    return {
+      sourceRows: rows.length,
+      matchedRows: matchedIssueNumbers.size,
+      updatedRecords,
+      unmatchedIssueNumbers: rows.filter(row => !matchedIssueNumbers.has(normalizeIssueNumber(row.issueNumber))).map(row => row.issueNumber),
+    }
+  }
+
   async bindRulePackageWithMaterialization(
     sessionId: string,
     rulePackage: string,
@@ -628,7 +688,8 @@ export class SessionOpsStore {
 
 function preserveOperationalBindings(record: MutableSessionOpsRecord, previous: MutableSessionOpsRecord): void {
   for (const key of [
-    'responsiblePerson', 'responsibleGroup', 'directory', 'problemDescription', 'firstWecomSenderId',
+    'responsiblePerson', 'responsibleGroup', 'productLine', 'problemStatus', 'handlingDurationRange',
+    'hardwareAssistance', 'researchEscalation', 'repair', 'directory', 'problemDescription', 'firstWecomSenderId',
     'rulePackage', 'ruleMaterializedPath', 'ruleMaterializationMode',
     'nextAction', 'operationalQuality',
     ...REVIEW_TEXT_FIELDS.map(([key]) => key), ...REVIEW_ACCURACY_FIELDS.map(([key]) => key),
@@ -791,4 +852,23 @@ function normalizeFeedback(value: unknown): WeComFeedbackRecord[] {
     ...(typeof item.userId === 'string' ? { userId: item.userId } : {}),
     createdAt: typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
   }]
+}
+
+function ticketIdOf(directory: string | undefined): string | undefined {
+  if (directory === undefined) return undefined
+  const index = Math.max(directory.lastIndexOf('/'), directory.lastIndexOf('\\'))
+  return index >= 0 ? directory.slice(index + 1) : directory
+}
+
+function normalizeIssueNumber(value: string): string {
+  return value.replace(/[\u00a0\u3000]/gu, ' ').trim().toLocaleLowerCase()
+}
+
+function overwriteImportedField(
+  record: MutableSessionOpsRecord,
+  field: 'productLine' | 'problemStatus' | 'responsiblePerson' | 'responsibleGroup' | 'handlingDurationRange' | 'hardwareAssistance' | 'researchEscalation' | 'repair',
+  value: string,
+): void {
+  if (value === '') delete record[field]
+  else record[field] = value
 }
