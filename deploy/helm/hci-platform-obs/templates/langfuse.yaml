@@ -22,6 +22,9 @@ spec:
     metadata:
       labels:
         {{- include "hci.podLabels" (dict "name" "langfuse-clickhouse" "Release" .Release "Chart" .Chart) | nindent 8 }}
+      annotations:
+        # 配置变更时触发 Pod 重建，使 config.d 降载配置在启动即生效
+        checksum/config: {{ .Values.langfuse.clickhouse.logLevel | default "warning" | sha256sum }}
     spec:
       containers:
         - name: clickhouse
@@ -44,6 +47,10 @@ spec:
           volumeMounts:
             - name: clickhouse-data
               mountPath: /var/lib/clickhouse
+            - name: clickhouse-config
+              mountPath: /etc/clickhouse-server/config.d/zz-log-level.xml
+              subPath: zz-log-level.xml
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /ping
@@ -60,6 +67,58 @@ spec:
         - name: clickhouse-data
           persistentVolumeClaim:
             claimName: langfuse-clickhouse-data
+        - name: clickhouse-config
+          configMap:
+            name: langfuse-clickhouse-config
+
+---
+# ClickHouse 自诊断日志降载配置：
+# 默认 trace 级别下 text_log 每秒近百行写入（实测 5 分钟 5.5 万行），
+# 186 天累积 52GiB/8.6 亿行，后台合并长期占满 1 核 CPU 并挤占宿主机磁盘。
+# 降为 warning 并放宽 metric 刷盘间隔，从源头收敛写入速率。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: langfuse-clickhouse-config
+  namespace: {{ .Values.namespace }}
+  labels:
+    {{- include "hci.labels" . | nindent 4 }}
+data:
+  zz-log-level.xml: |
+    <clickhouse>
+        <logger>
+            <level>{{ .Values.langfuse.clickhouse.logLevel | default "warning" }}</level>
+        </logger>
+        <!-- system 日志表的 TTL 必须写在配置里：表每次启动按配置重建，
+             ALTER 加的 TTL 会丢（postStart 重放也与建表时序竞态，实测被覆盖）。
+             ttl_only_drop_parts=1 让过期整分区直接 DROP，避免逐行 mutation
+             在内存上限下 OOM 重试（2026-12-16 实测 5 分钟 394 次）。 -->
+        <text_log>
+            <level>{{ .Values.langfuse.clickhouse.logLevel | default "warning" }}</level>
+            <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+            <ttl_only_drop_parts>1</ttl_only_drop_parts>
+        </text_log>
+        <metric_log>
+            <flush_interval_milliseconds>30000</flush_interval_milliseconds>
+            <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+            <ttl_only_drop_parts>1</ttl_only_drop_parts>
+        </metric_log>
+        <asynchronous_metric_log>
+            <flush_interval_milliseconds>60000</flush_interval_milliseconds>
+            <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+            <ttl_only_drop_parts>1</ttl_only_drop_parts>
+        </asynchronous_metric_log>
+        <trace_log>
+            <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+            <ttl_only_drop_parts>1</ttl_only_drop_parts>
+        </trace_log>
+        <!-- 后台合并并发：默认 background_pool_size=16 × ratio=2 = 最多 32 个
+             并发合并，每个都申请内存，瞬间冲破容器 4Gi limit 的 90%（3.6GiB），
+             触发 Memory limit exceeded 后无限重试（实测 CPU 长期 70-100%）。
+             LimitRange max.memory=4Gi 不能再提高 limit，故从并发侧收敛。 -->
+        <background_pool_size>4</background_pool_size>
+        <background_merges_mutations_concurrency_ratio>1</background_merges_mutations_concurrency_ratio>
+    </clickhouse>
 
 ---
 # ClickHouse PVC
@@ -128,7 +187,7 @@ spec:
           image: {{ .Values.langfuse.minio.image }}
           imagePullPolicy: {{ .Values.langfuse.minio.imagePullPolicy | default .Values.imagePullPolicy | default "IfNotPresent" }}
           command: ["sh"]
-          args: ["-c", "mkdir -p /data/langfuse && minio server --address ':9000' --console-address ':9001' /data"]
+          args: ["-c", "mkdir -p /data/langfuse && exec minio server --address ':9000' --console-address ':9001' /data"]
           ports:
             - containerPort: 9000
               name: s3

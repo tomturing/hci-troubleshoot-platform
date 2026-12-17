@@ -234,6 +234,9 @@ langfuse:
         memory: "2Gi"
   clickhouse:
     image: clickhouse/clickhouse-server:24
+    # 自诊断日志级别：trace 会让 text_log 每秒近百行写入并引发无限后台合并，
+    # 默认 warning；排障时可临时调回 trace（改动会触发 Pod 重建）
+    logLevel: warning
     storage: 2Gi
     storageClass: local-path
     resources:
@@ -245,9 +248,14 @@ langfuse:
         # ClickHouse jemalloc 缓存导致 RSS 持续增长（resident 可达 2.18GiB），
         # 2Gi limit 下 WebUI trace 列表查询触发 MEMORY_LIMIT_EXCEEDED，
         # 导致 Langfuse WebUI 无法显示新 trace。提升至 4Gi 保证查询余量。
+        # 注意：namespace LimitRange max.memory=4Gi，不可超过。
         memory: "4Gi"
   minio:
-    image: minio/minio:latest
+    # minio/minio:latest 走 docker.io 时被 mirror.ccs.tencentyun.com 劫持，
+    # 该镜像源对 minio manifest 请求返回 EOF，已 ImagePullBackOff 34 天。
+    # 改用同集群 hci-weknora 已验证可运行的 pgsty 镜像（固定版本），
+    # 启动参数也对齐其可用写法（exec + /data/${MINIO_BUCKET_NAME}）。
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     storage: 2Gi
     storageClass: local-path
     resources:
