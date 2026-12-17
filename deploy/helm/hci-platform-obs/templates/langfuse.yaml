@@ -112,6 +112,12 @@ data:
             <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
             <ttl_only_drop_parts>1</ttl_only_drop_parts>
         </trace_log>
+        <!-- 后台合并并发：默认 background_pool_size=16 × ratio=2 = 最多 32 个
+             并发合并，每个都申请内存，瞬间冲破容器 4Gi limit 的 90%（3.6GiB），
+             触发 Memory limit exceeded 后无限重试（实测 CPU 长期 70-100%）。
+             LimitRange max.memory=4Gi 不能再提高 limit，故从并发侧收敛。 -->
+        <background_pool_size>4</background_pool_size>
+        <background_merges_mutations_concurrency_ratio>1</background_merges_mutations_concurrency_ratio>
     </clickhouse>
 
 ---

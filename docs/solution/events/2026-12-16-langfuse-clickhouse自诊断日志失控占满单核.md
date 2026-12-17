@@ -57,6 +57,14 @@
   已回滚到 4Gi。
 - 4Gi 内根治 OOM 的正确方向：减少后台并发合并数（background_pool_size）
   或让大合并落盘（max_bytes_before_external_sort），而非提高 limit。
+- **最终止血（2026-12-17 01:57）**：OOM 的真实根因不是数据量（metric_log 仅 4MB），
+  而是 1000+ 个 level 36~97 的深层 part 反复合并失败（`202612_1_1096_36` 表示
+  合并了 1096 个源 part）。直接 TRUNCATE system.metric_log + asynchronous_metric_log
+  （纯系统监控数据）后，CPU 70%→4%、Error 停止、合并队列归零。
+- chart 固化：ConfigMap 的 zz-log-level.xml 增加 background_pool_size=4、
+  background_merges_mutations_concurrency_ratio=1，降低并发合并数，
+  防止再次堆积深层 part。注意 system.settings 显示的是 query 级默认值，
+  server 级值需看 /var/lib/clickhouse/preprocessed_configs/config.xml。
 - 注意：判断「当前是否仍在 OOM」必须看 Error 的最新时间戳是否随时间推进，
   不能只看条数（历史日志会干扰统计）。
 
