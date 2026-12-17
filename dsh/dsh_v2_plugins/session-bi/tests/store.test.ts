@@ -29,6 +29,22 @@ describe('SessionOpsStore persistence', () => {
       expect(restored.get('ticket-session')?.firstWecomSenderId).toBe('first-user')
     } finally { await restored?.close(); await store.close(); await rm(root, { recursive: true, force: true }) }
   })
+
+  it('台账按规则包精确筛选，不匹配其他版本和未绑定记录', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-rule-search-'))
+    const store = new SessionOpsStore(join(root, 'records.json'), 100)
+    try {
+      for (const id of ['rule-a', 'rule-b', 'rule-none']) {
+        await store.onCreated(id, header(id))
+      }
+      await store.bindRulePackage('rule-a', 'hci-diagnosis@1.0.0')
+      await store.bindRulePackage('rule-b', 'hci-diagnosis@2.0.0')
+      expect(store.query({ rulePackage: 'hci-diagnosis@1.0.0', limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['rule-a'])
+      expect(store.list({ rulePackage: 'hci-diagnosis@1.0.0' }).map(row => row.sessionId)).toEqual(['rule-a'])
+      expect(store.query({ rulePackage: 'hci-diagnosis@2.0.0', limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['rule-b'])
+    } finally { await store.close(); await rm(root, { recursive: true, force: true }) }
+  })
+
   it('淘汰热缓存后仍能查询并更新持久历史，重启不会丢失记录', async () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-memory-'))
     const file = join(root, 'records.json')

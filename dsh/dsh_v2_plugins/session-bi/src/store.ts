@@ -31,6 +31,7 @@ export interface FilterOptions {
   readonly group?: string
   readonly directory?: string
   readonly ticketId?: string
+  readonly rulePackage?: string
   readonly status?: string
   readonly tag?: string
   readonly from?: number
@@ -725,6 +726,7 @@ function matches(record: SessionOpsRecord, options: FilterOptions, q: string | u
   if (options.owner !== undefined && (record.sessionType === 'repair' ? record.firstWecomSenderId : record.responsiblePerson) !== options.owner) return false
   if (options.group !== undefined && (record.sessionType === 'repair' ? record.repairGroupId : record.responsibleGroup) !== options.group) return false
   if (options.directory !== undefined && record.directory !== options.directory) return false
+  if (options.rulePackage !== undefined && record.rulePackage !== options.rulePackage) return false
   if (options.status !== undefined && record.status !== options.status) return false
   if (options.tag !== undefined && !record.issueLabels.includes(options.tag)) return false
   if (options.from !== undefined && record.createdAt < options.from) return false
