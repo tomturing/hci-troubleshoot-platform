@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"terminal_bridge/internal/app"
 	"terminal_bridge/internal/sftp"
@@ -99,17 +100,25 @@ func handle(b *app.Bridge, ws *websocket.Conn, customUI string, auth app.WSAuthI
 		PairingVerified: auth.PairingVerified, SensitiveRestricted: auth.SensitiveRestricted,
 	}
 
+	// 为什么用 json.Decoder 直接读 ws 流，而不是 websocket.Message.Receive：
+	// x/net/websocket 的 Receive 按帧返回，不按 RFC 6455 合并续帧。浏览器发送
+	// 超过约 128KB 的单条消息（如携带二进制脚本 base64 的 create，实测 16.8MB）
+	// 时会拆成上百个分片帧，Receive 会把每一片都当成一条独立消息做 JSON 解析，
+	// 全部报“消息解析失败”，create 永远进不了业务分发，任务一直停在 pending
+	// （Q2026110302166 2026-12-17 现场 133 帧/16.8MB 全部失败）。
+	// Conn.Read 会把所有分片帧的载荷连续读出，json.Decoder 按完整 JSON 值切分，
+	// 天然支持跨帧的大消息；协议上每条消息都是一个 JSON 对象，可无歧义切分。
+	decoder := json.NewDecoder(ws)
 	for {
-		var raw string
-		if err := websocket.Message.Receive(ws, &raw); err != nil {
-			log.Printf("[Bridge] WebSocket 接收结束: remote=%v err=%v", ws.RemoteAddr(), err)
-			break
-		}
-
 		var msg models.InMessage
-		if err := json.Unmarshal([]byte(raw), &msg); err != nil {
-			log.Printf("[Bridge] 消息解析失败: remote=%v err=%v payload_bytes=%d", ws.RemoteAddr(), err, len(raw))
-			continue
+		if err := decoder.Decode(&msg); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				log.Printf("[Bridge] WebSocket 接收结束: remote=%v err=%v", ws.RemoteAddr(), err)
+			} else {
+				// 流式解码出错后无法保证后续字节仍对齐消息边界，断开比继续猜测安全。
+				log.Printf("[Bridge] 消息解析失败: remote=%v err=%v", ws.RemoteAddr(), err)
+			}
+			break
 		}
 		// 高频消息降为 DEBUG：一条 progress 轮询就产生一行，现场 219 行「收到消息」
 		// 把真正的异常淹没了，而且它们全部没有 case_id / extra，云端也不可检索。
