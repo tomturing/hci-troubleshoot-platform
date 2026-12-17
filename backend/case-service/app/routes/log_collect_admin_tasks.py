@@ -586,6 +586,15 @@ def _archive_is_current(archive: dict[str, Any], task: dict[str, Any]) -> bool:
     return not (isinstance(expected, int) and expected > 0 and isinstance(actual, int) and actual < expected)
 
 
+def _relay_session_matches(data: dict[str, Any], relay_id: str) -> bool:
+    """P2 读口按产物名返回最新会话，必须核对 upload_id 就是本任务的代传会话。
+
+    不做 start_time 与 created_at 的时间窗比较：平台与 5888 主机时钟偏差会把
+    真实在途会话误判成历史轮次；upload_id 精确相等足以排除同工单其他轮次。
+    """
+    return bool(relay_id) and str(data.get("upload_id") or "") == relay_id
+
+
 def _session_matches_generation(data: dict[str, Any], task: dict[str, Any]) -> bool:
     """会话按代际绑定：同一工单可能有多轮上传，别把上一轮的 100% 当成本轮。"""
     upload_id = str(data.get("upload_id") or "")
@@ -643,7 +652,8 @@ async def destination_progress(task_id: UUID) -> DestinationProgressResponse:
         try:
             async with httpx.AsyncClient(timeout=PROGRESS_TIMEOUT_SECONDS) as http:
                 if path == "P2":
-                    if not task.get("relay_upload_id"):
+                    relay_id = str(task.get("relay_upload_id") or "")
+                    if not relay_id:
                         payload = _map_progress(
                             task_id=task_id,
                             path=path,
@@ -652,14 +662,42 @@ async def destination_progress(task_id: UUID) -> DestinationProgressResponse:
                             reason="P2 代传会话尚未建立",
                         )
                     else:
-                        data = await client.upload_status(http, str(task["relay_upload_id"]))
-                        payload = _map_progress(
-                            task_id=task_id,
-                            path=path,
-                            data=data,
-                            state="query",
-                            reason=None if data else "日志服务器会话已结束或已过期（24h）",
+                        # 5888 严格票据模式（SRC-2026-6674）下 /upload_status 属写口且
+                        # 票据与会话 jti 绑定，管理端不持有代传票据，继续带全局口令调用
+                        # 只会拿到 403。改走读口 /upload_progress（全局只读口令可访问），
+                        # 再用 relay_upload_id 核对返回会话确属本次代传，避免把同工单
+                        # 其他轮次的上传进度显示成本任务进度。
+                        probe_state, data = await client.upload_progress(
+                            http, f"{task['case_id']}.zip"
                         )
+                        if probe_state == "unsupported":
+                            payload = _map_progress(
+                                task_id=task_id,
+                                path=path,
+                                data=None,
+                                state="unsupported",
+                                reason="该日志服务器不支持进度查询",
+                            )
+                        elif data is None or data.get("found") is False:
+                            payload = _map_progress(
+                                task_id=task_id,
+                                path=path,
+                                data=None,
+                                state="no_record",
+                                reason="日志服务器上还没有这次上传的记录",
+                            )
+                        elif not _relay_session_matches(data, relay_id):
+                            payload = _map_progress(
+                                task_id=task_id,
+                                path=path,
+                                data=None,
+                                state="no_record",
+                                reason="本次上传会话与任务代际不匹配",
+                            )
+                        else:
+                            payload = _map_progress(
+                                task_id=task_id, path=path, data=data, state="query"
+                            )
                 else:
                     probe_state, data = await client.upload_progress(http, f"{task['case_id']}.zip")
                     if probe_state == "unsupported":
