@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>acli日志文件上传系统</title>
+    <title>aCLI日志文件上传系统</title>
     <link app-cache="ignore" rel="shortcut icon" href="static/favicon.ico"/>
     <script src="static/js/axios.min.js"></script>
     <script src="static/js/zip_tail.js"></script>
@@ -140,11 +140,35 @@
         .speed-low {
             background-color: #2ecc71;
         }
+        .new-version-notice {
+            text-align: center;
+            color: #065f46;
+            font-size: 20px;
+            font-weight: 600;
+            line-height: 1.7;
+            margin: 0 0 16px 0;
+            padding: 12px 16px;
+            background-color: #ecfdf5;
+            border: 2px solid #6ee7b7;
+            border-radius: 8px;
+        }
+        .new-version-notice .notice-link {
+            color: #047857;
+            font-size: 24px;
+            font-weight: 800;
+            text-decoration: underline;
+            text-underline-offset: 3px;
+        }
+        .new-version-notice .notice-link:hover { color: #065f46; }
+        .new-version-notice .notice-desc { font-size: 15px; font-weight: 400; }
     </style>
 </head>
 <body>
-    <h1>acli日志文件上传系统</h1>
+    <h1>aCLI日志文件上传系统</h1>
     
+    <p class="new-version-notice">
+        aCLI新版已上线：<a class="notice-link" href="http://acli.sangfor.com.cn:7888/" target="_blank" rel="noopener noreferrer">点击跳转</a><span class="notice-desc">（支持日志上传、下载、分析和报告查看，需要登录aTrust）</span>
+    </p>
     <div class="upload-container">
 	<p>请上传使用<strong>acli log collection</strong>收集的日志</p>
         <p>文件名必须符合 [ICare单号].zip 格式  | 支持断点续传</p>
