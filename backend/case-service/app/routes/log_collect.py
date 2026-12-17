@@ -1247,6 +1247,10 @@ async def create_task(
         await service.repository.session.commit()
         response.detail = task.detail
         response.script_files = script_files
+        # 响应对象在赋值前已构造，必须把脚本回执同步到响应，否则创建响应里
+        # script_codes/script_sha256 为空，前端无法建立待还原状态。
+        response.script_codes = codes
+        response.script_sha256 = script_evidence["sha256"]
         logging.getLogger(__name__).info(
             "log_collect.script_selected case_id=%s task_id=%s trace_id=%s codes=%s",
             payload.case_id,

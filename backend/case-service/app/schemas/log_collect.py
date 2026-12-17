@@ -440,6 +440,13 @@ class LogCollectTaskResponse(BaseModel):
     # 还原态不是采集状态的一部分（采集可能早已 completed），必须独立可查。
     spc_hosts: list[dict] | None = None
     restore_status: Literal["none", "pending", "success", "failed"] | None = None
+    # 收集脚本覆写与还原证据：与 spc_hosts/restore_status 并列的另一条通道。
+    # 缺失这些响应字段会导致前端拿不到 script_codes，结果页「收集脚本」行直接不渲染
+    # （2026-12-17 Q2026110302166，任务 97fc5701 页面上看不到未确认还原与重试入口）。
+    script_codes: list[str] | None = None
+    script_sha256: dict[str, str] | None = None
+    script_hosts: list[dict] | None = None
+    script_restore_status: Literal["none", "pending", "success", "failed"] | None = None
     config_sha256: str | None = None
     path_count: int | None = None
     preflight_missing: list[str] | None = None
