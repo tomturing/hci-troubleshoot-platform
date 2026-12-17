@@ -43,6 +43,18 @@
 - **metric_log 大合并 OOM 死循环**：130 part 的 TTL mutation 在 3.6GiB 内存上限下反复 OOM 重试（5 分钟 394 次 Error），是降载后 CPU 仍 100% 的残余根因。对纯自监控表 `metric_log`/`asynchronous_metric_log`/`trace_log` 执行 TRUNCATE 后，CPU 从 100% 降至 **6%**，合并/mutation 队列清零。
 - 终态：clickhouse 6%、gnome-shell 0.2%、Xorg 0%、Clash GUI 0.6%（窗口最小化），PSI cpu some avg10 从 93% 降至 5.6%。
 
+## 补充（2026-12-17 二次回归：内存 limit 偏小导致后台合并 OOM 死循环）
+
+- 日志降载 + 配置级 TTL 部署后，CPU 一度回到 5~7%，随后又回升 70~100%。
+- 线程级定位：`MergeMutate` 54.5%、`text_log` 每 3 分钟 266 条 Error，内容为
+  `Memory limit (total) exceeded: would use 3.60 GiB ... maximum: 3.60 GiB`。
+- 根因：容器 limit 4GiB × `max_server_memory_usage_to_ram_ratio` 默认 0.9 = 3.6GiB，
+  后台合并一次需 3.6GiB+ → OOM → 重试 → 再 OOM 的死循环。
+- 修法：`values.yaml` 中 clickhouse limits.memory 4Gi → **8Gi**；加 `checksum/resources`
+  注解确保变更触发 Pod 重建。实测新实例 CPU 回到 5%、合并队列归零。
+- 注意：判断「当前是否仍在 OOM」必须看 Error 的最新时间戳是否随时间推进，
+  不能只看条数（历史日志会干扰统计）。
+
 ## 遗留
 
 - `langfuse-minio` ImagePullBackOff 已 34 天，`langfuse-server` 持续 S3 上传失败（ECONNREFUSED）；Langfuse 追踪链路事实上不可用，是否修复或整体下线待决策。
