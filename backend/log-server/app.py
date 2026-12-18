@@ -169,7 +169,7 @@ def _is_write_path(path):
     return path in WRITE_EXACT_PATHS or path.startswith(WRITE_PATH_PREFIXES)
 
 
-app.logger.info('[AUTH] 写口严格票据模式：匿名放行 / query token / fail-open 均已停用')
+app.logger.info('[AUTH] 双轨鉴权模式：P1/P2 写口严格校验 p1.v1. 票据，5888 Web 手动上传免票据放行')
 
 
 def _p1_b64url_decode(text):
@@ -872,16 +872,20 @@ def _log_auth_denial(reason, *, jti='-', case_id='-', **extra):
 
 
 def _session_ticket_error(session_data, *, upload_id='-'):
-    """校验当前票据与上传会话一致；通过返回空串，否则返回稳定拒绝原因。
+    """校验当前请求与上传会话的鉴权边界；通过返回空串，否则返回稳定拒绝原因。
 
-    写口三步（init/chunk/status）必须复用同一张票据：jti 唯一标识这次授权，
-    case/filename 一致则堵住"拿 A 工单的票据灌 B 工单的 upload_id"。
-    历史会话没有这些字段时按写侧严格口径拒收（读侧仍容忍历史归档）。
+    1. P1/P2 票据会话（auth_jti 非空）：写口三步必须复用同一张票据，
+       且不允许无票据请求接管或污染已绑定票据的会话；
+    2. 5888 Web 手动上传会话（auth_jti 为空）：允许无票据续传，但若携带了
+       票据仍按票据一致性格局拦截。
     """
     claims = getattr(g, 'p1_claims', None)
+    session_jti = str(session_data.get('auth_jti') or '')
     if not claims:
-        _log_auth_denial('ticket_required', upload_id=upload_id)
-        return 'ticket_required'
+        if session_jti:
+            _log_auth_denial('ticket_required', upload_id=upload_id)
+            return 'ticket_required'
+        return ''
     for session_key, claim_key in (
         ('auth_jti', 'jti'),
         ('auth_case_id', 'case_id'),
@@ -901,12 +905,7 @@ def _session_ticket_error(session_data, *, upload_id='-'):
 
 @app.before_request
 def _require_auth():
-    """严格鉴权：公开路径免鉴权；写口只认 p1.v1. 票据；读口票据或全局 Bearer。
-
-    判定按"凭据越具体越优先"：带 p1.v1. 前缀的必须是合法票据，绝不能因为
-    "格式不像"就退化到全局口令比较；非票据凭据打写口一律 403，不因口令正确
-    而放行。密钥缺失时 fail-closed 并告警，绝不静默回到匿名开放。
-    """
+    """双轨鉴权：公开路径免鉴权；带 p1.v1. 票据走严格验签；写口无凭据放行 web_manual；读口需票据或全局 Bearer。"""
     path = request.path
     if _is_public_path(path):
         g.auth_source = 'public'
@@ -915,18 +914,13 @@ def _require_auth():
     auth, scheme, basic_user, token = _extract_credential()
     is_write = _is_write_path(path)
 
-    if not P1_TICKET_SECRET:
-        # fail-closed：没有验签密钥就不存在"可信票据"，写口直接 503、读口 401。
-        _log_auth_denial('p1_ticket_secret_missing')
-        if is_write:
-            return jsonify({'error': 'Service Unavailable',
-                            'reason': 'p1_ticket_secret_missing'}), 503
-        if AUTH_TOKEN and token and hmac.compare_digest(token, AUTH_TOKEN):
-            g.auth_source = 'global_bearer'
-            return
-        return jsonify({'error': 'Unauthorized', 'reason': 'p1_ticket_secret_missing'}), 401
-
     if token.startswith(P1_TICKET_PREFIX):
+        if not P1_TICKET_SECRET:
+            _log_auth_denial('p1_ticket_secret_missing')
+            if is_write:
+                return jsonify({'error': 'Service Unavailable',
+                                'reason': 'p1_ticket_secret_missing'}), 503
+            return jsonify({'error': 'Unauthorized', 'reason': 'p1_ticket_secret_missing'}), 401
         # 批量查询面向平台后台对账，严禁单工单 P1 票据访问。
         if path == BATCH_PATH:
             _log_auth_denial('batch_requires_global_token')
@@ -950,11 +944,22 @@ def _require_auth():
             f"path={path} filename={filename or '-'} from {request.remote_addr}")
         return
 
-    # 非票据凭据：写口一律拒绝。全局口令是"服务端读口令"，不赋予改状态的能力。
     if is_write:
-        _log_auth_denial('p1_ticket_required', scheme=scheme,
-                         header='yes' if auth else 'no')
-        return jsonify({'error': 'Forbidden', 'reason': 'p1_ticket_required'}), 403
+        # 携带非票据凭据（如全局读口令）打写口仍拒绝，防止读口令越权写；
+        # 未携带任何凭据时允许 5888 Web 手动上传免票据走 web_manual 通道。
+        if auth:
+            _log_auth_denial('p1_ticket_required', scheme=scheme, header='yes')
+            return jsonify({'error': 'Forbidden', 'reason': 'p1_ticket_required'}), 403
+        g.p1_claims = None
+        g.auth_source = 'web_manual'
+        return
+
+    if not P1_TICKET_SECRET:
+        if AUTH_TOKEN and token and hmac.compare_digest(token, AUTH_TOKEN):
+            g.auth_source = 'global_bearer'
+            return
+        _log_auth_denial('p1_ticket_secret_missing')
+        return jsonify({'error': 'Unauthorized', 'reason': 'p1_ticket_secret_missing'}), 401
 
     if AUTH_TOKEN and token and hmac.compare_digest(token, AUTH_TOKEN):
         g.auth_source = 'global_bearer'
@@ -1002,19 +1007,14 @@ def precheck_archive():
         _log_guard('case_id_rejected', file=filename, mode=case_mode,
                    reason=case_reason, metric='case_reject_total')
         return jsonify({'error': 'Invalid case id', 'reason': case_reason}), 400
-    # precheck 属于写口：票据必须与本次产物名逐字节一致（不只验签通过）。
-    # before_request 已按 _p1_request_filename 绑定过一次，这里再显式核一次，
-    # 防止将来有人改动取 filename 的顺序而悄悄放宽。
+    # 携带票据时必须与本次产物名逐字节一致；Web 手动无票据通道跳过票据核对。
     claims = getattr(g, 'p1_claims', None)
-    if not claims:
-        _log_auth_denial('ticket_required', filename=filename)
-        return jsonify({'error': 'Forbidden', 'reason': 'ticket_required'}), 403
-    if claims.get('filename') != filename or claims.get('case_id') != case_id_of(filename):
-        _log_auth_denial(
-            'ticket_filename_mismatch', jti=claims.get('jti') or '-',
-            case_id=claims.get('case_id') or '-', filename=filename,
-        )
-        return jsonify({'error': 'Forbidden', 'reason': 'ticket_filename_mismatch'}), 403
+    if claims and (claims.get('filename') != filename or claims.get('case_id') != case_id_of(filename)):
+            _log_auth_denial(
+                'ticket_filename_mismatch', jti=claims.get('jti') or '-',
+                case_id=claims.get('case_id') or '-', filename=filename,
+            )
+            return jsonify({'error': 'Forbidden', 'reason': 'ticket_filename_mismatch'}), 403
     if declared and not re.fullmatch(r'[0-9a-f]{64}', declared):
         return jsonify({'error': 'Invalid sha256'}), 400
     try:
@@ -1094,6 +1094,8 @@ def _resolve_upload_source():
         return 'p1_ticket'
     if channel == 'p2_relay':
         return 'p2_relay'
+    if getattr(g, 'auth_source', None) == 'web_manual':
+        return 'web_manual'
     return 'unknown'
 
 
@@ -1108,19 +1110,22 @@ def _sanitize_task_id(raw_value):
 
 
 def _bind_session_auth(session_data, claims, declared_sha256, permissions):
-    """把票据授权事实写进会话，供 chunk/status 一致性与合片完整性校验。
+    """把授权事实写进会话，供 chunk/status 一致性与合片完整性校验。
 
-    这些字段只能由服务端从验签后的 claims 写入，客户端表单无法影响。
+    - 票据模式（claims 非空）：由服务端从验签后的 claims 写入，客户端无法篡改；
+    - Web 手动模式（claims 为空）：auth_jti 置空，仍绑定 case_id 与 filename。
     """
-    session_data['auth_jti'] = str(claims.get('jti') or '')
-    session_data['auth_case_id'] = str(claims.get('case_id') or '')
-    session_data['auth_filename'] = str(claims.get('filename') or '')
+    safe_claims = claims or {}
+    session_data['auth_jti'] = str(safe_claims.get('jti') or '')
+    session_data['auth_case_id'] = str(safe_claims.get('case_id') or case_id_of(session_data.get('filename') or '') or '')
+    session_data['auth_filename'] = str(safe_claims.get('filename') or session_data.get('filename') or '')
     session_data['declared_sha256'] = declared_sha256
-    # 覆盖能力 = 票据是否显式授予 force，与 force 权限严格一致。
+    # 票据模式下覆盖能力严格与 force 权限一致；Web 手动模式下按本次会话权限决定。
     session_data['allow_replace'] = 'force' in permissions
     # 旧非 zip 容器要同时满足：运维显式开启环境变量 + 票据显式授权。
     session_data['allow_legacy_container'] = bool(
-        os.environ.get('ACLI_ALLOW_LEGACY_NON_ZIP', '').strip() == '1'
+        claims
+        and os.environ.get('ACLI_ALLOW_LEGACY_NON_ZIP', '').strip() == '1'
         and 'legacy_container' in permissions
     )
     return session_data
@@ -1177,46 +1182,53 @@ def init_upload():
         # sha256 只要几十秒——差别不是"多传一次"，是四十分钟的带宽。
         # force 只在票据 perm 显式授予时才允许（见下方权限门禁）。
         claims = getattr(g, 'p1_claims', None)
-        if not claims:
-            _log_auth_denial('ticket_required', filename=filename)
-            return jsonify({'error': 'Forbidden', 'reason': 'ticket_required'}), 403
-        # 票据与文件名/工单号必须逐字节一致：before_request 只按"请求里取得到的
-        # filename"绑过一次，init 这里用已通过白名单校验的 filename 再核一道。
-        if claims.get('filename') != filename or claims.get('case_id') != case_id_of(filename):
-            _log_auth_denial(
-                'ticket_filename_mismatch', jti=claims.get('jti') or '-',
-                case_id=claims.get('case_id') or '-', filename=filename,
-            )
-            return jsonify({'error': 'Forbidden', 'reason': 'ticket_filename_mismatch'}), 403
-
-        permissions = claims.get('permissions') or []
-        allow_replace = 'force' in permissions
-        force_requested = (request.form.get('force') or '').strip().lower() in ('1', 'true', 'yes')
-        if force_requested and not allow_replace:
-            # 表单 force=1 是客户端自报，票据没授 force 就绝不认；否则任何人
-            # 都能绕过判重、把同工单规范名覆盖掉。
-            _log_auth_denial(
-                'force_not_permitted', jti=claims.get('jti') or '-',
-                case_id=claims.get('case_id') or '-', filename=filename,
-            )
-            return jsonify({'error': 'Forbidden', 'reason': 'force_not_permitted'}), 403
-        force = force_requested and allow_replace
-
-        # 摘要服务端强制：票据里签发的期望摘要（HMAC 保护）优先，表单声明只作
-        # 兜底；两者冲突即拒。绝不生成"没有摘要可校验"的会话，否则合片后
-        # 无法判断落盘字节是否被换过。
         form_sha256 = (request.form.get('sha256') or '').strip().lower()
-        expected_sha256 = (claims.get('expected_sha256') or '').strip().lower() or None
-        declared_sha256 = expected_sha256 or form_sha256
-        if expected_sha256 and form_sha256 and form_sha256 != expected_sha256:
-            _log_auth_denial(
-                'sha256_mismatch', jti=claims.get('jti') or '-',
-                case_id=claims.get('case_id') or '-', filename=filename,
-            )
-            return jsonify({'error': 'Forbidden', 'reason': 'sha256_mismatch'}), 403
-        if not declared_sha256 or not re.fullmatch(r'[0-9a-f]{64}', declared_sha256):
-            _log_guard('sha256_required', file=filename, metric='sha256_reject_total')
-            return jsonify({'error': 'sha256_required'}), 400
+        force_requested = (request.form.get('force') or '').strip().lower() in ('1', 'true', 'yes')
+
+        if claims:
+            # 票据与文件名/工单号必须逐字节一致：before_request 只按"请求里取得到的
+            # filename"绑过一次，init 这里用已通过白名单校验的 filename 再核一道。
+            if claims.get('filename') != filename or claims.get('case_id') != case_id_of(filename):
+                _log_auth_denial(
+                    'ticket_filename_mismatch', jti=claims.get('jti') or '-',
+                    case_id=claims.get('case_id') or '-', filename=filename,
+                )
+                return jsonify({'error': 'Forbidden', 'reason': 'ticket_filename_mismatch'}), 403
+
+            permissions = claims.get('permissions') or []
+            allow_replace = 'force' in permissions
+            if force_requested and not allow_replace:
+                # 表单 force=1 是客户端自报，票据没授 force 就绝不认；否则任何人
+                # 都能绕过判重、把同工单规范名覆盖掉。
+                _log_auth_denial(
+                    'force_not_permitted', jti=claims.get('jti') or '-',
+                    case_id=claims.get('case_id') or '-', filename=filename,
+                )
+                return jsonify({'error': 'Forbidden', 'reason': 'force_not_permitted'}), 403
+            force = force_requested and allow_replace
+
+            # 摘要服务端强制：票据里签发的期望摘要（HMAC 保护）优先，表单声明只作
+            # 兜底；两者冲突即拒。绝不生成"没有摘要可校验"的会话，否则合片后
+            # 无法判断落盘字节是否被换过。
+            expected_sha256 = (claims.get('expected_sha256') or '').strip().lower() or None
+            declared_sha256 = expected_sha256 or form_sha256
+            if expected_sha256 and form_sha256 and form_sha256 != expected_sha256:
+                _log_auth_denial(
+                    'sha256_mismatch', jti=claims.get('jti') or '-',
+                    case_id=claims.get('case_id') or '-', filename=filename,
+                )
+                return jsonify({'error': 'Forbidden', 'reason': 'sha256_mismatch'}), 403
+            if not declared_sha256 or not re.fullmatch(r'[0-9a-f]{64}', declared_sha256):
+                _log_guard('sha256_required', file=filename, metric='sha256_reject_total')
+                return jsonify({'error': 'sha256_required'}), 400
+        else:
+            # 5888 Web 手动上传免票据通道：HTTP 下浏览器无 Web Crypto，不强制前端传 sha256；
+            # 若表单传了 sha256 则校验格式并在合片时核对，未传则由合片时服务端流式计算。
+            if form_sha256 and not re.fullmatch(r'[0-9a-f]{64}', form_sha256):
+                return jsonify({'error': 'Invalid sha256'}), 400
+            declared_sha256 = form_sha256
+            force = force_requested
+            permissions = ['upload', 'force'] if force else ['upload']
 
         # 客户端结构预检结论（2026-12-01）：上传页在传输前先看 zip 尾部是否闭合，
         # 本服务才是权威判据（收尾 verify_zip_archive）。这里只做留痕，不据此放行
@@ -1281,7 +1293,7 @@ def init_upload():
             # upload_source 与 task_id 完全由票据 claims 派生：表单里的同名字段
             # 一律忽略，杜绝"填 web_manual / 假 task_id"伪造来源与任务归属。
             upload_source = _resolve_upload_source()
-            task_id = _sanitize_task_id(claims.get('task_id'))
+            task_id = _sanitize_task_id((claims or {}).get('task_id'))
             req_trace_id = _trace_id()
 
             if existing is not None:
