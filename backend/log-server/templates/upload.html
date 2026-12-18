@@ -161,6 +161,132 @@
         }
         .new-version-notice .notice-link:hover { color: #065f46; }
         .new-version-notice .notice-desc { font-size: 15px; font-weight: 400; }
+
+        /* 滑动拼图二次验证弹窗（仅作用于 5888 Web 手动上传） */
+        .captcha-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.55);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            z-index: 9999;
+        }
+        .captcha-backdrop.open { display: flex; }
+        .captcha-modal {
+            width: 340px;
+            background: #ffffff;
+            border-radius: 10px;
+            padding: 18px 20px;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+            user-select: none;
+        }
+        .captcha-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 12px;
+        }
+        .captcha-title {
+            font-size: 15px;
+            font-weight: 700;
+            color: #1e293b;
+        }
+        .captcha-actions button {
+            margin: 0 0 0 6px;
+            padding: 4px 10px;
+            font-size: 12px;
+            background: #f1f5f9;
+            color: #475569;
+            border: 1px solid #cbd5e1;
+        }
+        .captcha-actions button:hover { background: #e2e8f0; }
+        .captcha-canvas {
+            position: relative;
+            width: 300px;
+            height: 150px;
+            margin: 0 auto;
+            border-radius: 6px;
+            overflow: hidden;
+            background: #e2e8f0;
+        }
+        .captcha-bg {
+            display: block;
+            width: 300px;
+            height: 150px;
+            pointer-events: none;
+        }
+        .captcha-piece {
+            position: absolute;
+            top: 0;
+            left: 0;
+            height: 150px;
+            pointer-events: none;
+        }
+        .captcha-track {
+            position: relative;
+            width: 300px;
+            height: 40px;
+            margin: 14px auto 0;
+            background: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            border-radius: 20px;
+            text-align: center;
+            line-height: 40px;
+            font-size: 13px;
+            color: #64748b;
+            overflow: hidden;
+        }
+        .captcha-fill {
+            position: absolute;
+            top: 0;
+            left: 0;
+            height: 100%;
+            width: 0;
+            background: rgba(52, 152, 219, 0.22);
+            border-radius: 20px 0 0 20px;
+        }
+        .captcha-track.success .captcha-fill { background: rgba(46, 204, 113, 0.28); }
+        .captcha-track.error .captcha-fill { background: rgba(231, 76, 60, 0.25); }
+        .captcha-knob {
+            position: absolute;
+            top: 1px;
+            left: 1px;
+            width: 44px;
+            height: 36px;
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 18px;
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+            cursor: grab;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 16px;
+            font-weight: 700;
+            color: #3498db;
+            z-index: 2;
+        }
+        .captcha-knob:active { cursor: grabbing; }
+        .captcha-track.success .captcha-knob {
+            background: #2ecc71;
+            border-color: #27ae60;
+            color: #ffffff;
+        }
+        .captcha-track.error .captcha-knob {
+            background: #e74c3c;
+            border-color: #c0392b;
+            color: #ffffff;
+        }
+        .captcha-tip {
+            margin: 10px 0 0;
+            font-size: 12px;
+            text-align: center;
+            min-height: 16px;
+            color: #64748b;
+        }
+        .captcha-tip.error { color: #e74c3c; }
+        .captcha-tip.success { color: #27ae60; }
     </style>
 </head>
 <body>
@@ -223,7 +349,31 @@
     
     <div class="status-message error" id="errorMessage" style="display: none;"></div>
     <div class="status-message success" id="successMessage" style="display: none;"></div>
-    
+
+    <div class="captcha-backdrop" id="captchaBackdrop" role="dialog" aria-modal="true" aria-label="安全验证">
+        <div class="captcha-modal">
+            <div class="captcha-header">
+                <span class="captcha-title">安全验证 · 拖动滑块完成拼图</span>
+                <div class="captcha-actions">
+                    <button type="button" onclick="loadCaptchaChallenge()">刷新</button>
+                    <button type="button" onclick="closeCaptchaModal(true)">取消</button>
+                </div>
+            </div>
+            <div class="captcha-canvas">
+                <img id="captchaBg" class="captcha-bg" alt="验证背景" draggable="false">
+                <img id="captchaPiece" class="captcha-piece" alt="拼图滑块" draggable="false">
+            </div>
+            <div class="captcha-track" id="captchaTrack">
+                <div class="captcha-fill" id="captchaFill"></div>
+                <span>向右拖动滑块对齐缺口</span>
+                <div class="captcha-knob" id="captchaKnob"
+                     onmousedown="onCaptchaDragStart(event)"
+                     ontouchstart="onCaptchaDragStart(event)">→</div>
+            </div>
+            <p class="captcha-tip" id="captchaTip">向右拖动滑块对齐右侧缺口</p>
+        </div>
+    </div>
+
     <script>
         // ==================== 上传状态 ====================
         // 断点续传（2026-11-09）：进度的唯一权威是"服务端已确认的分片"。
@@ -262,7 +412,183 @@
         const SPEED_HISTORY_SIZE = 5;
 
         // 5888 首页恢复免票据手动上传：直接由浏览器发起分片请求，不要求填写票据；
-        // 页面不内联任何全局口令（管理读口令与 P1/P2 票据体系完全独立）。
+        // 页面不内联任何全局口令；通过滑动拼图二次验证签发短期 web_manual 会话令牌，
+        // 仅存于浏览器内存中，防止脚本恶意刷盘。
+        let webUploadToken = '';
+        let webUploadTokenExpireAt = 0;
+
+        axios.interceptors.request.use(function (config) {
+            const url = String((config && config.url) || '');
+            if (webUploadToken && !url.startsWith('/web/captcha')) {
+                config.headers = config.headers || {};
+                config.headers['X-Web-Upload-Token'] = webUploadToken;
+            }
+            return config;
+        });
+
+        axios.interceptors.response.use(
+            function (resp) { return resp; },
+            function (err) {
+                const reason = err && err.response && err.response.data && err.response.data.reason;
+                if (err && err.response && err.response.status === 403 && reason === 'captcha_required') {
+                    webUploadToken = '';
+                    webUploadTokenExpireAt = 0;
+                }
+                return Promise.reject(err);
+            }
+        );
+
+        let captchaChallenge = null;
+        let captchaResolve = null;
+        let captchaReject = null;
+        let captchaDragging = false;
+        let captchaStartX = 0;
+        let captchaStartTime = 0;
+        let captchaCurrentX = 0;
+        let captchaTrack = [];
+        let captchaVerifying = false;
+
+        function hasValidWebToken() {
+            return Boolean(webUploadToken) && Date.now() < webUploadTokenExpireAt - 15000;
+        }
+
+        function setCaptchaTip(text, type) {
+            const tip = document.getElementById('captchaTip');
+            if (!tip) return;
+            tip.textContent = text || '';
+            tip.className = 'captcha-tip' + (type ? ' ' + type : '');
+        }
+
+        function resetSliderPosition() {
+            captchaCurrentX = 0;
+            const piece = document.getElementById('captchaPiece');
+            const fill = document.getElementById('captchaFill');
+            const knob = document.getElementById('captchaKnob');
+            const track = document.getElementById('captchaTrack');
+            if (piece) piece.style.left = '0px';
+            if (fill) fill.style.width = '0px';
+            if (knob) {
+                knob.style.left = '1px';
+                knob.textContent = '→';
+            }
+            if (track) track.className = 'captcha-track';
+        }
+
+        async function loadCaptchaChallenge() {
+            resetSliderPosition();
+            setCaptchaTip('正在加载验证拼图...', '');
+            try {
+                const resp = await axios.get('/web/captcha');
+                captchaChallenge = resp.data;
+                document.getElementById('captchaBg').src = captchaChallenge.bg_image;
+                document.getElementById('captchaPiece').src = captchaChallenge.piece_image;
+                setCaptchaTip('向右拖动滑块对齐右侧缺口', '');
+            } catch (e) {
+                setCaptchaTip('验证加载失败，请点击刷新重试', 'error');
+            }
+        }
+
+        function closeCaptchaModal(cancelled) {
+            const backdrop = document.getElementById('captchaBackdrop');
+            if (backdrop) backdrop.classList.remove('open');
+            captchaDragging = false;
+            captchaVerifying = false;
+            if (cancelled && captchaReject) {
+                const rej = captchaReject;
+                captchaResolve = null;
+                captchaReject = null;
+                rej(new Error('已取消安全验证'));
+            }
+        }
+
+        function ensureWebCaptchaVerified() {
+            if (hasValidWebToken()) {
+                return Promise.resolve(webUploadToken);
+            }
+            return new Promise(function (resolve, reject) {
+                captchaResolve = resolve;
+                captchaReject = reject;
+                document.getElementById('captchaBackdrop').classList.add('open');
+                loadCaptchaChallenge();
+            });
+        }
+
+        function getPointerClientX(e) {
+            if (e.touches && e.touches.length) return e.touches[0].clientX;
+            if (e.changedTouches && e.changedTouches.length) return e.changedTouches[0].clientX;
+            return e.clientX;
+        }
+
+        function onCaptchaDragStart(e) {
+            if (!captchaChallenge || captchaVerifying) return;
+            captchaDragging = true;
+            captchaStartX = getPointerClientX(e);
+            captchaStartTime = Date.now();
+            captchaCurrentX = 0;
+            captchaTrack = [[0, 0]];
+            if (e.cancelable) e.preventDefault();
+        }
+
+        function onCaptchaDragMove(e) {
+            if (!captchaDragging || !captchaChallenge) return;
+            const maxSlide = (captchaChallenge.width || 300) - (captchaChallenge.piece_width || 54);
+            let delta = getPointerClientX(e) - captchaStartX;
+            if (delta < 0) delta = 0;
+            if (delta > maxSlide) delta = maxSlide;
+            captchaCurrentX = delta;
+            captchaTrack.push([Math.round(delta), Date.now() - captchaStartTime]);
+
+            document.getElementById('captchaPiece').style.left = delta + 'px';
+            document.getElementById('captchaKnob').style.left = (delta + 1) + 'px';
+            document.getElementById('captchaFill').style.width = (delta + 22) + 'px';
+        }
+
+        async function onCaptchaDragEnd() {
+            if (!captchaDragging || !captchaChallenge) return;
+            captchaDragging = false;
+            const durationMs = Date.now() - captchaStartTime;
+            if (captchaCurrentX < 10) {
+                resetSliderPosition();
+                return;
+            }
+            captchaVerifying = true;
+            setCaptchaTip('正在校验...', '');
+            try {
+                const resp = await axios.post('/web/captcha/verify', {
+                    challenge_token: captchaChallenge.challenge_token,
+                    x: Math.round(captchaCurrentX),
+                    duration_ms: durationMs,
+                    track: captchaTrack.slice(0, 120)
+                });
+                const data = resp.data || {};
+                webUploadToken = data.web_token || '';
+                webUploadTokenExpireAt = Date.now() + ((data.expires_in || 1800) * 1000);
+                document.getElementById('captchaTrack').className = 'captcha-track success';
+                document.getElementById('captchaKnob').textContent = '✓';
+                setCaptchaTip('验证通过，正在启动上传...', 'success');
+                const res = captchaResolve;
+                captchaResolve = null;
+                captchaReject = null;
+                setTimeout(function () {
+                    document.getElementById('captchaBackdrop').classList.remove('open');
+                    captchaVerifying = false;
+                    if (res) res(webUploadToken);
+                }, 260);
+            } catch (err) {
+                document.getElementById('captchaTrack').className = 'captcha-track error';
+                document.getElementById('captchaKnob').textContent = '✕';
+                setCaptchaTip('未对齐或验证超时，请重新拖动', 'error');
+                setTimeout(function () {
+                    captchaVerifying = false;
+                    loadCaptchaChallenge();
+                }, 650);
+            }
+        }
+
+        window.addEventListener('mousemove', onCaptchaDragMove);
+        window.addEventListener('mouseup', onCaptchaDragEnd);
+        window.addEventListener('touchmove', onCaptchaDragMove, { passive: false });
+        window.addEventListener('touchend', onCaptchaDragEnd);
 
         // ==================== DOM ====================
         const fileInput = document.getElementById('fileInput');
@@ -493,6 +819,19 @@
                 } else if (zipVerdict.kind === 'not_zip' || zipVerdict.kind === 'unavailable') {
                     // 非 zip 容器与静态资源缺失都放行，但留痕便于对账
                     zipPrecheck = zipVerdict.kind;
+                }
+
+                // 5888 手动上传二次验证：完成滑块拼图后签发短期 web_manual 会话令牌
+                try {
+                    updateUploadStatus('等待完成安全验证...');
+                    await ensureWebCaptchaVerified();
+                } catch (e) {
+                    showErrorMessage((e && e.message) || '未完成安全验证，已取消上传');
+                    updateUploadStatus('已取消上传');
+                    uploadButton.disabled = false;
+                    pauseButton.disabled = true;
+                    resumeButton.disabled = !file;
+                    return;
                 }
 
                 let pre = null;
