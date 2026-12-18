@@ -1216,11 +1216,17 @@ func (r *deliveryRunner) streamEvidenceMetrics(ctx context.Context, job *deliver
 			r.mu.Lock()
 			phase := job.Phase
 			total := job.SourceSize
-			done := job.PulledBytes
+			pulled := job.PulledBytes
 			uploaded := int64(len(job.UploadedParts)) * job.ChunkSize
 			r.mu.Unlock()
+			// 第一性原理：进度条画在「拉取 → 上传」两段上，每段的字节数只能是
+			// **本段自己搬动的字节**。上传段若把已拉取字节也累加进来，拉取一完成
+			// done 就顶到 total，界面出现「100% + 停滞 + 速率空」的假完成
+			// （Q2026121800393：桥报满格，平台实收仅 9/483 片）。
+			// 因此：拉取段报 pulled，上传段只报真实落盘的 uploaded。
+			done := pulled
 			if phase == phaseUploading || uploaded > 0 {
-				done += uploaded
+				done = uploaded
 			}
 			if total > 0 && done > total {
 				done = total

@@ -88,6 +88,7 @@ import {
   computeOverallPercent,
   describeDirectUpload,
   formatByteCount,
+  isDirectDeliveryForDisplay,
 } from '@/services/logCollectProgress'
 import {
   buildObserveHandoffAudit,
@@ -2583,6 +2584,20 @@ const isDirectDelivery = computed(
 )
 
 /**
+ * 展示层实际采用的交付路径判据，与进度条、状态文案共用同一个纯函数事实源。
+ * P1 失败自动降级 P2 后 upload_mode 已改写、remote_url 却仍在，单看 isDirectDelivery
+ * 会把 P2 任务误判成直传；平台拿到分片（partCount>0）即证明是 P2 中转，
+ * 否则会出现「进度条按 P2 分段 75% + 文案却说 P1 发送失败」的自相矛盾（Q2026121800393）。
+ */
+const isDirectForDisplay = computed(() =>
+  isDirectDeliveryForDisplay(
+    currentTask.value?.upload_mode,
+    Boolean(currentTask.value?.remote_url),
+    transfer.partCount,
+  ),
+)
+
+/**
  * 进度条 = 整条链路的进度，不是节点采集的进度。
  *
  * 旧实现读节点 `percent` 再与交付百分比取 `Math.max`，而节点在采集结束时就报 100，
@@ -2594,9 +2609,8 @@ const percent = computed(() =>
     stage: stage.value,
     nodePercent: progress.value?.percent ?? 0,
     deliveryPercent: transfer.percent,
-    // 拿到分片进度就一定是平台中转：P1 直传由节点插件发送，平台侧根本没有分片。
-    // 这条判据同时覆盖「P1 失败自动降级 P2」——那时 upload_mode 已被改写、remote_url 仍在。
-    direct: isDirectDelivery.value && transfer.partCount === 0,
+    // 直接复用展示层判据：进度条与状态文案必须认同一个交付路径事实。
+    direct: isDirectForDisplay.value,
   }),
 )
 
@@ -2629,8 +2643,9 @@ const statusText = computed(() => {
   }
   if (stage.value === 'uploading') {
     // 直传的文案必须走纯函数：它锁死「不显示伪造的上传百分比」这条契约，
-    // 详见 describeDirectUpload 的注释。
-    if (isDirectDelivery.value) return describeDirectUpload(progress.value)
+    // 详见 describeDirectUpload 的注释。判据与进度条共用 isDirectForDisplay：
+    // P2 任务即使残留 remote_url，只要有分片就走中转文案，不再误报 P1「发送失败」。
+    if (isDirectForDisplay.value) return describeDirectUpload(progress.value)
     return `正在上传平台：${transfer.uploadedParts}/${transfer.partCount} 片`
   }
   if (stage.value === 'relaying') {

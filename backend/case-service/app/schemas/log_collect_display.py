@@ -131,6 +131,14 @@ class LogCollectTransferInfo(BaseModel):
     stall_threshold_seconds: int = 60
     updated_at: datetime | None = None
     source: str | None = None
+    progress_source: str | None = Field(
+        default=None,
+        description=(
+            "上传进度的权威来源：platform_parts 表示按平台实收分片数重算"
+            "（桥侧字节样本把已拉取字节误计入上传，满格不可信）；"
+            "None 表示沿用桥侧样本。"
+        ),
+    )
 
 
 class LogCollectNetworkTarget(BaseModel):

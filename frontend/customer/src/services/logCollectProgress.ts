@@ -87,6 +87,26 @@ export function computeOverallPercent(input: OverallPercentInput): number {
 }
 
 /**
+ * 展示层采用的交付路径判据：返回 true 才按 P1 直传渲染进度与文案。
+ *
+ * 第一性原理：交付路径只有两种可观测事实——upload_mode 枚举、平台是否收到分片。
+ * P1 失败自动降级 P2 后 upload_mode 已改写为 bridge_relay，但 remote_url 仍在，
+ * 单看 remote_url 会把 P2 任务误判成直传；此时进度条按 P2 分段、文案却说
+ * 「正在发送到日志服务器：失败」，同屏自相矛盾（Q2026121800393）。
+ * 平台一旦拿到分片（partCount>0）就是 P2 中转的铁证，直传不可能有平台分片。
+ *
+ * 组件与进度条必须共用本函数，避免两处各写一套判据再各自漂移。
+ */
+export function isDirectDeliveryForDisplay(
+  mode: string | null | undefined,
+  hasRemoteUrl: boolean,
+  partCount: number | null | undefined,
+): boolean {
+  const direct = mode === 'acli_direct' || hasRemoteUrl
+  return direct && !(Number(partCount) > 0)
+}
+
+/**
  * P1 直传上传阶段的文案。
  *
  * 第一性原理：进度文案只能报「本端真的量到了什么」。直传的字节流由节点上的插件

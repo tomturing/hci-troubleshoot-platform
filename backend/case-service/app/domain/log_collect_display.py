@@ -481,7 +481,22 @@ def _progress_percent(phase: str, task: Any, transfer: Mapping[str, Any] | None,
         # 等待归档核验时进度是「结果未知」，不能拿传输样本假装还在跑。
         return None
     if phase == "settled":
-        return 100 if delivered else None
+        if delivered:
+            return 100
+        # status=completed 只代表节点采集结束；delivery_status 仍在进行中时，
+        # 整条链路并未终结（Q2026121800393：采集 100%、平台实收 9/483 片，
+        # 旧实现 settled+未交付直接给 None，界面显示「合成进度 —」，
+        # 与前端分段进度条 75% 自相矛盾）。此时用交付段的权威进度填充。
+        # 没有权威进度时仍返回 None——不能把「已登记但从没拉走」伪造成 0%。
+        if delivery_in_progress(task):
+            authoritative = _authoritative_upload_progress(task)
+            if authoritative is not None and isinstance(transfer, Mapping):
+                uploaded, total, _chunk = authoritative
+                percent = uploaded * 100.0 / total
+                span = DELIVERY_BAND_END - COLLECT_BAND_END
+                # 至少给交付段起点：已登记交付 = 采集 60 分已完成。
+                return int(round(COLLECT_BAND_END + max(0.0, min(100.0, percent)) * span / 100))
+        return None
     if phase == "queued":
         return 0
     if phase == "collecting":
@@ -542,6 +557,29 @@ def _sample_time(sample: Mapping[str, Any] | None) -> datetime | None:
     return None
 
 
+def _authoritative_upload_progress(task: Any) -> tuple[int, int, int] | None:
+    """平台实收分片数（唯一权威的上传进度源），返回 ``(uploaded, total, chunk_size)``。
+
+    第一性原理：上传阶段「传了多少」只有接收方（平台 data 面）能证实——每条
+    ``PUT .../parts/{n}`` 落盘成功后由 ``record_part`` 写进 ``detail.upload_progress``。
+    桥侧 ``transfer_metric.bytes_done`` 混入了「已从 HCI 拉取的字节」，拉取一完成就
+    顶到 bytes_total，于是界面出现「100% 且传输停滞、速率空」的假象
+    （Q2026121800393：桥报 100%/stalled，平台实收仅 9/483 片）。
+
+    只在 total>0 时采信：0 或缺失不构成「可分段测量」的证据，此时沿用桥侧样本，
+    避免把没有分片契约的老任务误判成 0%。
+    """
+    progress = _detail(task).get("upload_progress")
+    if not isinstance(progress, Mapping):
+        return None
+    total = _as_int(progress.get("total")) or 0
+    if total <= 0:
+        return None
+    uploaded = _as_int(progress.get("uploaded")) or 0
+    chunk = _as_int(progress.get("chunk_size")) or 0
+    return uploaded, total, chunk
+
+
 def _transfer_payload(
     task: Any,
     metrics: Mapping[str, Any] | None,
@@ -580,7 +618,25 @@ def _transfer_payload(
     if percent is None and bytes_done is not None and bytes_total:
         percent = bytes_done * 100.0 / bytes_total
 
-    stalled = bool(source.get("stalled")) and not settled
+    # 上传阶段的字节数由桥侧采样，但它把「已从 HCI 拉取的字节」也累加进来，
+    # 拉取完成即顶满 bytes_total，导致「100% + stalled + 速率空」的假完成。
+    # 平台实收分片是唯一能证实「真的传了多少」的事实，据此重算本阶段进度。
+    # 只在权威样本存在时纠正；P1 直传 / 老 bridge 没有分片契约时保持原样。
+    authoritative = _authoritative_upload_progress(task)
+    progress_source = None
+    if authoritative is not None and stage in {"uploading", "relaying"} and not settled:
+        uploaded, total, chunk = authoritative
+        percent = uploaded * 100.0 / total
+        if chunk > 0:
+            bytes_done = min(uploaded * chunk, bytes_total or uploaded * chunk)
+        # 有分片落盘即证明链路在推进；桥样本的「满格停滞」不再作为传输停滞证据，
+        # 真正的长时零进展由 is_delivery_zero_byte_stalled / 看门狗按时间判定。
+        stalled = False
+        rate_bps = None
+        progress_source = "platform_parts"
+
+    if progress_source is None:
+        stalled = bool(source.get("stalled")) and not settled
     stalled_seconds = _as_int(source.get("stalled_seconds"))
     if stalled and stalled_seconds is None:
         created = _sample_time(source)
@@ -603,6 +659,7 @@ def _transfer_payload(
         "stall_threshold_seconds": STALL_SECONDS,
         "updated_at": _sample_time(source),
         "source": str(source.get("source") or "") or None,
+        "progress_source": progress_source,
     }
 
 
