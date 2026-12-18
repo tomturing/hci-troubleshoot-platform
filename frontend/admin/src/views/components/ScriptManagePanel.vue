@@ -37,6 +37,7 @@ import {
   type LogCollectScriptValidation,
   type LogCollectScriptVariant,
 } from '@/api/logCollectScript'
+import { resolveRequestError } from '@/utils/apiError'
 
 const emit = defineEmits<{ (event: 'changed'): void }>()
 
@@ -168,7 +169,7 @@ async function load() {
     baselineTotal.value = data.baseline_total
     baselineSource.value = data.baseline_source
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || error?.message || '加载脚本列表失败')
+    ElMessage.error(resolveRequestError(error, '加载脚本列表失败'))
   } finally {
     loading.value = false
   }
@@ -295,7 +296,7 @@ async function openEdit(row: LogCollectScriptSummary) {
     }
     editorVisible.value = true
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || error?.message || '读取脚本内容失败')
+    ElMessage.error(resolveRequestError(error, '读取脚本内容失败'))
   }
 }
 
@@ -328,7 +329,7 @@ async function switchArch(arch: LogCollectScriptArch) {
     const detail = await getScript(currentRow.value.code, undefined, arch)
     form.content = detail.content ?? ''
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '读取该架构内容失败')
+    ElMessage.error(resolveRequestError(error, '读取该架构内容失败'))
   }
 }
 
@@ -408,8 +409,7 @@ async function submit() {
     await load()
     emit('changed')
   } catch (error: any) {
-    const detail = error?.response?.data?.detail
-    ElMessage.error(typeof detail === 'string' ? detail : error?.message || '保存失败')
+    ElMessage.error(resolveRequestError(error, '保存失败'))
   } finally {
     saving.value = false
   }
@@ -421,7 +421,7 @@ async function toggle(row: LogCollectScriptSummary) {
     await load()
     emit('changed')
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '启停失败')
+    ElMessage.error(resolveRequestError(error, '启停失败'))
   }
 }
 
@@ -441,7 +441,7 @@ async function restore(row: LogCollectScriptSummary) {
     await load()
     emit('changed')
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '恢复失败')
+    ElMessage.error(resolveRequestError(error, '恢复失败'))
   }
 }
 
@@ -459,7 +459,7 @@ async function remove(row: LogCollectScriptSummary) {
     await load()
     emit('changed')
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '删除失败')
+    ElMessage.error(resolveRequestError(error, '删除失败'))
   }
 }
 
@@ -471,7 +471,7 @@ async function openHistory(row: LogCollectScriptSummary) {
   try {
     revisions.value = await listScriptRevisions(row.code, historyArch.value)
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '读取版本历史失败')
+    ElMessage.error(resolveRequestError(error, '读取版本历史失败'))
   }
 }
 
@@ -481,7 +481,7 @@ async function switchHistoryArch(arch: LogCollectScriptArch) {
   try {
     revisions.value = await listScriptRevisions(historyCode.value, arch)
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '读取版本历史失败')
+    ElMessage.error(resolveRequestError(error, '读取版本历史失败'))
   }
 }
 
@@ -493,7 +493,7 @@ async function viewRevision(revision: LogCollectScriptRevision) {
     revisionViewer.content = detail.content ?? ''
     revisionViewer.visible = true
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '读取版本内容失败')
+    ElMessage.error(resolveRequestError(error, '读取版本内容失败'))
   }
 }
 

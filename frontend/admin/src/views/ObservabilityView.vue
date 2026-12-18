@@ -5,6 +5,7 @@ import { createApiClient } from '@hci/shared'
 import { ElMessage } from 'element-plus'
 import { getAccessToken } from '@/utils/auth'
 import { useFullscreen } from '@/composables/useFullscreen'
+import { resolveRequestError } from '@/utils/apiError'
 
 // 管理端 axios 客户端注入登录 JWT（axios 不经 window.fetch 全局拦截器，须显式传入）
 const apiClient = createApiClient('/api', undefined, getAccessToken)
@@ -114,7 +115,7 @@ async function fetchAuditLogs() {
     totalLogs.value = res.data.total || 0
   } catch (e: any) {
     console.error('加载审计日志失败', e)
-    ElMessage.error(e.response?.data?.detail || '加载审计日志失败')
+    ElMessage.error(resolveRequestError(e, '加载审计日志失败'))
   } finally {
     auditLoading.value = false
   }
@@ -234,7 +235,7 @@ async function fetchSignalFailures() {
     totalSignalFailures.value = res.data.total || 0
   } catch (e: any) {
     console.error('加载信号抽取失败记录失败', e)
-    ElMessage.error(e.response?.data?.detail || '加载信号抽取失败记录失败')
+    ElMessage.error(resolveRequestError(e, '加载信号抽取失败记录失败'))
   } finally {
     signalFailureLoading.value = false
   }
