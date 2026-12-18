@@ -82,6 +82,8 @@ configure_logging()
 # 应用配置
 # 路径支持环境变量覆盖，便于测试隔离与多实例部署（默认值保持生产行为）
 UPLOAD_FOLDER = os.environ.get('ACLI_UPLOAD_FOLDER', '/sf/log')
+TICKETS_ROOT = os.environ.get('ACLI_TICKETS_ROOT', '/sf/tickets')
+_SAFE_TICKET_DIR_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 ALLOWED_EXTENSIONS = {'zip'}
 MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024  # 100GB：单个上传文件的总大小上限
 MAX_REQUEST_SIZE = 50 * 1024 * 1024  # 单请求上限（分片 10MB + 表单开销，防止超大单请求）
@@ -955,8 +957,8 @@ def _require_auth():
                 return jsonify({'error': 'Service Unavailable',
                                 'reason': 'p1_ticket_secret_missing'}), 503
             return jsonify({'error': 'Unauthorized', 'reason': 'p1_ticket_secret_missing'}), 401
-        # 批量查询面向平台后台对账，严禁单工单 P1 票据访问。
-        if path == BATCH_PATH:
+        # 批量查询与跨区目录探测均面向平台后台，严禁单工单 P1 票据访问。
+        if path in (BATCH_PATH, '/tickets/exists'):
             _log_auth_denial('batch_requires_global_token')
             return jsonify({'error': 'Forbidden', 'reason': 'batch_requires_global_token'}), 403
         filename = _p1_request_filename()
@@ -2355,6 +2357,32 @@ def upload_progress():
         'start_time': _unix_to_utc_iso(best.get('start_time')),
         'last_updated': best.get('last_updated'),
         'finished_at': _unix_to_utc_iso(best.get('finished_at')),
+    }), 200
+
+
+@app.route('/tickets/exists', methods=['GET'])
+def ticket_exists():
+    """只读探测已解压工单目录是否存在，供跨区域（深圳→马来）毫秒级路由使用。"""
+    started = time.monotonic()
+    ticket = (request.args.get('ticket') or '').strip()
+    if (not ticket or ticket in ('.', '..')
+            or not _SAFE_TICKET_DIR_RE.fullmatch(ticket)):
+        return jsonify({'error': 'Invalid ticket parameter',
+                        'trace_id': _trace_id()}), 400
+    root_real = os.path.realpath(TICKETS_ROOT)
+    target_real = os.path.realpath(os.path.join(root_real, ticket))
+    inside = (target_real != root_real
+              and target_real.startswith(root_real.rstrip(os.sep) + os.sep))
+    exists = inside and os.path.isdir(target_real)
+    latency_ms = int((time.monotonic() - started) * 1000)
+    app.logger.info(
+        f'ticket_exists_probe ticket={ticket} exists={exists} '
+        f'latency_ms={latency_ms} trace={_trace_id()}'
+    )
+    return jsonify({
+        'exists': exists,
+        'ticket': ticket,
+        'trace_id': _trace_id(),
     }), 200
 
 

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
+import { createServer, type Server } from 'node:http'
 import { isAbsolute, join, posix } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -19,7 +20,12 @@ export interface RemoteRegionConfig {
   readonly groupAllowlist: ReadonlySet<string>
   readonly cacheTtlMs: number
   readonly failureBackoffMs: number
+  readonly failureThreshold: number
   readonly probeTimeoutMs: number
+  readonly keepaliveEnabled: boolean
+  readonly keepaliveIntervalMs: number
+  readonly metadataUrl?: string
+  readonly metadataToken?: string
 }
 
 /** 远端工单目录探测结果。 */
@@ -27,6 +33,11 @@ export interface RemoteTicketProbeResult {
   readonly exists: boolean
   readonly latencyMs: number
   readonly error?: string
+  readonly probeMethod?: 'ssh' | 'http'
+  readonly killed?: boolean
+  readonly signal?: string
+  readonly exitCode?: number | string
+  readonly stderr?: string
 }
 
 /** 远端探测函数签名（支持测试注入）。 */
@@ -42,8 +53,10 @@ export interface RemoteRegionMetrics {
   localHits: number
   remoteHits: number
   remoteMisses: number
+  remoteSkipped: number
   remoteErrors: number
   circuitBreakerTrips: number
+  consecutiveFailures: number
   lastProbeLatencyMs: number
   remoteHealthy: boolean
 }
@@ -54,9 +67,15 @@ const DEFAULT_SSH_ALIAS = 'my-acli'
 const DEFAULT_SSH_CONFIG_PATH = '/tmp/dsh-ssh/config'
 const DEFAULT_CACHE_TTL_MS = 30_000
 const DEFAULT_FAILURE_BACKOFF_MS = 60_000
-const DEFAULT_PROBE_TIMEOUT_MS = 8_000
+const DEFAULT_FAILURE_THRESHOLD = 3
+const DEFAULT_PROBE_TIMEOUT_MS = 15_000
+const DEFAULT_KEEPALIVE_INTERVAL_MS = 120_000
 
 const SAFE_RELATIVE_SEGMENT = /^[A-Za-z0-9._-]+$/u
+/** 精确匹配马来工单号（GQ + 8位以上数字，前后为非字母数字边界），避免误匹配普通文本中的 GQ。 */
+const MY_TICKET_PATTERN = /(?:^|[^A-Za-z0-9])(GQ\d{8,})(?=[^A-Za-z0-9]|$)/u
+/** 精确匹配国内工单号（Q + 8位以上数字，前后为非字母数字边界）。 */
+const SZ_TICKET_PATTERN = /(?:^|[^A-Za-z0-9])(Q\d{8,})(?=[^A-Za-z0-9]|$)/u
 
 interface CacheEntry {
   readonly exists: boolean
@@ -64,15 +83,20 @@ interface CacheEntry {
 }
 
 const probeCache = new Map<string, CacheEntry>()
+const inFlightProbes = new Map<string, Promise<RemoteTicketProbeResult>>()
 let circuitOpenUntil = 0
+let keepaliveTimer: NodeJS.Timeout | undefined
+let metricsServer: Server | undefined
 
 const metrics: RemoteRegionMetrics = {
   totalRoutes: 0,
   localHits: 0,
   remoteHits: 0,
   remoteMisses: 0,
+  remoteSkipped: 0,
   remoteErrors: 0,
   circuitBreakerTrips: 0,
+  consecutiveFailures: 0,
   lastProbeLatencyMs: 0,
   remoteHealthy: true,
 }
@@ -91,6 +115,9 @@ export function loadRemoteRegionConfig(env: NodeJS.ProcessEnv = process.env): Re
       ? allowlistRaw.split(',').map(item => item.trim()).filter(Boolean)
       : [],
   )
+  const keepaliveEnabled = (env.DSH_MY_KEEPALIVE_ENABLED ?? 'true').trim().toLowerCase() !== 'false'
+  const metadataUrl = (env.DSH_MY_METADATA_URL ?? '').trim() || undefined
+  const metadataToken = (env.DSH_MY_METADATA_TOKEN ?? '').trim() || undefined
   return {
     enabled,
     mountRoot,
@@ -100,7 +127,12 @@ export function loadRemoteRegionConfig(env: NodeJS.ProcessEnv = process.env): Re
     groupAllowlist,
     cacheTtlMs: parsePositiveInt(env.DSH_MY_CACHE_TTL_MS, DEFAULT_CACHE_TTL_MS),
     failureBackoffMs: parsePositiveInt(env.DSH_MY_FAILURE_BACKOFF_MS, DEFAULT_FAILURE_BACKOFF_MS),
+    failureThreshold: parsePositiveInt(env.DSH_MY_FAILURE_THRESHOLD, DEFAULT_FAILURE_THRESHOLD),
     probeTimeoutMs: parsePositiveInt(env.DSH_MY_PROBE_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS),
+    keepaliveEnabled,
+    keepaliveIntervalMs: parsePositiveInt(env.DSH_MY_KEEPALIVE_INTERVAL_MS, DEFAULT_KEEPALIVE_INTERVAL_MS),
+    ...(metadataUrl === undefined ? {} : { metadataUrl }),
+    ...(metadataToken === undefined ? {} : { metadataToken }),
   }
 }
 
@@ -116,6 +148,38 @@ export function parseTicketRegion(raw: string): TicketRegion | undefined {
   if (value === 'sz' || value === '深圳' || value === 'local' || value === '本地') return 'sz'
   if (value === 'my' || value === '马来' || value === '马来西亚' || value === 'malaysia') return 'my'
   return undefined
+}
+
+/**
+ * 从文本（工单目录名或企微群名）中精确提取工单号并推断归属区域：
+ * - 马来工单号以 GQ + 8位以上数字 开头（如 GQ2026121801063）
+ * - 国内工单号以 Q + 8位以上数字 开头（如 Q2026121801063）
+ * 采用独立边界匹配，避免群名客户名称中包含 "GQ" / "Q" 导致误判。
+ */
+export function extractTicketRegionFromText(text: string | undefined): {
+  readonly ticketId?: string
+  readonly region?: TicketRegion
+} {
+  if (!text) return {}
+  const trimmed = text.trim()
+  if (!trimmed) return {}
+  const myMatch = MY_TICKET_PATTERN.exec(trimmed)
+  if (myMatch?.[1]) {
+    return { ticketId: myMatch[1], region: 'my' }
+  }
+  const szMatch = SZ_TICKET_PATTERN.exec(trimmed)
+  if (szMatch?.[1]) {
+    return { ticketId: szMatch[1], region: 'sz' }
+  }
+  return {}
+}
+
+/** 综合目录名与可选群名推断工单区域（目录名优先级高于群名）。 */
+export function inferTicketRegion(requestedDirectory: string, chatName?: string): TicketRegion | undefined {
+  const fromDirectory = extractTicketRegionFromText(requestedDirectory)
+  if (fromDirectory.region !== undefined) return fromDirectory.region
+  const fromChatName = extractTicketRegionFromText(chatName)
+  return fromChatName.region
 }
 
 /** 判断指定企微群是否允许走马来远端路由（支持灰度白名单隔离）。 */
@@ -138,15 +202,145 @@ export function normalizeSafeRelativeTicket(requestedDirectory: string): string 
   return parts.join('/')
 }
 
+/** 校验并确保 OpenSSH ControlMaster 长连接可用；若失效则尝试清理后重建。 */
+export async function ensureRemoteControlMaster(config: RemoteRegionConfig, traceId: string): Promise<boolean> {
+  const connectTimeoutSec = Math.max(1, Math.min(10, Math.ceil(config.probeTimeoutMs / 1000)))
+  try {
+    await execFileAsync(
+      'ssh',
+      ['-F', config.sshConfigPath, '-O', 'check', config.sshAlias],
+      { timeout: 3_000, maxBuffer: 16 * 1024 },
+    )
+    return true
+  } catch {
+    // 先清理可能残留的僵死 ControlMaster socket，避免后续复用卡死
+    await cleanupStaleControlMaster(config, traceId)
+  }
+
+  try {
+    await execFileAsync(
+      'ssh',
+      [
+        '-MNf',
+        '-F', config.sshConfigPath,
+        '-o', 'BatchMode=yes',
+        '-o', 'ControlMaster=yes',
+        '-o', 'ControlPersist=10m',
+        '-o', `ConnectTimeout=${connectTimeoutSec}`,
+        config.sshAlias,
+      ],
+      { timeout: config.probeTimeoutMs, maxBuffer: 16 * 1024 },
+    )
+    logRemoteEvent('keepalive_connected', { traceId, sshAlias: config.sshAlias })
+    return true
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    logRemoteEvent('keepalive_error', { traceId, sshAlias: config.sshAlias, error: message })
+    return false
+  }
+}
+
+/** 清理僵死的 OpenSSH ControlMaster socket，实现连接自愈。 */
+async function cleanupStaleControlMaster(config: RemoteRegionConfig, traceId: string): Promise<void> {
+  try {
+    await execFileAsync(
+      'ssh',
+      ['-F', config.sshConfigPath, '-O', 'exit', config.sshAlias],
+      { timeout: 2_000, maxBuffer: 16 * 1024 },
+    )
+    logRemoteEvent('control_master_cleaned', { traceId, sshAlias: config.sshAlias })
+  } catch {
+    // socket 本身不存在或已退出时忽略
+  }
+}
+
+/** 启动马来远端 SSH 长连接保活定时器（由 bridge.start 调用）。 */
+export function startRemoteKeepalive(config: RemoteRegionConfig = loadRemoteRegionConfig()): void {
+  if (!config.enabled || !config.keepaliveEnabled || config.metadataUrl) return
+  if (keepaliveTimer !== undefined) return
+  const runCheck = () => {
+    void ensureRemoteControlMaster(config, `keepalive-${randomUUID()}`)
+  }
+  runCheck()
+  keepaliveTimer = setInterval(runCheck, config.keepaliveIntervalMs)
+  keepaliveTimer.unref()
+}
+
+/** 停止马来远端 SSH 长连接保活定时器（由 bridge.stop 调用）。 */
+export function stopRemoteKeepalive(): void {
+  if (keepaliveTimer !== undefined) {
+    clearInterval(keepaliveTimer)
+    keepaliveTimer = undefined
+  }
+}
+
+/** 通过轻量只读 HTTP 元数据接口探测远端工单目录是否存在（架构演进通道）。 */
+async function probeViaHttpMetadata(
+  remotePath: string,
+  config: RemoteRegionConfig,
+  traceId: string,
+): Promise<RemoteTicketProbeResult> {
+  const startedAt = Date.now()
+  const ticketName = posix.basename(remotePath)
+  try {
+    const url = new URL(config.metadataUrl as string)
+    url.searchParams.set('ticket', ticketName)
+    url.searchParams.set('path', remotePath)
+    const headers: Record<string, string> = { 'X-Trace-ID': traceId }
+    if (config.metadataToken) {
+      headers.Authorization = `Bearer ${config.metadataToken}`
+    }
+    const resp = await fetch(url.toString(), {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(config.probeTimeoutMs),
+    })
+    const latencyMs = Date.now() - startedAt
+    if (!resp.ok) {
+      const error = `HTTP ${resp.status} ${resp.statusText}`
+      logRemoteEvent('probe_error', {
+        traceId,
+        probeMethod: 'http',
+        remotePath,
+        latencyMs,
+        error,
+        consecutiveFailures: metrics.consecutiveFailures + 1,
+      })
+      return { exists: false, latencyMs, error, probeMethod: 'http' }
+    }
+    const payload = await resp.json() as { exists?: boolean }
+    const exists = Boolean(payload?.exists)
+    logRemoteEvent('probe', { traceId, probeMethod: 'http', remotePath, exists, latencyMs })
+    return { exists, latencyMs, probeMethod: 'http' }
+  } catch (error) {
+    const latencyMs = Date.now() - startedAt
+    const message = error instanceof Error ? error.message : String(error)
+    logRemoteEvent('probe_error', {
+      traceId,
+      probeMethod: 'http',
+      remotePath,
+      latencyMs,
+      error: message,
+      consecutiveFailures: metrics.consecutiveFailures + 1,
+    })
+    return { exists: false, latencyMs, error: message, probeMethod: 'http' }
+  }
+}
+
 /** 通过复用 OpenSSH 长连接（BatchMode 免密）轻量探测远端工单目录是否存在。 */
 export const defaultRemoteTicketProber: RemoteTicketProber = async (
   remotePath: string,
   config: RemoteRegionConfig,
   traceId: string,
 ): Promise<RemoteTicketProbeResult> => {
+  if (config.metadataUrl) {
+    return probeViaHttpMetadata(remotePath, config, traceId)
+  }
+
   const startedAt = Date.now()
   // 使用单引号转义绝对路径，且前置已做白名单字符校验，杜绝 shell 注入
   const quoted = `'${remotePath.replace(/'/gu, "'\\''")}'`
+  const connectTimeoutSec = Math.max(1, Math.min(10, Math.ceil(config.probeTimeoutMs / 1000) - 2))
   try {
     const { stdout } = await execFileAsync(
       'ssh',
@@ -155,7 +349,7 @@ export const defaultRemoteTicketProber: RemoteTicketProber = async (
         '-o', 'BatchMode=yes',
         '-o', 'ControlMaster=auto',
         '-o', 'ControlPersist=10m',
-        '-o', `ConnectTimeout=${Math.max(1, Math.ceil(config.probeTimeoutMs / 1000))}`,
+        '-o', `ConnectTimeout=${connectTimeoutSec}`,
         config.sshAlias,
         `test -d ${quoted} && echo __DSH_MY_EXISTS__ || echo __DSH_MY_MISSING__`,
       ],
@@ -163,13 +357,44 @@ export const defaultRemoteTicketProber: RemoteTicketProber = async (
     )
     const latencyMs = Date.now() - startedAt
     const exists = stdout.includes('__DSH_MY_EXISTS__')
-    logRemoteEvent('probe', { traceId, sshAlias: config.sshAlias, remotePath, exists, latencyMs })
-    return { exists, latencyMs }
+    logRemoteEvent('probe', { traceId, probeMethod: 'ssh', sshAlias: config.sshAlias, remotePath, exists, latencyMs })
+    return { exists, latencyMs, probeMethod: 'ssh' }
   } catch (error) {
     const latencyMs = Date.now() - startedAt
+    const errObj = error as {
+      message?: string
+      killed?: boolean
+      signal?: string
+      code?: number | string
+      stderr?: string
+    }
     const message = error instanceof Error ? error.message : String(error)
-    logRemoteEvent('probe_error', { traceId, sshAlias: config.sshAlias, remotePath, latencyMs, error: message })
-    return { exists: false, latencyMs, error: message }
+    const stderr = typeof errObj.stderr === 'string' ? errObj.stderr.trim().slice(0, 300) : undefined
+    logRemoteEvent('probe_error', {
+      traceId,
+      probeMethod: 'ssh',
+      sshAlias: config.sshAlias,
+      remotePath,
+      latencyMs,
+      error: message,
+      ...(errObj.killed === undefined ? {} : { killed: errObj.killed }),
+      ...(errObj.signal === undefined ? {} : { signal: errObj.signal }),
+      ...(errObj.code === undefined ? {} : { exitCode: errObj.code }),
+      ...(stderr ? { stderr } : {}),
+      consecutiveFailures: metrics.consecutiveFailures + 1,
+    })
+    // 超时或异常时尝试清理僵死 ControlMaster socket，防止后续 10 分钟复用请求全部卡死
+    await cleanupStaleControlMaster(config, traceId)
+    return {
+      exists: false,
+      latencyMs,
+      error: message,
+      probeMethod: 'ssh',
+      ...(errObj.killed === undefined ? {} : { killed: errObj.killed }),
+      ...(errObj.signal === undefined ? {} : { signal: errObj.signal }),
+      ...(errObj.code === undefined ? {} : { exitCode: errObj.code }),
+      ...(stderr === undefined ? {} : { stderr }),
+    }
   }
 }
 
@@ -181,11 +406,12 @@ export interface RemoteTicketResolution {
   readonly remoteDirectory?: string
   readonly traceId: string
   readonly reason?: string
+  readonly circuitOpen?: boolean
 }
 
 /**
  * 探测并绑定马来远端工单目录。
- * 含 TTL 缓存与失败熔断退避（防止网络抖动期间频繁建 SSH 触发安全设备拉黑）。
+ * 含 TTL 缓存、Singleflight 并发去重与连续失败分级熔断退避。
  */
 export async function resolveRemoteTicketDirectory(
   requestedDirectory: string,
@@ -245,26 +471,52 @@ export async function resolveRemoteTicketDirectory(
     return {
       kind: 'unavailable',
       traceId,
+      circuitOpen: true,
       reason: `马来分析节点通道暂不可用（退避保护剩余 ${remainSec} 秒，trace_id=${traceId}）`,
     }
   }
 
-  // 3. 执行单次轻量远端探测
-  const probe = await prober(remoteDirectory, config, traceId)
-  metrics.lastProbeLatencyMs = probe.latencyMs
+  // 3. Singleflight 并发去重：同一目录探测在途时共享 Promise，防止并发握手风暴
+  let inFlight = inFlightProbes.get(cacheKey)
+  const isLeader = inFlight === undefined
+  if (inFlight === undefined) {
+    inFlight = prober(remoteDirectory, config, traceId).finally(() => {
+      inFlightProbes.delete(cacheKey)
+    })
+    inFlightProbes.set(cacheKey, inFlight)
+  }
+
+  const probe = await inFlight
+  if (isLeader) {
+    metrics.lastProbeLatencyMs = probe.latencyMs
+    if (probe.error !== undefined) {
+      metrics.remoteErrors += 1
+      metrics.consecutiveFailures += 1
+      if (metrics.consecutiveFailures >= config.failureThreshold) {
+        metrics.remoteHealthy = false
+        circuitOpenUntil = currentTs + config.failureBackoffMs
+        logRemoteEvent('circuit_tripped', {
+          traceId,
+          remoteDirectory,
+          consecutiveFailures: metrics.consecutiveFailures,
+          failureThreshold: config.failureThreshold,
+          backoffMs: config.failureBackoffMs,
+        })
+      }
+    } else {
+      metrics.consecutiveFailures = 0
+      metrics.remoteHealthy = true
+      probeCache.set(cacheKey, { exists: probe.exists, expiresAt: currentTs + config.cacheTtlMs })
+    }
+  }
+
   if (probe.error !== undefined) {
-    metrics.remoteErrors += 1
-    metrics.remoteHealthy = false
-    circuitOpenUntil = currentTs + config.failureBackoffMs
     return {
       kind: 'unavailable',
       traceId,
       reason: `马来分析节点连接异常，请稍后重试（trace_id=${traceId}）`,
     }
   }
-
-  metrics.remoteHealthy = true
-  probeCache.set(cacheKey, { exists: probe.exists, expiresAt: currentTs + config.cacheTtlMs })
 
   if (!probe.exists) {
     metrics.remoteMisses += 1
@@ -297,21 +549,91 @@ export function recordRemoteRouteHit(ticket: string, traceId: string): void {
   logRemoteEvent('route_remote', { traceId, region: 'my', ticket })
 }
 
+/** 记录一次根据工单号特征跳过远端探测的路由事件（用于可观测性追踪）。 */
+export function recordRemoteRouteSkipped(ticket: string, reason: string, traceId: string): void {
+  metrics.totalRoutes += 1
+  metrics.remoteSkipped += 1
+  logRemoteEvent('route_skip_remote', { traceId, region: 'sz', ticket, reason })
+}
+
 /** 获取当前可观测性指标快照。 */
 export function getRemoteRegionMetrics(): Readonly<RemoteRegionMetrics> {
   return { ...metrics }
 }
 
+/** 渲染 Prometheus 文本格式指标，供监控抓取或诊断排查。 */
+export function renderRemoteRegionPrometheusMetrics(): string {
+  const lines = [
+    '# HELP dsh_remote_region_routes_total Total group task routing attempts by outcome',
+    '# TYPE dsh_remote_region_routes_total counter',
+    `dsh_remote_region_routes_total{outcome="local_hit"} ${metrics.localHits}`,
+    `dsh_remote_region_routes_total{outcome="remote_hit"} ${metrics.remoteHits}`,
+    `dsh_remote_region_routes_total{outcome="remote_miss"} ${metrics.remoteMisses}`,
+    `dsh_remote_region_routes_total{outcome="remote_skipped"} ${metrics.remoteSkipped}`,
+    '# HELP dsh_remote_region_probe_errors_total Total remote probe errors',
+    '# TYPE dsh_remote_region_probe_errors_total counter',
+    `dsh_remote_region_probe_errors_total ${metrics.remoteErrors}`,
+    '# HELP dsh_remote_region_circuit_breaker_trips_total Total requests blocked by circuit breaker',
+    '# TYPE dsh_remote_region_circuit_breaker_trips_total counter',
+    `dsh_remote_region_circuit_breaker_trips_total ${metrics.circuitBreakerTrips}`,
+    '# HELP dsh_remote_region_consecutive_failures Current consecutive probe failures',
+    '# TYPE dsh_remote_region_consecutive_failures gauge',
+    `dsh_remote_region_consecutive_failures ${metrics.consecutiveFailures}`,
+    '# HELP dsh_remote_region_last_probe_latency_ms Last remote probe latency in milliseconds',
+    '# TYPE dsh_remote_region_last_probe_latency_ms gauge',
+    `dsh_remote_region_last_probe_latency_ms ${metrics.lastProbeLatencyMs}`,
+    '# HELP dsh_remote_region_healthy Whether remote region channel is healthy (1=healthy, 0=unhealthy)',
+    '# TYPE dsh_remote_region_healthy gauge',
+    `dsh_remote_region_healthy ${metrics.remoteHealthy ? 1 : 0}`,
+  ]
+  return `${lines.join('\n')}\n`
+}
+
+/** 按需启动轻量 Prometheus /metrics HTTP 端点（仅当配置 DSH_MY_METRICS_PORT 时启用）。 */
+export function startRemoteMetricsServer(env: NodeJS.ProcessEnv = process.env): Server | undefined {
+  if (metricsServer !== undefined) return metricsServer
+  const port = parsePositiveInt(env.DSH_MY_METRICS_PORT, 0)
+  if (port <= 0) return undefined
+  metricsServer = createServer((req, res) => {
+    if (req.url === '/metrics') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' })
+      res.end(renderRemoteRegionPrometheusMetrics())
+      return
+    }
+    if (req.url === '/healthz') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, remoteHealthy: metrics.remoteHealthy }))
+      return
+    }
+    res.writeHead(404)
+    res.end('Not Found')
+  })
+  metricsServer.listen(port, '0.0.0.0')
+  metricsServer.unref()
+  return metricsServer
+}
+
+/** 停止 Prometheus /metrics HTTP 端点。 */
+export function stopRemoteMetricsServer(): void {
+  if (metricsServer !== undefined) {
+    metricsServer.close()
+    metricsServer = undefined
+  }
+}
+
 /** 重置缓存与熔断状态（仅供单元测试使用）。 */
 export function resetRemoteRegionStateForTest(): void {
   probeCache.clear()
+  inFlightProbes.clear()
   circuitOpenUntil = 0
   metrics.totalRoutes = 0
   metrics.localHits = 0
   metrics.remoteHits = 0
   metrics.remoteMisses = 0
+  metrics.remoteSkipped = 0
   metrics.remoteErrors = 0
   metrics.circuitBreakerTrips = 0
+  metrics.consecutiveFailures = 0
   metrics.lastProbeLatencyMs = 0
   metrics.remoteHealthy = true
 }

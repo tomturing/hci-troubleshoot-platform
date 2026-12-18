@@ -273,7 +273,17 @@ remoteSsh:
   remoteTicketsRoot: "/sf/tickets"
   # 灰度测试群 ID 白名单（逗号分隔）；留空则对所有群开放，非空仅对白名单群生效
   groupAllowlist: ""
+  # 远端探测连续失败达到阈值后触发熔断退避（避免单次抖动误伤正常马来工单）
+  failureThreshold: 3
   # 远端探测失败后的熔断退避时间（毫秒），防止频繁建连触发安全设备拉黑
   failureBackoffMs: 60000
-  # 单次远端探测超时（毫秒）
-  probeTimeoutMs: 8000
+  # 单次远端探测超时（毫秒，放宽至 15s 以覆盖跨境 SSH 冷建连握手）
+  probeTimeoutMs: 15000
+  # 是否启用后台 SSH ControlMaster 长连接保活及保活检查间隔（毫秒）
+  keepaliveEnabled: true
+  keepaliveIntervalMs: 120000
+  # 可选：马来只读 HTTP 元数据探测地址与鉴权 Token（配置后优先走毫秒级 HTTP 探测）
+  metadataUrl: ""
+  metadataToken: ""
+  # 可选：Prometheus /metrics 暴露端口（0 表示不单独监听端口）
+  metricsPort: 0

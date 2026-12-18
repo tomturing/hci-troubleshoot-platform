@@ -3,11 +3,13 @@ import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import {
+  inferTicketRegion,
   isRemoteRegionEnabledForChat,
   loadRemoteRegionConfig,
   parseTicketRegion,
   recordLocalRouteHit,
   recordRemoteRouteHit,
+  recordRemoteRouteSkipped,
   resolveRemoteTicketDirectory,
   type RemoteRegionConfig,
   type RemoteTicketProber,
@@ -48,6 +50,7 @@ export interface GroupTaskRequest {
 export interface ResolveGroupTaskOptions {
   readonly requestedRegion?: TicketRegion
   readonly chatId?: string
+  readonly chatName?: string
   readonly traceId?: string
   readonly remoteConfig?: RemoteRegionConfig
   readonly remoteProber?: RemoteTicketProber
@@ -191,25 +194,37 @@ export async function resolveGroupTaskDirectory(
   try {
     target = await realpath(resolve(root, requestedDirectory))
   } catch {
+    // 深圳未找到且未显式限定深圳：根据工单号/群名特征精确判断是否允许回落马来节点
+    const inferredRegion = inferTicketRegion(requestedDirectory, options.chatName)
     if (options.requestedRegion !== 'sz' && remoteEnabled) {
-      const remote = await resolveRemoteTicketDirectory(requestedDirectory, {
-        config: remoteConfig,
-        ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
-        traceId,
-        ...(options.remoteProber === undefined ? {} : { prober: options.remoteProber }),
-      })
-      if (remote.kind === 'found' && remote.relativeDirectory && remote.absoluteDirectory) {
-        recordRemoteRouteHit(remote.relativeDirectory, traceId)
-        return {
-          relativeDirectory: remote.relativeDirectory,
-          absoluteDirectory: remote.absoluteDirectory,
-          region: 'my',
-          ...(remote.remoteDirectory === undefined ? {} : { remoteDirectory: remote.remoteDirectory }),
+      if (inferredRegion === 'sz') {
+        recordRemoteRouteSkipped(requestedDirectory, 'domestic_ticket_prefix', traceId)
+      } else {
+        const remote = await resolveRemoteTicketDirectory(requestedDirectory, {
+          config: remoteConfig,
+          ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
           traceId,
+          ...(options.remoteProber === undefined ? {} : { prober: options.remoteProber }),
+        })
+        if (remote.kind === 'found' && remote.relativeDirectory && remote.absoluteDirectory) {
+          recordRemoteRouteHit(remote.relativeDirectory, traceId)
+          return {
+            relativeDirectory: remote.relativeDirectory,
+            absoluteDirectory: remote.absoluteDirectory,
+            region: 'my',
+            ...(remote.remoteDirectory === undefined ? {} : { remoteDirectory: remote.remoteDirectory }),
+            traceId,
+          }
         }
-      }
-      if (remote.kind === 'unavailable') {
-        throw unavailable(remote.reason ?? `马来分析节点暂不可用（trace_id=${traceId}）`)
+        if (remote.kind === 'unavailable') {
+          // 熔断期间且非明确马来工单时，降级返回本地未找到提示，避免马来故障阻断非马来工单提示
+          if (!(remote.circuitOpen && inferredRegion !== 'my')) {
+            const detail = remote.reason ?? `马来分析节点暂不可用（trace_id=${traceId}）`
+            throw unavailable(
+              `深圳本地未找到 ${JSON.stringify(requestedDirectory)}；尝试回落探测失败：${detail}。若为国内工单请确认资料已同步，或加上「区域：深圳」重试`,
+            )
+          }
+        }
       }
     }
     throw unavailable(`找不到 ${JSON.stringify(requestedDirectory)}`)

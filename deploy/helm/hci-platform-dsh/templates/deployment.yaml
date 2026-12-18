@@ -105,10 +105,28 @@ spec:
               value: {{ .Values.remoteSsh.remoteTicketsRoot | quote }}
             - name: DSH_MY_GROUP_ALLOWLIST
               value: {{ .Values.remoteSsh.groupAllowlist | quote }}
+            - name: DSH_MY_FAILURE_THRESHOLD
+              value: {{ .Values.remoteSsh.failureThreshold | default 3 | quote }}
             - name: DSH_MY_FAILURE_BACKOFF_MS
               value: {{ .Values.remoteSsh.failureBackoffMs | quote }}
             - name: DSH_MY_PROBE_TIMEOUT_MS
               value: {{ .Values.remoteSsh.probeTimeoutMs | quote }}
+            - name: DSH_MY_KEEPALIVE_ENABLED
+              value: {{ ternary "true" "false" (.Values.remoteSsh.keepaliveEnabled | default true) | quote }}
+            - name: DSH_MY_KEEPALIVE_INTERVAL_MS
+              value: {{ .Values.remoteSsh.keepaliveIntervalMs | default 120000 | quote }}
+            {{- if .Values.remoteSsh.metadataUrl }}
+            - name: DSH_MY_METADATA_URL
+              value: {{ .Values.remoteSsh.metadataUrl | quote }}
+            {{- end }}
+            {{- if .Values.remoteSsh.metadataToken }}
+            - name: DSH_MY_METADATA_TOKEN
+              value: {{ .Values.remoteSsh.metadataToken | quote }}
+            {{- end }}
+            {{- if gt (int (.Values.remoteSsh.metricsPort | default 0)) 0 }}
+            - name: DSH_MY_METRICS_PORT
+              value: {{ .Values.remoteSsh.metricsPort | quote }}
+            {{- end }}
             {{- end }}
             {{- if gt (len .Values.dsh.plugins.entries) 0 }}
             # 插件 patch 来源；LLM patch 由入口从 DSH_LLM_* 环境变量生成后与之合并。
