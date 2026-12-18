@@ -688,11 +688,6 @@ const scriptCodes = ref<string[]>([])
 // 面板视图：form = 新建收集；result = 该工单已完成收集的只读结果
 const viewMode = ref<'form' | 'result'>('form')
 const resultTask = ref<LogCollectTask | null>(null)
-// 平台页面上传：客户在工单面板选本地 Q<工单号>.zip，票据由平台内部持有。
-// 进度按「服务端已确认的分片」计数，与桥侧 P2 同一口径，不自己猜百分比。
-const manualUploadInput = ref<HTMLInputElement | null>(null)
-const manualUploading = ref(false)
-const manualUploadText = ref('')
 // 该工单历史任务总数：用于告知"已完成是既成事实，可以重新收集但不是必须"
 const historyTotal = ref(0)
 /**
@@ -1595,12 +1590,9 @@ function historyLabel(task: LogCollectTask): string {
       ? `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ` +
         `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
       : '时间未记录'
-  const manualSource = String((task.detail as Record<string, unknown> | undefined)?.upload_source ?? '').toLowerCase()
   const path =
     task.task_source === 'manual_log_server' || task.display?.task_source === 'manual_log_server'
-      ? manualSource === 'platform_manual'
-        ? '平台上传'
-        : '手工归档'
+      ? '手工归档'
       : task.upload_mode === 'acli_direct'
         ? 'P1'
         : task.upload_mode === 'bridge_relay'
@@ -1641,7 +1633,6 @@ const resultDeliveryText = computed(() => {
     const uploadSource = String((resultTask.value?.detail as Record<string, unknown> | undefined)?.upload_source ?? '')
       .trim()
       .toLowerCase()
-    if (uploadSource === 'platform_manual') return '平台页面上传（内部票据代传）'
     if (uploadSource && uploadSource !== 'web_manual') {
       return '日志服务器归档（来源未知）'
     }
@@ -5633,95 +5624,6 @@ async function deliverUploadFromNode() {
   await adoptNodeTask()
 }
 
-/**
- * 平台页面上传本地日志包。
- *
- * 与「上传到平台」的本质区别：这里包在客户本机，不在 HCI 节点上，因此不建立
- * SSH/bridge 作业，也不碰 acli。浏览器只做切片搬运；整包 sha256 由平台合片时
- * 流式计算，5888 票据由平台内部签发，客户全程不接触凭据。
- */
-async function uploadLocalPackage(file: File) {
-  const expected = `${props.caseId}.zip`
-  if (file.name !== expected) {
-    showCustomerFault(`本地文件名必须与工单号一致：${expected}`)
-    return
-  }
-  const run = ++runToken
-  manualUploading.value = true
-  manualUploadText.value = '正在登记上传会话…'
-  try {
-    const session = await logCollectApi.initManualUpload(props.caseId, {
-      filename: file.name,
-      total_size: file.size,
-    })
-    if (run !== runToken) return
-    const upload = session.upload
-    // 断点续传：只补服务端报告缺失的分片；全片已传过时直接走收尾。
-    const pending = upload.missing_parts ?? []
-    if (pending.length) {
-      let cursor = 0
-      let done = 0
-      const workers = Math.min(3, pending.length)
-      const pump = async () => {
-        while (run === runToken && cursor < pending.length) {
-          const part = pending[cursor++]
-          const start = (part - 1) * upload.chunk_size
-          const end = Math.min(start + upload.chunk_size, file.size)
-          await logCollectApi.uploadPartDirect(
-            session.task_id,
-            part,
-            upload.upload_token,
-            file.slice(start, end),
-          )
-          done += 1
-          manualUploadText.value = `正在上传：${done}/${pending.length} 片`
-        }
-      }
-      await Promise.all(Array.from({ length: workers }, () => pump()))
-    }
-    if (run !== runToken) return
-    manualUploadText.value = '服务端正在合并分片并计算摘要…'
-    await logCollectApi.completeUploadDirect(session.task_id, upload.upload_token, { size: file.size })
-
-    // relay 是异步长任务：只在「页面仍停留在本工单」时有界轮询终态。
-    // 超时不判失败——后台可能仍在跑，用户可以靠刷新进度继续看。
-    manualUploadText.value = '平台正在归档到日志服务器…'
-    for (let attempt = 0; attempt < 120; attempt += 1) {
-      if (run !== runToken) return
-      const snapshot = await logCollectApi.getRelay(session.task_id)
-      if (snapshot.relay_status === 'success' || snapshot.relay_status === 'failed') break
-      await new Promise((resolve) => setTimeout(resolve, 2000))
-    }
-    const task = await logCollectApi.getTask(session.task_id)
-    historyTasks.value = [
-      task,
-      ...historyTasks.value.filter((item) => item.task_id !== task.task_id),
-    ].slice(0, 20)
-    showResult(task)
-    ElMessage.success('本地日志包已上传')
-  } catch (error: any) {
-    if (run !== runToken) return
-    showCustomerFault(error)
-  } finally {
-    if (run === runToken) {
-      manualUploading.value = false
-      manualUploadText.value = ''
-      if (manualUploadInput.value) manualUploadInput.value.value = ''
-    }
-  }
-}
-
-function openManualUploadPicker() {
-  manualUploadInput.value?.click()
-}
-
-async function onManualUploadPicked(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0] ?? null
-  input.value = ''
-  if (file) await uploadLocalPackage(file)
-}
-
 async function adoptNodeTask() {
   const task = currentTask.value ?? resultTask.value
   if (!task) return
@@ -8159,14 +8061,6 @@ onBeforeUnmount(() => {
         <template v-else-if="lastRefreshText">{{ lastRefreshText }}</template>
         <template v-else>选择时间范围与采集模块后开始收集</template>
       </div>
-      <!-- 本地包只在浏览器内存里切片，绝不落到页面 DOM 的可见控件里 -->
-      <input
-        ref="manualUploadInput"
-        type="file"
-        accept=".zip"
-        class="lc-manual-upload-input"
-        @change="onManualUploadPicked"
-      />
       <div class="panel-composer__body">
         <div class="panel-composer__actions">
           <template v-if="viewMode === 'result'">
@@ -8221,14 +8115,6 @@ onBeforeUnmount(() => {
             </el-button>
             <el-button v-else type="danger" plain @click="handleCancel">取消</el-button>
           </template>
-          <!--
-            5888 独立上传页要求粘贴一次性票据，而客户手里只有本地 zip。
-            这里给出唯一不需要接触票据的入口：平台校验工单权限后内部签票并代传。
-          -->
-          <el-button :loading="manualUploading" @click="openManualUploadPicker">
-            {{ manualUploading ? '上传中…' : '上传本地日志包' }}
-          </el-button>
-          <span v-if="manualUploadText" class="lc-manual-upload-text">{{ manualUploadText }}</span>
         </div>
       </div>
     </div>
@@ -8236,16 +8122,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.lc-manual-upload-input {
-  display: none;
-}
-
-.lc-manual-upload-text {
-  align-self: center;
-  font-size: 12px;
-  color: #606266;
-}
-
 /*
  * 两段式布局：根容器不滚动，只负责「内容区 + 底条」两行。
  * padding 与 gap 下沉到 .lc-scroll：底条要通栏贴边，根容器就不能有内边距。

@@ -1355,12 +1355,7 @@ def derive(
     task_source_label = TASK_SOURCE_LABELS.get(task_source, TASK_SOURCE_LABELS["platform"])
     if task_source == "manual_log_server":
         upload_source = str((detail or {}).get("upload_source") or "").strip().lower()
-        # 平台页面上传：客户在工单面板选本地包、平台内部签票据代传。
-        # 它确实没有经过节点采集，但来源完全已知，绝不能落到「来源未知」——
-        # 那会让一条正常交付在结果页看起来像来路不明的灌包。
-        if upload_source == "platform_manual":
-            task_source_label = "平台页面上传"
-        elif upload_source and upload_source != "web_manual":
+        if upload_source and upload_source != "web_manual":
             task_source_label = "日志服务器归档（来源未知）"
 
     return {

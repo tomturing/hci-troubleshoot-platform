@@ -166,22 +166,6 @@ describe('LogCollectCaseDialog', () => {
     wrapper.unmount()
   })
 
-  it('bridge 未运行时「仅上传本地日志包」仍可提交工单，且不触发 SSH 登录', async () => {
-    mockStore.sshConnectionState = 'disconnected'
-    mockCheckBridge.mockResolvedValue('not-running')
-    const wrapper = await mountDialog()
-    await wrapper.find('input').setValue('Q2026102300001')
-    const local = wrapper.findAll('button').find((b: any) => b.text().includes('仅上传本地日志包'))
-    expect(local).toBeDefined()
-    await local!.trigger('click')
-    await flushPromises()
-
-    expect(mockStore.confirmLogCollectCase).toHaveBeenCalledWith('Q2026102300001')
-    expect(mockConnect).not.toHaveBeenCalled()
-    expect(mockCheckBridge).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
   it('未登录时点「确定」先登录 SSH，成功后才提交工单', async () => {
     mockStore.sshConnectionState = 'disconnected'
     const order: string[] = []
