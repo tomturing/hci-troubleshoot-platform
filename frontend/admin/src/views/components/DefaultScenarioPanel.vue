@@ -10,6 +10,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import ScriptPathSelect from './ScriptPathSelect.vue'
+import { resolveRequestError } from '@/utils/apiError'
 import {
   listDefaultManifests,
   resetDefaultManifest,
@@ -49,7 +50,7 @@ async function load() {
     manifests.value = (await listDefaultManifests()).manifests
     applyCurrent()
   } catch (error: any) {
-    ElMessage.error(error?.message || '加载默认场景清单失败')
+    ElMessage.error(resolveRequestError(error, '加载默认场景清单失败'))
   } finally {
     loading.value = false
   }
@@ -77,7 +78,7 @@ async function validate(): Promise<boolean> {
   try {
     validation.value = await validateDefaultManifest(items.value)
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || error?.message || '校验失败')
+    ElMessage.error(resolveRequestError(error, '校验失败'))
     return false
   }
   if (!validation.value?.ok) {
@@ -96,7 +97,7 @@ async function save() {
     ElMessage.success('已保存清单')
     await load()
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || error?.message || '保存失败')
+    ElMessage.error(resolveRequestError(error, '保存失败'))
   } finally {
     saving.value = false
   }
@@ -116,7 +117,7 @@ async function reset() {
     ElMessage.success('已恢复为默认清单')
     await load()
   } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || error?.message || '恢复失败')
+    ElMessage.error(resolveRequestError(error, '恢复失败'))
   }
 }
 </script>

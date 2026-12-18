@@ -136,6 +136,31 @@ async function submit() {
     submitting.value = false
   }
 }
+
+/**
+ * 仅上传本地日志包：不登录 SSH、不启动 bridge。
+ *
+ * 第一性原理：这条路径的输入是客户本机已有的 zip，平台收包与代传都不需要
+ * SSH 会话。若继续把工单绑定绑在 bridge 上，正是"没有票据、也没有 bridge"
+ * 的客户最需要这条入口时被挡在门外。服务端仍按同一套工单权限校验。
+ */
+async function submitLocalUploadOnly() {
+  if (submitting.value) return
+  errorMessage.value = ''
+  const value = caseId.value.trim()
+  if (!isValidCaseId(value)) {
+    errorMessage.value = '工单号格式不正确，应为 Q + 8 位日期 + 5 位序号（如 Q2026101401684）'
+    return
+  }
+  submitting.value = true
+  try {
+    await chatStore.confirmLogCollectCase(value)
+  } catch (e: any) {
+    errorMessage.value = e?.message || '工单校验失败'
+  } finally {
+    submitting.value = false
+  }
+}
 </script>
 
 <template>
@@ -177,7 +202,7 @@ async function submit() {
 
     <!-- SSH 登录：与 SSH 终端共用同一模板（SshConnectSection），强依赖先登录 -->
     <div class="lc-ssh-block">
-      <p class="lc-ssh-title">登录 HCI（日志收集依赖 SSH 会话）</p>
+      <p class="lc-ssh-title">登录 HCI（采集依赖 SSH 会话；仅上传本地日志包可跳过）</p>
       <!--
         case-id 必须传：bridge 的会话键是 caseID@nodeIP。不传时 connectSSH 会退化成
         "terminal-only"，而日志收集面板按工单号取会话 → 必然 session_missing。
@@ -205,6 +230,16 @@ async function submit() {
     </p>
     <template #footer>
       <el-button @click="chatStore.closeLogCollectCaseDialog()">取消</el-button>
+      <!--
+        本地包上传不依赖 SSH：给没有 bridge、也没有 5888 票据的客户一条直达入口。
+        与「确定」并列而不是替换它——采集仍然需要 SSH 会话。
+      -->
+      <el-button
+        :loading="submitting || chatStore.logCollectCaseLoading"
+        @click="submitLocalUploadOnly"
+      >
+        仅上传本地日志包
+      </el-button>
       <!-- 不再因"未登录"禁用：点击即先登录再提交（登录失败时区内就地报错，不提交工单） -->
       <el-button
         type="primary"

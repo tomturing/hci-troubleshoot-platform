@@ -139,6 +139,7 @@ class P1TicketService:
         task_id: str | None = None,
         channel: str | None = None,
         expected_sha256: str | None = None,
+        jti: str | None = None,
     ) -> str:
         """签发一张绑定「工单 + 产物名」的票据。
 
@@ -151,6 +152,11 @@ class P1TicketService:
           - ``tid``：任务号，用于 5888 服务端覆盖伪造的 task_id；
           - ``chn``：通道（p1_ticket / p2_relay），用于服务端派生 upload_source；
           - ``sha``：期望摘要，服务端据此绑定合片结果，防止票据被复用到别的包。
+
+        ``jti`` 缺省每次随机生成（P1 直传一次一票）；P2 代传跨重试复用同一
+        上传会话时必须传入稳定 jti，否则 5888 的 ``auth_jti/jti`` 一致性校验
+        会把重签的新票据拒成 403 ``ticket_session_mismatch``。稳定 jti 只是
+        同一任务授权的会话标识，不削弱票据本身绑定的工单/产物/任务/摘要约束。
         """
         if not self.enabled:
             raise P1TicketError("disabled", "未配置 P1 票据密钥，不能签发直传票据")
@@ -167,7 +173,7 @@ class P1TicketService:
             "fn": filename,
             "iat": issued_at,
             "exp": expires_at,
-            "jti": uuid.uuid4().hex,
+            "jti": _optional_text(jti) or uuid.uuid4().hex,
         }
         perms = _clean_permissions(permissions)
         if perms:

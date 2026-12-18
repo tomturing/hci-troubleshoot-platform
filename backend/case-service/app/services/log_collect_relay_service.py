@@ -141,6 +141,7 @@ class SangforRelayClient:
         trace_id: str | None = None,
         ticket: str | None = None,
         sha256: str | None = None,
+        force: bool = False,
     ) -> tuple[str, int]:
         files: dict[str, tuple[None, str]] = {
             "filename": (None, filename),
@@ -152,6 +153,10 @@ class SangforRelayClient:
             files["task_id"] = (None, task_id)
         if sha256:
             files["sha256"] = (None, sha256)
+        if force:
+            # 5888 仅在票据显式授予 force 时接受该标志：跳过旧会话续传与判重，
+            # 用于旧会话票据绑定失效后重建上传会话（不覆盖同摘要归档的常规路径）。
+            files["force"] = (None, "1")
         response = await client.post(
             f"{self.base_url}/init_upload",
             files=files,
@@ -744,7 +749,21 @@ class LogCollectRelayService:
             # 走 _confirm_archive 的权威落盘核验才能置 success。
             archive_already_present = False
             if upload_id and chunk_size > 0 and chunk_total > 0:
-                status = await self.client.upload_status(client, upload_id, **ticket_kwargs)
+                try:
+                    status = await self.client.upload_status(client, upload_id, **ticket_kwargs)
+                except httpx.HTTPStatusError as exc:
+                    if not self._is_ticket_session_mismatch(exc):
+                        raise
+                    # 5888 写口要求 chunk/status 与建会话票据 jti 一致。历史会话
+                    # 绑定的是旧随机 jti（或票据轮换前签发的会话），新票据接管
+                    # 必然 403；丢弃旧 upload_id 重建会话，避免每轮都在这里空转。
+                    logger.info(
+                        "5888 旧代传会话票据不一致，丢弃会话重建 task=%s upload_id=%s",
+                        task_id,
+                        upload_id,
+                    )
+                    upload_id = ""
+                    status = None
                 if status is None:
                     upload_id = ""
                 elif str(status.get("status") or "") == "failed":
@@ -766,7 +785,9 @@ class LogCollectRelayService:
                 if upload_digest:
                     init_kwargs["sha256"] = upload_digest
                 try:
-                    upload_id, chunk_size = await self.client.init_upload(client, archive_name, size, **init_kwargs)
+                    upload_id, chunk_size = await self._init_upload_with_mismatch_retry(
+                        client, task_id, archive_name, size, **init_kwargs
+                    )
                 except ArchiveAlreadyExistsError as dup:
                     # 只认「同 sha256 命中」且「落盘体积与本次要发的字节一致」，
                     # 两个条件缺一就当失败：同名不同内容的包绝不能被当成交付成功。
@@ -831,6 +852,48 @@ class LogCollectRelayService:
             confirmation = await self._confirm_archive(task, client, archive_name, sent_size=size, **ticket_kwargs)
             await self._finish(task_id, "success", archive_confirmation=confirmation)
 
+    @staticmethod
+    def _is_ticket_session_mismatch(exc: Exception) -> bool:
+        """只把 5888 明确的会话票据不匹配识别为可恢复的旧会话，不对泛化 403 放行。"""
+
+        if not isinstance(exc, httpx.HTTPStatusError):
+            return False
+        if int(getattr(exc.response, "status_code", 0) or 0) != 403:
+            return False
+        try:
+            body = exc.response.json()
+        except Exception:  # noqa: BLE001 - 非 JSON 响应按普通错误处理
+            return False
+        return isinstance(body, dict) and body.get("reason") == "ticket_session_mismatch"
+
+    async def _init_upload_with_mismatch_retry(
+        self,
+        client: httpx.AsyncClient,
+        task_id: UUID,
+        archive_name: str,
+        size: int,
+        **init_kwargs,
+    ) -> tuple[str, int]:
+        """初始化代传会话：旧会话票据绑定不匹配时以 force 新建。
+
+        5888 的 ``init_upload`` 会先按文件名+体积找可续传旧会话，再用当前票据
+        校验其 ``auth_jti``；若旧会话是历史随机 jti 创建的，不传 force 会再次
+        403。此时票据本身已有 force 权限，显式 force 新建即可继续，不能让
+        整包永久卡在无会话可用的状态。
+        """
+        try:
+            return await self.client.init_upload(client, archive_name, size, **init_kwargs)
+        except httpx.HTTPStatusError as exc:
+            if not self._is_ticket_session_mismatch(exc):
+                raise
+            logger.info(
+                "5888 init 命中旧会话票据不一致，强制新建会话 task=%s reason=ticket_session_mismatch",
+                task_id,
+            )
+            return await self.client.init_upload(
+                client, archive_name, size, force=True, **init_kwargs
+            )
+
     def _issue_relay_ticket(
         self,
         task,
@@ -838,7 +901,14 @@ class LogCollectRelayService:
         archive_name: str,
         upload_digest: str,
     ) -> str | None:
-        """为本次代传现签一张 per-task 票据；不可用时返回 None 由既有通道兜底。"""
+        """为本次代传现签一张 per-task 票据；不可用时返回 None 由既有通道兜底。
+
+        同一任务跨重试/重启签发的票据必须复用稳定 ``jti``：5888 的写口三步
+        （init/chunk/status）要求与会话绑定的 ``auth_jti`` 完全一致，若每次
+        重试新随机 jti，复用持久化 upload_id 的第一条 status 就会 403。
+        稳定 jti 按任务号派生，任务间仍互不相同，且票据的 case/filename/
+        task/sha/exp 每次仍由 HMAC 重新签出。
+        """
         svc = self.ticket_service
         if svc is None or not getattr(svc, "enabled", False):
             return None
@@ -853,6 +923,7 @@ class LogCollectRelayService:
                 # 拿到它也无法覆盖别的工单或别的字节。
                 permissions=["upload", "force"],
                 expected_sha256=upload_digest or None,
+                jti=hashlib.sha256(f"p2_relay:{task_id}".encode("ascii")).hexdigest()[:32],
             )
         except Exception as exc:  # noqa: BLE001 - 票据不可用不能把已采集的包判死
             logger.warning(

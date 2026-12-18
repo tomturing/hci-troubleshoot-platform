@@ -5,10 +5,11 @@
  * 1. 模块由父页面的二级页签指定，本组件不再提供模块下拉；
  * 2. 未改过的模块明确标注「平台默认快照」；
  * 3. 编辑路径后上报 dirty，保存必须先把条目交给服务端试算，再提交服务端保存；
- * 4. 切换模块后回到服务端权威清单，不残留上一个场景的草稿。
+ * 4. 切换模块后回到服务端权威清单，不残留上一个场景的草稿；
+ * 5. 422 校验失败时弹框必须显示服务端可读原因，绝不能是空内容或一个原始数组。
  */
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessage } from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const api = vi.hoisted(() => ({
@@ -130,6 +131,50 @@ describe('默认场景清单面板', () => {
     expect(values).toContain('/var/log/network.log')
     expect(values).not.toContain('/var/log/vm.log')
     expect(wrapper.emitted('update:dirty')?.flat()).toContain(false)
+    wrapper.unmount()
+  })
+
+  it('422 校验失败时弹框显示服务端可读原因而非空内容', async () => {
+    // 复刻现场：后端 CustomScenarioItem 校验把 `cat /proc/cmdline` 判为非绝对路径，
+    // FastAPI 422 的 detail 是数组；共享拦截器已把 error.message 压成可读文案。
+    const readable = 'copy 条目必须是绝对路径（以 / 开头）'
+    const axiosError = {
+      message: readable,
+      response: {
+        status: 422,
+        data: {
+          detail: [
+            {
+              type: 'value_error',
+              loc: ['body', 'items', 1],
+              msg: `Value error, ${readable}`,
+              ctx: { error: readable },
+              input: { action: 'copy', path: 'cat /proc/cmdline', category: 'log' },
+            },
+          ],
+        },
+      },
+    }
+    api.validateDefaultManifest.mockRejectedValueOnce(axiosError)
+    const errorSpy = vi.spyOn(ElMessage, 'error').mockImplementation(() => ({} as any))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const validateButton = wrapper.findAll('button').find((item) => item.text() === '校验并预览')
+    expect(validateButton).toBeTruthy()
+    await validateButton!.trigger('click')
+    await flushPromises()
+
+    // 关键回归：传给 ElMessage.error 的必须是非空字符串，绝不能是原始 detail 数组
+    expect(errorSpy).toHaveBeenCalledTimes(1)
+    const shown = errorSpy.mock.calls[0][0]
+    expect(typeof shown).toBe('string')
+    expect(shown).toBe('copy 条目必须是绝对路径（以 / 开头）')
+    expect(shown).not.toBe(axiosError.response.data.detail)
+    expect(api.saveDefaultManifest).not.toHaveBeenCalled()
+
+    errorSpy.mockRestore()
     wrapper.unmount()
   })
 })

@@ -748,16 +748,72 @@ async def test_only_done_with_target_path_is_strong_evidence(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_p2_uses_relay_upload_id(monkeypatch):
+async def test_p2_uses_upload_progress_read_endpoint(monkeypatch):
+    """严格票据模式后 /upload_status 需票据，管理端进度改走读口 upload_progress。"""
     row = _task_row("bridge_relay")
     _patch_task(monkeypatch, row)
-    fake = _FakeClient(status={"status": "uploading", "uploaded_size": 100, "file_size": 200, "progress": 50})
+    data = {
+        "found": True,
+        "upload_id": row["relay_upload_id"],
+        "status": "uploading",
+        "uploaded_size": 100,
+        "file_size": 200,
+        "progress": 50,
+        "received_chunks": 2,
+        "chunk_total": 4,
+    }
+    fake = _FakeClient(progress=("ok", data))
     monkeypatch.setattr(routes, "SangforRelayClient", fake)
 
     result = await routes.destination_progress(row["task_id"])
     assert (result.path, result.state) == ("P2", "uploading")
     assert result.progress == 50
-    assert fake.calls == ["upload_status"]
+    assert fake.calls == ["upload_progress"]
+
+
+@pytest.mark.asyncio
+async def test_p2_other_session_is_not_mistaken_for_relay(monkeypatch):
+    """同工单其他轮次的会话（upload_id 不符）不能冒充本任务的代传进度。"""
+    row = _task_row("bridge_relay")
+    _patch_task(monkeypatch, row)
+    data = {
+        "found": True,
+        "upload_id": "another-session-id",
+        "status": "uploading",
+        "uploaded_size": 180,
+        "file_size": 200,
+        "progress": 90,
+    }
+    fake = _FakeClient(progress=("ok", data))
+    monkeypatch.setattr(routes, "SangforRelayClient", fake)
+
+    result = await routes.destination_progress(row["task_id"])
+    assert result.state == "no_record"
+    assert result.reason and "代际不匹配" in result.reason
+    assert fake.calls == ["upload_progress"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_p2_falls_back_to_archive_after_session_gone(monkeypatch):
+    """代传会话被清理后 archive_status 仍能给出已落盘的权威结论。"""
+    row = _task_row("bridge_relay", status="failed")
+    _patch_task(monkeypatch, row)
+    archive = {
+        "found": True,
+        "status": "archived",
+        "size": row["archive_size"],
+        "mtime": int((_now() - timedelta(minutes=2)).timestamp()),
+        "sha256": "f" * 64,
+        "target_path": "/sf/log/Q2026111000243/Q2026111000243.zip",
+        "finished_at": _now().isoformat(),
+    }
+    fake = _FakeClient(progress=("ok", {"found": False}), archive=archive)
+    monkeypatch.setattr(routes, "SangforRelayClient", fake)
+
+    result = await routes.destination_progress(row["task_id"])
+    assert result.state == "done"
+    assert result.reason == "来自 5888 归档记录"
+    assert fake.calls == ["upload_progress", "archive_status"]
 
 
 @pytest.mark.asyncio
