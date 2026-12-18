@@ -526,6 +526,11 @@ describe('LogCollectPanel', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('上传本地日志包')
     expect(wrapper.find('input.lc-manual-upload-input').exists()).toBe(true)
+    // 必须等 onopen 的 setTimeout 跑完再卸载：探测消息由它触发，
+    // 否则会落到下一条用例清空后的 sentMessages 里，制造无关红灯。
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await flushPromises()
+    wrapper.unmount()
   })
 
   const taskFixture = (patch: Partial<LogCollectTask> = {}): LogCollectTask => ({
