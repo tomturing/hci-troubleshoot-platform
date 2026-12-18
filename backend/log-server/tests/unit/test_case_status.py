@@ -636,6 +636,8 @@ def test_web_manual_upload_without_ticket_and_sha256(log_server_env: dict) -> No
     assert 'id="captchaBackdrop"' in html
     assert 'id="uploadTicket"' not in html
     assert "一次性上传票据" not in html
+    assert "13位数字" not in html
+    assert "Qxxxxxxxxxxxxx" not in html
     assert log_server_env["global_token"] not in html
 
     # 1.5 未过滑块验证直接调写口一律 403 captcha_required
