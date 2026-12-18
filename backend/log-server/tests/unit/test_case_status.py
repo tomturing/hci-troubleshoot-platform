@@ -464,13 +464,19 @@ def test_security_auth_and_path_traversal_guards(log_server_env: dict) -> None:
     assert sess_doc["declared_sha256"] == "a" * 64
     assert sess_doc["allow_replace"] is False
 
-    # 8. 票据密钥缺失时受保护端点 fail-closed（写口 503 / 读口 401）并告警
+    # 8. 票据密钥缺失时：带 p1.v1. 票据的写口仍 fail-closed 503，读口 401；
+    #    但 5888 Web 手动无票据通道仍可正常初始化上传。
     saved_secret = app_mod.P1_TICKET_SECRET
     app_mod.P1_TICKET_SECRET = ""
     try:
         assert anon.post(
-            "/init_upload", data={"filename": f"{c1}.zip", "file_size": "16"}
+            "/init_upload",
+            data={"filename": f"{c1}.zip", "file_size": "16"},
+            headers=bearer(p1_ticket_c1),
         ).status_code == 503
+        assert anon.post(
+            "/init_upload", data={"filename": f"{c1}.zip", "file_size": "16"}
+        ).status_code == 200
         assert anon.get(f"/case_status?case_id={c1}").status_code == 401
     finally:
         app_mod.P1_TICKET_SECRET = saved_secret
@@ -578,3 +584,128 @@ def test_process_rejects_non_zip_even_with_matching_sha(log_server_env: dict) ->
     assert session_doc["status"] == "failed"
     assert "不是 zip" in session_doc["error"]
     assert not (log_server_env["upload_dir"] / case_id / f"{case_id}.zip").exists()
+
+
+def test_web_manual_upload_without_ticket_and_sha256(log_server_env: dict) -> None:
+    """5888 首页免票据手动上传：无票据、无 sha256 也能正常完成 precheck → init → chunk → status → 归档。"""
+    anon = log_server_env["anon_client"]
+    process_mod = log_server_env["process_mod"]
+    case_id = "Q2026121800001"
+    payload = _zip_payload(b"web-manual-archive-content")
+
+    # 1. 首页 HTML 不包含票据输入框，也不泄露全局读口令
+    home_resp = anon.get("/")
+    assert home_resp.status_code == 200
+    html = home_resp.get_data(as_text=True)
+    assert 'id="uploadTicket"' not in html
+    assert "一次性上传票据" not in html
+    assert log_server_env["global_token"] not in html
+
+    # 2. precheck 免票据且不传 sha256
+    pre_resp = anon.post(
+        "/precheck",
+        data={"filename": f"{case_id}.zip", "file_size": str(len(payload))},
+    )
+    assert pre_resp.status_code == 200
+    assert pre_resp.get_json()["found"] is False
+
+    # 3. init_upload -> upload_chunk -> process -> upload_status 全程免票据
+    dispatched: list[str] = []
+    original_popen = log_server_env["app_mod"].subprocess.Popen
+
+    def fake_popen(args, **kwargs):
+        dispatched.append(args[-1] if isinstance(args, (list, tuple)) else str(args))
+        return io.StringIO()
+
+    log_server_env["app_mod"].subprocess.Popen = fake_popen
+    try:
+        init_resp = anon.post(
+            "/init_upload",
+            data={"filename": f"{case_id}.zip", "file_size": str(len(payload))},
+        )
+        assert init_resp.status_code == 200
+        upload_id = init_resp.get_json()["upload_id"]
+
+        chunk_resp = anon.post(
+            "/upload_chunk",
+            data={
+                "upload_id": upload_id,
+                "chunk_index": "0",
+                "chunk_total": "1",
+                "chunk": (io.BytesIO(payload), "chunk0.bin"),
+            },
+        )
+        assert chunk_resp.status_code == 200
+        assert chunk_resp.get_json()["status"] == "complete"
+        assert process_mod.process(upload_id) is True
+
+        status_resp = anon.get(f"/upload_status/{upload_id}")
+        assert status_resp.status_code == 200
+        assert status_resp.get_json()["status"] == "done"
+    finally:
+        log_server_env["app_mod"].subprocess.Popen = original_popen
+
+    session_doc = json.loads(
+        (log_server_env["session_dir"] / f"{upload_id}.json").read_text(encoding="utf-8")
+    )
+    assert session_doc["upload_source"] == "web_manual"
+    assert session_doc["auth_jti"] == ""
+    assert (log_server_env["upload_dir"] / case_id / f"{case_id}.zip").is_file()
+
+
+def test_web_manual_cannot_hijack_ticket_session(log_server_env: dict) -> None:
+    """对抗性校验：无票据请求不能读写或接管 P1/P2 票据创建的上传会话。"""
+    client = log_server_env["client"]
+    anon = log_server_env["anon_client"]
+    case_id = "Q2026121800002"
+    payload = _zip_payload(b"ticket-protected-content")
+    digest = hashlib.sha256(payload).hexdigest()
+    headers = log_server_env["write_headers"](
+        case_id,
+        filename=f"{case_id}.zip",
+        channel="p2_relay",
+        permissions=["upload"],
+        expected_sha256=digest,
+    )
+
+    init_resp = client.post(
+        "/init_upload",
+        data={
+            "filename": f"{case_id}.zip",
+            "file_size": str(len(payload)),
+            "sha256": digest,
+            "client_mtime": "1700000000",
+        },
+        headers=headers,
+    )
+    assert init_resp.status_code == 200
+    upload_id = init_resp.get_json()["upload_id"]
+
+    # 1. 无票据不能向票据会话写入分片
+    chunk_resp = anon.post(
+        "/upload_chunk",
+        data={
+            "upload_id": upload_id,
+            "chunk_index": "0",
+            "chunk_total": "1",
+            "chunk": (io.BytesIO(payload), "chunk0.bin"),
+        },
+    )
+    assert chunk_resp.status_code == 403
+    assert chunk_resp.get_json()["reason"] == "ticket_required"
+
+    # 2. 无票据不能查询票据会话状态
+    status_resp = anon.get(f"/upload_status/{upload_id}")
+    assert status_resp.status_code == 403
+    assert status_resp.get_json()["reason"] == "ticket_required"
+
+    # 3. 无票据同文件 init 续传不能接管票据会话（要么 403 拒绝，要么隔离为新会话，绝不返回原 upload_id）
+    hijack_init = anon.post(
+        "/init_upload",
+        data={
+            "filename": f"{case_id}.zip",
+            "file_size": str(len(payload)),
+            "client_mtime": "1700000000",
+        },
+    )
+    assert hijack_init.status_code == 403 or hijack_init.get_json()["upload_id"] != upload_id
