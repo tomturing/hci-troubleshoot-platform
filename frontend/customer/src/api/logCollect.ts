@@ -493,29 +493,6 @@ export interface UploadInitResult {
 }
 
 /**
- * 平台页面上传本地日志包的签发结果。
- *
- * 客户不接触 5888 票据：平台校验工单访问权限后内部签发数据面 token，
- * 浏览器只拿它把分片送到平台，摘要由平台合片时流式计算。
- */
-export interface ManualUploadInitResult {
-  task_id: string
-  filename: string
-  total_size: number
-  upload: UploadInitResult
-  reused: boolean
-}
-
-export interface UploadPartResult {
-  upload_id: string
-  part_number: number
-  size: number
-  sha256: string
-  uploaded_parts: number
-  part_count: number
-}
-
-/**
  * 补交付的签发结果。
  *
  * `already_delivered` 必须单独暴露：服务端对已交付任务做幂等短路时不会再开会话，
@@ -847,54 +824,6 @@ export const logCollectApi = {
 
   async initUpload(taskId: string, body: { total_size: number; expected_sha256?: string }): Promise<UploadInitResult> {
     const { data } = await client.post(`/log-collect/tasks/${taskId}/uploads`, body)
-    return data
-  },
-
-  /**
-   * 平台页面上传入口：只传包名与大小，票据由平台内部持有。
-   *
-   * 工单访问权限由 case-service 校验（无授权 404），包名必须严格等于 <工单号>.zip。
-   */
-  async initManualUpload(
-    caseId: string,
-    body: { filename: string; total_size: number },
-  ): Promise<ManualUploadInitResult> {
-    const { data } = await client.post(`/log-collect/cases/${caseId}/manual-upload`, body)
-    return data
-  },
-
-  /** 把一个分片直送到平台数据面（不经网关的 1 MiB 控制面限额）。 */
-  async uploadPartDirect(
-    taskId: string,
-    partNumber: number,
-    uploadToken: string,
-    payload: Blob,
-  ): Promise<UploadPartResult> {
-    const { data } = await client.put(
-      `/direct/log-collect-uploads/${taskId}/parts/${partNumber}`,
-      payload,
-      {
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Upload-Token': uploadToken,
-        },
-        timeout: 300_000,
-      },
-    )
-    return data
-  },
-
-  /** 数据面收尾：平台流式合并、计算整包 sha256 并自动启动内部代传。 */
-  async completeUploadDirect(
-    taskId: string,
-    uploadToken: string,
-    body: { size: number; parts?: number[] },
-  ): Promise<UploadCompleteResult> {
-    const { data } = await client.post(
-      `/direct/log-collect-uploads/${taskId}/complete`,
-      { size: body.size, parts: body.parts ?? [] },
-      { headers: { 'X-Upload-Token': uploadToken }, timeout: 600_000 },
-    )
     return data
   },
 

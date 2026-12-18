@@ -465,7 +465,7 @@ def test_security_auth_and_path_traversal_guards(log_server_env: dict) -> None:
     assert sess_doc["allow_replace"] is False
 
     # 8. 票据密钥缺失时：带 p1.v1. 票据的写口仍 fail-closed 503，读口 401；
-    #    但 5888 Web 手动无票据通道仍可正常初始化上传。
+    #    无票据也无滑块令牌的写口返回 403 captcha_required。
     saved_secret = app_mod.P1_TICKET_SECRET
     app_mod.P1_TICKET_SECRET = ""
     try:
@@ -474,9 +474,11 @@ def test_security_auth_and_path_traversal_guards(log_server_env: dict) -> None:
             data={"filename": f"{c1}.zip", "file_size": "16"},
             headers=bearer(p1_ticket_c1),
         ).status_code == 503
-        assert anon.post(
+        no_captcha = anon.post(
             "/init_upload", data={"filename": f"{c1}.zip", "file_size": "16"}
-        ).status_code == 200
+        )
+        assert no_captcha.status_code == 403
+        assert no_captcha.get_json()["reason"] == "captcha_required"
         assert anon.get(f"/case_status?case_id={c1}").status_code == 401
     finally:
         app_mod.P1_TICKET_SECRET = saved_secret
@@ -586,42 +588,89 @@ def test_process_rejects_non_zip_even_with_matching_sha(log_server_env: dict) ->
     assert not (log_server_env["upload_dir"] / case_id / f"{case_id}.zip").exists()
 
 
+def _solve_slider_captcha(anon_client, app_mod) -> dict[str, str]:
+    """辅助函数：请求滑块题并解出真实目标位置，换取 X-Web-Upload-Token 头。"""
+    import slider_captcha
+
+    chal_resp = anon_client.get("/web/captcha")
+    assert chal_resp.status_code == 200
+    chal = chal_resp.get_json()
+    assert chal["bg_image"].startswith("data:image/png;base64,")
+    assert chal["piece_image"].startswith("data:image/png;base64,")
+
+    claims, err = slider_captcha._verify(
+        chal["challenge_token"],
+        slider_captcha.CHALLENGE_PREFIX,
+        app_mod._web_captcha_secret(),
+    )
+    assert claims is not None and err == ""
+    target_x = claims["tx"]
+
+    verify_resp = anon_client.post(
+        "/web/captcha/verify",
+        json={
+            "challenge_token": chal["challenge_token"],
+            "x": target_x,
+            "duration_ms": 480,
+            "track": [[0, 0], [target_x // 2, 220], [target_x, 480]],
+        },
+    )
+    assert verify_resp.status_code == 200
+    web_token = verify_resp.get_json()["web_token"]
+    assert web_token.startswith(slider_captcha.WEB_TOKEN_PREFIX)
+    return {"X-Web-Upload-Token": web_token}
+
+
 def test_web_manual_upload_without_ticket_and_sha256(log_server_env: dict) -> None:
-    """5888 首页免票据手动上传：无票据、无 sha256 也能正常完成 precheck → init → chunk → status → 归档。"""
+    """5888 首页免票据手动上传：通过滑块拼图验证后，无需 sha256 也能完成 precheck → init → chunk → status → 归档。"""
     anon = log_server_env["anon_client"]
+    app_mod = log_server_env["app_mod"]
     process_mod = log_server_env["process_mod"]
     case_id = "Q2026121800001"
     payload = _zip_payload(b"web-manual-archive-content")
 
-    # 1. 首页 HTML 不包含票据输入框，也不泄露全局读口令
+    # 1. 首页 HTML 包含滑块验证模态框、不包含票据输入框、不泄露全局读口令
     home_resp = anon.get("/")
     assert home_resp.status_code == 200
     html = home_resp.get_data(as_text=True)
+    assert 'id="captchaBackdrop"' in html
     assert 'id="uploadTicket"' not in html
     assert "一次性上传票据" not in html
     assert log_server_env["global_token"] not in html
 
-    # 2. precheck 免票据且不传 sha256
+    # 1.5 未过滑块验证直接调写口一律 403 captcha_required
+    blocked_pre = anon.post(
+        "/precheck",
+        data={"filename": f"{case_id}.zip", "file_size": str(len(payload))},
+    )
+    assert blocked_pre.status_code == 403
+    assert blocked_pre.get_json()["reason"] == "captcha_required"
+
+    web_headers = _solve_slider_captcha(anon, app_mod)
+
+    # 2. precheck 携带滑块令牌且不传 sha256
     pre_resp = anon.post(
         "/precheck",
         data={"filename": f"{case_id}.zip", "file_size": str(len(payload))},
+        headers=web_headers,
     )
     assert pre_resp.status_code == 200
     assert pre_resp.get_json()["found"] is False
 
-    # 3. init_upload -> upload_chunk -> process -> upload_status 全程免票据
+    # 3. init_upload -> upload_chunk -> process -> upload_status 全程携带滑块令牌
     dispatched: list[str] = []
-    original_popen = log_server_env["app_mod"].subprocess.Popen
+    original_popen = app_mod.subprocess.Popen
 
     def fake_popen(args, **kwargs):
         dispatched.append(args[-1] if isinstance(args, (list, tuple)) else str(args))
         return io.StringIO()
 
-    log_server_env["app_mod"].subprocess.Popen = fake_popen
+    app_mod.subprocess.Popen = fake_popen
     try:
         init_resp = anon.post(
             "/init_upload",
             data={"filename": f"{case_id}.zip", "file_size": str(len(payload))},
+            headers=web_headers,
         )
         assert init_resp.status_code == 200
         upload_id = init_resp.get_json()["upload_id"]
@@ -634,16 +683,17 @@ def test_web_manual_upload_without_ticket_and_sha256(log_server_env: dict) -> No
                 "chunk_total": "1",
                 "chunk": (io.BytesIO(payload), "chunk0.bin"),
             },
+            headers=web_headers,
         )
         assert chunk_resp.status_code == 200
         assert chunk_resp.get_json()["status"] == "complete"
         assert process_mod.process(upload_id) is True
 
-        status_resp = anon.get(f"/upload_status/{upload_id}")
+        status_resp = anon.get(f"/upload_status/{upload_id}", headers=web_headers)
         assert status_resp.status_code == 200
         assert status_resp.get_json()["status"] == "done"
     finally:
-        log_server_env["app_mod"].subprocess.Popen = original_popen
+        app_mod.subprocess.Popen = original_popen
 
     session_doc = json.loads(
         (log_server_env["session_dir"] / f"{upload_id}.json").read_text(encoding="utf-8")
@@ -654,9 +704,10 @@ def test_web_manual_upload_without_ticket_and_sha256(log_server_env: dict) -> No
 
 
 def test_web_manual_cannot_hijack_ticket_session(log_server_env: dict) -> None:
-    """对抗性校验：无票据请求不能读写或接管 P1/P2 票据创建的上传会话。"""
+    """对抗性校验：持滑块令牌的 web_manual 请求也不能读写或接管 P1/P2 票据创建的上传会话。"""
     client = log_server_env["client"]
     anon = log_server_env["anon_client"]
+    app_mod = log_server_env["app_mod"]
     case_id = "Q2026121800002"
     payload = _zip_payload(b"ticket-protected-content")
     digest = hashlib.sha256(payload).hexdigest()
@@ -681,7 +732,9 @@ def test_web_manual_cannot_hijack_ticket_session(log_server_env: dict) -> None:
     assert init_resp.status_code == 200
     upload_id = init_resp.get_json()["upload_id"]
 
-    # 1. 无票据不能向票据会话写入分片
+    web_headers = _solve_slider_captcha(anon, app_mod)
+
+    # 1. web_manual 令牌不能向票据会话写入分片
     chunk_resp = anon.post(
         "/upload_chunk",
         data={
@@ -690,16 +743,17 @@ def test_web_manual_cannot_hijack_ticket_session(log_server_env: dict) -> None:
             "chunk_total": "1",
             "chunk": (io.BytesIO(payload), "chunk0.bin"),
         },
+        headers=web_headers,
     )
     assert chunk_resp.status_code == 403
     assert chunk_resp.get_json()["reason"] == "ticket_required"
 
-    # 2. 无票据不能查询票据会话状态
-    status_resp = anon.get(f"/upload_status/{upload_id}")
+    # 2. web_manual 令牌不能查询票据会话状态
+    status_resp = anon.get(f"/upload_status/{upload_id}", headers=web_headers)
     assert status_resp.status_code == 403
     assert status_resp.get_json()["reason"] == "ticket_required"
 
-    # 3. 无票据同文件 init 续传不能接管票据会话（要么 403 拒绝，要么隔离为新会话，绝不返回原 upload_id）
+    # 3. web_manual 令牌同文件 init 续传不能接管票据会话
     hijack_init = anon.post(
         "/init_upload",
         data={
@@ -707,5 +761,75 @@ def test_web_manual_cannot_hijack_ticket_session(log_server_env: dict) -> None:
             "file_size": str(len(payload)),
             "client_mtime": "1700000000",
         },
+        headers=web_headers,
     )
     assert hijack_init.status_code == 403 or hijack_init.get_json()["upload_id"] != upload_id
+
+
+def test_slider_captcha_adversarial_guards(log_server_env: dict) -> None:
+    """对抗性校验：滑块位置偏差、机器瞬移、挑战重放、跨 IP 复用及越权读口全部被拒。"""
+    anon = log_server_env["anon_client"]
+    app_mod = log_server_env["app_mod"]
+    import slider_captcha
+
+    # 1. 位置偏差过大失败，且该挑战随即作废（不可重放）
+    chal1 = anon.get("/web/captcha").get_json()
+    claims1, _ = slider_captcha._verify(
+        chal1["challenge_token"],
+        slider_captcha.CHALLENGE_PREFIX,
+        app_mod._web_captcha_secret(),
+    )
+    wrong_resp = anon.post(
+        "/web/captcha/verify",
+        json={
+            "challenge_token": chal1["challenge_token"],
+            "x": claims1["tx"] + 30,
+            "duration_ms": 500,
+            "track": [[0, 0], [50, 200], [100, 500]],
+        },
+    )
+    assert wrong_resp.status_code == 403
+    assert wrong_resp.get_json()["reason"] == "position_mismatch"
+
+    replay_resp = anon.post(
+        "/web/captcha/verify",
+        json={
+            "challenge_token": chal1["challenge_token"],
+            "x": claims1["tx"],
+            "duration_ms": 500,
+            "track": [[0, 0], [50, 200], [claims1["tx"], 500]],
+        },
+    )
+    assert replay_resp.status_code == 403
+    assert replay_resp.get_json()["reason"] == "challenge_reused"
+
+    # 2. 机器瞬移（duration_ms < 120）或无轨迹拒绝
+    chal2 = anon.get("/web/captcha").get_json()
+    claims2, _ = slider_captcha._verify(
+        chal2["challenge_token"],
+        slider_captcha.CHALLENGE_PREFIX,
+        app_mod._web_captcha_secret(),
+    )
+    fast_resp = anon.post(
+        "/web/captcha/verify",
+        json={
+            "challenge_token": chal2["challenge_token"],
+            "x": claims2["tx"],
+            "duration_ms": 30,
+            "track": [[0, 0], [claims2["tx"], 30]],
+        },
+    )
+    assert fast_resp.status_code == 403
+    assert fast_resp.get_json()["reason"] == "invalid_behavior"
+
+    # 3. 拿到合法 web_manual 令牌后，不能越权读 /case_status，且跨 IP 不可用
+    web_headers = _solve_slider_captcha(anon, app_mod)
+    assert anon.get("/case_status?case_id=Q2026121800001", headers=web_headers).status_code == 401
+    cross_ip = anon.post(
+        "/precheck",
+        data={"filename": "Q2026121800001.zip", "file_size": "128"},
+        headers=web_headers,
+        environ_base={"REMOTE_ADDR": "10.99.99.99"},
+    )
+    assert cross_ip.status_code == 403
+    assert cross_ip.get_json()["reason"] == "captcha_required"
