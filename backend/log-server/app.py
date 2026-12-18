@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -16,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 
 import archive_index
+import slider_captcha
 from flask import Flask, g, jsonify, render_template, request, send_from_directory
 
 # 初始化Flask应用
@@ -153,7 +155,7 @@ P1_TICKET_CLOCK_SKEW = 300  # 平台与本机时钟未强制对齐，留 5 分�
 #   2. ?token=<token> query 凭据（会进 access log / Referer / 浏览器历史）；
 #   3. ACLI_P1_REQUIRE_AUTH=0 阶段的"完全无认证头即匿名放行"；
 #   4. "AUTH_TOKEN 为空即 open"——密钥缺失必须 fail-closed，绝不放行。
-PUBLIC_EXACT_PATHS = frozenset({'/', '/healthz'})
+PUBLIC_EXACT_PATHS = frozenset({'/', '/healthz', '/web/captcha', '/web/captcha/verify'})
 WRITE_EXACT_PATHS = frozenset({'/precheck', '/init_upload', '/upload_chunk'})
 WRITE_PATH_PREFIXES = ('/upload_status/',)
 BATCH_PATH = '/cases/status/batch'
@@ -903,9 +905,41 @@ def _session_ticket_error(session_data, *, upload_id='-'):
     return ''
 
 
+_WEB_CAPTCHA_FALLBACK_SECRET = None
+
+
+def _web_captcha_secret():
+    """派生 5888 Web 滑块验证专用密钥（与全局口令隔离，多 worker 共享）。"""
+    global _WEB_CAPTCHA_FALLBACK_SECRET
+    raw = P1_TICKET_SECRET or AUTH_TOKEN
+    if raw:
+        return hashlib.sha256(f'web-manual-captcha:{raw}'.encode()).digest()
+    if _WEB_CAPTCHA_FALLBACK_SECRET is None:
+        key_file = os.path.join(app.config['SESSION_STORE'], '.web_captcha_secret')
+        os.makedirs(app.config['SESSION_STORE'], exist_ok=True)
+        if os.path.isfile(key_file):
+            with open(key_file, 'rb') as fp:
+                _WEB_CAPTCHA_FALLBACK_SECRET = fp.read()
+        else:
+            generated = secrets.token_bytes(32)
+            try:
+                fd = os.open(key_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.write(fd, generated)
+                os.close(fd)
+                _WEB_CAPTCHA_FALLBACK_SECRET = generated
+            except FileExistsError:
+                with open(key_file, 'rb') as fp:
+                    _WEB_CAPTCHA_FALLBACK_SECRET = fp.read()
+    return _WEB_CAPTCHA_FALLBACK_SECRET
+
+
+def _client_ip():
+    return (request.remote_addr or '').strip() or '127.0.0.1'
+
+
 @app.before_request
 def _require_auth():
-    """双轨鉴权：公开路径免鉴权；带 p1.v1. 票据走严格验签；写口无凭据放行 web_manual；读口需票据或全局 Bearer。"""
+    """双轨鉴权：公开路径免鉴权；带 p1.v1. 票据走严格验签；Web 手动上传需滑块令牌；读口需票据或全局 Bearer。"""
     path = request.path
     if _is_public_path(path):
         g.auth_source = 'public'
@@ -946,10 +980,20 @@ def _require_auth():
 
     if is_write:
         # 携带非票据凭据（如全局读口令）打写口仍拒绝，防止读口令越权写；
-        # 未携带任何凭据时允许 5888 Web 手动上传免票据走 web_manual 通道。
         if auth:
             _log_auth_denial('p1_ticket_required', scheme=scheme, header='yes')
             return jsonify({'error': 'Forbidden', 'reason': 'p1_ticket_required'}), 403
+        # 5888 Web 手动上传通道：必须携带滑动拼图验证后签发的短期令牌
+        web_token = (request.headers.get('X-Web-Upload-Token') or '').strip()
+        if not web_token:
+            _log_auth_denial('captcha_required', header='no')
+            return jsonify({'error': 'Forbidden', 'reason': 'captcha_required'}), 403
+        web_claims, web_err = slider_captcha.verify_web_token(
+            web_token, client_ip=_client_ip(), secret=_web_captcha_secret()
+        )
+        if web_claims is None:
+            _log_auth_denial('captcha_required', reason_detail=web_err)
+            return jsonify({'error': 'Forbidden', 'reason': 'captcha_required', 'detail': web_err}), 403
         g.p1_claims = None
         g.auth_source = 'web_manual'
         return
@@ -970,6 +1014,48 @@ def _require_auth():
         **({'user': basic_user} if basic_user else {}),
     )
     return jsonify({'error': 'Unauthorized'}), 401
+
+
+@app.route('/web/captcha', methods=['GET'])
+def web_captcha_challenge():
+    """为 5888 首页手动上传签发滑动拼图验证题。"""
+    ip = _client_ip()
+    if not slider_captcha.check_rate_limit(ip, 'captcha_get'):
+        return jsonify({'error': 'Too Many Requests', 'reason': 'rate_limited'}), 429
+    data = slider_captcha.create_challenge(ip, _web_captcha_secret())
+    return jsonify(data)
+
+
+@app.route('/web/captcha/verify', methods=['POST'])
+def web_captcha_verify():
+    """校验滑块位置与行为轨迹，通过后签发 web_manual 短期上传令牌。"""
+    ip = _client_ip()
+    if not slider_captcha.check_rate_limit(ip, 'captcha_verify'):
+        return jsonify({'error': 'Too Many Requests', 'reason': 'rate_limited'}), 429
+    payload = request.get_json(silent=True) or {}
+    challenge_token = str(payload.get('challenge_token') or '')
+    try:
+        x = float(payload.get('x'))
+        duration_ms = int(payload.get('duration_ms') or 0)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Bad Request', 'reason': 'invalid_params'}), 400
+    track = payload.get('track') or []
+    used_dir = os.path.join(app.config['SESSION_STORE'], 'captcha_used')
+    web_token, err = slider_captcha.verify_challenge_and_issue_web_token(
+        challenge_token,
+        x=x,
+        duration_ms=duration_ms,
+        track=track,
+        client_ip=ip,
+        secret=_web_captcha_secret(),
+        used_dir=used_dir,
+    )
+    if web_token is None:
+        return jsonify({'error': 'Forbidden', 'reason': err}), 403
+    return jsonify({
+        'web_token': web_token,
+        'expires_in': slider_captcha.WEB_TOKEN_TTL_SECONDS,
+    })
 
 
 @app.route('/')
