@@ -473,3 +473,36 @@ groups:
         annotations:
           summary: "日志收集任务缺少唯一调用链"
           description: "多个任务没有 trace_id，无法按一条链路复原 前端→网关→bridge→case-service→证据表→5888 的完整路径。查 detail.trace_backfill 与网关 X-Trace-ID 透传。"
+
+  # ────────────────────── 跨区域马来远端探测可观测性 ──────────────────────
+  - name: dsh_remote_region
+    rules:
+      - alert: DshRemoteRegionUnhealthy
+        expr: dsh_remote_region_healthy == 0
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "DSH 马来远端分析节点通道熔断"
+          description: "马来远端目录探测连续失败已触发熔断保护，请结合 Loki 中 component=dsh-remote-region 的 traceId 排查跨境 SSH 连通性与长连接保活状态。"
+
+      - alert: DshRemoteRegionProbeErrorsHigh
+        expr: increase(dsh_remote_region_probe_errors_total[10m]) >= 3
+        for: 1m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "DSH 马来远端探测异常频发"
+          description: "最近 10 分钟马来远端目录探测失败 >= 3 次，请关注 killed/signal/stderr 字段排查是否触发 15s 超时或认证异常。"
+
+      - alert: DshRemoteRegionProbeLatencyHigh
+        expr: dsh_remote_region_last_probe_latency_ms > 10000
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "DSH 马来远端探测耗时过高"
+          description: "最近一次马来探测耗时超过 10s，可能影响 ControlMaster 复用或存在跨境网络抖动。"

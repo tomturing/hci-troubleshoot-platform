@@ -3,11 +3,13 @@ import { readdir, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import {
+  inferTicketRegion,
   isRemoteRegionEnabledForChat,
   loadRemoteRegionConfig,
   parseTicketRegion,
   recordLocalRouteHit,
   recordRemoteRouteHit,
+  recordRemoteRouteSkipped,
   resolveRemoteTicketDirectory,
   type RemoteRegionConfig,
   type RemoteTicketProber,
@@ -49,6 +51,7 @@ export interface GroupTaskRequest {
 export interface ResolveGroupTaskOptions {
   readonly requestedRegion?: TicketRegion
   readonly chatId?: string
+  readonly chatName?: string
   readonly traceId?: string
   readonly remoteConfig?: RemoteRegionConfig
   readonly remoteProber?: RemoteTicketProber
@@ -68,8 +71,8 @@ const TASK_FIELD = /^\s*(责任人|责任人小组|责任小组|区域|目录|�
 const TASK_PROBLEM = /(?:^|[；;])\s*问题(?:描述)?\s*[:：]\s*/iu
 const SEARCH_SETTING = /^(?:开启|关闭|true|false|yes|no|on|off|是|否|开|关|1|0)$/iu
 const TASK_USAGE = '请使用完整格式：目录：{工单号}；问题：{需要分析的问题}。目录是日志目录下已有 HCI 或 VDI 资料的工单目录名。'
-/** 工单日志目录命名规则；仅用于在报错时筛出可复制的真实目录名。 */
-const TASK_DIRECTORY_NAME = /^Q\d{8,}$/u
+/** 工单日志目录命名规则（支持国内 Q 与马来 GQ）；仅用于在报错时筛出可复制的真实目录名。 */
+const TASK_DIRECTORY_NAME = /^(?:G?Q)\d{8,}$/u
 const AVAILABLE_DIRECTORY_LIMIT = 10
 
 /** Remove the display-name mention that WeCom group clients may retain in text content. */
@@ -244,26 +247,37 @@ export async function resolveGroupTaskDirectory(
     if (code === 'EACCES' || code === 'EPERM') {
       throw unavailable(`无权限读取 ${JSON.stringify(requestedDirectory)}`)
     }
-    // 深圳未找到且未显式限定深圳，自动回落探测马来节点
+    // 深圳未找到且未显式限定深圳：根据工单号/群名特征精确判断是否允许回落马来节点
+    const inferredRegion = inferTicketRegion(requestedDirectory, options.chatName)
     if (options.requestedRegion !== 'sz' && remoteEnabled) {
-      const remote = await resolveRemoteTicketDirectory(requestedDirectory, {
-        config: remoteConfig,
-        ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
-        traceId,
-        ...(options.remoteProber === undefined ? {} : { prober: options.remoteProber }),
-      })
-      if (remote.kind === 'found' && remote.relativeDirectory && remote.absoluteDirectory) {
-        recordRemoteRouteHit(remote.relativeDirectory, traceId)
-        return {
-          relativeDirectory: remote.relativeDirectory,
-          absoluteDirectory: remote.absoluteDirectory,
-          region: 'my',
-          ...(remote.remoteDirectory === undefined ? {} : { remoteDirectory: remote.remoteDirectory }),
+      if (inferredRegion === 'sz') {
+        recordRemoteRouteSkipped(requestedDirectory, 'domestic_ticket_prefix', traceId)
+      } else {
+        const remote = await resolveRemoteTicketDirectory(requestedDirectory, {
+          config: remoteConfig,
+          ...(options.chatId === undefined ? {} : { chatId: options.chatId }),
           traceId,
+          ...(options.remoteProber === undefined ? {} : { prober: options.remoteProber }),
+        })
+        if (remote.kind === 'found' && remote.relativeDirectory && remote.absoluteDirectory) {
+          recordRemoteRouteHit(remote.relativeDirectory, traceId)
+          return {
+            relativeDirectory: remote.relativeDirectory,
+            absoluteDirectory: remote.absoluteDirectory,
+            region: 'my',
+            ...(remote.remoteDirectory === undefined ? {} : { remoteDirectory: remote.remoteDirectory }),
+            traceId,
+          }
         }
-      }
-      if (remote.kind === 'unavailable') {
-        throw unavailable(remote.reason ?? `马来分析节点暂不可用（trace_id=${traceId}）`)
+        if (remote.kind === 'unavailable') {
+          // 熔断期间且非明确马来工单时，降级返回本地未找到提示，避免马来故障阻断非马来工单提示
+          if (!(remote.circuitOpen && inferredRegion !== 'my')) {
+            const detail = remote.reason ?? `马来分析节点暂不可用（trace_id=${traceId}）`
+            throw unavailable(
+              `深圳本地未找到 ${JSON.stringify(requestedDirectory)}；尝试回落探测失败：${detail}。若为国内工单请确认资料已同步，或加上「区域：深圳」重试`,
+            )
+          }
+        }
       }
     }
     const available = await availableTaskDirectories(root)

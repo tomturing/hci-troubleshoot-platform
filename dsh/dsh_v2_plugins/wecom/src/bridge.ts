@@ -38,6 +38,12 @@ import {
   resolveGroupTaskDirectory,
   stripLeadingBotMention,
 } from './group-task.js'
+import {
+  startRemoteKeepalive,
+  startRemoteMetricsServer,
+  stopRemoteKeepalive,
+  stopRemoteMetricsServer,
+} from './remote-region.js'
 import type { OutboundFile } from './outbound-file.js'
 import { parseQuestionCommand } from './questions.js'
 import { PendingInboundQueue } from './inbound-queue.js'
@@ -303,6 +309,8 @@ export class WeComHarnessBridge {
       return
     }
     wecomDiagnostic('initializing conversation manager')
+    startRemoteKeepalive()
+    startRemoteMetricsServer()
     await this.pendingInbound.initialize()
     const conversationsReady = this.conversations.initialize()
     this.conversationsReady = conversationsReady
@@ -369,6 +377,8 @@ export class WeComHarnessBridge {
   async stop(): Promise<void> {
     if (this.stopping) return
     this.stopping = true
+    stopRemoteKeepalive()
+    stopRemoteMetricsServer()
     this.repairShutdown.abort()
     this.client?.disconnect()
     await Promise.all([this.conversations.dispose(), ...this.repairs])
@@ -650,11 +660,13 @@ export class WeComHarnessBridge {
         await this.sendReply(frame, { text: parsedTask.message, images: [] })
         return
       }
+      const chatName = extractOptionalChatName(message)
       const task = parsedTask.kind === 'task'
         ? {
             ...await resolveGroupTaskDirectory(this.config.cwd, parsedTask.task.directory, {
               ...(parsedTask.task.region === undefined ? {} : { requestedRegion: parsedTask.task.region }),
               chatId: chatTarget(message),
+              ...(chatName === undefined ? {} : { chatName }),
             }),
             ...(parsedTask.task.rulePackage === undefined ? {} : { rulePackage: parsedTask.task.rulePackage }),
             ...(parsedTask.task.responsiblePerson === undefined ? {} : { responsiblePerson: parsedTask.task.responsiblePerson }),
@@ -1669,4 +1681,14 @@ function chunkUtf8(text: string, maxBytes: number): string[] {
 function repairPollIntervalMs(): number {
   const parsed = Number(process.env.HCI_WINDOWS_REPAIR_POLL_INTERVAL_MS ?? 10_000)
   return Number.isSafeInteger(parsed) && parsed >= 1_000 && parsed <= 300_000 ? parsed : 10_000
+}
+
+/** 兼容提取上游消息体可能透传的群名字段（SDK 基础类型未声明但网关可扩展）。 */
+function extractOptionalChatName(message: BaseMessage): string | undefined {
+  const record = message as unknown as Record<string, unknown>
+  for (const key of ['chatname', 'chat_name', 'chatName']) {
+    const val = record[key]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  return undefined
 }

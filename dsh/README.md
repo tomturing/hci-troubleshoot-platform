@@ -86,6 +86,7 @@ header 中的原 cwd，重启恢复不依赖新目录迁移。
 深圳单脑（DSH小智 / DSH小服）支持按需通过共享 OpenSSH 长连接分析马来节点本地解压后的 `/sf/tickets/<工单号>/`（日志不出马来，LLM、WeKnora 与企微连接均留在深圳）。
 
 - **默认关闭，零影响现网**：`DSH_MY_REMOTE_ENABLED` 默认为 `false`（对应 Helm Chart `remoteSsh.enabled: false`）；启用后可通过 `DSH_MY_GROUP_ALLOWLIST` 仅对灰度测试群生效。
-- **路由口径**：两地同时存在同一工单时默认走深圳本地；深圳缺失时自动探测马来；也支持在企微群消息中显式指定 `区域：马来；目录：<工单号>；问题：…`。
-- **防拉黑与可观测性**：复用单一 `ControlMaster` 免密长连接，探测失败自动进入 60s 退避熔断（`DSH_MY_FAILURE_BACKOFF_MS`），所有跨区路由与探测日志均携带唯一 `trace_id`。
+- **路由口径**：两地同时存在同一工单时默认走深圳本地；深圳缺失时根据工单号/群名中的工单号特征精确分流——国内 `Q` 开头工单（`Q\d{8,}`）直接跳过马来探测并提示本地未找到；马来 `GQ` 开头工单（`GQ\d{8,}`）及非标准目录名回落探测马来；回落失败返回“本地未找到 + 马来探测异常”双态归因。也支持显式指定 `区域：马来` 或 `区域：深圳`。
+- **长连接保活、Singleflight 与分级熔断**：支持后台 `ControlMaster` 常驻保活（`DSH_MY_KEEPALIVE_ENABLED=true`，探测超时放宽至 `DSH_MY_PROBE_TIMEOUT_MS=15000`）与异常 socket 自愈；并发探测执行 Singleflight 去重；连续失败达到 `DSH_MY_FAILURE_THRESHOLD=3` 后进入 60s 退避熔断（`DSH_MY_FAILURE_BACKOFF_MS`），熔断期间非明确马来目录静默降级为本地未找到。
+- **可观测性与元数据演进通道**：所有跨区路由与探测日志携带唯一 `trace_id`（`probe_error` 包含 `killed`、`signal`、`exitCode`、`stderr`），支持通过 `DSH_MY_METRICS_PORT` 暴露 Prometheus `/metrics` 指标并配套 `deploy/helm/hci-platform-obs/rules/alert_rules.yml` 告警规则；支持配置 `DSH_MY_METADATA_URL` 切换至轻量 HTTP 元数据探测。
 - **镜像预装**：`dsh/Dockerfile` 已内置 `openssh-client` 并将官方 `@deepseek-ai/dsh-{ssh,fs-ssh,subprocess-ssh,sandbox-ssh}` 预装至 `/opt/dsh-ssh-runtime`，满足只读根文件系统容器零联网启动要求。

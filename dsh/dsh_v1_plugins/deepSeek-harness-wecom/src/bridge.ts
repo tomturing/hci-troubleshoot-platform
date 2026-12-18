@@ -39,6 +39,12 @@ import {
   resolveGroupTaskDirectory,
   stripLeadingBotMention,
 } from './group-task.js'
+import {
+  startRemoteKeepalive,
+  startRemoteMetricsServer,
+  stopRemoteKeepalive,
+  stopRemoteMetricsServer,
+} from './remote-region.js'
 import type { OutboundFile } from './outbound-file.js'
 import { parseQuestionCommand } from './questions.js'
 import { chatTarget, SeenMessageIds, truncateUtf8, withTimeout } from './util.js'
@@ -204,6 +210,8 @@ export class WeComHarnessBridge {
       return
     }
     wecomDiagnostic('initializing conversation manager')
+    startRemoteKeepalive()
+    startRemoteMetricsServer()
     const conversationsReady = this.conversations.initialize()
     this.conversationsReady = conversationsReady
     const client = this.createClient(secret)
@@ -267,6 +275,8 @@ export class WeComHarnessBridge {
   async stop(): Promise<void> {
     if (this.stopping) return
     this.stopping = true
+    stopRemoteKeepalive()
+    stopRemoteMetricsServer()
     this.client?.disconnect()
     await this.conversations.dispose()
   }
@@ -526,11 +536,13 @@ export class WeComHarnessBridge {
         await this.sendReply(frame, { text: parsedTask.message, images: [] })
         return
       }
+      const chatName = extractOptionalChatName(message)
       const task = parsedTask.kind === 'task'
         ? {
             ...await resolveGroupTaskDirectory(this.config.cwd, parsedTask.task.directory, {
               ...(parsedTask.task.region === undefined ? {} : { requestedRegion: parsedTask.task.region }),
               chatId: chatTarget(message),
+              ...(chatName === undefined ? {} : { chatName }),
             }),
             ...(parsedTask.task.rulePackage === undefined ? {} : { rulePackage: parsedTask.task.rulePackage }),
             ...(parsedTask.task.responsiblePerson === undefined ? {} : { responsiblePerson: parsedTask.task.responsiblePerson }),
@@ -1121,4 +1133,14 @@ function imageFilename(mediaType: string): string {
   if (mediaType === 'image/gif') return 'image.gif'
   if (mediaType === 'image/webp') return 'image.webp'
   return 'image.png'
+}
+
+/** 兼容提取上游消息体可能透传的群名字段（SDK 基础类型未声明但网关可扩展）。 */
+function extractOptionalChatName(message: BaseMessage): string | undefined {
+  const record = message as unknown as Record<string, unknown>
+  for (const key of ['chatname', 'chat_name', 'chatName']) {
+    const val = record[key]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  return undefined
 }
