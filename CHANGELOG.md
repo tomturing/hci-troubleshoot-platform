@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.41.0](https://github.com/tomturing/hci-troubleshoot-platform/compare/v2.40.0...v2.41.0) (2026-12-18)
+
+
+### ✨ 新功能
+
+* **dsh:** 跨区域马来节点路由加固、SSH长连接保活与可观测性增强 ([#1883](https://github.com/tomturing/hci-troubleshoot-platform/issues/1883)) ([9fbf576](https://github.com/tomturing/hci-troubleshoot-platform/commit/9fbf57669ac5b939827e4675b9192fcba724e9ef))
+
+
+### 🐛 Bug 修复
+
+* **log-server:** 5888 文件名校验提示不暴露具体位数规则 ([#1881](https://github.com/tomturing/hci-troubleshoot-platform/issues/1881)) ([b19ff5b](https://github.com/tomturing/hci-troubleshoot-platform/commit/b19ff5bad782df882519b7d003de804be9cbbf76))
+
 ## [2.40.0](https://github.com/tomturing/hci-troubleshoot-platform/compare/v2.39.0...v2.40.0) (2026-12-18)
 
 
