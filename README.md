@@ -253,6 +253,7 @@ HCI 环境 AI 故障诊断平台。微服务架构 + S0-S6 六阶段诊断状态
 - **会话鉴权**：DSH 无匿名模式，进入必须携带一次性 launch token；该 token 由 api-gateway 的 `GET /api/dsh/launch`（`require_admin`）代持下发，admin-ui 仅用于 iframe 内嵌。token 每次 DSH 进程启动都会变化，故接口不缓存、实时拉取。
 - **已知边界**：NetworkPolicy 默认关闭（当前 CNI 为 k3s 默认 flannel，不强制执行，开启只会制造假象）；客户日志为 `hostPath` 只读挂载，仅在当前单节点拓扑下有效；DSH 保留完整 Agent 能力（shell / ssh / computer-use），启用前须完成 LLM 凭证 Secret 配置。
 - **离线格式能力（2026-12-15）**：DSH 受控工具新增 EVTX、ETL、ProcMon XML 的固定离线解析 Worker，结果进入 E 证据账本并接受 `hci_finalize` 来源复核；规则包中的 VDI skill 继续保持纯 Markdown，不携带分析脚本。实现、依赖锁定与测试见 [Windows 离线解析器](dsh/offline-tools/windows-log-tools/README.md)。
+- **跨区域（深圳/马来）路由与元数据探测闭环（2026-12-18）**：DSH 企微桥接插件支持按工单号/群名精确识别 `GQ`（马来）与 `Q`（国内）工单并分流，国内 `Q` 单跳过马来探测；支持 `ControlMaster` 后台保活、Singleflight 并发去重、连续失败分级熔断及 Prometheus 指标暴露；`backend/log-server` 新增全局 Bearer 鉴权的只读 `GET /tickets/exists` 端点，供配置 `DSH_MY_METADATA_URL` 后实现毫秒级目录存在性探测。详见 [DSH 说明](dsh/README.md)。
   详见 [需求](docs/requirement/events/2026-10-22-DSH诊断集成.md)、[方案](docs/solution/events/2026-10-22-DSH诊断集成.md)、[任务](docs/task/events/2026-10-22-DSH诊断集成.md)。
 
 ### 可观测性与日志治理（2026-09-20）
