@@ -108,3 +108,46 @@ func TestStreamEvidenceMetricsSkipsWhenDisabled(t *testing.T) {
 		t.Fatalf("未开启时不应产生样本，实际 %d 条", len(got))
 	}
 }
+
+// TestStreamEvidenceMetricsUploadDoesNotCountPulledBytes 回归 Q2026121800393：
+// 旧实现 done = PulledBytes + UploadedParts*ChunkSize，拉取一完成就把上传进度顶满
+// bytes_total，界面出现「100% + 停滞 + 速率空」的假完成，而平台实收仅 9/483 片。
+// 第一性原理：上传段的字节数只能是本段真实落盘的分片字节，不能混入已拉取字节。
+func TestStreamEvidenceMetricsUploadDoesNotCountPulledBytes(t *testing.T) {
+	capture := &captureTransfer{enabled: true}
+	evidence.SetTransfer(capture)
+	t.Cleanup(evidence.ResetTransfer)
+
+	runner := &deliveryRunner{jobs: map[string]*deliveryJob{}}
+	job := &deliveryJob{
+		TaskID:        "task-upload-metrics",
+		Phase:         phaseUploading,
+		SourceSize:    1000,
+		PulledBytes:   1000, // 拉取已完成
+		ChunkSize:     100,
+		UploadedParts: []int{1}, // 只上传了 1 片
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2300*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		runner.streamEvidenceMetrics(ctx, job)
+		close(done)
+	}()
+	<-done
+
+	bodies := capture.samples()
+	if len(bodies) == 0 {
+		t.Fatal("上传阶段至少要上报一个样本")
+	}
+	first := bodies[0]
+	if first.Stage != "uploading" {
+		t.Fatalf("阶段应为 uploading，实际 %s", first.Stage)
+	}
+	if first.BytesDone != 100 {
+		t.Fatalf("上传进度只能是本段落盘的 1 片=100 字节，不得混入已拉取的 1000 字节，实际 %d", first.BytesDone)
+	}
+	if first.Percent == nil || *first.Percent != 10 {
+		t.Fatalf("百分比应为 10%%（1/10），实际 %+v", first.Percent)
+	}
+}

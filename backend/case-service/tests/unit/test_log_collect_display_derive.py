@@ -1197,3 +1197,91 @@ class TestUploadFailureAttribution:
         assert display["fault_attribution"]["code"] == "LC-ACLI-005"
         s5 = next(stage for stage in display["stages"] if stage["key"] == "S5")
         assert s5["status"] == "failed"
+
+
+class TestAuthoritativeUploadProgress:
+    """Q2026121800393：桥把已拉取字节计入上传进度，派生层必须按平台实收分片纠正。
+
+    第一性原理：上传阶段「传了多少」只有接收方（平台 data 面）能证实；桥侧
+    bytes_done 混入拉取字节，拉取一完成就顶满 total，造成「100% + 停滞 + 速率空」
+    的假完成。两个缺陷（进度口径 / 状态语义）都由此同源派生。
+    """
+
+    METRIC = {
+        # 桥侧样本：拉取完成后 done 被拉满，rate 空、stalled=true。
+        "stage": "uploading",
+        "bytes_done": 4_044_913_577,
+        "bytes_total": 4_044_913_577,
+        "percent": 100.0,
+        "rate_bps": None,
+        "stalled": True,
+        "source": "bridge",
+        "created_at": NOW - timedelta(seconds=180),
+    }
+
+    @staticmethod
+    def _task(uploaded: int, *, delivery_status: str = "queued") -> dict:
+        return make_task(
+            status="completed",  # 采集完成，交付仍在进行
+            progress=100,
+            delivery_status=delivery_status,
+            archive_size=4_044_913_577,
+            detail={
+                "upload_progress": {
+                    "uploaded": uploaded,
+                    "total": 483,
+                    "chunk_size": 8 * 1024 * 1024,
+                    "last_part": uploaded,
+                }
+            },
+        )
+
+    def test_upload_percent_uses_platform_parts_not_bridge_bytes(self):
+        payload = derive(self._task(uploaded=9), metrics=self.METRIC, now=NOW)
+        transfer = payload["transfer"]
+
+        assert transfer["progress_source"] == "platform_parts"
+        # 9/483 ≈ 1.86%，而不是桥侧上报的 100%。
+        assert transfer["percent"] == round(9 * 100.0 / 483, 2)
+        assert transfer["bytes_done"] == 9 * 8 * 1024 * 1024
+        # 有分片落盘即证明链路在推进，桥侧的满格停滞不再作为停滞证据。
+        assert transfer["stalled"] is False
+        assert transfer["stalled_seconds"] is None
+        assert transfer["rate_bps"] is None
+
+    def test_progress_percent_fills_delivery_band_instead_of_dash(self):
+        """采集完成 + 交付进行中不该显示「合成进度 —」，用交付段进度填充。"""
+        payload = derive(self._task(uploaded=9), metrics=self.METRIC, now=NOW)
+        display = payload["display"]
+
+        assert display["phase"] == "settled"
+        assert display["conclusion"] == "unfinished"
+        # 9/483 → 60 + 1.86%×30 ≈ 60.6，不是 None（—），也不是 100。
+        assert display["progress_percent"] is not None
+        assert 60 <= display["progress_percent"] < 70
+
+    def test_full_delivery_progress_reaches_delivery_band_end(self):
+        payload = derive(self._task(uploaded=483), metrics=self.METRIC, now=NOW)
+        assert payload["transfer"]["percent"] == 100.0
+        assert payload["display"]["progress_percent"] == 90
+
+    def test_zero_uploaded_still_corrected_not_fake_full(self):
+        """一片未收也不能显示满格：如实报 0%，交给零字节停滞判据收敛。"""
+        payload = derive(self._task(uploaded=0), metrics=self.METRIC, now=NOW)
+        transfer = payload["transfer"]
+        assert transfer["progress_source"] == "platform_parts"
+        assert transfer["percent"] == 0.0
+        assert transfer["stalled"] is False
+
+    def test_no_authoritative_parts_keeps_bridge_sample(self):
+        """老 bridge / P1 直传没有分片契约时保持原样本，不伪造 0%。"""
+        task = make_task(
+            status="completed",
+            delivery_status="queued",
+            archive_size=4_044_913_577,
+            detail={},
+        )
+        payload = derive(task, metrics=self.METRIC, now=NOW)
+        transfer = payload["transfer"]
+        assert transfer["progress_source"] is None
+        assert transfer["percent"] == 100.0

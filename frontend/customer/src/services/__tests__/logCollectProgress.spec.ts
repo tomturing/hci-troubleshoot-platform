@@ -6,6 +6,7 @@ import {
   computeOverallPercent,
   describeDirectUpload,
   formatByteCount,
+  isDirectDeliveryForDisplay,
 } from '../logCollectProgress'
 
 /**
@@ -120,5 +121,34 @@ describe('formatByteCount 进度文案口径', () => {
     expect(formatByteCount(2.5 * 1024 * 1024 * 1024)).toBe('2.5 GB')
     expect(formatByteCount(150 * 1024 * 1024 * 1024)).toBe('150 GB')
     expect(formatByteCount(undefined)).toBe('0 字节')
+  })
+})
+
+/**
+ * Q2026121800393：P1 失败自动降级 P2 后 upload_mode 已改写为 bridge_relay，
+ * 但 remote_url 仍在。单看 remote_url 会把 P2 任务误判成直传，进度条按 P2
+ * 分段（75%）、文案却走 P1「正在发送到日志服务器：失败」，同屏自相矛盾。
+ * 进度与文案必须共用同一判据：平台拿到分片即 P2 铁证。
+ */
+describe('isDirectDeliveryForDisplay 交付路径判据', () => {
+  it('纯 P1 直传（无平台分片）判为直传', () => {
+    expect(isDirectDeliveryForDisplay('acli_direct', true, 0)).toBe(true)
+  })
+
+  it('残留 remote_url 但已有平台分片时判为 P2，不再误报 P1 失败', () => {
+    expect(isDirectDeliveryForDisplay('bridge_relay', true, 9)).toBe(false)
+  })
+
+  it('upload_mode 已改写为 P2 且无分片时也判为 P2', () => {
+    expect(isDirectDeliveryForDisplay('bridge_relay', false, 0)).toBe(false)
+  })
+
+  it('老记录缺 upload_mode、仅靠 remote_url 兜底时仍判直传', () => {
+    expect(isDirectDeliveryForDisplay(undefined, true, 0)).toBe(true)
+  })
+
+  it('partCount 为 null/undefined 时按无分片处理，不误伤直传', () => {
+    expect(isDirectDeliveryForDisplay('acli_direct', false, null)).toBe(true)
+    expect(isDirectDeliveryForDisplay('acli_direct', false, undefined)).toBe(true)
   })
 })
