@@ -216,6 +216,8 @@ _SELECT = f"""
            t.integrity_state, t.detail -> 'p1_archive_check' AS archive_check,
            t.archive_path, t.archive_sha256, t.acli_version, t.arch,
            t.modules, t.spc_slots, t.custom_scenario_id, t.custom_scenario_revision, t.script_codes,
+           t.date_from, t.date_to, t.ips, t.extra_paths, t.remote_url,
+           t.task_source, t.created_by, t.path_count, t.preflight_missing,
            {_EVIDENCE_DETAIL} AS detail,
            t.error_code, t.error_message, t.trace_id,
            -- delivery_started_at 是「零字节存活了多久」的唯一时间基准。管理端
@@ -270,6 +272,9 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
     row["modules"] = modules if modules is not None else []
     row["spc_slots"] = _coerce_str_list(row.get("spc_slots"))
     row["script_codes"] = _coerce_str_list(row.get("script_codes"))
+    row["ips"] = _coerce_str_list(row.get("ips"))
+    row["extra_paths"] = _coerce_str_list(row.get("extra_paths"))
+    row["preflight_missing"] = _coerce_str_list(row.get("preflight_missing"))
     return row
 
 
@@ -876,7 +881,11 @@ async def admin_task_detail(task_id: UUID) -> AdminLogCollectTaskDetail:
                    'spc_hosts', t.detail -> 'spc_hosts',
                    'error_code_derivation', t.detail -> 'error_code_derivation',
                    'create_output', t.detail -> 'create_output',
-                   'write_audit', t.detail -> 'write_audit'
+                   'write_audit', t.detail -> 'write_audit',
+                   'hci_version', t.detail -> 'hci_version',
+                   'scenario', t.detail -> 'scenario',
+                   'params_note', t.detail -> 'params_note',
+                   'collection_window_unknown', t.detail -> 'collection_window_unknown'
                )) AS extra
            FROM log_collect_task t WHERE t.task_id = :task_id""",
         {"task_id": str(task_id)},
@@ -886,6 +895,13 @@ async def admin_task_detail(task_id: UUID) -> AdminLogCollectTaskDetail:
         **dict(row.get("detail") or {}),
         **(extra if isinstance(extra, Mapping) else {}),
     }
+    if item.custom_scenario_id is not None:
+        scenario_rows = await _fetch(
+            "SELECT name FROM log_collect_custom_scenario WHERE scenario_id = :scenario_id",
+            {"scenario_id": str(item.custom_scenario_id)},
+        )
+        if scenario_rows and scenario_rows[0].get("name"):
+            item.custom_scenario_name = str(scenario_rows[0]["name"])
     item.display = payload.display
     item.artifact = payload.artifact
     item.transfer = payload.transfer

@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
@@ -141,7 +141,18 @@ class AdminLogCollectTaskDetail(AdminLogCollectTaskItem):
     spc_slots: list[str] | None = None
     custom_scenario_id: UUID | None = None
     custom_scenario_revision: int | None = None
+    custom_scenario_name: str | None = None
     script_codes: list[str] | None = None
+    # 与 customer-ui 表单一一对应的客户下发参数：让管理端能完整还原客户当时怎么选的。
+    date_from: date | None = None
+    date_to: date | None = None
+    ips: list[str] | None = None
+    extra_paths: list[str] | None = None
+    remote_url: str | None = None
+    task_source: str | None = None
+    created_by: str | None = None
+    path_count: int | None = None
+    preflight_missing: list[str] | None = None
 
 
 class TransferMetricsResponse(BaseModel):

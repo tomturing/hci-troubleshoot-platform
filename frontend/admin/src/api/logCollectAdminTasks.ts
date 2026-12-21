@@ -245,7 +245,18 @@ export interface AdminTaskDetail extends AdminLogCollectTask {
   spc_slots?: string[] | null
   custom_scenario_id?: string | null
   custom_scenario_revision?: number | null
+  custom_scenario_name?: string | null
   script_codes?: string[] | null
+  /** 与 customer-ui 表单一一对应的客户下发参数。 */
+  date_from?: string | null
+  date_to?: string | null
+  ips?: string[] | null
+  extra_paths?: string[] | null
+  remote_url?: string | null
+  task_source?: string | null
+  created_by?: string | null
+  path_count?: number | null
+  preflight_missing?: string[] | null
 }
 
 export interface AdminTaskList {
