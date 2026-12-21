@@ -246,6 +246,35 @@ class TestCreateTask:
         # P1：参数快照随任务落库，重试才有可重放的依据。
         assert task.detail["request"]["upload_mode"] == task.upload_mode
 
+    async def test_hci_version_persisted_into_detail(self, service, mock_repo):
+        """HCI 版本必须随任务落库，且与 acli 版本独立。
+
+        日志收集工单不走 SSH 建单流程，环境表往往没有 cluster 记录；
+        任务 detail 是版本的第二份证据，避免环境写入失败后版本彻底丢失。
+        """
+        mock_repo.get_active_by_case = AsyncMock(return_value=None)
+        mock_repo.create = AsyncMock(return_value=MagicMock(spec=LogCollectTask))
+
+        await service.create_task(
+            make_payload(hci_version="6.11.1_R1", acli_version=None, arch="x86_64"),
+            "client-1",
+        )
+
+        task = mock_repo.create.await_args.args[0]
+        assert task.detail["hci_version"] == "6.11.1_R1"
+        assert task.arch == "x86_64"
+        assert task.detail["request"]["upload_mode"] == task.upload_mode
+
+    async def test_detail_without_hci_version_has_no_key(self, service, mock_repo):
+        """没探测到版本时不写空键，避免展示层把空串当成已采集。"""
+        mock_repo.get_active_by_case = AsyncMock(return_value=None)
+        mock_repo.create = AsyncMock(return_value=MagicMock(spec=LogCollectTask))
+
+        await service.create_task(make_payload(), "client-1")
+
+        task = mock_repo.create.await_args.args[0]
+        assert "hci_version" not in task.detail
+
     async def test_detail_without_baseline_has_no_fake_fingerprint(self, service, mock_repo):
         """没有基线时不写入假指纹，前端据此退化为"按节点态为准"。
 

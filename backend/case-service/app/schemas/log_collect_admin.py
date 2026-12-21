@@ -136,6 +136,12 @@ class AdminLogCollectTaskDetail(AdminLogCollectTaskItem):
     acli_version: str | None = None
     arch: str | None = None
     integrity_state: str = "unverified"
+    # 收集专项与场景/脚本快照：库表已落盘，管理端详情只读透出以便排障回溯。
+    modules: list[str] = Field(default_factory=list)
+    spc_slots: list[str] | None = None
+    custom_scenario_id: UUID | None = None
+    custom_scenario_revision: int | None = None
+    script_codes: list[str] | None = None
 
 
 class TransferMetricsResponse(BaseModel):

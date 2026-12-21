@@ -215,6 +215,7 @@ _SELECT = f"""
            t.delivery_status, t.relay_status, t.relay_upload_id,
            t.integrity_state, t.detail -> 'p1_archive_check' AS archive_check,
            t.archive_path, t.archive_sha256, t.acli_version, t.arch,
+           t.modules, t.spc_slots, t.custom_scenario_id, t.custom_scenario_revision, t.script_codes,
            {_EVIDENCE_DETAIL} AS detail,
            t.error_code, t.error_message, t.trace_id,
            -- delivery_started_at 是「零字节存活了多久」的唯一时间基准。管理端
@@ -250,11 +251,25 @@ def _coerce_json(value: Any) -> Any:
     return value
 
 
+def _coerce_str_list(value: Any) -> list[str] | None:
+    """将 JSONB / text[] 字段归一化为字符串列表；缺失返回 None。"""
+    parsed = _coerce_json(value)
+    if parsed is None:
+        return None
+    if isinstance(parsed, list | tuple):
+        return [str(item) for item in parsed if item is not None and str(item).strip()]
+    return None
+
+
 def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
     detail = _coerce_json(row.get("detail"))
     row["detail"] = dict(detail) if isinstance(detail, Mapping) else {}
     check = _coerce_json(row.get("archive_check"))
     row["archive_check"] = dict(check) if isinstance(check, Mapping) else None
+    modules = _coerce_str_list(row.get("modules"))
+    row["modules"] = modules if modules is not None else []
+    row["spc_slots"] = _coerce_str_list(row.get("spc_slots"))
+    row["script_codes"] = _coerce_str_list(row.get("script_codes"))
     return row
 
 

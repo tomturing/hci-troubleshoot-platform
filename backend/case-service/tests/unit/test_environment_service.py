@@ -365,3 +365,44 @@ class TestUpsertEnvironment:
         mock_repository.upsert_by_case_and_type.assert_called_once()
         call_args = mock_repository.upsert_by_case_and_type.call_args
         assert call_args.kwargs["collected_at"] is None
+
+
+class TestMergeClusterField:
+    """merge_cluster_field：只补单个实测字段，不得覆盖既有集群事实。
+
+    背景：日志收集工单不走 SSH 建单流程，环境表长期 0 行，管理端「版本架构」
+    只剩架构；补采 HCI 版本时必须能在空表上建记录，又不能抹掉已有字段。
+    """
+
+    async def test_creates_record_when_missing(self, service, mock_repository, mock_environment):
+        mock_repository.get_by_case_and_type.return_value = None
+        mock_repository.upsert_by_case_and_type.return_value = (mock_environment, True)
+
+        result = await service.merge_cluster_field("Q2026042000001", "hci_version", "6.11.1_R1")
+
+        assert result.case_id == "Q2026042000001"
+        kwargs = mock_repository.upsert_by_case_and_type.call_args.kwargs
+        assert kwargs["env_type"] == EnvType.CLUSTER.value
+        assert kwargs["env_data"] == {"hci_version": "6.11.1_R1"}
+
+    async def test_merges_without_dropping_existing_fields(self, service, mock_repository, mock_environment):
+        existing = MagicMock()
+        existing.env_data = {"hci_version": "6.10.0", "name": "prod-hci", "mcastaddr": "239.1.1.1"}
+        mock_repository.get_by_case_and_type.return_value = existing
+        mock_repository.upsert_by_case_and_type.return_value = (mock_environment, False)
+
+        await service.merge_cluster_field("Q2026042000001", "hci_version", "6.11.1_R1")
+
+        env_data = mock_repository.upsert_by_case_and_type.call_args.kwargs["env_data"]
+        assert env_data["hci_version"] == "6.11.1_R1"
+        assert env_data["name"] == "prod-hci"
+        assert env_data["mcastaddr"] == "239.1.1.1"
+
+    async def test_same_value_is_idempotent(self, service, mock_repository, mock_environment):
+        mock_environment.env_data = {"hci_version": "6.11.1_R1"}
+        mock_repository.get_by_case_and_type.return_value = mock_environment
+
+        await service.merge_cluster_field("Q2026042000001", "hci_version", "6.11.1_R1")
+
+        mock_repository.upsert_by_case_and_type.assert_not_called()
+
