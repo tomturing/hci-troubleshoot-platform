@@ -922,11 +922,11 @@ async def host_results(task_id: UUID) -> HostResultResponse:
         SELECT extra -> 'hosts' AS hosts, created_at
         FROM bridge_execution_logs
         WHERE event = 'log_collect.host_results'
-          AND extra ->> 'task_id' = :task_id
+          AND (extra ->> 'task_id' = :task_id OR trace_id = :lc_trace_id)
         ORDER BY created_at DESC, seq DESC
         LIMIT 1
         """,
-        {"task_id": str(task_id)},
+        {"task_id": str(task_id), "lc_trace_id": f"lc-{task_id}"},
     )
     if not rows:
         return HostResultResponse(task_id=task_id)

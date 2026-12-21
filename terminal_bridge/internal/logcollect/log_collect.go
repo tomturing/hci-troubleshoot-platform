@@ -621,8 +621,9 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 		// 逐台明细是 acli 进度原文里已解析好的事实，只落桥日志即可供管理端回读；
 		// 无需证据票据，也不依赖数据面端点（那类端点只承载需要票据的四类证据）。
 		if progress.NodeState == "completed" && len(progress.Hosts) > 0 && markHostResultsReported(msg.ExecID) {
-			evidence.Emit("INFO", "log_collect.host_results", "日志收集逐台明细", traceID, msg.CaseID, msg.NodeIP, cui,
-				logCollectHostResultExtra(progress.Hosts))
+			hostExtra := logCollectHostResultExtra(progress.Hosts)
+			hostExtra["task_id"] = msg.ExecID
+			evidence.Emit("INFO", "log_collect.host_results", "日志收集逐台明细", traceID, msg.CaseID, msg.NodeIP, cui, hostExtra)
 		}
 		if progress.NodeState == "completed" {
 			// 终态 zip 中央目录探测仍在此处（有 probePath/ArchiveSize 局部变量）；
