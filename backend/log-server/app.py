@@ -1315,8 +1315,13 @@ def init_upload():
             if form_sha256 and not re.fullmatch(r'[0-9a-f]{64}', form_sha256):
                 return jsonify({'error': 'Invalid sha256'}), 400
             declared_sha256 = form_sha256
+            # Web 手动上传（已通过滑块验证）：免弹窗直接允许上传不同内容的新包，
+            # 落盘时由 process_upload.py 将旧规范名自动改名加时间戳保留，新包占规范名；
+            # 内容完全相同（sha256 一致）仍由下方 find_duplicate() 拦截，除非显式传 force=1。
+            # 票据模式（上方 claims 分支）不受影响，仍严格要求 perm 显式授予 force。
+            is_web_manual = getattr(g, 'auth_source', None) == 'web_manual'
             force = force_requested
-            permissions = ['upload', 'force'] if force else ['upload']
+            permissions = ['upload', 'force'] if (force or is_web_manual) else ['upload']
 
         # 客户端结构预检结论（2026-12-01）：上传页在传输前先看 zip 尾部是否闭合，
         # 本服务才是权威判据（收尾 verify_zip_archive）。这里只做留痕，不据此放行
@@ -1353,6 +1358,36 @@ def init_upload():
                     'stored_name': hit['stored_name'],
                     'size': hit['size'],
                     'mtime': hit['mtime'],
+                }), 409
+
+        # 覆盖门禁前置（避免无 force 权限的请求白传全部分片后才在 process_upload.py 拒收）：
+        # 同内容重复已由上方 find_duplicate 返回 duplicate_archive；这里拦截规范名已存在
+        # 且会话未获 force/覆盖授权的情况。process_upload.py 仍保留同名检查做并发兜底。
+        if 'force' not in permissions:
+            case_dir = os.path.join(UPLOAD_FOLDER, filename[: -len('.zip')])
+            canonical_path = os.path.join(case_dir, filename)
+            if os.path.exists(canonical_path):
+                try:
+                    st = os.stat(canonical_path)
+                    existing_size = st.st_size
+                    existing_mtime = st.st_mtime
+                except OSError:
+                    existing_size = None
+                    existing_mtime = None
+                _log_guard(
+                    'replace_not_permitted',
+                    file=filename,
+                    source=_resolve_upload_source(),
+                    reason='canonical_exists',
+                    existing_size=existing_size,
+                    metric='replace_reject_total',
+                )
+                return jsonify({
+                    'error': 'replace_not_permitted',
+                    'reason': 'canonical_exists',
+                    'stored_name': filename,
+                    'size': existing_size,
+                    'mtime': existing_mtime,
                 }), 409
 
         client_mtime = (request.form.get('client_mtime') or '').strip() or None
