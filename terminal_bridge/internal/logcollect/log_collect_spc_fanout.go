@@ -635,6 +635,11 @@ func SpcNodeList(s *sshx.SSHSession, ctx context.Context) []logCollectHostOption
 	return cluster.NodeList(s, ctx)
 }
 
+// SpcNodeListDetailed 取集群节点清单并保留失败细分原因，供 LC-SPC-012 透出真实根因。
+func SpcNodeListDetailed(s *sshx.SSHSession, ctx context.Context) ([]logCollectHostOption, string, string) {
+	return cluster.NodeListDetailed(s, ctx)
+}
+
 // SpcLocalAddresses 探测本机 IPv4；探测失败返回空集合（等价于全部走 ssh）。
 func SpcLocalAddresses(s *sshx.SSHSession, ctx context.Context) map[string]bool {
 	return cluster.LocalAddresses(s, ctx)
@@ -729,12 +734,25 @@ func prepareSpcScenario(b *session.Hub, ctx context.Context, s *sshx.SSHSession,
 	spec.TaskID = taskID
 
 	var hosts []logCollectHostOption
+	var hostsErrType, hostsErrDetail string
 	if value := strings.TrimSpace(msg.IPs); value == "" || strings.EqualFold(value, "all") {
-		hosts = SpcNodeList(s, ctx)
+		hosts, hostsErrType, hostsErrDetail = SpcNodeListDetailed(s, ctx)
 	}
 	targets, all, err := spcTargetSet(msg.IPs, hosts)
 	if err != nil {
-		return nil, &spcRejection{ErrType: spcTargetErrType(err, "spc_hosts_unknown"), Message: err.Error()}
+		errType := spcTargetErrType(err, "spc_hosts_unknown")
+		errMsg := err.Error()
+		if errType == "spc_hosts_unknown" && hostsErrDetail != "" {
+			errMsg = fmt.Sprintf("节点清单获取失败（%s），无法确定要写哪些节点", hostsErrDetail)
+		}
+		if errType == "spc_hosts_unknown" && hostsErrType != "" {
+			evidence.Emit("WARN", "log_collect.spc_hosts_detail", "展开全部节点失败细分原因", traceID, msg.CaseID, msg.NodeIP, customUI, map[string]any{
+				"task_id":          taskID,
+				"hosts_error_type": hostsErrType,
+				"hosts_error":      hostsErrDetail,
+			})
+		}
+		return nil, &spcRejection{ErrType: errType, Message: errMsg}
 	}
 
 	state := &spcTaskState{

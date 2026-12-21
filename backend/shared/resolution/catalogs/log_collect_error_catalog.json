@@ -478,8 +478,8 @@
       "owner": "customer",
       "retryable": "manual",
       "http_status": 200,
-      "user_hint": "任务已下发，但节点上始终没有建立采集任务，通常是节点 acli 版本与所选专项不匹配。",
-      "ops_hint": "核对节点 acli 版本与所选专项（完整节点输出见任务详情 create_output）；用内置专项做 A/B 对照后重试。不要按任务 ID 不存在处理。"
+      "user_hint": "任务已下发，但节点上始终没有建立采集任务；可能是节点采集脚本 sfd_main.py 启动后静默退出（未写出日志/进度），也可能是节点 acli 版本与所选专项不匹配。",
+      "ops_hint": "先排查节点采集脚本 sfd_main.py 静默退出（如 ssh localhost:25022 Connection refused、/cfs_ro/.members 不存在、collection_log.log 为 0 字节），再核对节点 acli 版本与所选专项（完整节点输出见任务详情 create_output）。不要按任务 ID 不存在处理。"
     },
     {
       "code": "LC-PLUGIN-016",
@@ -698,7 +698,7 @@
       "owner": "customer",
       "retryable": "manual",
       "http_status": 507,
-      "user_hint": "日志包需要先落到本机临时目录再上传，当前可用空间不足；请清理临时文件后重试，无需重新采集。",
+      "user_hint": "日志包需要先落到本机临时目录再上传，当前可用空间不足（即使节点侧采集已完成，本地副本也尚未写入）；请清理临时文件后点「上传到平台」重试，无需重新采集。",
       "ops_hint": "P2 中转副本默认位于 %TEMP%/hci-log-collect（Windows: C:\\Users\\<user>\\AppData\\Local\\Temp\\hci-log-collect）。清理历史 zip 后重试；bridge 侧 delivery.job_finished 会带 need/free/path。"
     },
     {

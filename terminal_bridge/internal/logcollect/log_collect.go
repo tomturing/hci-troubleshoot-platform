@@ -414,7 +414,7 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 				// 用 015 而不是 008：008 是"查询了一个不存在的任务"，本场景是
 				// "下发之后节点根本没建立"，处置动作不同（核对 acli 版本/专项 vs 核对任务 ID）。
 				code = logcontract.ErrPlugCreateNotEstablished
-				failure = "任务下发后节点未建立采集任务（acli 退出码为 0，但 progress 持续报告任务不存在）；请核对节点 acli 版本与所选专项，完整节点输出见任务详情"
+				failure = "任务下发后节点未建立采集任务（acli 退出码为 0，但 progress 持续报告任务不存在）；可能是节点采集脚本 sfd_main.py 启动后静默退出（检查 collection_log.log 是否为空及 localhost:25022 / /cfs_ro/.members），也可能是节点 acli 版本与所选专项不匹配，完整节点输出见任务详情"
 			default:
 				// 结果未知：不替节点下失败结论，保持 ok 并留痕，由前端有界等待兜底。
 				outcome = "ok"
