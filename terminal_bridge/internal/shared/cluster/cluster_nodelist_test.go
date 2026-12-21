@@ -28,7 +28,7 @@ func TestNodeListDetailed(t *testing.T) {
 	}{
 		{
 			name:      "正常返回节点列表",
-			runner:    stubPtyRunner{output: `[{"ip":"10.0.0.1","name":"n1"},{"ip":"10.0.0.2","name":"n2"}]`},
+			runner:    stubPtyRunner{output: `{"data":[{"ip":"10.0.0.1","name":"n1"},{"ip":"10.0.0.2","name":"n2"}]}`},
 			wantType:  "",
 			wantCount: 2,
 		},
@@ -52,7 +52,7 @@ func TestNodeListDetailed(t *testing.T) {
 		},
 		{
 			name:       "空清单",
-			runner:     stubPtyRunner{output: "[]"},
+			runner:     stubPtyRunner{output: `{"data":[]}`},
 			wantType:   "spc_hosts_empty_output",
 			wantSubstr: "空清单",
 		},

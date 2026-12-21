@@ -184,7 +184,7 @@ func NodeListDetailed(r remote.PtyRunner, ctx context.Context) ([]models.NodeOpt
 		return nil, "spc_hosts_command_failed", summarizeNodeListFailure(output, exitCode, err)
 	}
 	trimmed := strings.TrimSpace(output)
-	if trimmed == "" || trimmed == "[]" {
+	if trimmed == "" || trimmed == "[]" || (findNodeListPayload(trimmed) != nil && len(findNodeListPayload(trimmed).Data) == 0) {
 		return nil, "spc_hosts_empty_output", "acli platform node list 返回空清单"
 	}
 	return nil, "spc_hosts_invalid_output", summarizeNodeListInvalidOutput(trimmed)
