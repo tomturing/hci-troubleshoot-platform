@@ -870,7 +870,8 @@ async def test_host_results_reads_bridge_payload_without_fabrication(monkeypatch
 
     async def fake_fetch(sql, params):
         assert "log_collect.host_results" in sql
-        assert params == {"task_id": str(task_id)}
+        assert "trace_id = :lc_trace_id" in sql
+        assert params == {"task_id": str(task_id), "lc_trace_id": f"lc-{task_id}"}
         return [
             {
                 "hosts": [
