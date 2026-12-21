@@ -3617,6 +3617,71 @@ it('交付 queued 且平台已收到分片时，显示真实片数与停滞提�
     wrapper.unmount()
   })
 
+  /**
+   * 回归：HCI 版本必须由节点版本文件给出，不能依赖 acli ——
+   * 管理端详情过去只剩架构，就是因为版本只在 acli 可用时才采集。
+   */
+  it('HCI 版本随探测结果落库，与 acli 版本各自独立', async () => {
+    mockStore.sshConnectionState = 'connected'
+    mockStore.sshCurrentConfig = { host: '172.28.25.1', port: 22, username: 'root' }
+    const created = taskFixture({ status: 'pending', progress: 0, finished_at: null, archive_path: null })
+    vi.mocked(logCollectApi.createTask).mockResolvedValue(created)
+    vi.mocked(logCollectApi.patchTask).mockResolvedValue({ ...created, status: 'collecting' })
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'probe',
+        status: 'ok',
+        log_data: {
+          architecture: 'x86_64',
+          hci_version: '6.11.1_R1',
+          acli_installed: true,
+          acli_version: '1.0.1',
+          available_mb: 20480,
+          log_server_reachable: false,
+          http_code: 0,
+          catalog_source: 'acli_help',
+          modules: [{ value: 'network', label: '网络专项' }],
+          hosts: [{ ip: '172.28.25.1', name: 'node-1', master: true }],
+        },
+      }),
+    })
+    await flushPromises()
+
+    wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', ['2026-11-03', '2026-11-05'])
+    await flushPromises()
+
+    const start = wrapper.findAll('button').find((item) => item.text() === '开始收集')
+    expect(start).toBeTruthy()
+    await start!.trigger('click')
+    await flushPromises()
+
+    fakeSocket.onmessage?.({
+      data: JSON.stringify({
+        type: 'log_collect_result',
+        log_action: 'progress',
+        status: 'ok',
+        log_data: {
+          status: '空闲', percent: 0, done: 0, total: 0, node_state: 'none',
+          archive_path: '', hosts: [], raw: '状态：节点上没有采集任务',
+        },
+      }),
+    })
+    await flushPromises()
+
+    expect(logCollectApi.createTask).toHaveBeenCalledWith(expect.objectContaining({
+      arch: 'x86_64',
+      hci_version: '6.11.1_R1',
+      probe: expect.objectContaining({ hci_version: '6.11.1_R1', acli_version: '1.0.1' }),
+    }))
+    wrapper.unmount()
+  })
+
   it('非法额外路径在提交前被拦下，不发出 create', async () => {
     mockStore.sshConnectionState = 'connected'
     mockStore.sshCurrentConfig = { host: '172.28.25.1', port: 22, username: 'root' }

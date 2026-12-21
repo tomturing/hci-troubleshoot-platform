@@ -33,6 +33,7 @@ from ..domain.log_collect_capability import (
     supported_modules_from_probe,
     unsupported_modules,
 )
+from ..repositories.environment_repo import EnvironmentRepository
 from ..repositories.log_collect_repo import LogCollectTaskRepository
 from ..schemas.log_collect import (
     DeliverRequest,
@@ -58,6 +59,7 @@ from ..security.auth import (
     require_case_data_access,
     verify_case_exists,
 )
+from ..services.environment_service import EnvironmentService
 from ..services.log_collect_custom_scenario_service import (
     CustomScenarioNotFoundError,
     LogCollectCustomScenarioService,
@@ -1178,6 +1180,25 @@ async def create_task(
             exc_info=True,
         )
 
+    # HCI 版本进环境上下文：管理端「版本架构」读的是 environment.cluster，
+    # 而日志收集工单不走 SSH 建单流程，不补这一步就永远只剩架构。
+    # 独立事务：环境写入失败不得回滚已建好的任务，版本仍保留在任务 detail 里。
+    if payload.hci_version and database_manager is not None:
+        try:
+            async with database_manager.async_session_factory() as env_session:
+                await EnvironmentService(EnvironmentRepository(env_session)).merge_cluster_field(
+                    payload.case_id, "hci_version", payload.hci_version
+                )
+                await env_session.commit()
+        except Exception:  # noqa: BLE001 - 环境上下文缺失不影响采集本身
+            logger.warning(
+                "log_collect.hci_version_context_failed case_id=%s task_id=%s trace_id=%s",
+                payload.case_id,
+                task.task_id,
+                task.trace_id,
+                exc_info=True,
+            )
+
     # 请求级事实必须留痕：任务表存的是服务端归一化后的结果，回答不了
     # "用户当时选的是 P1 还是 P2、探测到了什么"。审计写失败不影响建任务。
     if database_manager is not None:
@@ -1197,6 +1218,7 @@ async def create_task(
                 "ips": payload.ips,
                 "acli_version": payload.acli_version,
                 "arch": payload.arch,
+                "hci_version": payload.hci_version,
                 "probe": payload.probe,
             },
             trace_id=task.trace_id,

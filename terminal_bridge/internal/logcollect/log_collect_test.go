@@ -1250,3 +1250,27 @@ func TestPollLogCollectProgressForRestoreUsesPty(t *testing.T) {
 		t.Fatalf("空会话应返回 ErrNoSession，实际 err=%v code=%d", err, code)
 	}
 }
+
+// 回归：HCI 版本必须来自节点上的版本文件，与 acli 是否安装无关。
+// Q2026121100128 首轮探测 acli_installed=false，平台详情只剩架构；
+// 版本一旦挂到 acli 分支内，就会在最需要解释"为什么采不到"的时候缺失。
+func TestParseHciVersionOutput(t *testing.T) {
+	cases := []struct {
+		name   string
+		output string
+		want   string
+	}{
+		{"现行 /sf/version 保留补丁后缀", "6.11.1_R1\n", "6.11.1_R1"},
+		{"CRLF 与行首空白", " 6.10.0_R2\r\n", "6.10.0_R2"},
+		{"version.cfg 剥掉键名", "ProductVersion=6.0.0\nVERSION=6000\n", "6.0.0"},
+		{"旧版 VERSION 键", "VERSION=5.5.0\n", "5.5.0"},
+		{"无版本文件时为空", "", ""},
+		{"不把 acli 版本当 HCI 版本", "Welcome to HCI\n1.0.1\n", ""},
+		{"保留 version 但丢掉构建时间", "6.11.1_R1 (build 2026-05-20)\n", "6.11.1_R1"},
+	}
+	for _, tc := range cases {
+		if got := parseHciVersionOutput(tc.output); got != tc.want {
+			t.Fatalf("%s: got %q want %q", tc.name, got, tc.want)
+		}
+	}
+}

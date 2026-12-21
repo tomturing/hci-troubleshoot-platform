@@ -240,6 +240,12 @@ export interface AdminTaskDetail extends AdminLogCollectTask {
   archive_sha256?: string | null
   acli_version?: string | null
   arch?: string | null
+  /** 收集专项（acli -m 枚举）与场景/脚本快照；老后端缺省时前端如实显示「—」。 */
+  modules?: string[]
+  spc_slots?: string[] | null
+  custom_scenario_id?: string | null
+  custom_scenario_revision?: number | null
+  script_codes?: string[] | null
 }
 
 export interface AdminTaskList {

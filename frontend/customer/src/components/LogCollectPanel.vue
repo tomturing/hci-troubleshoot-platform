@@ -311,6 +311,13 @@ interface HostHealthItem {
 
 interface ProbeResult {
   architecture: string
+  /**
+   * 目标集群 HCI 版本（bridge 从节点版本文件读取，与 acli 是否安装无关）。
+   *
+   * 不能挂在 acli 上：acli 正在安装或安装失败时，恰恰是最需要版本解释
+   * 「为什么采不到」的时刻。缺省表示旧桥未回传，界面按「未采集」显示。
+   */
+  hci_version?: string
   acli_installed: boolean
   acli_version: string
   /** acli 编译时间，bridge 一直有回传，早期前端未声明导致只显示版本号 */
@@ -1389,16 +1396,17 @@ const manualHostHint = computed(() => {
  * 展示用「版本架构」文案：HCI 产品版本 + 节点 CPU 架构。
  *
  * 第一性原理：排障必须同时看到「软件版本」与「硬件指令集」，缺一就会把版本相关
- * 缺陷误判成环境问题。HCI 版本在建单/切单时已由环境上下文采集并落库，直接复用；
- * 不在探测里重复下发 `acli platform info get`（那要改 bridge exe 且需现场人工重装）。
- * 对抗性审查：环境上下文可能尚未采集（手工指定工单号/采集失败），此时只显示架构；
- * env_info.hci_version 在契约里是 unknown，必须收窄成字符串，
+ * 缺陷误判成环境问题。
+ * 取值顺序：探测时从节点版本文件读到的 `probe.hci_version` 最新最准（与 acli 无关）；
+ * 旧桥不回传该字段时，回落工单环境上下文（SSH 建单时采集）。
+ * 对抗性审查：两处都可能为空（手工指定工单号/版本文件缺失），此时只显示架构；
+ * hci_version 在契约里是 unknown，必须收窄成字符串，
  * 否则对象/数字会被插值渲染成 "[object Object]"。
  */
 const versionArchitectureText = computed(() =>
   formatVersionArchitecture(
     probeResult.value?.architecture,
-    chatStore.environmentContext?.env_info?.hci_version,
+    probeResult.value?.hci_version || chatStore.environmentContext?.env_info?.hci_version,
   ),
 )
 
@@ -4067,6 +4075,9 @@ async function handleStart() {
         // 只留在前端内存时，关面板或换端后这条证据就没了。
         arch: probeResult.value?.architecture || undefined,
         acli_version: probeResult.value?.acli_version || undefined,
+        // HCI 版本与 acli 解耦：acli 未装/安装中时也必须随任务落库，
+        // 否则管理端只能看到架构，无法判断现场是哪一版 HCI。
+        hci_version: probeResult.value?.hci_version || undefined,
         baseline_report_hash: baseline || undefined,
         // 探测快照随任务落库：失败任务事后要能回答"当时那台机器是什么状态"。
         // 只留在前端内存里，关面板或换端就永久丢失（2026-10-28 现场 detail 仅一个指纹）。
@@ -4076,6 +4087,7 @@ async function handleStart() {
               acli_build_time: probeResult.value.acli_build_time,
               acli_binary: probeResult.value.acli_binary,
               architecture: probeResult.value.architecture,
+              hci_version: probeResult.value.hci_version,
               acli_installed: probeResult.value.acli_installed,
               hosts_count: probeResult.value.hosts?.length ?? 0,
               host_ips: (probeResult.value.hosts ?? [])

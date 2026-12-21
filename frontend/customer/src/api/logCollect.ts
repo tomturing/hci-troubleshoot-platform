@@ -123,6 +123,13 @@ export interface LogCollectTaskCreate {
   /** 发起节点 acli 版本（probe 实测）：与 arch 一同回答「哪版 acli 失败」 */
   acli_version?: string
   /**
+   * 目标集群 HCI 版本（节点版本文件实测，不依赖 acli）。
+   *
+   * 为什么不能只靠 environment：日志收集工单不走 SSH 建单流程，环境上下文
+   * 往往为空；而 acli 正在安装/安装失败时又恰恰最需要版本解释现场。
+   */
+  hci_version?: string
+  /**
    * 下发前的探测快照。
    *
    * 失败任务事后要能自证"当时那台机器是什么状态"：节点清单为什么是空的、
@@ -133,6 +140,8 @@ export interface LogCollectTaskCreate {
     acli_build_time?: string
     acli_binary?: string
     architecture?: string
+    /** 目标集群 HCI 版本（节点版本文件实测，与 acli 是否安装无关） */
+    hci_version?: string
     acli_installed?: boolean
     hosts_count?: number
     /** 探测到的全集群节点 IP 列表：用于跨端接管时校验目标集群成员 */

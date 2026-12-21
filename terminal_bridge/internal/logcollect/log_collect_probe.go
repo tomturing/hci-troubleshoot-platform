@@ -311,7 +311,13 @@ func redactUploadTicket(command, uploadTicket string) string {
 
 // logCollectProbeResult 是前端确认安装与选择上传方式所需的最小事实集合。
 type logCollectProbeResult struct {
-	Architecture  string `json:"architecture"`
+	Architecture string `json:"architecture"`
+	// HciVersion 是目标集群的 HCI 产品版本（如 6.11.1_R1），来自节点上的只读版本文件。
+	//
+	// 它必须与 acli 解耦：acli 正在安装、安装失败或尚未安装时，恰恰是最需要版本
+	// 来解释"为什么采不到"的时刻（Q2026121100128 首轮探测 acli_installed=false，
+	// 平台详情因此只有架构）。SSH 会话可用即可读，不依赖任何工具。
+	HciVersion    string `json:"hci_version,omitempty"`
 	AcliInstalled bool   `json:"acli_installed"`
 	AcliVersion   string `json:"acli_version"`
 	AcliBuildTime string `json:"acli_build_time"`
@@ -431,6 +437,10 @@ func probeLogCollectEnv(s *sshx.SSHSession, ctx context.Context, logServerURL st
 	archOut, _, _ := s.RunCommandPty(ctx, "uname -m", 10*time.Second)
 	result.Architecture = strings.TrimSpace(archOut)
 
+	// 版本与架构同源：都是节点的静态事实，必须在 acli 探测之前、无条件采集。
+	// 放在这里而非 acli 分支内，才能覆盖"acli 正在装 / 装失败 / 未安装"三种状态。
+	result.HciVersion = probeHciVersion(s, ctx)
+
 	versionOut, _, _ := s.RunCommandPty(ctx, aclibin.VersionCommand(), 10*time.Second)
 	// 版本解析唯一实现在 remote.ParseVersionOutput（acli.ParseAcliVersion 为其薄包装）。
 	vinfo := remote.ParseVersionOutput(versionOut)
@@ -485,6 +495,82 @@ func probeLogCollectEnv(s *sshx.SSHSession, ctx context.Context, logServerURL st
 	// 401/403 也证明网络可达：只有连接失败或 5xx 才视为不可达。
 	result.LogServerReachable = settled.HTTPCode >= 200 && settled.HTTPCode < 500
 	return result
+}
+
+// HCI 版本文件的三条已知路径，按新旧版本线排列：
+//   - /sf/version：现行版本（首行即产品版本，如 6.11.1_R1）
+//   - /etc/version：6.10 之前的版本
+//   - /sf/version/bin/version.cfg：620 及以下的 key=value 格式
+//
+// 合成一条命令：一次 SSH 往返完成探测，避免为"读一行文本"付三次 PTY 开销；
+// 全部只读，任一文件缺失都只是继续看下一个，不产生副作用。
+const logCollectHciVersionCommand = `if [ -r /sf/version ]; then head -n 1 /sf/version; ` +
+	`elif [ -r /etc/version ]; then head -n 1 /etc/version; ` +
+	`elif [ -r /sf/version/bin/version.cfg ]; then grep -E '^(VERSION|ProductVersion)=' /sf/version/bin/version.cfg | head -n 2; fi`
+
+// logCollectHciVersionMaxLen 与 environment.hci_version 的存放入口对齐（32 字符），
+// 超长一律视为噪声截断，避免把整行欢迎语写进环境上下文。
+const logCollectHciVersionMaxLen = 32
+
+// probeHciVersion 从节点版本文件读取 HCI 产品版本。
+//
+// 第一性原理：版本是节点上的一个只读文件事实，不是某个 CLI 的副产物；
+// 只要 SSH 会话可用就应当读到，与这台机器是否装了 acli 无关。
+// 对抗性审查：路径全不存在、命令超时、输出被 shell 噪声污染时返回空串，
+// 由调用方按「未采集」展示——宁可空，也不能猜一个版本号写进环境上下文。
+//
+// 超时只给 3 秒：读一行文本不需要更久，而 probe 总预算 40 秒里还要跑
+// acli help / 逐台健康 / 三次 curl。把这条放到 10 秒，一旦节点 IO 卡顿
+// 就会挤掉日志服务器可达性探测，把「P1 可用」误判成「不可达」。
+func probeHciVersion(s *sshx.SSHSession, ctx context.Context) string {
+	out, _, err := s.RunCommandPty(ctx, logCollectHciVersionCommand, 3*time.Second)
+	if err != nil {
+		return ""
+	}
+	return parseHciVersionOutput(out)
+}
+
+// hciVersionPattern 只认"数字.数字.数字"开头，后续允许 _R1 这类补丁后缀。
+// 后缀不能丢：6.10.0 与 6.10.0_R2 的缺陷面不同，排障时必须能区分。
+var hciVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+[A-Za-z0-9._-]*`)
+
+// hciVersionMinMajor 是 HCI 产品版本的下界。
+//
+// 这条约束专门用来挡 PTY 噪声：登录横幅、acli 版本（1.0.x）都会出现
+// "数字.数字.数字"，但它们不是 HCI 版本。HCI 历代版本从 5.x 起，5 是安全下界。
+const hciVersionMinMajor = 5
+
+// parseHciVersionOutput 从版本文件原文里取第一个合法版本号。
+//
+// version.cfg 的每行是 `ProductVersion=6.0.0`，必须先剥掉键名；
+// /sf/version 的行首可能带空白或 \r（PTY 输出），统一裁剪后再匹配。
+func parseHciVersionOutput(output string) string {
+	for _, raw := range strings.Split(strings.ReplaceAll(output, "\r", ""), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		// 只剥等号左侧的键名，且键名不能是版本号本身。
+		if idx := strings.Index(line, "="); idx > 0 {
+			key := strings.TrimSpace(line[:idx])
+			if !strings.ContainsAny(key, " .") {
+				line = strings.TrimSpace(line[idx+1:])
+			}
+		}
+		match := hciVersionPattern.FindString(line)
+		if match == "" {
+			continue
+		}
+		major, err := strconv.Atoi(strings.SplitN(match, ".", 2)[0])
+		if err != nil || major < hciVersionMinMajor {
+			continue
+		}
+		if len(match) > logCollectHciVersionMaxLen {
+			match = match[:logCollectHciVersionMaxLen]
+		}
+		return match
+	}
+	return ""
 }
 
 // probeLogCollectCatalog 采集「场景目录」与「节点清单」，供前端准备阶段渲染。

@@ -168,6 +168,8 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 		})
 		evidence.Emit("INFO", "log_collect.probe", "日志收集环境探测完成", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
 			"architecture": probe.Architecture, "acli_installed": probe.AcliInstalled,
+			// HCI 版本来自节点版本文件，与 acli 解耦：acli 未装/装失败时也要能看到。
+			"hci_version":  probe.HciVersion,
 			"acli_version": probe.AcliVersion, "acli_build_time": probe.AcliBuildTime,
 			"acli_binary":    probe.AcliBinary,
 			"available_mb":   probe.AvailableMB,

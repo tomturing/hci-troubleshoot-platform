@@ -118,6 +118,14 @@ class LogCollectTaskCreate(BaseModel):
     # 否则无法区分「acli 版本不支持 log_collect」与「参数/环境错误」。
     arch: str | None = Field(default=None, max_length=16, description="发起节点架构（probe 实测）")
     acli_version: str | None = Field(default=None, max_length=32, description="发起节点 acli 版本（probe 实测）")
+    hci_version: str | None = Field(
+        default=None,
+        max_length=32,
+        description=(
+            "目标集群 HCI 产品版本（probe 从节点版本文件实测，不依赖 acli）。"
+            "日志收集工单不走 SSH 建单流程，缺了它管理端「版本架构」只剩架构。"
+        ),
+    )
     probe: dict[str, Any] | None = Field(
         default=None,
         description=(

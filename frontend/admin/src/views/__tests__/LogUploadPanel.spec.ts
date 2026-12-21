@@ -862,6 +862,33 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
+  it('任务详情展示收集专项（modules / spc_slots / script_codes）', async () => {
+    api.getAdminTask.mockResolvedValue({
+      ...doneTask,
+      modules: ['other', 'storage'],
+      spc_slots: ['other'],
+      script_codes: ['disk_check'],
+      detail: { hci_version: '6.10.0_R2' },
+      arch: 'x86_64',
+      transfer: null,
+      network: null,
+    })
+    api.getTaskEnvironmentHciVersion.mockResolvedValue(null)
+    const wrapper = await mountPanel()
+    const buttons = wrapper.findAll('button').filter((item) => item.text() === '详情')
+    await buttons[buttons.length - 1]!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('收集专项')
+    expect(text).toContain('other, storage')
+    expect(text).toContain('SPC: other')
+    expect(text).toContain('脚本: disk_check')
+    expect(text).toContain('HCI 6.10.0_R2 / x86_64')
+    wrapper.unmount()
+  })
+
   it('环境上下文不可用时版本架构只显示架构，不渲染 undefined', async () => {
     api.getAdminTask.mockResolvedValue({
       ...doneTask,
@@ -881,6 +908,26 @@ describe('LogUploadPanel', () => {
     expect(text).toContain('x86_64')
     expect(text).not.toContain('HCI undefined')
     expect(text).not.toContain('[object Object]')
+    wrapper.unmount()
+  })
+
+  it('环境上下文不可用时回落到任务探测快照里的 HCI 版本', async () => {
+    api.getAdminTask.mockResolvedValue({
+      ...doneTask,
+      arch: 'x86_64',
+      acli_version: '1.0.1',
+      detail: { probe: { hci_version: '6.11.1_R1', architecture: 'x86_64' } },
+      transfer: null,
+      network: null,
+    })
+    api.getTaskEnvironmentHciVersion.mockRejectedValue(new Error('503'))
+    const wrapper = await mountPanel()
+    const buttons = wrapper.findAll('button').filter((item) => item.text() === '详情')
+    await buttons[buttons.length - 1]!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('HCI 6.11.1_R1 / x86_64')
     wrapper.unmount()
   })
 

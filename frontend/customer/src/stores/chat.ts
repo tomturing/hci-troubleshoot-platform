@@ -4269,6 +4269,42 @@ export const useChatStore = defineStore('chat', () => {
   ]
 
   /**
+   * HCI 版本只读采集：与 acli 安装完全解耦。
+   *
+   * 第一性原理：版本是节点上的文件事实，SSH 一通就该能读到；挂在 acli 上
+   * 就会在「acli 正在装 / 装失败」时丢掉最关键的现场信息。
+   * 三条路径按版本线兜底：/sf/version（现行）→ /etc/version（6.10 前）
+   * → version.cfg（620 及以下）。全部只读，失败不阻断建单。
+   */
+  const HCI_VERSION_COMMAND =
+    "if [ -r /sf/version ]; then head -n 1 /sf/version; " +
+    "elif [ -r /etc/version ]; then head -n 1 /etc/version; " +
+    "elif [ -r /sf/version/bin/version.cfg ]; then grep -E '^(VERSION|ProductVersion)=' /sf/version/bin/version.cfg | head -n 2; fi"
+
+  /**
+   * 与 bridge 同口径的版本解析：取首个主版本 >= 5 的 x.y.z。
+   *
+   * 保留 _R 补丁后缀（6.10.0 与 6.10.0_R2 缺陷面不同），并挡掉登录横幅里
+   * 形如 1.0.x 的 acli 版本——把它当 HCI 版本比空着更有害。
+   */
+  function parseHciVersionOutput(output: string): string {
+    for (const raw of output.replace(/\r/g, '').split('\n')) {
+      let line = raw.trim()
+      if (!line) continue
+      const eq = line.indexOf('=')
+      if (eq > 0) {
+        const key = line.slice(0, eq).trim()
+        if (!/[ .]/.test(key)) line = line.slice(eq + 1).trim()
+      }
+      const match = line.match(/^\d+\.\d+\.\d+[A-Za-z0-9._-]*/)
+      if (!match) continue
+      if (Number(match[0].split('.')[0]) < 5) continue
+      return match[0].slice(0, 32)
+    }
+    return ''
+  }
+
+  /**
    * 逐条执行环境采集命令。
    *
    * 可选命令失败只记录原因、不阻断建单：节点清单在 acli 1.0.0 + HCI 6.11 上
@@ -4583,8 +4619,58 @@ export const useChatStore = defineStore('chat', () => {
             })
           }
 
+          /** 只并入单个 cluster 字段：读-合并-写，避免整块 upsert 抹掉集群名/组播地址。 */
+          async function mergeClusterEnvField(caseId: string, field: string, value: string) {
+            try {
+              const listRes = await environmentApi.listByCase(caseId)
+              const items = listRes.data?.items ?? []
+              const existing = items.find((item) => item.env_type === 'cluster')
+              const envData: Record<string, unknown> = { ...(existing?.env_data ?? {}) }
+              if (envData[field] === value) return
+              envData[field] = value
+              await environmentApi.upsert(caseId, 'cluster', envData)
+              appendSshCreationLog('info', 'collect', 'HCI 版本已写入环境上下文', { caseId, field, value })
+            } catch (e) {
+              appendSshCreationLog('warn', 'collect', 'HCI 版本写入环境上下文失败（不阻断建单）', {
+                error: e instanceof Error ? e.message : String(e),
+              })
+            }
+          }
+
+          /**
+           * acli 检查之前先读版本：acli 自动安装失败/正在安装时，这一步是唯一的版本来源。
+           * 失败只留痕，不阻断建单（版本缺失不能成为不能建单的理由）。
+           */
+          const readHciVersionBeforeAcli = async (caseId: string): Promise<string> => {
+            try {
+              const result = await runBridgeCommand(
+                '采集 HCI 版本',
+                HCI_VERSION_COMMAND,
+                SSH_CREATION_COMMAND_TIMEOUT_MS,
+              )
+              const version = parseHciVersionOutput(result.output || '')
+              if (!version) {
+                appendSshCreationLog('warn', 'collect', '未读到 HCI 版本文件（不阻断建单）', {
+                  exitCode: result.exitCode,
+                })
+                return ''
+              }
+              appendSshCreationLog('info', 'collect', '已从节点读取 HCI 版本', { version })
+              await mergeClusterEnvField(caseId, 'hci_version', version)
+              return version
+            } catch (e) {
+              appendSshCreationLog('warn', 'collect', 'HCI 版本采集失败（不阻断建单）', {
+                error: e instanceof Error ? e.message : String(e),
+              })
+              return ''
+            }
+          }
+
           const continueAfterConnected = async () => {
             try {
+              // 版本与 acli 解耦：先读版本，再判 acli；安装失败也不丢版本。
+              const earlyHciVersion = await readHciVersionBeforeAcli(caseId)
+              if (earlyHciVersion) collectBuffer.hci_version = earlyHciVersion
               sshCreationPhase.value = 'acli_check'
 
               const acliCheckResult = await runBridgeCommand(
@@ -4838,6 +4924,11 @@ export const useChatStore = defineStore('chat', () => {
         const cleaned = stripAnsi(buffer.cluster)
         devLog('submitCollectedData', 'cluster 原始输出（截断）', { outputPreview: cleaned.substring(0, 100) })
         const clusterData = parseClusterOutput(cleaned)
+        // acli 的 platform info get 未必回版本行：把 SSH 阶段已读到的版本补进来，
+        // 保证「环境上下文有版本」不依赖 acli 的输出格式。
+        if (!clusterData.hci_version && buffer.hci_version) {
+          clusterData.hci_version = buffer.hci_version
+        }
         // 节点数不在 `platform info get` 的输出里（2026-10-28 实测），只能由
         // node list 单独采集；采不到时必须把原因写进去，界面显示"未采集 + 原因"，
         // 而不是渲染成 `?节点` 这种既像故障又像 0 的伪数据。

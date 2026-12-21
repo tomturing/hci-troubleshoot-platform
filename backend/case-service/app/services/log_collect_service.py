@@ -322,6 +322,10 @@ def _build_task_detail(
     )
     if payload.baseline_report_hash:
         detail["baseline_report_hash"] = payload.baseline_report_hash
+    # HCI 版本同时写任务 detail：environment 写入失败时，管理端仍能从任务本身取到版本，
+    # 不让「环境表少一行」变成「版本永久丢失」。
+    if payload.hci_version:
+        detail["hci_version"] = payload.hci_version
     if payload.probe:
         probe = dict(payload.probe)
         # 清洗并保留集群探测节点 IP 列表：用于跨端接管时校验目标集群成员，
@@ -354,6 +358,8 @@ def _build_task_detail(
                 "acli_version": probe.get("acli_version"),
                 "acli_build_time": probe.get("acli_build_time"),
                 "architecture": probe.get("architecture"),
+                # 版本与架构同属最小集合：超限裁剪也不能丢，否则又回到「只有架构」。
+                "hci_version": probe.get("hci_version"),
                 "hosts_count": probe.get("hosts_count"),
                 **({"host_ips": cleaned_host_ips} if cleaned_host_ips else {}),
                 "catalog_source": probe.get("catalog_source"),

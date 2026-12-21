@@ -84,6 +84,40 @@ class EnvironmentService:
 
         return EnvironmentResponse.model_validate(env)
 
+    async def merge_cluster_field(self, case_id: str, field: str, value) -> EnvironmentResponse:
+        """把单个实测字段并入 cluster 环境上下文。
+
+        第一性原理：HCI 版本是节点上的一条独立事实，不应依赖「整块环境采集成功」——
+        日志收集工单不走 SSH 建单流程，整块采集永远不会发生，版本就永远缺失。
+        对抗性审查：必须读-合并-写。整块覆盖会把 SSH 建单采到的集群名/组播地址
+        抹掉，让「补一个字段」变成「丢一批字段」。
+        """
+        existing = await self.repository.get_by_case_and_type(case_id, EnvType.CLUSTER.value)
+        merged: dict = dict(existing.env_data or {}) if existing and isinstance(existing.env_data, dict) else {}
+        if existing is not None and merged.get(field) == value:
+            # 幂等：同一版本重复写入不产生无意义的 collected_at 漂移。
+            return EnvironmentResponse.model_validate(existing)
+
+        merged[field] = value
+        env, created = await self.repository.upsert_by_case_and_type(
+            case_id=case_id,
+            env_type=EnvType.CLUSTER.value,
+            env_data=merged,
+        )
+        if created:
+            env.trace_id = get_current_trace_id()
+            await self.repository.session.flush()
+            await self.repository.session.refresh(env)
+
+        logger.info(
+            event="environment_cluster_field_merged",
+            message=f"Merge cluster field {field} for case {case_id}",
+            case_id=case_id,
+            field=field,
+            created=created,
+        )
+        return EnvironmentResponse.model_validate(env)
+
     async def get_environments_by_case(self, case_id: str) -> EnvironmentListResponse:
         """获取工单所有环境数据"""
         envs = await self.repository.get_by_case_id(case_id)

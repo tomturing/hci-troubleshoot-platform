@@ -490,12 +490,46 @@ const detailForProbe = computed<AdminTaskDetail | null>(
 )
 
 /**
- * 版本架构：arch 来自任务快照，HCI 版本来自工单环境上下文。
- * 对抗性审查：环境接口失败/字段缺省时只显示架构，不让详情抽屉整块空掉。
+ * 版本架构：arch 来自任务快照，HCI 版本优先取工单环境上下文。
+ *
+ * 兜底：环境接口失败或该工单从未有过环境记录时，用任务探测快照里的
+ * `probe.hci_version`（新桥从节点版本文件读取）。两条链都空才只剩架构，
+ * 不让「环境表少一行」把已采集到的事实一起吞掉。
  */
 const versionArchitectureText = computed(() =>
-  formatVersionArchitecture(detailForProbe.value?.arch, detailHciVersion.value),
+  formatVersionArchitecture(
+    detailForProbe.value?.arch,
+    detailHciVersion.value
+      || structuredDetail.value.hci_version
+      || (structuredDetail.value.probe as Record<string, unknown> | undefined)?.hci_version,
+  ),
 )
+
+/**
+ * 收集专项文案：展示任务实际下发的 modules（acli -m 枚举）。
+ *
+ * 第一性原理：排障时必须先知道「这次到底收了哪几项」，否则看到缺日志只能猜。
+ * 若同时带 SPC 槽位、自定义场景修订或脚本下发记录，也一并挂在后面便于回溯。
+ */
+const collectionModulesText = computed(() => {
+  const detail = detailForProbe.value
+  if (!detail) return ''
+  const parts: string[] = []
+  if (Array.isArray(detail.modules) && detail.modules.length) {
+    parts.push(detail.modules.join(', '))
+  }
+  if (Array.isArray(detail.spc_slots) && detail.spc_slots.length) {
+    parts.push(`SPC: ${detail.spc_slots.join(', ')}`)
+  }
+  if (detail.custom_scenario_id) {
+    const rev = detail.custom_scenario_revision != null ? ` r${detail.custom_scenario_revision}` : ''
+    parts.push(`自定义场景: ${detail.custom_scenario_id}${rev}`)
+  }
+  if (Array.isArray(detail.script_codes) && detail.script_codes.length) {
+    parts.push(`脚本: ${detail.script_codes.join(', ')}`)
+  }
+  return parts.join(' / ')
+})
 
 /** acli 版本：顶层版本号 + detail.probe 里的 build 时间，口径与客户侧探测卡一致。 */
 const acliVersionText = computed(() => {
@@ -1694,6 +1728,7 @@ const summaryCells = computed(() => [
           <el-descriptions-item label="client_id">{{ detailTask.client_id || '—' }}</el-descriptions-item>
           <el-descriptions-item label="发起节点">{{ detailTask.origin_node_ip || '—' }}</el-descriptions-item>
           <el-descriptions-item label="交付路径">{{ MODE_TEXT[detailTask.upload_mode] ?? '未定' }}</el-descriptions-item>
+          <el-descriptions-item label="收集专项">{{ collectionModulesText || '—' }}</el-descriptions-item>
           <el-descriptions-item label="版本架构">{{ versionArchitectureText || '—' }}</el-descriptions-item>
           <el-descriptions-item label="acli版本">{{ acliVersionText || '—' }}</el-descriptions-item>
           <el-descriptions-item label="采集状态">{{ STATUS_TEXT[detailTask.status] ?? detailTask.status }}（{{ detailTask.progress }}%）</el-descriptions-item>
