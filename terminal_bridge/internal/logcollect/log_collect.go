@@ -632,6 +632,18 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 					defer cancel()
 					inspectNodeArchive(evidenceCtx, session, evidenceCfg, evidencePath, evidenceSize)
 				}()
+				// 插件报 completed 但节点上确认无包 = zip 写盘失败（LC-COLLECT-003）的形态。
+				// 这是磁盘/inode/只读挂载现场唯一的取证窗口：晚于此节点目录会被清理，
+				// 死因将永远停在 ZE_WRITE（Q2026122101095）。异步 + 独立超时 + 每任务只采一次，
+				// 不拖慢进度回包，也不改变主流程结论。
+				// Exists==nil 表示探测本身失败（未知），不能当"无包"——那是另一类问题。
+				if shouldReportZipFailureSnapshot(progress.NodeState, archiveProbeResult.Exists) {
+					go func() {
+						snapshotCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+						defer cancel()
+						reportZipFailureSnapshot(snapshotCtx, session, evidenceCfg, "zip_missing_after_complete")
+					}()
+				}
 			}
 			collectPhase = processLogPhaseTerminal
 		}

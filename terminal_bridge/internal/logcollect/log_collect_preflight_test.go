@@ -242,7 +242,9 @@ func TestParseFailureSnapshot(t *testing.T) {
 		"FILE /sf/data/local/acli/plugins/log_collect/log_collect.log 23308",
 		"EMPTY /sf/data/local/acli/plugins/log_collect/plugin",
 		"MISSING /sf/data/local/acli/plugins/log_collect/tools/lmt_collect_info/progress.json",
-		"DISK /dev/sda1 100 100 0 100% /sf",
+		"DISK /dev/sda1 100 100 0 100% /sf/data/local",
+		"INODE /dev/sda1 100000 100000 0 100% /sf/data/local",
+		"MOUNT /dev/sda1 rw,relatime",
 	}, "\n")
 	files, disk := parseFailureSnapshot(output)
 	if len(files) != 3 {
@@ -251,8 +253,79 @@ func TestParseFailureSnapshot(t *testing.T) {
 	if files[0]["size"] != 23308 || files[1]["empty"] != true || files[2]["exists"] != false {
 		t.Fatalf("文件事实解析不对：%v", files)
 	}
-	if disk["raw"] != "/dev/sda1 100 100 0 100% /sf" {
+	if disk["raw"] != "/dev/sda1 100 100 0 100% /sf/data/local" {
 		t.Fatalf("磁盘事实解析不对：%v", disk)
+	}
+	if disk["inode"] != "/dev/sda1 100000 100000 0 100% /sf/data/local" {
+		t.Fatalf("inode 事实必须保留原文（IFree=0 是死因）：%v", disk)
+	}
+	if disk["mount_point"] != "/dev/sda1" || disk["mount_options"] != "rw,relatime" {
+		t.Fatalf("挂载事实解析不对：%v", disk)
+	}
+	if disk["read_only"] == true {
+		t.Fatalf("rw 挂载不得判只读：%v", disk)
+	}
+}
+
+// 只读挂载必须在快照里被识别：它是 ZE_WRITE 的一类独立死因，必须与空间耗尽分开。
+func TestParseFailureSnapshotDetectsReadOnlyMount(t *testing.T) {
+	_, disk := parseFailureSnapshot(strings.Join([]string{
+		"DISK /dev/sda1 100 100 0 100% /sf/data/local",
+		"INODE /dev/sda1 100000 50000 50000 50% /sf/data/local",
+		"MOUNT /dev/sda1 ro,relatime",
+	}, "\n"))
+	if disk["read_only"] != true {
+		t.Fatalf("options 含 ro 必须判只读挂载：%v", disk)
+	}
+	// inode 还有一半空闲、但块空间 0 且只读：三项事实必须同时保留，缺一就无法定因。
+	if disk["inode"] == "" || disk["raw"] == "" {
+		t.Fatalf("块空间与 inode 必须同时保留：%v", disk)
+	}
+}
+
+// 失败快照命令必须同时取块空间、inode 与挂载标志，且路径锁定 /sf/data/local。
+// Q2026122101095 现场只有采集前的 available_mb，压缩时刻的真实状态永久丢失，
+// 这个测试防止以后有人把三项证据中的任何一项删掉。
+func TestFailureSnapshotCommandCollectsDiskInodeAndMount(t *testing.T) {
+	command := buildFailureSnapshotCommand()
+	for _, want := range []string{"df -P ", "df -i -P ", "/proc/mounts", "printf 'INODE ", "printf 'MOUNT "} {
+		if !strings.Contains(command, want) {
+			t.Fatalf("失败快照命令缺少 %q：%s", want, command)
+		}
+	}
+	// 路径必须是产物实际所在的分区，不能退回 /sf（可能是另一块盘）。
+	if !strings.Contains(command, logCollectPluginDiskProbe) {
+		t.Fatalf("失败快照必须用 %s：%s", logCollectPluginDiskProbe, command)
+	}
+	if !strings.Contains(command, "2>/dev/null") || !strings.HasSuffix(command, "true") {
+		t.Fatalf("快照命令必须全部吞掉 stderr 且以 true 收尾，不能制造第二类失败：%s", command)
+	}
+}
+
+// 补采触发条件必须把"未知"与"无包"分开：探测失败（nil）不是打包失败，
+// 包在盘上（true）更不是。只有 completed + 明确无包才取证，避免把正常任务
+// 和探测异常都当失败现场上报（对抗性审查：误报会淹没真正的死因证据）。
+func TestShouldReportZipFailureSnapshot(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name       string
+		nodeState  string
+		exists     *bool
+		wantReport bool
+	}{
+		{"采集中stat未就绪", "collecting", &no, false},
+		{"completed但探测未知", "completed", nil, false},
+		{"completed且包在盘上", "completed", &yes, false},
+		{"completed且确认无包", "completed", &no, true},
+		{"failed态由既有失败快照负责", "failed", &no, false},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			if got := shouldReportZipFailureSnapshot(item.nodeState, item.exists); got != item.wantReport {
+				t.Fatalf("shouldReportZipFailureSnapshot(%q, %v) = %v, want %v",
+					item.nodeState, item.exists, got, item.wantReport)
+			}
+		})
 	}
 }
 
