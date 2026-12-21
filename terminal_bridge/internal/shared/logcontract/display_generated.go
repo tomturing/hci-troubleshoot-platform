@@ -473,7 +473,7 @@ var contractErrors = map[string]contractError{
 	"LC-PLUGIN-015": {
 		Title:     "下发后节点未建立采集任务",
 		Problem:   "下发后节点未建立采集任务",
-		Action:    "任务已下发，但节点上始终没有建立采集任务，通常是节点 acli 版本与所选专项不匹配。",
+		Action:    "任务已下发，但节点上始终没有建立采集任务；可能是节点采集脚本 sfd_main.py 启动后静默退出（未写出日志/进度），也可能是节点 acli 版本与所选专项不匹配。",
 		Layer:     "PLUGIN",
 		Component: "acli",
 		Stage:     "S4",
@@ -689,7 +689,7 @@ var contractErrors = map[string]contractError{
 	"LC-TRANSFER-008": {
 		Title:     "本机磁盘空间不足",
 		Problem:   "本机磁盘空间不足",
-		Action:    "日志包需要先落到本机临时目录再上传，当前可用空间不足；请清理临时文件后重试，无需重新采集。",
+		Action:    "日志包需要先落到本机临时目录再上传，当前可用空间不足（即使节点侧采集已完成，本地副本也尚未写入）；请清理临时文件后点「上传到平台」重试，无需重新采集。",
 		Layer:     "TRANSFER",
 		Component: "bridge",
 		Stage:     "S4",

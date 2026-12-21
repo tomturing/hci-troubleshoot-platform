@@ -12,6 +12,7 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -161,16 +162,74 @@ func LocalAddresses(r remote.QuickRunner, ctx context.Context) map[string]bool {
 
 // NodeList 取集群节点清单（与采集探测同源命令），用于把 all 解析成具体主机集合。
 func NodeList(r remote.PtyRunner, ctx context.Context) []models.NodeOption {
+	nodes, _, _ := NodeListDetailed(r, ctx)
+	return nodes
+}
+
+// NodeListDetailed 取集群节点清单并保留失败细分原因，避免把 HTTP 400/408、
+// 命令超时、输出校验拒绝等不同根因一律压成「节点清单获取失败」。
+func NodeListDetailed(r remote.PtyRunner, ctx context.Context) ([]models.NodeOption, string, string) {
 	if r == nil {
-		return nil
+		return nil, "spc_hosts_command_failed", "会话未就绪"
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, CommandTimeout)
 	defer cancel()
-	output, _, err := r.RunCommandPty(probeCtx, aclibin.Invoke("--formatter json platform node list"), CommandTimeout)
-	if err != nil {
-		return nil
+	output, exitCode, err := r.RunCommandPty(probeCtx, aclibin.Invoke("--formatter json platform node list"), CommandTimeout)
+	if err == nil {
+		if nodes := ParseNodeList(output); len(nodes) > 0 {
+			return nodes, "", ""
+		}
 	}
-	return ParseNodeList(output)
+	if err != nil || exitCode != 0 {
+		return nil, "spc_hosts_command_failed", summarizeNodeListFailure(output, exitCode, err)
+	}
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" || trimmed == "[]" {
+		return nil, "spc_hosts_empty_output", "acli platform node list 返回空清单"
+	}
+	return nil, "spc_hosts_invalid_output", summarizeNodeListInvalidOutput(trimmed)
+}
+
+// summarizeNodeListFailure 提取节点枚举命令失败的关键根因（HTTP 状态码 / 超时 / 错误原文）。
+func summarizeNodeListFailure(output string, exitCode int, err error) string {
+	combined := strings.TrimSpace(output)
+	if err != nil {
+		if combined != "" {
+			combined = err.Error() + " | " + combined
+		} else {
+			combined = err.Error()
+		}
+	}
+	lower := strings.ToLower(combined)
+	switch {
+	case strings.Contains(lower, "http status code is 408") || strings.Contains(lower, "408 request timeout"):
+		return "acli platform node list 请求超时（HTTP 408）"
+	case strings.Contains(lower, "http status code is 400"):
+		if strings.Contains(combined, "读取配置失败") {
+			return "acli platform node list 返回 HTTP 400（读取配置失败）"
+		}
+		return "acli platform node list 返回 HTTP 400"
+	case strings.Contains(lower, "context deadline exceeded") || strings.Contains(lower, "timeout"):
+		return "acli platform node list 执行超时"
+	}
+	if combined == "" {
+		return fmt.Sprintf("acli platform node list 退出码 %d", exitCode)
+	}
+	// 压缩空白并截断，避免长堆栈污染 error_message。
+	single := strings.Join(strings.Fields(combined), " ")
+	if len([]rune(single)) > 160 {
+		single = string([]rune(single)[:160]) + "..."
+	}
+	return "acli platform node list 执行失败：" + single
+}
+
+// summarizeNodeListInvalidOutput 截断输出用于定位 schema/格式不匹配。
+func summarizeNodeListInvalidOutput(output string) string {
+	single := strings.Join(strings.Fields(output), " ")
+	if len([]rune(single)) > 120 {
+		single = string([]rune(single)[:120]) + "..."
+	}
+	return "节点列表输出解析为空：" + single
 }
 
 // BuildSSHCommand 拼出"从发起节点跳到目标节点"的命令。

@@ -293,8 +293,8 @@ const HINTS: Record<string, LogCollectErrorHint> = {
   },
   "LC-PLUGIN-015": {
     title: "下发后节点未建立采集任务",
-    check: ["核对节点 acli 版本与所选专项是否匹配。", "在任务详情展开节点返回的完整输出。"],
-    fix: ["换用节点内置专项做 A/B 对照后重试。", "这是下发未生效，不是任务被删除。"],
+    check: ["检查节点 /sf/log/today/acli/plugins/log_collect/collection_log.log 是否为 0 字节，以及 log_collect.log 是否有 localhost:25022 Connection refused 或 /cfs_ro/.members 缺失。", "核对节点 acli 版本与所选专项是否匹配，并在任务详情展开节点返回的完整输出。"],
+    fix: ["若专项齐全且 collection_log.log 为空，登录节点前台执行 sfd_main.py 获取 traceback 并修复节点环境异常。", "若存在版本能力差异，换用节点内置专项做 A/B 对照后重试。这是下发未生效，不是任务被删除。"],
   },
   "LC-PLUGIN-016": {
     title: "节点 acli 不支持所选专项",
@@ -388,7 +388,7 @@ const HINTS: Record<string, LogCollectErrorHint> = {
   },
   "LC-SPC-012": {
     title: "节点清单获取失败",
-    check: ["在发起节点执行 acli 的 node list 子命令，确认是否返回节点；若报 Invalid option / 输出校验失败，属于 acli 与 HCI 节点数据契约不一致。", "查 bridge_execution_logs 的 log_collect.probe.hosts_error：spc_hosts_invalid_output=输出被校验拒绝，spc_hosts_empty_output=命令成功但无节点，spc_hosts_command_failed=命令缺失或超时。"],
+    check: ["在发起节点执行 acli 的 node list 子命令，确认是否返回节点；留意是否出现 HTTP 400（读取配置失败）、HTTP 408 请求超时，或 Invalid option / 输出校验失败。", "查 bridge_execution_logs 的 log_collect.spc_hosts_detail / log_collect.probe.hosts_error：spc_hosts_invalid_output=输出被校验拒绝，spc_hosts_empty_output=命令成功但无节点，spc_hosts_command_failed=命令失败或超时。"],
     fix: ["改为手动填写目标节点 IP 后重新下发采集（现场已验证可用）。", "输出被校验拒绝时按 acli 字段类型容错缺陷上报，不要按客户集群无节点处理。"],
   },
   "LC-TRANSFER-001": {
