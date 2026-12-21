@@ -898,6 +898,16 @@
                 } catch (error) {
                     if (error.response && error.response.status === 409) {
                         const detail = error.response.data || {};
+                        if (detail.error === 'replace_not_permitted') {
+                            showErrorMessage('该工单已存在归档（'
+                                + (detail.stored_name || '已存在')
+                                + '），当前请求未获覆盖权限，已终止上传');
+                            updateUploadStatus('上传被拒绝');
+                            uploadButton.disabled = false;
+                            pauseButton.disabled = true;
+                            resumeButton.disabled = !file;
+                            return;
+                        }
                         showSuccessMessage('该工单已存在归档（'
                             + (detail.stored_name || '已存在') + '），本次无需重传');
                         updateUploadStatus('已跳过');
@@ -1009,7 +1019,7 @@
 
                 if (response.data && response.data.status === 'complete') {
                     isFinishing = true;
-                    completeUpload();
+                    pollFinalArchiveStatus(uploadId);
                     return;
                 }
                 updateAggregateProgress(Date.now());
@@ -1099,25 +1109,108 @@
             }, AUTO_RESUME_DELAY);
         }
 
+        const ARCHIVE_POLL_INTERVAL_MS = 2000;
+        const ARCHIVE_POLL_MAX_ATTEMPTS = 150;  // 最长轮询 5 分钟
+        let archivePollTimer = null;
+
+        function clearArchivePoll() {
+            if (archivePollTimer) {
+                clearTimeout(archivePollTimer);
+                archivePollTimer = null;
+            }
+        }
+
+        // 所有分片收齐后轮询真实归档终态：避免“后台已拒收但前端显示成功”的假成功
+        function pollFinalArchiveStatus(activeUploadId) {
+            clearAutoResume();
+            clearRetryTimers();
+            clearArchivePoll();
+            isFinishing = true;
+            isPaused = false;
+            pauseButton.disabled = true;
+            resumeButton.disabled = true;
+            uploadButton.disabled = true;
+
+            if (!activeUploadId) {
+                failFinalArchive('未获取到上传会话标识，请稍后确认归档结果');
+                return;
+            }
+
+            let attempts = 0;
+            let consecutiveErrors = 0;
+            updateUploadStatus('后台处理中（校验与归档）...');
+
+            const pollOnce = () => {
+                attempts++;
+                axios.get('/upload_status/' + activeUploadId).then(resp => {
+                    consecutiveErrors = 0;
+                    const data = resp.data || {};
+                    const st = data.status;
+                    if (st === 'done') {
+                        const stored = data.target_path
+                            ? String(data.target_path).split('/').pop()
+                            : (file ? file.name : '');
+                        completeUpload('归档已完成' + (stored ? '（' + stored + '）' : ''));
+                        return;
+                    }
+                    if (st === 'failed') {
+                        failFinalArchive('后台处理失败：' + (data.error || '未知原因'));
+                        return;
+                    }
+                    if (attempts >= ARCHIVE_POLL_MAX_ATTEMPTS) {
+                        updateUploadStatus('后台仍在处理中');
+                        showErrorMessage('分片已全部上传，但后台仍在处理中（已等待 '
+                            + Math.round(attempts * ARCHIVE_POLL_INTERVAL_MS / 1000)
+                            + ' 秒），请稍后在日志服务器确认归档结果');
+                        uploadButton.disabled = false;
+                        uploadId = null;
+                        return;
+                    }
+                    updateUploadStatus('后台处理中（校验与归档，'
+                        + Math.round(attempts * ARCHIVE_POLL_INTERVAL_MS / 1000) + ' 秒）...');
+                    archivePollTimer = setTimeout(pollOnce, ARCHIVE_POLL_INTERVAL_MS);
+                }).catch(() => {
+                    consecutiveErrors++;
+                    if (consecutiveErrors >= 5 || attempts >= ARCHIVE_POLL_MAX_ATTEMPTS) {
+                        updateUploadStatus('状态查询失败');
+                        showErrorMessage('分片已全部上传，但暂时无法查询后台处理结果，请稍后在日志服务器确认');
+                        uploadButton.disabled = false;
+                        uploadId = null;
+                        return;
+                    }
+                    archivePollTimer = setTimeout(pollOnce, ARCHIVE_POLL_INTERVAL_MS);
+                });
+            };
+            pollOnce();
+        }
+
+        function failFinalArchive(message) {
+            clearArchivePoll();
+            clearAutoResume();
+            clearRetryTimers();
+            isFinishing = true;
+            isPaused = false;
+            updateUploadStatus('归档失败');
+            showErrorMessage(message);
+            uploadButton.disabled = false;
+            pauseButton.disabled = true;
+            resumeButton.disabled = true;
+            uploadId = null;
+        }
+
         function finishIfComplete() {
-            // 服务端已收满（续传时可能发生）：拉一次状态确认终态
-            if (!uploadId) { completeUpload(); return; }
-            axios.get('/upload_status/' + uploadId).then(resp => {
-                if (resp.data && resp.data.status === 'done') {
-                    completeUpload('归档已完成（' + (resp.data.target_path || '') + '）');
-                } else {
-                    completeUpload();
-                }
-            }).catch(() => completeUpload());
+            // 服务端已收满（续传时可能发生）：轮询终态确认真实落盘结果
+            pollFinalArchiveStatus(uploadId);
         }
 
         function completeUpload(extraMessage) {
+            clearArchivePoll();
             clearAutoResume();
             clearRetryTimers();
             isFinishing = true;
             isPaused = false;
             updateUploadStatus('上传完成');
-            showSuccessMessage(extraMessage || '文件上传成功，后台处理中');
+            showSuccessMessage(extraMessage || '归档已完成');
             uploadButton.disabled = false;
             pauseButton.disabled = true;
             resumeButton.disabled = true;
@@ -1269,6 +1362,7 @@
 
             clearMessages();
             showProgressContainer();
+            clearArchivePoll();
             clearAutoResume();
             clearRetryTimers();
 
@@ -1302,6 +1396,7 @@
                 errorMsg = error.message;
             }
 
+            clearArchivePoll();
             clearAutoResume();
             clearRetryTimers();
             cancelInFlight('failed');
@@ -1323,6 +1418,7 @@
         // ==================== 事件 ====================
         fileInput.addEventListener('change', function() {
             clearMessages();
+            clearArchivePoll();
             clearAutoResume();
             clearRetryTimers();
             cancelInFlight('file changed');

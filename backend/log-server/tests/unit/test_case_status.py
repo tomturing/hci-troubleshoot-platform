@@ -835,3 +835,129 @@ def test_slider_captcha_adversarial_guards(log_server_env: dict) -> None:
     )
     assert cross_ip.status_code == 403
     assert cross_ip.get_json()["reason"] == "captcha_required"
+
+
+def _upload_with_headers(client, app_mod, process_mod, headers, filename: str, payload: bytes, extra_form=None):
+    """辅助函数：执行 init → chunk → process 完整归档并返回 upload_id。"""
+    data = {"filename": filename, "file_size": str(len(payload))}
+    if extra_form:
+        data.update(extra_form)
+    original_popen = app_mod.subprocess.Popen
+    app_mod.subprocess.Popen = lambda args, **kwargs: io.StringIO()
+    try:
+        init_resp = client.post("/init_upload", data=data, headers=headers)
+        assert init_resp.status_code == 200, init_resp.get_data(as_text=True)
+        upload_id = init_resp.get_json()["upload_id"]
+        chunk_resp = client.post(
+            "/upload_chunk",
+            data={
+                "upload_id": upload_id,
+                "chunk_index": "0",
+                "chunk_total": "1",
+                "chunk": (io.BytesIO(payload), "chunk0.bin"),
+            },
+            headers=headers,
+        )
+        assert chunk_resp.status_code == 200
+        assert chunk_resp.get_json()["status"] == "complete"
+        assert process_mod.process(upload_id) is True
+        return upload_id
+    finally:
+        app_mod.subprocess.Popen = original_popen
+
+
+def test_web_manual_reupload_different_content_archives_old(log_server_env: dict) -> None:
+    """5888 手动上传不同内容新包（免弹窗、不传 force=1）应直接允许，旧包改戳保留、新包占规范名。"""
+    anon = log_server_env["anon_client"]
+    app_mod = log_server_env["app_mod"]
+    process_mod = log_server_env["process_mod"]
+    case_id = "Q2026122100001"
+    filename = f"{case_id}.zip"
+    payload_old = _zip_payload(b"yesterday-archive-content")
+    payload_new = _zip_payload(b"today-larger-archive-content-0123456789")
+    sha_old = hashlib.sha256(payload_old).hexdigest()
+    sha_new = hashlib.sha256(payload_new).hexdigest()
+
+    web_headers = _solve_slider_captcha(anon, app_mod)
+    _upload_with_headers(anon, app_mod, process_mod, web_headers, filename, payload_old)
+
+    # 第二次不传 force=1，直接上传不同内容新包
+    uid2 = _upload_with_headers(anon, app_mod, process_mod, web_headers, filename, payload_new)
+    sess2 = json.loads((log_server_env["session_dir"] / f"{uid2}.json").read_text(encoding="utf-8"))
+    assert sess2["allow_replace"] is True
+    assert sess2["status"] == "done"
+
+    case_dir = log_server_env["upload_dir"] / case_id
+    zips = sorted(p.name for p in case_dir.glob("*.zip"))
+    assert len(zips) == 2
+    assert filename in zips
+    stamped = [n for n in zips if n != filename][0]
+    assert hashlib.sha256((case_dir / filename).read_bytes()).hexdigest() == sha_new
+    assert hashlib.sha256((case_dir / stamped).read_bytes()).hexdigest() == sha_old
+
+    digests = json.loads((case_dir / ".digests.json").read_text(encoding="utf-8"))
+    assert digests[filename]["sha256"] == sha_new
+    assert digests[stamped]["sha256"] == sha_old
+
+
+def test_web_manual_reupload_same_sha256_still_deduped(log_server_env: dict) -> None:
+    """5888 手动上传内容完全相同的包（未显式传 force=1）仍由 sha256 判重拦截。"""
+    anon = log_server_env["anon_client"]
+    app_mod = log_server_env["app_mod"]
+    process_mod = log_server_env["process_mod"]
+    case_id = "Q2026122100002"
+    filename = f"{case_id}.zip"
+    payload = _zip_payload(b"duplicate-web-manual-content")
+    sha = hashlib.sha256(payload).hexdigest()
+
+    web_headers = _solve_slider_captcha(anon, app_mod)
+    _upload_with_headers(anon, app_mod, process_mod, web_headers, filename, payload)
+
+    dup_resp = anon.post(
+        "/init_upload",
+        data={"filename": filename, "file_size": str(len(payload)), "sha256": sha},
+        headers=web_headers,
+    )
+    assert dup_resp.status_code == 409
+    assert dup_resp.get_json()["error"] == "duplicate_archive"
+
+
+def test_init_upload_ticket_without_force_rejects_canonical_exists(log_server_env: dict) -> None:
+    """票据模式无 force 权限且规范名已存在时，/init_upload 提前返回 409，避免白传分片。"""
+    client = log_server_env["client"]
+    case_id = "Q2026122100003"
+    filename = f"{case_id}.zip"
+    case_dir = log_server_env["upload_dir"] / case_id
+    case_dir.mkdir(parents=True, exist_ok=True)
+    existing = _zip_payload(b"existing-canonical-file")
+    (case_dir / filename).write_bytes(existing)
+
+    new_payload = _zip_payload(b"different-ticket-upload")
+    new_sha = hashlib.sha256(new_payload).hexdigest()
+    headers = log_server_env["write_headers"](
+        case_id,
+        filename=filename,
+        permissions=["upload"],
+        expected_sha256=new_sha,
+    )
+    before_sessions = set(log_server_env["session_dir"].glob("*.json"))
+    resp = client.post(
+        "/init_upload",
+        data={"filename": filename, "file_size": str(len(new_payload)), "sha256": new_sha},
+        headers=headers,
+    )
+    assert resp.status_code == 409
+    body = resp.get_json()
+    assert body["error"] == "replace_not_permitted"
+    assert body["reason"] == "canonical_exists"
+    assert body["stored_name"] == filename
+    assert set(log_server_env["session_dir"].glob("*.json")) == before_sessions
+
+
+def test_upload_html_polls_final_archive_status(log_server_env: dict) -> None:
+    """首页 HTML 必须轮询真实归档终态，不再在收齐分片后直接提示假成功。"""
+    home_resp = log_server_env["anon_client"].get("/")
+    assert home_resp.status_code == 200
+    html = home_resp.get_data(as_text=True)
+    assert "pollFinalArchiveStatus" in html
+    assert "文件上传成功，后台处理中" not in html
