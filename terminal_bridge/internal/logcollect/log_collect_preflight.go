@@ -573,7 +573,20 @@ func buildFailureSnapshotCommand() string {
 			"elif [ -e " + quoted + " ]; then printf 'EMPTY %s\\n' " + quoted + "; " +
 			"else printf 'MISSING %s\\n' " + quoted + "; fi; ")
 	}
-	builder.WriteString("printf 'DISK %s\\n' \"$(df -P /sf 2>/dev/null | tail -n 1)\"; true")
+	// 第一性原理：acli 的 zip 退出码 14(ZE_WRITE)/15(ZE_CREAT) 只可能是四类硬原因——
+	// 块空间耗尽、inode 耗尽、只读挂载、配额限制。采集前的 available_mb 是数分钟前的旧值，
+	// 压缩时刻的真实状态必须到失败现场取。三项缺一，就只能把死因停在"写失败"而无法收敛。
+	// 路径统一用 logCollectPluginDiskProbe（/sf/data/local）：产物实际写在这里，绝不能用
+	// /sf（可能是另一块盘，preflight 曾因此踩坑，见本文件顶部注释）。
+	// 全部 2>/dev/null + 末尾 true：任一项取不到就留空，快照绝不制造第二类失败。
+	probe := remote.ShellQuote(logCollectPluginDiskProbe)
+	builder.WriteString("d=$(df -P " + probe + " 2>/dev/null | tail -n 1); ")
+	builder.WriteString("i=$(df -i -P " + probe + " 2>/dev/null | tail -n 1); ")
+	builder.WriteString("mnt=$(printf '%s' \"$d\" | awk '{print $6}' 2>/dev/null); ")
+	builder.WriteString("opts=$(awk -v m=\"$mnt\" 'm != \"\" && $2 == m {print $4; exit}' /proc/mounts 2>/dev/null); ")
+	builder.WriteString("printf 'DISK %s\\n' \"$d\"; ")
+	builder.WriteString("printf 'INODE %s\\n' \"$i\"; ")
+	builder.WriteString("printf 'MOUNT %s %s\\n' \"$mnt\" \"$opts\"; true")
 	return builder.String()
 }
 
@@ -599,6 +612,25 @@ func parseFailureSnapshot(output string) ([]map[string]any, map[string]any) {
 			files = append(files, map[string]any{"path": strings.TrimPrefix(line, "MISSING "), "exists": false, "empty": false, "size": 0})
 		case strings.HasPrefix(line, "DISK "):
 			disk["raw"] = strings.TrimSpace(strings.TrimPrefix(line, "DISK "))
+		case strings.HasPrefix(line, "INODE "):
+			// df -i -P 的数据行：Filesystem/Inodes/IUsed/IFree/IUse%/Mounted on。
+			// 原样保留，平台据此区分 inode 耗尽（IFree=0）与块空间耗尽（DISK 的 Avail=0）。
+			disk["inode"] = strings.TrimSpace(strings.TrimPrefix(line, "INODE "))
+		case strings.HasPrefix(line, "MOUNT "):
+			// "MOUNT <挂载点> <options>"，两项都可能为空（取不到时留空，不猜测）。
+			// options 含 ro 即只读挂载——这是 ZE_WRITE 的另一类死因，必须与空间耗尽分开。
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "MOUNT "))
+			mountPoint, options, _ := strings.Cut(rest, " ")
+			disk["mount_point"] = mountPoint
+			if options != "" {
+				disk["mount_options"] = options
+				for _, option := range strings.Split(options, ",") {
+					if option == "ro" {
+						disk["read_only"] = true
+						break
+					}
+				}
+			}
 		}
 	}
 	return files, disk
@@ -635,6 +667,38 @@ func reportFailureSnapshot(ctx context.Context, s *sshx.SSHSession, cfg Evidence
 			"task_id": cfg.TaskID, "reason": reason, "error": postErr.Error(), "files": files, "disk": disk,
 		})
 	}
+}
+
+// reportZipFailureSnapshot 在「插件报告采集完成、但节点上确认没有压缩包」时补采一次现场。
+//
+// 第一性原理：acli 把"各节点采集完成"直接写进 progress.json 的 completed/100%，
+// 但 zip 写盘失败（code 14/15）时根本没有产物——「完成信号」与「产物已生成」是两件事。
+// 唯一能定死死因的窗口就是"completed 且确认无包"这一刻：节点目录随时可能被清理，
+// 压缩时刻的磁盘/inode/只读挂载状态一旦错过就永久丢失（Q2026122101095 当天两次
+// 重采都只留下"包不存在"，死因始终停在 ZE_WRITE 而无法收敛）。
+// 本函数只采证据、不做判定（判定由平台侧 LC-COLLECT-003 负责），所以对 P1 上传
+// 成功后插件自删包的正常场景同样安全；evidenceOnce 保证每任务只采一次。
+func reportZipFailureSnapshot(ctx context.Context, s *sshx.SSHSession, cfg EvidenceConfig, reason string) {
+	key := "zip-failure-snapshot:" + cfg.TaskID
+	if _, loaded := evidenceOnce.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	reportFailureSnapshot(ctx, s, cfg, reason)
+}
+
+// shouldReportZipFailureSnapshot 判断是否需要补采打包失败现场。
+//
+// 三个输入状态必须严格区分，否则会把正常任务误当失败取证：
+//   - nodeState != "completed"：采集还在进行，stat 失败是常态，绝不触发；
+//   - archiveExists == nil：探测本身失败（命令不可用/通道异常），是"未知"不是"无包"，不触发；
+//   - archiveExists == &true：包在盘上（P1 上传前/正常产物），不触发；
+//   - nodeState == "completed" 且 archiveExists == &false：插件报完成但确认无包，正是
+//     zip 写盘失败的形态，触发且只触发一次（去重在 reportZipFailureSnapshot 里）。
+func shouldReportZipFailureSnapshot(nodeState string, archiveExists *bool) bool {
+	if nodeState != "completed" || archiveExists == nil {
+		return false
+	}
+	return !*archiveExists
 }
 
 // detectLogCollectCreateOutputError 识别 acli create 输出中的确定性业务拒绝行。
