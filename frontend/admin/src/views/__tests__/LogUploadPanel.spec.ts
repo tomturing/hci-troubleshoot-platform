@@ -862,13 +862,24 @@ describe('LogUploadPanel', () => {
     wrapper.unmount()
   })
 
-  it('任务详情展示收集专项（modules / spc_slots / script_codes）', async () => {
+  it('任务详情展示客户下发参数（故障场景、时间范围、目标主机、额外收集路径）', async () => {
     api.getAdminTask.mockResolvedValue({
       ...doneTask,
       modules: ['other', 'storage'],
       spc_slots: ['other'],
       script_codes: ['disk_check'],
-      detail: { hci_version: '6.10.0_R2' },
+      date_from: '2026-12-20',
+      date_to: '2026-12-21',
+      ips: ['all'],
+      extra_paths: ['/var/log/custom.log'],
+      task_source: 'platform',
+      detail: {
+        hci_version: '6.10.0_R2',
+        probe: {
+          hosts_count: 2,
+          host_ips: ['192.168.0.202', '192.168.0.204'],
+        },
+      },
       arch: 'x86_64',
       transfer: null,
       network: null,
@@ -881,10 +892,21 @@ describe('LogUploadPanel', () => {
     await flushPromises()
 
     const text = wrapper.text()
-    expect(text).toContain('收集专项')
-    expect(text).toContain('other, storage')
+    expect(text).toContain('客户下发参数')
+    expect(text).toContain('故障场景')
+    expect(text).toContain('默认场景')
+    expect(text).toContain('默认收集专项 (other)')
+    expect(text).toContain('虚拟存储异常 (storage)')
     expect(text).toContain('SPC: other')
     expect(text).toContain('脚本: disk_check')
+    expect(text).toContain('时间范围')
+    expect(text).toContain('2026-12-20 ~ 2026-12-21（共 2 天）')
+    expect(text).toContain('目标主机')
+    expect(text).toContain('全部在线节点（all，探测时共 2 台）')
+    expect(text).toContain('192.168.0.202')
+    expect(text).toContain('额外收集路径')
+    expect(text).toContain('/var/log/custom.log')
+    expect(text).toContain('平台下发')
     expect(text).toContain('HCI 6.10.0_R2 / x86_64')
     wrapper.unmount()
   })

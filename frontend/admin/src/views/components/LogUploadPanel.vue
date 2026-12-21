@@ -505,28 +505,132 @@ const versionArchitectureText = computed(() =>
   ),
 )
 
-/**
- * 收集专项文案：展示任务实际下发的 modules（acli -m 枚举）。
- *
- * 第一性原理：排障时必须先知道「这次到底收了哪几项」，否则看到缺日志只能猜。
- * 若同时带 SPC 槽位、自定义场景修订或脚本下发记录，也一并挂在后面便于回溯。
- */
-const collectionModulesText = computed(() => {
+/** 与 customer-ui 默认场景目录对齐的中文映射；未知枚举保留原值不隐藏。 */
+const MODULE_LABEL_MAP: Record<string, string> = {
+  vm_suspend: '虚拟机挂起',
+  vm_start: '虚拟机开机失败',
+  host_offline: '主机离线',
+  network: '主机网络异常',
+  storage: '虚拟存储异常',
+  slowdisk: '卡慢盘告警',
+  performance: '性能异常',
+  core: 'core文件',
+  system: '中台专项',
+  asyscol: '外置存储专项',
+  other: '默认收集专项',
+}
+
+const TASK_SOURCE_TEXT: Record<string, string> = {
+  platform: '平台下发',
+  manual_log_server: '日志服务器手工上传',
+  adopted_acli: '纳管已有任务',
+}
+
+/** 故障场景类型：有 custom_scenario_id 或 detail.scenario.kind=custom 即自定义场景。 */
+const scenarioKindLabel = computed(() => {
+  const detail = detailForProbe.value
+  if (!detail) return ''
+  const rawScenario = structuredDetail.value.scenario as Record<string, unknown> | undefined
+  if (detail.custom_scenario_id || rawScenario?.kind === 'custom') return '自定义场景'
+  return '默认场景'
+})
+
+/** 故障场景/收集专项明细：中文名 + 原始枚举码，方便与 customer-ui 表单逐项核对。 */
+const moduleLabelItems = computed(() => {
+  const detail = detailForProbe.value
+  if (!detail || !Array.isArray(detail.modules) || !detail.modules.length) return []
+  return detail.modules.map((code) => ({
+    code,
+    label: MODULE_LABEL_MAP[code] ? `${MODULE_LABEL_MAP[code]} (${code})` : code,
+  }))
+})
+
+/** 自定义场景说明：优先展示场景名，其次场景 ID 与修订号。 */
+const customScenarioText = computed(() => {
+  const detail = detailForProbe.value
+  if (!detail) return ''
+  const rawScenario = structuredDetail.value.scenario as Record<string, unknown> | undefined
+  const name = detail.custom_scenario_name
+    || (typeof rawScenario?.label === 'string' ? rawScenario.label : '')
+  const id = detail.custom_scenario_id || ''
+  const rev = detail.custom_scenario_revision != null ? ` r${detail.custom_scenario_revision}` : ''
+  if (!name && !id) return ''
+  return name ? `${name}${rev}${id ? `（${id}）` : ''}` : `${id}${rev}`
+})
+
+/** 时间范围：展示客户选择的 date_from ~ date_to 与跨度天数。 */
+const dateRangeText = computed(() => {
+  const detail = detailForProbe.value
+  if (!detail) return ''
+  if (structuredDetail.value.collection_window_unknown) return '未知（纳管/手工上传未记录时间范围）'
+  if (!detail.date_from && !detail.date_to) return ''
+  const from = detail.date_from || '?'
+  const to = detail.date_to || '?'
+  const fromMs = Date.parse(from)
+  const toMs = Date.parse(to)
+  if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs >= fromMs) {
+    const days = Math.round((toMs - fromMs) / 86_400_000) + 1
+    return `${from} ~ ${to}（共 ${days} 天）`
+  }
+  return `${from} ~ ${to}`
+})
+
+/** 目标主机：all 时明确标注等价全部在线节点，并附上 probe 探测到的主机数与 IP 列表。 */
+const targetHostsSummary = computed(() => {
+  const detail = detailForProbe.value
+  if (!detail) return { isAll: false, summary: '', ips: [] as string[] }
+  const probe = structuredDetail.value.probe as Record<string, unknown> | undefined
+  const probedIps = Array.isArray(probe?.host_ips)
+    ? probe.host_ips.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : []
+  const probedCount = typeof probe?.hosts_count === 'number' ? probe.hosts_count : probedIps.length
+  const ips = Array.isArray(detail.ips) ? detail.ips.filter(Boolean) : []
+  if (!ips.length || (ips.length === 1 && ips[0] === 'all')) {
+    return {
+      isAll: true,
+      summary: probedCount > 0 ? `全部在线节点（all，探测时共 ${probedCount} 台）` : '全部在线节点（all）',
+      ips: probedIps,
+    }
+  }
+  return {
+    isAll: false,
+    summary: `指定 ${ips.length} 台主机`,
+    ips,
+  }
+})
+
+/** 高级选项：额外收集路径。 */
+const extraPathsList = computed(() => {
+  const detail = detailForProbe.value
+  if (!detail || !Array.isArray(detail.extra_paths)) return []
+  return detail.extra_paths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+})
+
+/** 预检缺失路径：非空表示下发前节点上未命中这些路径。 */
+const preflightMissingList = computed(() => {
+  const detail = detailForProbe.value
+  if (!detail || !Array.isArray(detail.preflight_missing)) return []
+  return detail.preflight_missing.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+})
+
+const taskSourceText = computed(() => {
+  const source = detailForProbe.value?.task_source
+  if (!source) return '—'
+  return TASK_SOURCE_TEXT[source] ?? source
+})
+
+const collectionModulesExtrasText = computed(() => {
   const detail = detailForProbe.value
   if (!detail) return ''
   const parts: string[] = []
-  if (Array.isArray(detail.modules) && detail.modules.length) {
-    parts.push(detail.modules.join(', '))
-  }
   if (Array.isArray(detail.spc_slots) && detail.spc_slots.length) {
     parts.push(`SPC: ${detail.spc_slots.join(', ')}`)
   }
-  if (detail.custom_scenario_id) {
-    const rev = detail.custom_scenario_revision != null ? ` r${detail.custom_scenario_revision}` : ''
-    parts.push(`自定义场景: ${detail.custom_scenario_id}${rev}`)
-  }
   if (Array.isArray(detail.script_codes) && detail.script_codes.length) {
     parts.push(`脚本: ${detail.script_codes.join(', ')}`)
+  }
+  if (detail.path_count != null) {
+    parts.push(`配置路径数: ${detail.path_count}`)
   }
   return parts.join(' / ')
 })
@@ -1726,9 +1830,7 @@ const summaryCells = computed(() => [
           <el-descriptions-item label="工单号">{{ detailTask.case_id }}</el-descriptions-item>
           <el-descriptions-item label="客户名">{{ detailTask.customer_name || '未关联客户' }}</el-descriptions-item>
           <el-descriptions-item label="client_id">{{ detailTask.client_id || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="发起节点">{{ detailTask.origin_node_ip || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="交付路径">{{ MODE_TEXT[detailTask.upload_mode] ?? '未定' }}</el-descriptions-item>
-          <el-descriptions-item label="收集专项">{{ collectionModulesText || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="任务来源">{{ taskSourceText }}</el-descriptions-item>
           <el-descriptions-item label="版本架构">{{ versionArchitectureText || '—' }}</el-descriptions-item>
           <el-descriptions-item label="acli版本">{{ acliVersionText || '—' }}</el-descriptions-item>
           <el-descriptions-item label="采集状态">{{ STATUS_TEXT[detailTask.status] ?? detailTask.status }}（{{ detailTask.progress }}%）</el-descriptions-item>
@@ -1742,6 +1844,53 @@ const summaryCells = computed(() => [
           <el-descriptions-item label="创建 / 完成 / 交付完成">
             {{ formatTime(detailTask.created_at) }} / {{ formatTime(detailTask.finished_at) }} /
             {{ formatTime(detailTask.delivery_finished_at) }}
+          </el-descriptions-item>
+        </el-descriptions>
+
+        <el-divider content-position="left">客户下发参数（与客户侧界面一致）</el-divider>
+        <el-descriptions :column="1" size="small" border>
+          <el-descriptions-item label="故障场景">
+            <div class="upload-param-block">
+              <el-tag size="small" :type="scenarioKindLabel === '自定义场景' ? 'warning' : 'primary'" effect="plain">
+                {{ scenarioKindLabel }}
+              </el-tag>
+              <span v-if="customScenarioText" class="upload-sub">{{ customScenarioText }}</span>
+              <el-tag
+                v-for="mod in moduleLabelItems"
+                :key="mod.code"
+                size="small"
+                effect="plain"
+              >{{ mod.label }}</el-tag>
+              <span v-if="!moduleLabelItems.length && !customScenarioText" class="upload-sub">—</span>
+            </div>
+            <div v-if="collectionModulesExtrasText" class="upload-sub upload-param-meta">
+              {{ collectionModulesExtrasText }}
+            </div>
+          </el-descriptions-item>
+          <el-descriptions-item label="时间范围">{{ dateRangeText || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="交付路径">
+            {{ MODE_TEXT[detailTask.upload_mode] ?? '未定' }}
+            <div v-if="detailForProbe?.remote_url" class="upload-sub">
+              上传目标：<code class="upload-code">{{ detailForProbe.remote_url }}</code>
+            </div>
+          </el-descriptions-item>
+          <el-descriptions-item label="发起节点">{{ detailTask.origin_node_ip || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="目标主机">
+            <div>{{ targetHostsSummary.summary || '—' }}</div>
+            <div v-if="targetHostsSummary.ips.length" class="upload-param-block upload-param-meta">
+              <code v-for="ip in targetHostsSummary.ips" :key="ip" class="upload-code">{{ ip }}</code>
+            </div>
+          </el-descriptions-item>
+          <el-descriptions-item label="额外收集路径">
+            <div v-if="extraPathsList.length" class="upload-param-block">
+              <code v-for="p in extraPathsList" :key="p" class="upload-code">{{ p }}</code>
+            </div>
+            <span v-else class="upload-sub">未填写</span>
+          </el-descriptions-item>
+          <el-descriptions-item v-if="preflightMissingList.length" label="预检未命中路径">
+            <div class="upload-param-block">
+              <code v-for="p in preflightMissingList" :key="p" class="upload-code">{{ p }}</code>
+            </div>
           </el-descriptions-item>
         </el-descriptions>
 
@@ -2165,6 +2314,15 @@ const summaryCells = computed(() => [
   padding: 10px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px;
+}
+.upload-param-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.upload-param-meta {
+  margin-top: 4px;
 }
 .upload-log-content {
   max-height: 320px;
