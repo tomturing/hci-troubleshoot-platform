@@ -246,6 +246,17 @@ async def get_destination_progress(task_id: str, request: Request) -> Response:
 # 网关不得再拼一份口径（168/146 对不上账的根因就是多处各自计算）。
 
 
+@tasks_router.get("/{task_id}/host-results")
+async def get_host_results(task_id: str, request: Request) -> Response:
+    """逐台采集明细代理；未登记会表现为端点存在但 404，前端会误报为旧版桥未上报。"""
+    return await _request_upstream(
+        "GET",
+        f"/{_safe_id(task_id)}/host-results",
+        request,
+        prefix=TASKS_UPSTREAM_PREFIX,
+    )
+
+
 @tasks_router.get("/{task_id}/transfer-metrics")
 async def get_transfer_metrics(task_id: str, request: Request) -> Response:
     return await _request_upstream(
