@@ -98,3 +98,16 @@
 修复：`terminal_bridge/internal/acli/acli_plugin_deploy.go` 的部署脚本从节点 `manifest.json` 读取 `container`，非空时直接用节点自带 `container_exec -n <container> -c "<BASE>/<NAME>/plugin <args>" -d` 做帮助/冒烟自检（无 PTY 下实测可用），否则保留原 `acli` 路径；并针对 `container_exec` 容器缺失时仍返回 0 的缺陷补充输出校验（`container may not running` / `fork/exec`）。回滚、备份、摘要复核等不变量不变。
 
 端到端验收（24 节点，无 PTY 实跑修复后渲染的部署脚本）：`ACP_RESULT status=success`、`ACP_SMOKE` 非空；`remote_transfer.py` sha256 `67d10d5a…`、`sfd_main.py` sha256 `b441bab2…` 与平台定义一致；`manifest.json.hash` 同步更新；`build_request_kwargs` 已出现在节点文件中。
+
+### 二次加固：容器判据兜底、失败自证与防回退门禁（2026-12-22）
+
+页面首次回归时，集群节点 `172.28.24.2/.3/.4` 的 `log_collect` 仍全部 `plugin_help_failed` 回滚。现场取证发现失败残留的 `help.out` 为 `错误：fork/exec /sf/data/local/acli/plugins/log_collect/plugin: no such file or directory`，即部署态仍走了无 PTY 的 `acli --help` 分支；而部署前备份的 `manifest.json` 却含 `"container": "asv-con"`，说明仅依赖现场 manifest 的单一判据存在时序脆弱性，且失败时桥日志只有一个笼统错误码，无法自证现场。
+
+加固内容（均已实测）：
+
+1. **容器判定三源兜底**：现场 `manifest.json` → 备份 `manifest.json` → 入口 `plugin` 首行 Python 解释器（Python 2 入口在宿主机无解释器，必在 `asv-con` 容器内运行）。对抗验证：抹掉 24.4 节点 `manifest.json` 的 `container` 字段后，部署仍成功收敛，两个脚本哈希与平台一致。
+2. **容器就绪前置校验**：`container_exec -n <container> -c "true" -d` 检测 `container may not running` / `can't get container`，直接归类 `plugin_container_unavailable`；不再把容器不可用伪装成帮助失败。
+3. **错误分类与失败自证**：无 PTY / 入口缺失归类 `plugin_help_no_pty`；`finish()` 输出 `ACP_HELP_BEGIN/END` 块（回传 `help.out` 前 512 字节），桥端 `parseAcliPluginDeployResult` 解析并在 `acli_plugin_sync.host_failed` 日志携带 `help_output`。对抗验证：注入 `fork/exec` 输出后，日志精确报 `error=plugin_help_no_pty` 并带回原始现场。
+4. **CI 防回退门禁**：`build-terminal-bridge.yml` 增加 U1 步骤，对未压缩构建产物做二进制级标记校验（`plugin_selfcheck`、`CONTAINER_EXEC`、`ACP_HELP_BEGIN`、`plugin_help_no_pty`），杜绝旧版部署脚本被重新分发。
+
+最终端到端验收：`172.28.24.2/.3/.4` 三节点 `remote_transfer.py` = `67d10d5aa5740aaeac78d7cb44934eb3223925f2a1723b142aebb2430b329291`、`sfd_main.py` = `b441bab289043be26aeca70c3b426d5035b5a72ea9bf7efb98de7b5304987ef7`，`build_request_kwargs` / `upload_error` 命中 `2/7`，`manifest.json.container` 均为 `asv-con`。

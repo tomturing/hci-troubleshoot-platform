@@ -42,6 +42,8 @@ const (
 	acpPluginListEnd     = "ACP_PLUGIN_LIST_END"
 	acpSmokeBegin        = "ACP_SMOKE_BEGIN"
 	acpSmokeEnd          = "ACP_SMOKE_END"
+	acpHelpBegin         = "ACP_HELP_BEGIN"
+	acpHelpEnd           = "ACP_HELP_END"
 	acpRollbackSkipMark  = "ACP_ROLLBACK_SKIPPED="
 	acliPluginRegMissing = "MISSING"
 	acliPluginRegNoJQ    = "NO_JQ"
@@ -74,6 +76,7 @@ type acliPluginDeployResult struct {
 	Version     string `json:"version,omitempty"`
 	PluginList  string `json:"plugin_list,omitempty"`
 	SmokeOutput string `json:"smoke_output,omitempty"`
+	HelpOutput  string `json:"help_output,omitempty"`
 	ExitCode    int    `json:"exit_code"`
 	OK          bool   `json:"ok"`
 }
@@ -367,6 +370,13 @@ func renderAcliPluginDeployScript(desired acliPluginDesired, deployID string) (s
 		`    cat "$TMP/smoke.out"`,
 		`    echo "` + acpSmokeEnd + `"`,
 		"  fi",
+		// 失败现场自证：把 help.out 的前 512 字节回传给桥，避免回滚后只剩一个
+		// plugin_help_failed 错误码而无从判断是容器不可用、无 PTY 还是入口缺失。
+		`  if [ -f "$TMP/help.out" ]; then`,
+		`    echo "` + acpHelpBegin + `"`,
+		`    head -c 512 "$TMP/help.out"`,
+		`    echo "` + acpHelpEnd + `"`,
+		"  fi",
 		"  exit 0",
 		"}",
 		"fail() {",
@@ -446,19 +456,30 @@ func renderAcliPluginDeployScript(desired acliPluginDesired, deployID string) (s
 		// 插件入口当成宿主机文件直接 fork/exec（宿主机无 /usr/bin/python → ENOENT），
 		// 使 --help 自检失败并回滚。这里直接复用节点自带的 container_exec -d，
 		// 与日常运行同容器、同解释器，绕开 acli 的 TTY 依赖；非容器插件行为不变。
-		`CONTAINER=$(jq -r '.container // ""' "$BASE/$NAME/manifest.json" 2>/dev/null || true)`,
+		// 容器判定三源兜底：现场 manifest → 备份 manifest → Python 入口解释器。
+		// acli 内置插件初始化瞬时抹掉 container 字段时，不至于退回无 PTY 的 acli 路径。
 		`CONTAINER_EXEC=/sf/debug/container_exec`,
+		`CONTAINER=$(jq -r '.container // ""' "$BASE/$NAME/manifest.json" 2>/dev/null || true)`,
+		`if [ -z "$CONTAINER" ]; then CONTAINER=$(jq -r '.container // ""' "$TMP/backup/$NAME/manifest.json" 2>/dev/null || true); fi`,
+		`if [ -z "$CONTAINER" ] && [ -x "$CONTAINER_EXEC" ] && [ -f "$BASE/$NAME/plugin" ]; then`,
+		`  if head -n 1 "$BASE/$NAME/plugin" | grep -qi 'python'; then CONTAINER=asv-con; fi`,
+		`fi`,
 		`plugin_selfcheck() { if [ -n "$CONTAINER" ] && [ -x "$CONTAINER_EXEC" ]; then "$CONTAINER_EXEC" -n "$CONTAINER" -c "$BASE/$NAME/plugin $*" -d; else `+acliPluginBin+` --timeout 60 "$NAME" "$@"; fi; }`,
+		`if [ -n "$CONTAINER" ] && [ -x "$CONTAINER_EXEC" ]; then`,
+		`  READY=$("$CONTAINER_EXEC" -n "$CONTAINER" -c "true" -d 2>&1 || true)`,
+		`  if printf '%s' "$READY" | grep -qE 'container may not running|can.t get container'; then fail 'plugin_container_unavailable'; fi`,
+		`fi`,
 		acliPluginBin+` --formatter json plugin list > "$TMP/plugin_list.json" 2>&1 || fail 'plugin_list_failed'`,
 		`grep -q "\"Name\": \"$NAME\"" "$TMP/plugin_list.json" || fail "plugin_not_registered"`,
 		`plugin_selfcheck --help > "$TMP/help.out" 2>&1 || fail 'plugin_help_failed'`,
 		`[ -s "$TMP/help.out" ] || fail 'plugin_help_empty'`,
-		// container_exec 在容器不可用时仍返回 0，仅靠退出码会误判成功。
-		`if grep -q 'container may not running' "$TMP/help.out"; then fail 'plugin_container_unavailable'; fi`,
-		`if grep -q 'fork/exec ' "$TMP/help.out"; then fail 'plugin_help_failed'; fi`,
+		// container_exec 在容器不可用时仍返回 0，仅靠退出码会误判成功；
+		// 把无 PTY 与入口缺失分别归类，避免所有失败都塌缩成 plugin_help_failed。
+		`if grep -qE 'container may not running|can.t get container' "$TMP/help.out"; then fail 'plugin_container_unavailable'; fi`,
+		`if grep -qE 'fork/exec |input is not a terminal' "$TMP/help.out"; then fail 'plugin_help_no_pty'; fi`,
 		`plugin_selfcheck $SMOKE_ARGS > "$TMP/smoke.out" 2>&1 || fail "plugin_smoke_failed"`,
 		`[ -s "$TMP/smoke.out" ] || fail "plugin_smoke_empty"`,
-		`if grep -q 'container may not running' "$TMP/smoke.out"; then fail 'plugin_container_unavailable'; fi`,
+		`if grep -qE 'container may not running|can.t get container' "$TMP/smoke.out"; then fail 'plugin_container_unavailable'; fi`,
 		`rm -rf "$BASE/$NAME.old.$DEPLOY_ID"`,
 		`STATUS="success"`,
 		"finish",
@@ -504,6 +525,7 @@ func parseAcliPluginDeployResult(stdout string, exitCode int) acliPluginDeployRe
 	}
 	result.SmokeOutput = extractAcliPluginBlock(stdout, acpSmokeBegin, acpSmokeEnd)
 	result.PluginList = extractAcliPluginBlock(stdout, acpPluginListBegin, acpPluginListEnd)
+	result.HelpOutput = extractAcliPluginBlock(stdout, acpHelpBegin, acpHelpEnd)
 	result.OK = result.Status == "success" && exitCode == 0 && result.SmokeOutput != ""
 	if !result.OK && result.Status == "" {
 		result.Error = "device_result_missing"
