@@ -1,5 +1,7 @@
 # DSH 诊断规则包维护说明
 
+规则包按语义化版本维护。基于当前最新版本的小改动递增补丁版本，例如 `1.6.0` → `1.6.1`；新增能力或兼容扩展递增次版本，例如 `1.6.0` → `1.7.0`；目录契约、manifest/data schema、规则入口或诊断语义不兼容时递增主版本，例如 `1.6.0` → `2.0.0`。已发布版本目录不可原地修改，新版本从上一版本复制并保留旧版本用于历史会话和回退。版本目录、`manifest.json`、默认版本、播种配置、变更记录和验收结果必须同步更新。
+
 ## hci-diagnosis 1.6.0
 
 [融合规则](hci-diagnosis-1.6.0/AGENTS.md)包含 HCI 三阶段诊断协议、VDI 业务流/技能参考知识、HCI 磁盘健康分析与按需抓包、转储分析入口。统一知识入口位于[knowledge/INDEX.md](hci-diagnosis-1.6.0/knowledge/INDEX.md)，HCI 与 VDI 分别位于 `knowledge/hci/` 和 `knowledge/vdi/`。HCI 的[采集专项与解包目录](hci-diagnosis-1.6.0/knowledge/hci/COLLECTION_MODULES.md)覆盖 ticket-sync 直接产物与人工合包两个入口。其 `manifest.json` 声明 `hci-diagnosis@1.6.0`。DSH 镜像启动时将本版首次播种到 Session BI 规则目录，试点会话显式选择该键。已存在的同版规则由 Session BI 管理。实际工具能力由 DSH 插件和镜像提供。1.6.0 的分析入口与 `knowledge/` 专项 skill 只包含 Markdown 指引与参考文档，不包含 Python/Shell 分析脚本；日志由 ticket-sync 或上传前整理展开。根目录的 diskchecker.py、get_log_info.py 以及 raidfw.json、ssdfw.json、sensekey.json 保留为静态业务规则来源，已转写为 [hci-disk-health-analyzer](hci-diagnosis-1.6.0/knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md) 的可读参考，不由规则包执行。VDI 日志分析由 DSH 按 skill 文档和当前工单材料完成，1.5.0 及更早版本保留用于历史回退。
