@@ -327,6 +327,9 @@ helm_equivalents:
     value_paths: [adminUI.dshUpstream]
   DSH_OFFLINE_UPSTREAM:
     value_paths: [adminUI.dshOfflineUpstream]
+  TICKET_SYNC_UPSTREAM:
+    value_paths: [adminUI.ticketSyncUpstream]
+    template_env: [TICKET_SYNC_UPSTREAM]
   WEKNORA_UPSTREAM:
     value_paths: [adminUI.weknoraUpstream]
   # WeKnora 知识库：网关侧入口参数。前缀与服务地址必须成对改动。
@@ -498,9 +501,6 @@ helm_only_runtime:
   - STREAMLIT_SERVER_ADDRESS
   - STREAMLIT_SERVER_PORT
   - TERMINAL_BRIDGE_UPSTREAM
-  # admin-ui nginx 反代到宿主机工单同步服务的地址：容器内部变量，
-  # 与 API_GATEWAY_UPSTREAM 同类，不做 Compose 同名映射。
-  - TICKET_SYNC_UPSTREAM
   - VM_CONSOLE_ARTIFACT_DIR
   - VM_CONSOLE_ARTIFACT_RETENTION_DAYS
   - VM_CONSOLE_CAPTURE_ENABLED
