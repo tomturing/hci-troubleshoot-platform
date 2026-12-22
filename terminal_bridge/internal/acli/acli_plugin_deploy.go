@@ -417,9 +417,8 @@ func renderAcliPluginDeployScript(desired acliPluginDesired, deployID string) (s
 	}
 	for _, file := range desired.Files {
 		rel := strings.TrimPrefix(file.Path, name+"/")
-		if desired.BuiltIn && rel == "plugin" {
-			continue // 内置入口脚本保留厂商原件，只覆盖其附属文件
-		}
+		// 内置覆盖默认不写 plugin：只有规格在 extra_files 中显式声明 plugin 时才覆盖入口，
+		// 未声明时由上面的 cp -a 保留厂商原件（见 TestRenderAcliPluginDeployScriptBuiltIn*）。
 		// rel 已过清单校验（^[A-Za-z0-9._/-]{1,255}$ 且不含 ..），因此可以直接双引号内
 		// 展开——与 Python 原件逐字一致；任何 shell 元字符都进不了这里。
 		target := `$TMP/stage/$NAME/` + rel
