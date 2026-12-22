@@ -15,7 +15,7 @@ update_trigger: 新增验证坑 / 发现代码/服务类问题 / PIT 编号变�
 > 2. 再写入对应分类文件
 > 3. 同一 commit/PR 提交，不允许分开提交
 >
-> **下一个可用编号：V-039**（旧格式延续：PIT-042）
+> **下一个可用编号：V-040**（旧格式延续：PIT-042）
 
 ---
 
@@ -26,6 +26,7 @@ update_trigger: 新增验证坑 / 发现代码/服务类问题 / PIT 编号变�
 | 触发场景 | 读取文件 | 当前条目 |
 |---------|---------|---------|
 | 任何涉及进程/状态/外部服务的问题排查 | [debugging.md](debugging.md) | 原则一~ 六 + 工单500 + V-004、V-006、V-019、V-020、V-022、V-028 |
+| 规则包版本、规则目录、manifest、默认版本和回退 | [debugging.md](debugging.md) | V-039 |
 | 编写/审查 Python（ORM/异常/数据类） | [python.md](python.md) | PIT-003, PIT-004, PIT-009, PIT-040, PIT-041, V-024, V-026, V-027, V-029, V-030, V-031, V-032, V-033, V-034 |
 | 修改 docs 治理脚本 / 新增门禁检查项 | [python.md](python.md) | V-034, V-035, V-036, V-037 |
 | 编写/审查前端（pnpm/Vue/Dockerfile） | [frontend.md](frontend.md) | PIT-005, PIT-023, PIT-025, PIT-028, PIT-029, V-001, V-002, V-003, V-005, V-007, V-016, V-023, V-025 |
@@ -42,6 +43,7 @@ update_trigger: 新增验证坑 / 发现代码/服务类问题 / PIT 编号变�
 | 编号 | 文件 | 描述 |
 |------|------|------|
 | V-038 | debugging.md | 多轮诊断计划按轮重置、预检额度按 Agent 累计导致追问重走首轮和门禁自锁；计划与证据须按问题恢复 |
+| V-039 | debugging.md | 规则包修改必须递增版本，禁止原地覆盖已发布版本 |
 | V-001 | frontend.md | pnpm v9 构建脚本禁止 |
 | V-002 | frontend.md | 大命令输出不能在浏览器/HTTP 之后才截断 |
 | V-003 | frontend.md | 展示序号不能作为跨层业务身份 |

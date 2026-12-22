@@ -1,0 +1,27 @@
+{
+  "version": "1.1.0",
+  "updated": "2026-09-28",
+  "terminal_types": {
+    "android4瘦终端":   {"doc": "logs-client-android4.md",  "platform_source": "client-platform-android4.md"},
+    "android8瘦终端":   {"doc": "logs-client-android8.md",  "platform_source": "client-platform-android8.md"},
+    "debian瘦终端":     {"doc": "logs-client-debian.md",    "platform_source": "client-platform-debian.md"},
+    "linux客户端":      {"doc": "logs-client-linux.md",     "platform_source": "client-platform-linux.md"},
+    "mac客户端":        {"doc": "logs-client-mac.md",       "platform_source": "client-platform-mac.md"},
+    "windows客户端":    {"doc": "logs-client-windows.md",   "platform_source": "client-platform-windows.md"},
+    "PC一体化客户端":   {"doc": "logs-client-pc-integrated.md", "platform_source": "client-platform-pc-integrated.md"},
+    "iphone客户端":     {"doc": "logs-client-iphone.md",    "platform_source": "client-platform-iPhone.md"},
+    "aphone客户端":     {"doc": "logs-client-aphone.md",    "platform_source": "client-platform-aPhone.md"},
+    "sdxc客户端":       {"doc": "logs-client-sdxc.md",      "platform_source": "client-platform-sdxc.md"},
+    "TCI胖终端":        {"doc": "logs-client-tci.md",       "platform_source": "client-platform-tci.md"},
+    "linux虚拟机":      {"doc": "logs-agent-linux.md",      "platform_source": "agent-platform-linux.md"},
+    "windows虚拟机":    {"doc": "logs-agent-windows.md",    "platform_source": "agent-platform-windows.md"},
+    "HCI虚拟机":        {"doc": "logs-agent-hcivm.md",      "platform_source": "agent-platform-hcivm.md"},
+    "sbc1远程应用":      {"doc": "logs-agent-sbc1.md",       "platform_source": "agent-platform-rapp.md"},
+    "sbc2远程应用":      {"doc": "logs-agent-sdx.md",        "platform_source": "agent-platform-sdx.md"},
+    "pc工作站":         {"doc": "logs-agent-pc.md",         "platform_source": "agent-platform-pc.md"},
+    "qemu":             {"doc": "logs-server-qemu.md",      "platform_source": "server-platform-qemu.md"},
+    "vdc":              {"doc": "logs-server-vdc.md",       "platform_source": "server-platform-vdc.md"},
+    "IOM":              {"doc": "logs-server-iom.md",       "platform_source": "server-platform-iom.md"},
+    "aspace":           {"doc": "logs-server-aspace.md",    "platform_source": "server-platform-aspace.md"}
+  }
+}

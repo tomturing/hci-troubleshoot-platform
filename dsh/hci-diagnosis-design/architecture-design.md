@@ -734,7 +734,7 @@ Q2001010100001/
     │       ├── sf/log/...
     │       └── net-packet_<开始时间>-<结束时间>.pcap
     ├── 客户端日志/
-    │   ├── windows_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── windows_<IP>/
     │   │   ├── vdi-Logs/...
     │   │   ├── Windows-gp/...
     │   │   ├── Windows-dump/...
@@ -745,7 +745,7 @@ Q2001010100001/
     │   │   ├── NVDIA/...
     │   │   ├── Environment/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── linux_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── linux_<IP>/
     │   │   ├── <username>_local/...
     │   │   ├── agent_log/...
     │   │   ├── bugreport/...
@@ -754,10 +754,10 @@ Q2001010100001/
     │   │   ├── root_local/...
     │   │   ├── NetStatus/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── debian-client_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── debian-client_<IP>/
     │   │   ├── var/log/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── android-client_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── android-client_<IP>/
     │   │   ├── history_logs/...
     │   │   ├── recovery/...
     │   │   ├── dumpsys/...
@@ -766,39 +766,39 @@ Q2001010100001/
     │   │   ├── logcat*.txt
     │   │   ├── debuggerd*.txt
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── aphone_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── aphone_<IP>/
     │   │   ├── sdcard/sangfor/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── mac_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── mac_<IP>/
     │   │   ├── crash/...
     │   │   ├── RVLSession_<资源id>/...
     │   │   ├── RSessionClient_<资源id>/...
     │   │   ├── NetStatus/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── iphone_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── iphone_<IP>/
     │   │   ├── <App Group 共享存储>/Documents/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   └── tci-client_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   └── tci-client_<IP>/
     │       ├── <时间点>/log/...
     │       └── net-packet_<开始时间>-<结束时间>.pcap
     ├── 虚拟机OS日志/
-    │   ├── windows_<VMID>_<IP>-<用户名>-<计算机名>/
+    │   ├── windows_<IP>/
     │   │   ├── vdi-Logs/...
     │   │   ├── Windows-Logs/...
     │   │   ├── Windows-dump/...
     │   │   ├── vmtools/...
     │   │   ├── Environment/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   └── linux_<VMID>_<IP>-<用户名>-<计算机名>/
+    │   └── linux_<IP>/
     │       ├── usr/...
     │       ├── usr/local/...
     │       ├── agent_log/...
     │       ├── client_log/...
     │       └── net-packet_<开始时间>-<结束时间>.pcap
     ├── SBC服务器日志/
-    │   └── sbc_<IP>-<windows用户名>-<计算机名>/...
+    │   └── sbc_<IP>/...
     ├── PC纳管服务器日志/
-    │   └── pc_<IP>-<windows用户名>-<计算机名>/...
+    │   └── pc_<IP>/...
     ├── IOM日志/
     │   └── iom_<IP>/...
     ├── aspace日志/
@@ -825,8 +825,8 @@ Q2001010100001/
 |---|---|
 | `hci/windows_<VMID>_<IP>/` | Windows 虚机相关材料。样例含 GuestAppDump、GuestOsDump 与 QemuGuestMemDump 三类转储命名。 |
 | `hci/linux_<VMID>_<IP>/` | Linux 虚机相关材料，如 `messages`、`kern.log` 和 VMTools 日志。 |
-| `vdi/虚拟机OS日志/windows_<VMID>_<IP>-<用户名>-<计算机名>/` | VDI Windows 虚机 OS 和 Agent 相关材料。 |
-| `vdi/虚拟机OS日志/linux_<VMID>_<IP>-<用户名>-<计算机名>/` | VDI Linux 虚机 OS 和 Agent 相关材料。 |
+| `vdi/虚拟机OS日志/windows_<IP>/` | VDI Windows 虚机 OS 和 Agent 相关材料。VMID、用户名和计算机名从工单或日志内容核验。 |
+| `vdi/虚拟机OS日志/linux_<IP>/` | VDI Linux 虚机 OS 和 Agent 相关材料。VMID、用户名和计算机名从工单或日志内容核验。 |
 
 VDI 目录的真实入口和实例层级如下，路径相对于工单根目录。
 
@@ -840,21 +840,21 @@ vdi/
 │       ├── sf/log/
 │       └── net-packet_<开始时间>-<结束时间>.pcap
 ├── 客户端日志/
-│   ├── windows_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── linux_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── debian-client_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── android-client_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── aphone_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── mac_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── iphone_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   └── tci-client_<IP>-<用户名>-<计算机名>_<终端SN>/
+│   ├── windows_<IP>/
+│   ├── linux_<IP>/
+│   ├── debian-client_<IP>/
+│   ├── android-client_<IP>/
+│   ├── aphone_<IP>/
+│   ├── mac_<IP>/
+│   ├── iphone_<IP>/
+│   └── tci-client_<IP>/
 ├── 虚拟机OS日志/
-│   ├── windows_<VMID>_<IP>-<用户名>-<计算机名>/
-│   └── linux_<VMID>_<IP>-<用户名>-<计算机名>/
+│   ├── windows_<IP>/
+│   └── linux_<IP>/
 ├── SBC服务器日志/
-│   └── sbc_<IP>-<windows用户名>-<计算机名>/
+│   └── sbc_<IP>/
 ├── PC纳管服务器日志/
-│   └── pc_<IP>-<windows用户名>-<计算机名>/
+│   └── pc_<IP>/
 ├── IOM日志/
 │   └── iom_<IP>/
 ├── aspace日志/
@@ -864,20 +864,28 @@ vdi/
 
 这些目录名称和实例命名以 `Q2001010100001/vdi` 为准。每类客户端实例都保留自己的子目录和平台专属日志结构。
 
+VDI 组件原始日志包经 ticket-sync 上传后先按所选组件和端类型识别包内已知相对路径，预览实例分组。客户端、虚拟机、SBC 和 PC 纳管目录只需补齐 IP。VMID、用户名和计算机名作为关联信息从工单或日志内容核验，不写入这些组件目录名。暂存原包随后原子发布到上述目录。同包多个来源实例分别归置，目标实例名重复或无法关联来源的成员阻止发布。回执保留原包成员到发布路径的映射，供后续回读追溯。
+
+Windows 客户端和 Windows 虚拟机使用 `ZIPSflogs.bat` 收集时，预览优先读取包内 `Environment/ipconfig.txt` 自动提取 IPv4，并用 `Environment/set.txt`、`Environment/route.txt` 补充候选。自动值会回填 IP 字段并保留来源，用户可以在发布前修正。
+
+管理端允许同一工单一次选择多个同类或不同类组件原包，每个包独立指定组件、端类型和实例信息，按顺序发布为独立批次。已发布与失败状态逐包展示，失败包可单独重试，已发布包不重复提交。批量选择本身不构成跨包原子事务。
+
+VDI 整包上传和组件原包预览使用持久化分片会话。浏览器按文件指纹恢复会话并补传缺失分片，服务端保存各片摘要，完成前复核全体分片，再进入现有预览或原子发布流程。会话可跨浏览器重试和 ticket-sync 进程重启恢复，超龄会话由维护轮次回收。
+
 | 客户端实例目录 | 实例内主要子目录或文件 |
 |---|---|
-| `windows_<IP>-<用户名>-<计算机名>_<终端SN>/` | `vdi-Logs/`、`Windows-gp/`、`Windows-dump/`、`windebug/`、`Windows-Logs/`、`clientbefore556/`、`devicelog/`、`NVDIA/`、`Environment/`、`net-packet_*.pcap` |
-| `linux_<IP>-<用户名>-<计算机名>_<终端SN>/` | `<username>_local/`、`agent_log/`、`bugreport/`、`client_log/`、`depend_install/`、`root_local/`、`NetStatus/`、`net-packet_*.pcap` |
-| `debian-client_<IP>-<用户名>-<计算机名>_<终端SN>/` | `var/log/`、`net-packet_*.pcap` |
-| `android-client_<IP>-<用户名>-<计算机名>_<终端SN>/` | `history_logs/`、`recovery/`、`dumpsys/`、`kernel/`、`network-log/`、`logcat*.txt`、`debuggerd*.txt`、`net-packet_*.pcap` |
-| `aphone_<IP>-<用户名>-<计算机名>_<终端SN>/` | `sdcard/sangfor/`、`net-packet_*.pcap` |
-| `mac_<IP>-<用户名>-<计算机名>_<终端SN>/` | `crash/`、`RVLSession_<资源id>/`、`RSessionClient_<资源id>/`、`NetStatus/`、用户目录、`net-packet_*.pcap` |
-| `iphone_<IP>-<用户名>-<计算机名>_<终端SN>/` | `<App Group 共享存储>/Documents/`、`net-packet_*.pcap` |
-| `tci-client_<IP>-<用户名>-<计算机名>_<终端SN>/` | 按时间点命名的目录及其 `log/`、`net-packet_*.pcap` |
+| `windows_<IP>/` | `vdi-Logs/`、`Windows-gp/`、`Windows-dump/`、`windebug/`、`Windows-Logs/`、`clientbefore556/`、`devicelog/`、`NVDIA/`、`Environment/`、`net-packet_*.pcap` |
+| `linux_<IP>/` | `<username>_local/`、`agent_log/`、`bugreport/`、`client_log/`、`depend_install/`、`root_local/`、`NetStatus/`、`net-packet_*.pcap` |
+| `debian-client_<IP>/` | `var/log/`、`net-packet_*.pcap` |
+| `android-client_<IP>/` | `history_logs/`、`recovery/`、`dumpsys/`、`kernel/`、`network-log/`、`logcat*.txt`、`debuggerd*.txt`、`net-packet_*.pcap` |
+| `aphone_<IP>/` | `sdcard/sangfor/`、`net-packet_*.pcap` |
+| `mac_<IP>/` | `crash/`、`RVLSession_<资源id>/`、`RSessionClient_<资源id>/`、`NetStatus/`、用户目录、`net-packet_*.pcap` |
+| `iphone_<IP>/` | `<App Group 共享存储>/Documents/`、`net-packet_*.pcap` |
+| `tci-client_<IP>/` | 按时间点命名的目录及其 `log/`、`net-packet_*.pcap` |
 
 客户端、虚拟机 OS、SBC 和 PC 纳管实例内都可能包含 `net-packet_<开始时间>-<结束时间>.pcap`。Windows 实例中的 `Windows-dump/` 可包含 `dump_GuestAppDump-<时间点>.dmp`、`dump_QemuGuestMemDump-<时间点>.dmp` 和 `dump_GuestOsDump-<时间点>.dmp`。同一工单可只包含其中一部分目录。
 
-先按上层路径区分 HCI 宿主机、HCI 虚机相关材料和 VDI 虚机 OS；再提取可识别的 OS、VMID 和虚机 IP，字段来源标记为目录名。旧 VDI 虚机目录 `windows_<IP>-<用户名>-<计算机名>` 和 `linux_<IP>-<用户名>-<计算机名>` 继续识别，VMID 缺失时从经核对的材料获得。字段歧义或样例占位保留未知，原始目录名原样保存。用户名和计算机名按敏感标识处理。实际生产组件与采集位置按清单或文件内容核实。
+先按上层路径区分 HCI 宿主机、HCI 虚机相关材料和 VDI 虚机 OS；再提取可识别的 OS 和虚机 IP，VMID、用户名和计算机名从经核对的材料获得。VDI 虚机目录统一使用 `windows_<IP>` 或 `linux_<IP>`。字段歧义或样例占位保留未知，原始目录名原样保存。用户名和计算机名按敏感标识处理。实际生产组件与采集位置按清单或文件内容核实。
 
 Windows 虚机目录里的转储按文件头与适配器能力路由，文件名用于定位候选。例如 `QemuGuestMemDump` 与应用进程转储分别核验格式、引擎和限制。
 
@@ -894,7 +902,7 @@ Windows 虚机目录里的转储按文件头与适配器能力路由，文件名
 
 统一别名注册表接收 `PC纳管服务器`／`PC纳管服务器日志`、`Other`／`Other日志` 等布局差异，名称归一后仍保留原始相对路径。客户端、Guest、SBC 与 PC 先按上层组件目录和实例区分，再使用文件特征细化。相同文件名、同一 IP、中文别名或包内 manifest 只提供发现线索。冲突的识别结果保留候选，原始包保持只读。
 
-HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/hci/COLLECTION_MODULES.md)的两种根。一次采集的 `-m` 是有顺序的多模块列表，按顺序形成去重后的 SPC 动作集合；`other` 是独立默认专项，`-d` 和 `-i` 限定部分时段与节点。InputBatch 按采集任务记录原始模块列表及顺序，并逐模块关联实际执行与覆盖。根部 `log_list.json` 记录每节点动作结果，`collect_record.txt` 给出可读执行记录，ticket-sync 的 `.sync-meta.json` 记录合并的归档身份。同路径跨批次以较新包发布，根部同名元数据也可能被覆盖；若任务参数和原包不可得，InputBatch 保留模块及文件归属未知。VDI `vdi/` 下的人工汇集资料按其各自来源和批次登记。
+HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-diagnosis-1.6.1/knowledge/hci/COLLECTION_MODULES.md)的两种根。一次采集的 `-m` 是有顺序的多模块列表，按顺序形成去重后的 SPC 动作集合；`other` 是独立默认专项，`-d` 和 `-i` 限定部分时段与节点。InputBatch 按采集任务记录原始模块列表及顺序，并逐模块关联实际执行与覆盖。根部 `log_list.json` 记录每节点动作结果，`collect_record.txt` 给出可读执行记录，ticket-sync 的 `.sync-meta.json` 记录合并的归档身份。同路径跨批次以较新包发布，根部同名元数据也可能被覆盖；若任务参数和原包不可得，InputBatch 保留模块及文件归属未知。VDI `vdi/` 下的人工汇集资料按其各自来源和批次登记。
 
 在 §4.4、§6 的 Source/InputBatch 记录上细化以下内容。只有实际发现的来源才分配可读句柄。
 
@@ -912,7 +920,7 @@ HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-
 
 1. **主诉入口。** 维持信息查询直答、诊断先计划后正式取证及按问题接续。首份计划前沿用当前有界预检和案例检索开关，从已授权材料发现可用领域、最小对象和阶段候选。主诉为 HCI 平台问题时直接使用现有 HCI 故障域。VDI 主诉按资源类型、接入拓扑和失败阶段选择业务流。故障涉及目标 VM 的启动、承载、资源通道或性能，且底座相关性仍需鉴别时，即使主诉未提到 HCI 也建立定向检查项。已经证实止于独立认证、策略或客户端等环节时，按 VDI 证据交付。
 2. **控制链。** 从 VDC 操作记录关联 HCI Public API 网关和任务，再沿实际失败组件进入 aSV、aSAN 或 aNET。相同的任务标识优先。标识无法贯通时回查同一站点/集群、资源映射、操作及原始时序，保留歧义。HCI §4.1.2.1 和 §6.8 提供架构依据。
-3. **连接模式与会话链。** 按[资源通道连接模式](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/vdi/CONNECTION_MODES.md)区分直连、深信服负载均衡代理和 VDC 代理。默认配置依次尝试这三种路径，当前会话的实际选路由客户端与代理记录核实。沿所选路径关联客户端、实际代理节点、HCI 虚拟化平台或 SBC，再进入 HEDC、Guest/SBC 与客户端显示。对 VDC 分发器与真实处理节点建角色关系；局部标识保留所属站点或集群命名空间。
+3. **连接模式与会话链。** 按[资源通道连接模式](../dsh_cockpit-rules/hci-diagnosis-1.6.1/knowledge/vdi/CONNECTION_MODES.md)区分直连、深信服负载均衡代理和 VDC 代理。默认配置依次尝试这三种路径，当前会话的实际选路由客户端与代理记录核实。沿所选路径关联客户端、实际代理节点、HCI 虚拟化平台或 SBC，再进入 HEDC、Guest/SBC 与客户端显示。对 VDC 分发器与真实处理节点建角色关系；局部标识保留所属站点或集群命名空间。
 4. **逐段取证。** 直连核对客户端到目标，代理连接分别核对客户端到代理和代理到 HCI/SBC。记录每次尝试的模式、源/目标地址、端口、代理实例、故障时段、结果与来源 E。代理两侧的五元组可能不同，用会话、资源和转发记录建立映射；单段无命中需先核实采集点、过滤与覆盖。
 5. **底座定向检查。** 已知 VMID 和故障窗时，VDI 会话链与 HCI 虚机状态、宿主机、卷、网络及相关 HA/迁移事件可并行只读取证；按现象选择有鉴别价值的项目。HCI 侧无异常时记录实际覆盖，资料缺失时记录具体节点、VM 和时段缺口。HCI 告警或性能异常进入因果结论前，核对它对应目标 VM、故障时资源关系及作用机制。
 6. **扩展和收口。** 共享同一问题的证据和预算。故障时宿主机关联需有当时状态或迁移事件支撑，采集快照标明观察时刻。对于已核实的 HCI 事件，也可用相同机制从 VM/宿主机查受影响桌面。最终判断逐条关联原始证据、反证及覆盖限制，通过现有 `hci_finalize` 入口。旧 HCI 调用和 E 引用保持兼容。
@@ -926,7 +934,7 @@ HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-
 | 资产 | 融合方式 |
 |---|---|
 | HCI 规则 | 复用三阶段协议、HCI 日志索引、故障域和取证约束。在统一入口增加 VDI 导航及跨线检查点。 |
-| HCI 磁盘健康专项 | 将规则包根目录的 diskchecker.py、get_log_info.py 与 raidfw.json、ssdfw.json、sensekey.json 转为纯 Markdown 的 [hci-disk-health-analyzer](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md)。卡慢盘/VS 踢盘/I/O 超时走卡慢盘模式，寿命/磨损/坏道增长/返修与固件走寿命模式；HCI 路由、VDI 底座核查和采集模块文档均指向该 skill。根目录原文件保留为静态规则来源，DSH 不执行。 |
+| HCI 磁盘健康专项 | 将规则包根目录的 diskchecker.py、get_log_info.py 与 raidfw.json、ssdfw.json、sensekey.json 转为纯 Markdown 的 [hci-disk-health-analyzer](../dsh_cockpit-rules/hci-diagnosis-1.6.1/knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md)。卡慢盘/VS 踢盘/I/O 超时走卡慢盘模式，寿命/磨损/坏道增长/返修与固件走寿命模式；HCI 路由、VDI 底座核查和采集模块文档均指向该 skill。根目录原文件保留为静态规则来源，DSH 不执行。 |
 | VDI 业务流、进程索引、端侧日志参考 | 转入受信规则知识，按资源类型、组件和业务阶段读取。按 aDesk 版本与实际部署区分条件。 |
 | VDI 专项判据与技能 | 保留候选原因、鉴别条件、反证和适用版本，作为 DSH 可读取的 skill 文档。重点覆盖 VDC 域认证、管理面、认证代理、集群、PC、磁盘映射及已有业务流。AD/LDAP 沿用已有专项；RADIUS 把 VDC 及外部日志关联纳入业务流，单独验证响应、超时与采集缺失。 |
 | 通用格式能力 | EVTX、ETL、ProcMon XML 由固定离线 Worker 按 `support_evtx_analyze`、`support_etl_analyze`、`support_procmon_analyze` 接入，已有真实样本与边界测试；能力不可用时返回 `unavailable`/`parser_failed` 和替代来源，其他日志调查可继续。 |
@@ -940,9 +948,9 @@ HCI 来源登记先识别[采集专项与解包目录](../dsh_cockpit-rules/hci-
 
 `support_bundle_map` 按目录层级返回 VDI 组件、端类型、实例及可识别的 IP/VMID；读取有限文件头标记加密或归档等格式。结果用于导航，实例和后端归属仍需现有取证工具确认。
 
-规则包不包含 VDI Python/Shell 分析脚本。模型按[专项路由](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/vdi/KB/routing/problem-skill-map.md#dsh-专项入口)通过 `rule_read` 读取 `knowledge/vdi/skills/<技能名>/SKILL.md` 及其参考文档，把其中的链路、候选根因和日志锚点作为分析指引；文本现场事实用 `support_search` / `support_read`，原始 `.evtx`、`.etl` 和大型 ProcMon XML 分别用 `support_evtx_analyze`、`support_etl_analyze`、`support_procmon_analyze` 解析并核对覆盖状态。VM 专项没有可信的 HCI/VMP 一刀切默认值，日志里的组件仅作为后端提示。未知格式、密文、零字节和可使用的专项格式由盘点单独反馈，归档读取沿用受控 tar 工具。专项结果的引用以 `support_read` 或相应格式工具获得的来源绑定结果为准。
+规则包不包含 VDI Python/Shell 分析脚本。模型按[专项路由](../dsh_cockpit-rules/hci-diagnosis-1.6.1/knowledge/vdi/KB/routing/problem-skill-map.md#dsh-专项入口)通过 `rule_read` 读取 `knowledge/vdi/skills/<技能名>/SKILL.md` 及其参考文档，把其中的链路、候选根因和日志锚点作为分析指引；文本现场事实用 `support_search` / `support_read`，原始 `.evtx`、`.etl` 和大型 ProcMon XML 分别用 `support_evtx_analyze`、`support_etl_analyze`、`support_procmon_analyze` 解析并核对覆盖状态。VM 专项没有可信的 HCI/VMP 一刀切默认值，日志里的组件仅作为后端提示。未知格式、密文、零字节和可使用的专项格式由盘点单独反馈，归档读取沿用受控 tar 工具。专项结果的引用以 `support_read` 或相应格式工具获得的来源绑定结果为准。
 
-HCI 磁盘健康分析沿用同一 Markdown skill 机制。HCI 路由在卡慢盘、VS 检测/踢盘、I/O 超时或虚拟机卡顿涉及磁盘时用 `rule_read` 读取 [hci-disk-health-analyzer](../dsh_cockpit-rules/hci-diagnosis-1.6.0/knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md)，再按模式读取 `slow-disk-rules.md`、`lifespan-and-repair-rules.md`、`firmware-compatibility.md`、`sensekey-reference.md` 与 `log-evidence-map.md`。DSH 用 support_bundle_map/support_inventory 定位慢盘/VS 专项、RAIDlog、SMART 历史、iostat/blackbox 与内核/QEMU 日志，用 support_search/support_read 回读原文；根目录脚本和 JSON 只作静态业务来源，不执行，也不复现其中网络 AIOPS 调用。需要返修时由主 Agent 按现有外部返修流程或人工确认处理，不在规则包新增 Agent、建单或换盘能力。
+HCI 磁盘健康分析沿用同一 Markdown skill 机制。HCI 路由在卡慢盘、VS 检测/踢盘、I/O 超时或虚拟机卡顿涉及磁盘时用 `rule_read` 读取 [hci-disk-health-analyzer](../dsh_cockpit-rules/hci-diagnosis-1.6.1/knowledge/hci/skills/hci-disk-health-analyzer/SKILL.md)，再按模式读取 `slow-disk-rules.md`、`lifespan-and-repair-rules.md`、`firmware-compatibility.md`、`sensekey-reference.md` 与 `log-evidence-map.md`。DSH 用 support_bundle_map/support_inventory 定位慢盘/VS 专项、RAIDlog、SMART 历史、iostat/blackbox 与内核/QEMU 日志，用 support_search/support_read 回读原文；根目录脚本和 JSON 只作静态业务来源，不执行，也不复现其中网络 AIOPS 调用。需要返修时由主 Agent 按现有外部返修流程或人工确认处理，不在规则包新增 Agent、建单或换盘能力。
 
 ### 15.4 Windows dump 受控接入
 

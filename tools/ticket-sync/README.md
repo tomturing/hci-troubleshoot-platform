@@ -125,6 +125,18 @@ python3 -m app.vdi_upload --root /sf/tickets --ticket Q2026010100001 --component
 
 管理端“日志收集”页面还提供“上传 VDI”入口：填写工单号并选择压缩包后，浏览器以原始二进制流调用 `POST /ticket-sync/vdi-upload?ticket_id=<工单号>`。压缩包必须以 `vdi/` 为根目录，可为 zip、tar、tar.gz、tgz、tar.xz 或 tar.bz2；服务端逐文件校验路径、链接和大小后，原子合入或创建 `工单/vdi/`，不会删除已有 HCI 或 VDI 批次。上传回执会写入同一套 `.vdi-batches.json` / `.vdi-summary.json`，后续 HCI 自动同步只替换 `工单/hci/`，沿用并保留该工单容器及 `vdi/` 内容。
 
+同一入口的“组件原始日志包”模式接收已有采集工具的包。页面选择八大类组件，客户端再选八种端类型，虚拟机 OS 再选 Windows/Linux。首次以 `preview=true` 和 `import_spec` 上传原包，接口返回匹配路径和实例分组，原包在服务端暂存一小时。填写实例 IP、VMID、用户名和计算机名后调用 `POST /vdi-import-commit` 提交预览凭证与实例信息；多实例包逐组填写。服务端重新校验暂存原包，按已知路径识别组件，将成员映射到标准实例目录；找不到对应组件的已知路径或多个来源映射同一目标实例时拒绝发布。回执记录原包成员到发布路径的映射。提交成功后删除暂存原包。
+
+Windows 客户端和 Windows 虚拟机原包如果包含日志工具生成的 `Environment/ipconfig.txt`，预览阶段会自动提取 IPv4 并回填实例 IP。`Environment/set.txt` 与 `Environment/route.txt` 作为补充来源，预览同时显示候选 IP 和来源文件，用户可以修改自动回填值。
+
+`debian-client`、`android-client` 和 `tci-client` 的原始收集包如果按 `<VDI用户名>-<IP>-<客户端版本>-<终端SN>` 命名，预览优先从文件名提取 IP，并将来源显示为“文件名”。文件名没有有效 IP 时再回退到包内日志文件识别。
+
+Linux 客户端和 Linux 虚拟机工具 `VdiIntegrityCheck2.0.sh` 生成的 `host/network/ip_addr.txt`、`host/network/ifconfig.txt` 和 `host/network/ip_route.txt` 会在预览时作为 IP 来源。macOS `VdiIntegrityCheck.bin` 当前没有单独的网络信息文件或带 IP 的输出包名，只有包内日志出现明确网络地址时才会自动给出候选，否则需要手工填写。
+
+组件原包模式可一次选多个压缩包，也可继续追加。每个包独立选择组件和端类型；同类包可批量设置类型，实例字段仍逐包填写。页面逐包预览、按顺序发布到同一工单，成功与失败状态分别保留。失败包可在原页面重试，已发布包不会重复提交。每个包使用独立批次回执，整个选择集合不作为一个原子事务。
+
+管理端的 VDI 整包上传与组件原包预览使用持久化分片会话：`POST /vdi-upload-sessions` 按工单、文件名、大小和文件指纹恢复已有会话，返回已收分片序号；浏览器只向 `PUT /vdi-upload-sessions/{session_id}/chunks/{index}` 补传缺失分片，最后调用 `POST /vdi-upload-sessions/{session_id}/complete`。单片 8 MiB，服务端记录每片 SHA-256，完成前逐片复核，再调用原有目录校验与原子发布。分片会话保留 24 小时供浏览器重试和服务重启后续传，超龄会话由维护轮次清理。组件原包完成后沿用一小时有效的预览凭证，确认实例信息后调用原有 `/vdi-import-commit`。
+
 VDI 压缩包的路径规则：绝对路径、路径穿越、反斜杠路径、符号链接、设备文件和其它特殊文件会拒绝；顶层普通文件必须位于 `vdi/` 下。macOS 压缩元数据 `__MACOSX`、`.DS_Store`、`._*` 会跳过，不写入产物；`vdi/` 下其它隐藏文件（例如 `.sangfor.*`）按普通日志文件保留。
 
 HCI 原始 acli 包缺少 Guest 系统资料时，管理端“上传 HCI 虚机日志”可一次选多个压缩包。每个包以 `hci/` 为根，下面只能包含 `windows_<VMID>_<IP>/` 或 `linux_<VMID>_<IP>/`，单个包也可包含多台虚机。`POST /ticket-sync/hci-guest-upload?ticket_id=<工单号>` 按文件流接收，校验目录与成员类型后发布到工单 `hci/`，并在工单隐藏目录 `.hci-guests/` 保存活跃版本和批次快照。HCI 自动同步发布前持同一工单锁重新叠加该活跃版本，因此先上传 Guest、后同步 acli 包，以及同工单增量同步均保留这些资料。多个浏览器文件顺序上传，每个文件有独立回执；失败时界面显示已完成数量，剩余文件可重试。原始压缩包只保留指纹和文件快照，不保留完整 ZIP。

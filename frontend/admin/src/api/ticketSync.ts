@@ -120,6 +120,94 @@ export interface VdiUploadProgress {
   percent: number
 }
 
+export interface VdiImportSpec {
+  component: string
+  os?: string
+  ip?: string
+  vmid?: string
+  username?: string
+  computer?: string
+  instances?: Record<string, Partial<VdiImportSpec>>
+}
+
+export interface VdiImportPreview {
+  component: string
+  matched: string[]
+  groups: { root: string; matched: string[]; files: number }[]
+  files: number
+  suggestedIp?: string | null
+  ipCandidates?: string[]
+  ipSources?: { ip: string; source: string }[]
+}
+
+interface VdiUploadSession {
+  sessionId: string
+  chunkSize: number
+  chunkCount: number
+  receivedChunks: number[]
+  status: string
+  result: { vdi?: VdiUploadReceipt; preview?: VdiImportPreview; previewToken?: string } | null
+}
+
+async function digestHex(bytes: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+async function fileFingerprint(file: File): Promise<string> {
+  const head = new Uint8Array(await file.slice(0, 64 * 1024).arrayBuffer())
+  const tail = new Uint8Array(await file.slice(Math.max(0, file.size - 64 * 1024)).arrayBuffer())
+  const metadata = new TextEncoder().encode(`${file.size}:${file.lastModified}:`)
+  const input = new Uint8Array(metadata.length + head.length + tail.length)
+  input.set(metadata)
+  input.set(head, metadata.length)
+  input.set(tail, metadata.length + head.length)
+  if (globalThis.crypto?.subtle) return digestHex(input.buffer)
+  // HTTP 内网地址可能没有 WebCrypto；指纹仅用于寻找可续传会话，分片内容由服务端校验。
+  const seeds = [0xcbf29ce484222325n, 0x84222325cbf29ce4n, 0x9e3779b97f4a7c15n, 0x6a09e667f3bcc909n]
+  return seeds.map(seed => {
+    let value = seed
+    for (const byte of input) value = BigInt.asUintN(64, (value ^ BigInt(byte)) * 0x100000001b3n)
+    return value.toString(16).padStart(16, '0')
+  }).join('')
+}
+
+async function transferVdiFile(
+  ticketId: string, file: File, preview: boolean, spec?: VdiImportSpec,
+  onProgress?: (progress: VdiUploadProgress) => void,
+): Promise<{ vdi?: VdiUploadReceipt; preview?: VdiImportPreview; previewToken?: string }> {
+  const fingerprint = await fileFingerprint(file)
+  const created = await client.post('/vdi-upload-sessions', {
+    ticket_id: ticketId, filename: file.name, size: file.size, fingerprint, preview,
+    component: spec?.component, os: spec?.os,
+    import_spec: preview ? undefined : spec,
+  }, { timeout: 0 })
+  const session = created.data as VdiUploadSession
+  if (session.status === 'done' && session.result) return session.result
+  const received = new Set(session.receivedChunks)
+  let completedBytes = session.receivedChunks.reduce((total, index) =>
+    total + Math.min(session.chunkSize, file.size - index * session.chunkSize), 0)
+  const report = (loaded: number) => onProgress?.({
+    loaded, total: file.size, percent: Math.min(100, Math.round(loaded / file.size * 100)),
+  })
+  report(completedBytes)
+  for (let index = 0; index < session.chunkCount; index++) {
+    if (received.has(index)) continue
+    const chunk = file.slice(index * session.chunkSize, Math.min(file.size, (index + 1) * session.chunkSize))
+    const bytes = await chunk.arrayBuffer()
+    const sha256 = globalThis.crypto?.subtle ? await digestHex(bytes) : undefined
+    await client.put(`/vdi-upload-sessions/${session.sessionId}/chunks/${index}`, bytes, {
+      headers: { 'Content-Type': 'application/octet-stream', ...(sha256 ? { 'X-Chunk-SHA256': sha256 } : {}) },
+      timeout: 0,
+      onUploadProgress: event => report(Math.min(file.size, completedBytes + event.loaded)),
+    })
+    completedBytes += chunk.size
+    report(completedBytes)
+  }
+  const completed = await client.post(`/vdi-upload-sessions/${session.sessionId}/complete`, undefined, { timeout: 0 })
+  return completed.data as { vdi?: VdiUploadReceipt; preview?: VdiImportPreview; previewToken?: string }
+}
+
 /**
  * 把 VDI 上传失败归类为用户能采取行动的原因，避免只显示 axios 的状态码。
  * 服务端错误响应同时存在 error/message 与 detail 两种历史形态，这里按优先级兼容。
@@ -339,31 +427,35 @@ export async function fetchSyncArtifacts(): Promise<SyncArtifactList> {
   }
 }
 
-/** 上传根目录为 vdi/ 的 VDI 压缩包；服务端会流式接收并原子发布到工单/vdi。 */
+/** 断点续传根目录为 vdi/ 的压缩包，完成后原子发布。 */
 export async function uploadVdiArchive(
   ticketId: string,
   file: File,
   onProgress?: (progress: VdiUploadProgress) => void,
+  importSpec?: VdiImportSpec,
 ): Promise<VdiUploadReceipt> {
-  const res = await client.post(
-    '/vdi-upload',
-    file,
-    {
-      params: { ticket_id: ticketId, filename: file.name },
-      headers: { 'Content-Type': file.type || 'application/octet-stream' },
-      timeout: 0,
-      onUploadProgress: (event) => {
-        const total = event.total && event.total > 0 ? event.total : file.size
-        const loaded = Math.min(event.loaded, total)
-        onProgress?.({
-          loaded,
-          total,
-          percent: total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0,
-        })
-      },
-    },
-  )
-  return res.data?.vdi as VdiUploadReceipt
+  const result = await transferVdiFile(ticketId, file, false, importSpec, onProgress)
+  if (!result.vdi) throw new Error('上传完成但未取得 VDI 回执')
+  return result.vdi
+}
+
+export async function previewVdiImport(
+  ticketId: string, file: File, spec: VdiImportSpec,
+  onProgress?: (progress: VdiUploadProgress) => void,
+): Promise<{ preview: VdiImportPreview; previewToken: string }> {
+  const result = await transferVdiFile(ticketId, file, true, spec, onProgress)
+  if (!result.preview || !result.previewToken) throw new Error('上传完成但未取得 VDI 预览')
+  return { preview: result.preview, previewToken: result.previewToken }
+}
+
+export async function commitVdiImport(ticketId: string, previewToken: string, filename: string, spec: VdiImportSpec): Promise<VdiUploadReceipt> {
+  const res = await client.post('/vdi-import-commit', {
+    ticket_id: ticketId,
+    preview_token: previewToken,
+    filename,
+    import_spec: spec,
+  }, { timeout: 0 })
+  return res.data.vdi as VdiUploadReceipt
 }
 
 /** 一个压缩包可包含多台 Guest；页面可连续提交多个包。 */

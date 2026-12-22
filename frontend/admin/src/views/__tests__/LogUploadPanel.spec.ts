@@ -40,6 +40,8 @@ const syncApi = vi.hoisted(() => ({
   cancelSyncJob: vi.fn(),
   uploadHciGuestArchive: vi.fn(),
   uploadVdiArchive: vi.fn(),
+  previewVdiImport: vi.fn(),
+  commitVdiImport: vi.fn(),
   fetchCleanupEvents: vi.fn(),
 }))
 
@@ -101,6 +103,7 @@ beforeEach(() => {
   syncApi.cancelSyncJob.mockResolvedValue(undefined)
   syncApi.uploadHciGuestArchive.mockResolvedValue({ fileCount: 1, batchId: 'guest-1' })
   syncApi.uploadVdiArchive.mockResolvedValue({ fileCount: 1 })
+  syncApi.commitVdiImport.mockResolvedValue({ fileCount: 2 })
   syncApi.fetchCleanupEvents.mockResolvedValue({ items: [], last24h: {}, thresholds: null })
   api.getAdminTask.mockResolvedValue({ ...doneTask, transfer: null, network: null })
   api.getHostResults.mockResolvedValue({ task_id: 'task-done', items: [], reported_at: null, source: 'bridge_execution_logs' })
@@ -344,6 +347,130 @@ describe('LogUploadPanel', () => {
     expect(wrapper.text()).toContain('上传失败，可修正后重试')
     expect(wrapper.text()).toContain('【规则或文件校验失败】压缩包根目录必须为 vdi')
     expect(wrapper.text()).toContain('已上传 50 B / 100 B')
+    wrapper.unmount()
+  })
+
+  it('组件原包预览后逐实例补齐字段并提交暂存包', async () => {
+    syncApi.previewVdiImport.mockResolvedValue({
+      previewToken: 'a'.repeat(32),
+      preview: {
+        component: 'client', matched: ['vdi-Logs'], files: 2,
+        groups: [
+          { root: 'logs/a', matched: ['vdi-Logs'], files: 1 },
+          { root: 'logs/b', matched: ['vdi-Logs'], files: 1 },
+        ],
+      },
+    })
+    const wrapper = await mountPanel()
+    await wrapper.findAll('button').find((item) => item.text().includes('上传 VDI'))!.trigger('click')
+    await wrapper.find('input[placeholder="工单号，例如 Q2026010100001"]').setValue('Q2026121500765')
+    const fileInput = wrapper.find('input.vdi-file-input')
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [new File(['zip'], 'clients.zip', { type: 'application/zip' })], configurable: true,
+    })
+    await fileInput.trigger('change')
+    await wrapper.findAll('input[type="radio"]')[1].setValue()
+    await flushPromises()
+    expect(wrapper.text()).toContain('上传并预览')
+    await wrapper.findAll('button').find((item) => item.text().includes('上传并预览'))!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('logs/a')
+    expect(wrapper.text()).toContain('logs/b')
+    const ips = wrapper.findAll('input[placeholder="实例 IP"]')
+    await ips[0].setValue('192.0.2.1')
+    await ips[1].setValue('192.0.2.2')
+    await wrapper.findAll('button').find((item) => item.text().includes('确认并发布'))!.trigger('click')
+    await flushPromises()
+    expect(syncApi.commitVdiImport).toHaveBeenCalledWith(
+      'Q2026121500765', 'a'.repeat(32), 'clients.zip',
+      expect.objectContaining({ instances: expect.objectContaining({
+        'logs/a': expect.objectContaining({ ip: '192.0.2.1' }),
+        'logs/b': expect.objectContaining({ ip: '192.0.2.2' }),
+      }) }),
+    )
+    wrapper.unmount()
+  })
+
+  it('一次选择多个同类和不同组件包，失败包单独重试', async () => {
+    syncApi.previewVdiImport.mockImplementation(async (_ticketId, file) => ({
+      previewToken: file.name === 'client-a.zip' ? 'a'.repeat(32) : file.name === 'client-b.zip' ? 'b'.repeat(32) : 'c'.repeat(32),
+      preview: {
+        component: file.name.startsWith('client') ? 'client' : 'vdc',
+        matched: file.name.startsWith('client') ? ['vdi-Logs'] : ['sf/log'],
+        files: 1,
+        groups: [{ root: 'export', matched: ['sf/log'], files: 1 }],
+      },
+    }))
+    syncApi.commitVdiImport.mockImplementationOnce(async () => ({ fileCount: 1 }))
+      .mockResolvedValueOnce({ fileCount: 1 })
+      .mockRejectedValueOnce({ response: { status: 507, data: { error: 'no-space', message: '磁盘空间不足' } } })
+      .mockResolvedValueOnce({ fileCount: 1 })
+
+    const wrapper = await mountPanel()
+    await wrapper.findAll('button').find((item) => item.text().includes('上传 VDI'))!.trigger('click')
+    await wrapper.find('input[placeholder="工单号，例如 Q2026010100001"]').setValue('Q2026121500765')
+    await wrapper.findAll('input[type="radio"]')[1].setValue()
+    const files = [new File(['a'], 'client-a.zip'), new File(['b'], 'client-b.zip'), new File(['c'], 'vdc.zip')]
+    const fileInput = wrapper.find('input.vdi-file-input')
+    expect(fileInput.attributes('multiple')).toBeDefined()
+    Object.defineProperty(fileInput.element, 'files', { value: files, configurable: true })
+    await fileInput.trigger('change')
+    expect(wrapper.text()).toContain('已选 3 个包')
+    const rows = wrapper.findAll('.vdi-import-row')
+    expect(rows).toHaveLength(3)
+    expect(rows[0].text()).toContain('client-a.zip')
+    expect(rows[1].text()).toContain('client-b.zip')
+    expect(rows[2].text()).toContain('vdc.zip')
+    ;(wrapper.vm as any).vdiImportRows[2].spec.component = 'vdc'
+    await wrapper.findAll('button').find((item) => item.text().includes('上传并预览'))!.trigger('click')
+    await flushPromises()
+    expect(syncApi.previewVdiImport).toHaveBeenCalledTimes(3)
+    expect(syncApi.previewVdiImport.mock.calls[0][2].component).toBe('client')
+    expect(syncApi.previewVdiImport.mock.calls[1][2].component).toBe('client')
+    expect(syncApi.previewVdiImport.mock.calls[2][2].component).toBe('vdc')
+    const ips = wrapper.findAll('input[placeholder="实例 IP"]')
+    await ips[0].setValue('192.0.2.1')
+    await ips[1].setValue('192.0.2.2')
+    await ips[2].setValue('192.0.2.3')
+    await wrapper.findAll('button').find((item) => item.text().includes('确认并发布'))!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.vdi-import-row')[0].text()).toContain('已发布')
+    expect(wrapper.findAll('.vdi-import-row')[1].text()).toContain('已发布')
+    expect(wrapper.findAll('.vdi-import-row')[2].text()).toContain('磁盘空间不足')
+    expect(wrapper.find('input[placeholder="工单号，例如 Q2026010100001"]').attributes('disabled')).toBeDefined()
+    await wrapper.findAll('button').find((item) => item.text().includes('确认并发布'))!.trigger('click')
+    await flushPromises()
+    expect(syncApi.commitVdiImport).toHaveBeenCalledTimes(4)
+    expect(syncApi.commitVdiImport.mock.calls[3][2]).toBe('vdc.zip')
+    expect(wrapper.findAll('.vdi-import-row')[2].text()).toContain('已发布')
+    wrapper.unmount()
+  })
+
+  it('原包预览失败后只重试未预览的包', async () => {
+    syncApi.previewVdiImport
+      .mockRejectedValueOnce({ response: { status: 400, data: { error: 'vdi-upload-invalid', message: '包内路径不匹配' } } })
+      .mockResolvedValueOnce({
+        previewToken: 'a'.repeat(32),
+        preview: { component: 'client', matched: ['vdi-Logs'], files: 1,
+          groups: [{ root: 'export', matched: ['vdi-Logs'], files: 1 }] },
+      })
+    const wrapper = await mountPanel()
+    await wrapper.findAll('button').find((item) => item.text().includes('上传 VDI'))!.trigger('click')
+    await wrapper.find('input[placeholder="工单号，例如 Q2026010100001"]').setValue('Q2026121500765')
+    await wrapper.findAll('input[type="radio"]')[1].setValue()
+    const fileInput = wrapper.find('input.vdi-file-input')
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [new File(['a'], 'client.zip')], configurable: true,
+    })
+    await fileInput.trigger('change')
+    const previewButton = () => wrapper.findAll('button').find(item => item.text().includes('上传并预览'))!
+    await previewButton().trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.vdi-import-row').text()).toContain('包内路径不匹配')
+    await previewButton().trigger('click')
+    await flushPromises()
+    expect(syncApi.previewVdiImport).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.vdi-import-row').text()).toContain('待发布')
     wrapper.unmount()
   })
 
