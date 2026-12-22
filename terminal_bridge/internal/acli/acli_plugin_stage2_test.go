@@ -480,6 +480,31 @@ func TestRenderAcliPluginDeployScriptBuiltInKeepsVendorFiles(t *testing.T) {
 	}
 }
 
+func TestRenderAcliPluginDeployScriptContainerSelfCheck(t *testing.T) {
+	desired := newTestPluginDesired()
+	script, err := renderAcliPluginDeployScript(desired, "htp-plugin-demo-abc-1")
+	if err != nil {
+		t.Fatalf("渲染失败: %v", err)
+	}
+	// 容器型插件必须走 container_exec -d，且对 container_exec 失败返回 0 的
+	// 行为做输出校验；非容器插件在 plugin_selfcheck 的 else 分支保持原 acli 路径。
+	for _, want := range []string{
+		`CONTAINER=$(jq -r '.container // ""' "$BASE/$NAME/manifest.json" 2>/dev/null || true)`,
+		`CONTAINER_EXEC=/sf/debug/container_exec`,
+		`plugin_selfcheck() { if [ -n "$CONTAINER" ] && [ -x "$CONTAINER_EXEC" ]; then "$CONTAINER_EXEC" -n "$CONTAINER" -c "$BASE/$NAME/plugin $*" -d; else ` + acliPluginBin + ` --timeout 60 "$NAME" "$@"; fi; }`,
+		`plugin_selfcheck --help > "$TMP/help.out" 2>&1 || fail 'plugin_help_failed'`,
+		`[ -s "$TMP/help.out" ] || fail 'plugin_help_empty'`,
+		`if grep -q 'container may not running' "$TMP/help.out"; then fail 'plugin_container_unavailable'; fi`,
+		`if grep -q 'fork/exec ' "$TMP/help.out"; then fail 'plugin_help_failed'; fi`,
+		`plugin_selfcheck $SMOKE_ARGS > "$TMP/smoke.out" 2>&1 || fail "plugin_smoke_failed"`,
+		`if grep -q 'container may not running' "$TMP/smoke.out"; then fail 'plugin_container_unavailable'; fi`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("部署脚本缺少容器自检片段 %q：\n%s", want, script)
+		}
+	}
+}
+
 // ── 设备侧自检解析 ────────────────────────────────────────────────────────────
 
 func TestParseAcliPluginDeployResult(t *testing.T) {
