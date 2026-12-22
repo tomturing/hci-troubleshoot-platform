@@ -1,8 +1,8 @@
 {
-  "version": "v2.40.0-7-gd4fe940e",
-  "commit": "d4fe940e4465",
-  "build_time": "2026-12-21T11:15:06Z",
+  "version": "v2.40.0-10-ga5932a49",
+  "commit": "a5932a49957c",
+  "build_time": "2026-12-21T12:09:56Z",
   "goos": "windows",
   "goarch": "amd64",
-  "sha256": "55de03152c47eb4828d579b6bc3da514126b1d47db74dbb5078283b4f529905f"
+  "sha256": "a6210fe29a2bc46026bbe814f0d8f215899f2b063391b3c19bd2e632a83c5fd9"
 }
