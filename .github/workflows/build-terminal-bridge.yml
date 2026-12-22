@@ -90,6 +90,19 @@ jobs:
           fi
           echo "U0 门禁通过：$SIZE B ≤ $MAX，sha256=$ACTUAL"
 
+      - name: U1 门禁：部署脚本自检与失败自证代码不得回退
+        # 防止旧版部署脚本（无 PTY 下直接 acli --help）被重新分发；
+        # 用未压缩备选产物做二进制级 fail-closed 校验，压缩不改变字节内容。
+        run: |
+          BIN="$RUNNER_TEMP/terminal_bridge_uncompressed.exe"
+          for marker in plugin_selfcheck CONTAINER_EXEC ACP_HELP_BEGIN plugin_help_no_pty; do
+            if ! grep -aq "$marker" "$BIN"; then
+              echo "::error::分发产物缺失关键部署自检标记 $marker（疑似回退到旧脚本）"
+              exit 1
+            fi
+          done
+          echo "U1 门禁通过：容器自检 + 失败自证均编入分发产物"
+
       - name: U0 冒烟：压缩产物 -version 可运行
         # windows exe 无法在 ubuntu 直接执行；用同参数 linux/amd64 产物验证
         # 「upx --lzma --best 压缩后仍能启动并打印版本」这条冒烟链路。

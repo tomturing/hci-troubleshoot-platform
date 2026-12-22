@@ -356,10 +356,15 @@ func reconcileAcliPluginOnHost(b *session.Hub,
 		outcome.Error = firstNonEmpty(deploy.Error, "status="+deploy.Status)
 	}
 	if outcome.Action == acliPluginActionFailed {
-		evidence.Emit("WARN", "acli_plugin_sync.host_failed", "插件在节点上收敛失败", traceID, caseID, target.IP, cui, map[string]any{
+		extra := map[string]any{
 			"plugin": desired.Name, "reason": outcome.Reason, "error": outcome.Error,
 			"device_status": outcome.Status, "exit_code": exitCode,
-		})
+		}
+		// 失败现场自证：把 help.out 摘要带上，避免回滚清理后只剩一个错误码。
+		if help := sshx.TruncateString(deploy.HelpOutput, 512); help != "" {
+			extra["help_output"] = help
+		}
+		evidence.Emit("WARN", "acli_plugin_sync.host_failed", "插件在节点上收敛失败", traceID, caseID, target.IP, cui, extra)
 	}
 	return outcome
 }

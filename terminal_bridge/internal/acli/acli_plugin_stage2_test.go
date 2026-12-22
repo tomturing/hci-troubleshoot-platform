@@ -489,19 +489,48 @@ func TestRenderAcliPluginDeployScriptContainerSelfCheck(t *testing.T) {
 	// 容器型插件必须走 container_exec -d，且对 container_exec 失败返回 0 的
 	// 行为做输出校验；非容器插件在 plugin_selfcheck 的 else 分支保持原 acli 路径。
 	for _, want := range []string{
-		`CONTAINER=$(jq -r '.container // ""' "$BASE/$NAME/manifest.json" 2>/dev/null || true)`,
 		`CONTAINER_EXEC=/sf/debug/container_exec`,
+		`CONTAINER=$(jq -r '.container // ""' "$BASE/$NAME/manifest.json" 2>/dev/null || true)`,
+		`if [ -z "$CONTAINER" ]; then CONTAINER=$(jq -r '.container // ""' "$TMP/backup/$NAME/manifest.json" 2>/dev/null || true); fi`,
+		`if head -n 1 "$BASE/$NAME/plugin" | grep -qi 'python'; then CONTAINER=asv-con; fi`,
 		`plugin_selfcheck() { if [ -n "$CONTAINER" ] && [ -x "$CONTAINER_EXEC" ]; then "$CONTAINER_EXEC" -n "$CONTAINER" -c "$BASE/$NAME/plugin $*" -d; else ` + acliPluginBin + ` --timeout 60 "$NAME" "$@"; fi; }`,
+		`READY=$("$CONTAINER_EXEC" -n "$CONTAINER" -c "true" -d 2>&1 || true)`,
 		`plugin_selfcheck --help > "$TMP/help.out" 2>&1 || fail 'plugin_help_failed'`,
 		`[ -s "$TMP/help.out" ] || fail 'plugin_help_empty'`,
-		`if grep -q 'container may not running' "$TMP/help.out"; then fail 'plugin_container_unavailable'; fi`,
-		`if grep -q 'fork/exec ' "$TMP/help.out"; then fail 'plugin_help_failed'; fi`,
+		`if grep -qE 'container may not running|can.t get container' "$TMP/help.out"; then fail 'plugin_container_unavailable'; fi`,
+		`if grep -qE 'fork/exec |input is not a terminal' "$TMP/help.out"; then fail 'plugin_help_no_pty'; fi`,
 		`plugin_selfcheck $SMOKE_ARGS > "$TMP/smoke.out" 2>&1 || fail "plugin_smoke_failed"`,
-		`if grep -q 'container may not running' "$TMP/smoke.out"; then fail 'plugin_container_unavailable'; fi`,
+		`if grep -qE 'container may not running|can.t get container' "$TMP/smoke.out"; then fail 'plugin_container_unavailable'; fi`,
+		acpHelpBegin, acpHelpEnd,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("部署脚本缺少容器自检片段 %q：\n%s", want, script)
 		}
+	}
+}
+
+// 对抗性回归：容器判据不能只依赖现场 manifest 的瞬时 container 字段，
+// 失败时也必须把 help.out 现场摘要回传，避免只剩 plugin_help_failed 黑盒。
+func TestRenderAcliPluginDeployScriptSelfDiagnose(t *testing.T) {
+	desired := newTestPluginDesired()
+	script, err := renderAcliPluginDeployScript(desired, "htp-plugin-demo-abc-1")
+	if err != nil {
+		t.Fatalf("渲染失败: %v", err)
+	}
+	for _, want := range []string{
+		`head -c 512 "$TMP/help.out"`,
+		`if [ -z "$CONTAINER" ] && [ -x "$CONTAINER_EXEC" ] && [ -f "$BASE/$NAME/plugin" ]; then`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("部署脚本缺少失败自证/容器兜底片段 %q：\n%s", want, script)
+		}
+	}
+	// 三源兜底顺序：现场 manifest → 备份 manifest → Python 入口解释器。
+	live := strings.Index(script, `"$BASE/$NAME/manifest.json" 2>/dev/null || true)`)
+	backup := strings.Index(script, `"$TMP/backup/$NAME/manifest.json" 2>/dev/null || true)`)
+	shebang := strings.Index(script, `grep -qi 'python'; then CONTAINER=asv-con`)
+	if !(live >= 0 && backup > live && shebang > backup) {
+		t.Fatalf("容器判定三源兜底顺序错误：live=%d backup=%d shebang=%d", live, backup, shebang)
 	}
 }
 
@@ -533,6 +562,13 @@ func TestParseAcliPluginDeployResult(t *testing.T) {
 	}
 	if got := parseAcliPluginDeployResult(success("success", "ok"), 1); got.OK {
 		t.Fatalf("非零退出不得算成功：%+v", got)
+	}
+	// 失败现场自证：help.out 摘要必须能被桥解析并带上。
+	withHelp := success("rolled_back", "") + "\n" +
+		acpHelpBegin + "\n错误：fork/exec plugin: no such file or directory\n" + acpHelpEnd
+	parsed := parseAcliPluginDeployResult(withHelp, 0)
+	if parsed.OK || !strings.Contains(parsed.HelpOutput, "fork/exec") {
+		t.Fatalf("失败现场 help.out 摘要解析失败：%+v", parsed)
 	}
 }
 
