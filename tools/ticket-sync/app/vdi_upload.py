@@ -32,7 +32,7 @@ def _is_macos_metadata(parts: list[str]) -> bool:
     return any(part == "__MACOSX" or part == ".DS_Store" or part.startswith("._") for part in parts)
 
 
-def _archive_member_path(name: str, root_name: str = "vdi") -> Path | None:
+def _archive_member_path(name: str, root_name: str | None = "vdi") -> Path | None:
     """校验并去掉 VDI 压缩包约定的顶层 vdi 目录。
 
     macOS 的 ``__MACOSX``、``.DS_Store`` 和 ``._*`` 仅作为压缩元数据跳过；
@@ -48,6 +48,8 @@ def _archive_member_path(name: str, root_name: str = "vdi") -> Path | None:
         raise ValueError("VDI 压缩包包含路径穿越")
     if _is_macos_metadata(parts):
         return None
+    if root_name is None:
+        return Path(*parts)
     if parts[0] != root_name:
         raise ValueError(f"压缩包根目录必须为 {root_name}")
     relative = parts[1:]
@@ -56,7 +58,7 @@ def _archive_member_path(name: str, root_name: str = "vdi") -> Path | None:
     return Path(*relative)
 
 
-def _archive_entries(archive: Path, root_name: str = "vdi") -> list[tuple[str, object]]:
+def _archive_entries(archive: Path, root_name: str | None = "vdi") -> list[tuple[str, object]]:
     """读取压缩包文件成员并拒绝链接、设备文件和重复路径。"""
     entries: list[tuple[str, object]] = []
     seen: set[str] = set()
@@ -117,6 +119,7 @@ def upload_archive(
     batch_id: str | None = None,
     max_archive_bytes: int = 20 * 1024**3,
     min_free_bytes: int = 0,
+    import_spec: dict | None = None,
 ) -> dict:
     """将一个根为 ``vdi/`` 的压缩包原子合入工单 VDI 目录。"""
     validate_ticket_id(ticket_id)
@@ -128,7 +131,14 @@ def upload_archive(
     source_size = source.stat().st_size
     if source_size <= 0 or source_size > max_archive_bytes:
         raise ValueError("VDI 压缩包超过服务上限或为空")
-    entries = _archive_entries(source)
+    entries = _archive_entries(source, None if import_spec else "vdi")
+    if import_spec:
+        from .vdi_import import plan_import
+
+        plan = plan_import([name for name, _ in entries], import_spec)
+        entries = [(plan["mapping"][name], member) for name, member in entries]
+        if len({name for name, _ in entries}) != len(entries):
+            raise ValueError("原包归置后出现重复路径")
     if not entries:
         raise ValueError("VDI 压缩包没有可上传的文件")
     if len(entries) > MAX_FILES:
@@ -224,6 +234,9 @@ def upload_archive(
                 "bytes": total_bytes,
                 "files": files,
             }
+            if import_spec:
+                receipt["importSpec"] = import_spec
+                receipt["sourcePaths"] = plan["mapping"]
             manifest = stage / MANIFEST_NAME
             manifest_tmp = stage / f"{MANIFEST_NAME}.{uuid4().hex}.tmp"
             manifest_tmp.write_text(json.dumps([*batches, receipt], ensure_ascii=False), encoding="utf-8")

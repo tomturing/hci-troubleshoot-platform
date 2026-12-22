@@ -68,6 +68,10 @@ import {
   mib,
   phaseText,
   uploadVdiArchive,
+  previewVdiImport,
+  commitVdiImport,
+  type VdiImportSpec,
+  type VdiImportPreview,
   uploadHciGuestArchive,
   type CleanupEvent,
   type CleanupThresholds,
@@ -117,6 +121,30 @@ const vdiUploadDialogVisible = ref(false)
 const vdiUploadBusy = ref(false)
 const vdiUploadTicketId = ref('')
 const vdiUploadFile = ref<File | null>(null)
+const vdiImportMode = ref(false)
+type VdiImportRow = {
+  id: number
+  file: File
+  spec: VdiImportSpec
+  preview: VdiImportPreview | null
+  token: string
+  status: 'pending' | 'previewing' | 'previewed' | 'publishing' | 'published'
+  percent: number
+  error: string
+}
+const vdiImportRows = ref<VdiImportRow[]>([])
+let vdiImportRowId = 0
+const vdiBatchComponent = ref('client')
+const vdiBatchOs = ref('windows')
+const VDI_CLIENT_TYPES = ['windows', 'linux', 'mac', 'debian-client', 'android-client', 'tci-client', 'iphone', 'aphone']
+const VDI_GUEST_TYPES = ['windows', 'linux']
+const vdiRowsNeedPreview = computed(() => vdiImportRows.value.some(row => row.status !== 'published' && !row.preview))
+const vdiRowsCanPublish = computed(() => vdiImportRows.value.some(row => row.preview && row.status !== 'published'))
+watch(vdiUploadTicketId, () => {
+  for (const row of vdiImportRows.value) {
+    if (row.status !== 'published') resetVdiRowPreview(row)
+  }
+})
 const vdiFileInput = ref<HTMLInputElement | null>(null)
 type VdiUploadPhase = 'idle' | 'uploading' | 'processing' | 'failed'
 const vdiUploadState = reactive({
@@ -995,6 +1023,9 @@ async function handleToolbarSync() {
 function openVdiUpload() {
   vdiUploadTicketId.value = filters.case_id.trim()
   vdiUploadFile.value = null
+  vdiImportRows.value = []
+  vdiBatchComponent.value = 'client'
+  vdiBatchOs.value = 'windows'
   resetVdiUploadState()
   vdiUploadDialogVisible.value = true
 }
@@ -1054,7 +1085,7 @@ function vdiUploadSpeedText(): string {
 
 function vdiUploadPhaseText(): string {
   if (vdiUploadState.phase === 'uploading') return '正在上传压缩包'
-  if (vdiUploadState.phase === 'processing') return '上传完成，服务端正在校验、解压并发布'
+  if (vdiUploadState.phase === 'processing') return '服务端正在校验、解压并发布'
   if (vdiUploadState.phase === 'failed') return '上传失败，可修正后重试'
   return ''
 }
@@ -1065,9 +1096,130 @@ function chooseVdiFile() {
 
 function handleVdiFileChange(event: Event) {
   const input = event.target as HTMLInputElement
-  vdiUploadFile.value = input.files?.[0] ?? null
+  const files = Array.from(input.files ?? [])
+  if (vdiImportMode.value) {
+    vdiImportRows.value.push(...files.map(file => ({
+      id: ++vdiImportRowId,
+      file,
+      spec: { component: vdiBatchComponent.value, os: vdiBatchOs.value, ip: '', vmid: '', username: '', computer: '' },
+      preview: null, token: '', status: 'pending' as const, percent: 0, error: '',
+    })))
+    vdiUploadFile.value = files[0] ?? vdiUploadFile.value
+  } else {
+    vdiUploadFile.value = files[0] ?? null
+    vdiImportRows.value = files.slice(0, 1).map(file => ({
+      id: ++vdiImportRowId,
+      file,
+      spec: { component: 'client', os: 'windows', ip: '', vmid: '', username: '', computer: '' },
+      preview: null, token: '', status: 'pending' as const, percent: 0, error: '',
+    }))
+  }
   resetVdiUploadState()
   input.value = ''
+}
+
+function resetVdiRowPreview(row: VdiImportRow) {
+  row.preview = null
+  row.token = ''
+  row.status = 'pending'
+  row.percent = 0
+  row.error = ''
+  row.spec.instances = undefined
+}
+
+function removeVdiRow(id: number) {
+  vdiImportRows.value = vdiImportRows.value.filter(row => row.id !== id)
+  vdiUploadFile.value = vdiImportRows.value[0]?.file ?? null
+}
+
+function applyVdiBatchType() {
+  if (vdiBatchComponent.value === 'guest' && !VDI_GUEST_TYPES.includes(vdiBatchOs.value)) {
+    vdiBatchOs.value = 'windows'
+  }
+  for (const row of vdiImportRows.value) {
+    if (row.status === 'published') continue
+    row.spec.component = vdiBatchComponent.value
+    row.spec.os = vdiBatchOs.value
+    resetVdiRowPreview(row)
+  }
+}
+
+function changeVdiRowComponent(row: VdiImportRow) {
+  if (row.spec.component === 'guest' && !VDI_GUEST_TYPES.includes(row.spec.os ?? '')) {
+    row.spec.os = 'windows'
+  }
+  resetVdiRowPreview(row)
+}
+
+async function previewVdiRows(ticketId: string) {
+  vdiUploadBusy.value = true
+  try {
+    for (const row of vdiImportRows.value) {
+      if (row.preview || row.status === 'published') continue
+      row.error = ''
+      row.status = 'previewing'
+      try {
+        const result = await previewVdiImport(ticketId, row.file, row.spec, progress => {
+          row.percent = progress.percent
+        })
+        row.preview = result.preview
+        row.token = result.previewToken
+        row.status = 'previewed'
+        if (!row.spec.ip && result.preview.suggestedIp) row.spec.ip = result.preview.suggestedIp
+        if (result.preview.groups.length > 1) {
+          row.spec.instances = Object.fromEntries(result.preview.groups.map(group => [group.root, {
+            ip: result.preview.suggestedIp ?? row.spec.ip, vmid: row.spec.vmid,
+            username: row.spec.username, computer: row.spec.computer,
+          }]))
+        }
+      } catch (error) {
+        row.status = 'pending'
+        row.error = formatVdiUploadFailure(error)
+      }
+    }
+  } finally {
+    vdiUploadBusy.value = false
+  }
+}
+
+async function publishVdiRows(ticketId: string) {
+  vdiUploadBusy.value = true
+  let published = 0
+  try {
+    for (const row of vdiImportRows.value) {
+      if (!row.preview || row.status === 'published') continue
+      row.error = ''
+      row.status = 'publishing'
+      try {
+        await commitVdiImport(ticketId, row.token, row.file.name, { ...row.spec })
+        row.status = 'published'
+        published++
+      } catch (error) {
+        row.status = 'previewed'
+        row.error = formatVdiUploadFailure(error)
+      }
+    }
+    if (published) {
+      ElMessage.success(`已发布 ${published} 个 VDI 压缩包到 ${ticketId}/vdi/`)
+      void loadSyncArtifacts()
+    }
+  } finally {
+    vdiUploadBusy.value = false
+  }
+}
+
+async function handleVdiBatch(preview: boolean) {
+  const ticketId = vdiUploadTicketId.value.trim()
+  if (!TICKET_ID_PATTERN.test(ticketId)) {
+    ElMessage.warning('工单号格式错误，应为 Q + 13 位数字')
+    return
+  }
+  if (!vdiImportRows.value.length) {
+    ElMessage.warning('请选择 VDI 压缩包')
+    return
+  }
+  if (preview) await previewVdiRows(ticketId)
+  else await publishVdiRows(ticketId)
 }
 
 async function handleVdiUpload() {
@@ -1092,6 +1244,7 @@ async function handleVdiUpload() {
     ElMessage.success(`VDI 已解压到 ${ticketId}/vdi/，共 ${receipt.fileCount} 个文件`)
     vdiUploadDialogVisible.value = false
     vdiUploadFile.value = null
+    vdiImportRows.value = []
     resetVdiUploadState()
     void loadSyncArtifacts()
   } catch (error: any) {
@@ -1580,6 +1733,7 @@ const summaryCells = computed(() => [
         ref="vdiFileInput"
         class="vdi-file-input"
         type="file"
+        :multiple="vdiImportMode"
         accept=".zip,.tar,.tgz,.tar.gz,.tar.xz,.tar.bz2,.tar.zst"
         @change="handleVdiFileChange"
       >
@@ -1607,23 +1761,83 @@ const summaryCells = computed(() => [
       <el-dialog
         v-model="vdiUploadDialogVisible"
         title="上传 VDI 日志压缩包"
-        width="520px"
+        width="720px"
         :show-close="!vdiUploadBusy"
         :close-on-click-modal="!vdiUploadBusy"
         :close-on-press-escape="!vdiUploadBusy"
       >
         <div class="vdi-upload-form">
-          <el-input v-model="vdiUploadTicketId" placeholder="工单号，例如 Q2026010100001" clearable>
+          <el-input v-model="vdiUploadTicketId" placeholder="工单号，例如 Q2026010100001"
+            :disabled="vdiUploadBusy || vdiImportRows.some(row => row.status === 'published')" clearable>
             <template #prepend>工单号</template>
           </el-input>
           <div class="vdi-upload-file-row">
-            <el-button @click="chooseVdiFile">选择压缩包</el-button>
-            <span class="upload-sub">{{ vdiUploadFile?.name ?? '尚未选择文件' }}</span>
+            <el-button :disabled="vdiUploadBusy" @click="chooseVdiFile">{{ vdiImportMode ? '选择多个压缩包' : '选择压缩包' }}</el-button>
+            <span class="upload-sub">{{ vdiImportMode ? `已选 ${vdiImportRows.length} 个包` : (vdiUploadFile?.name ?? '尚未选择文件') }}</span>
           </div>
-          <div class="upload-sub">
-            压缩包根目录必须为 vdi；macOS 元数据会忽略，vdi 下其它隐藏日志会保留。上传后自动发布到“工单号/vdi/”；已有 HCI 目录和 VDI 批次会保留。
-          </div>
-          <div v-if="vdiUploadState.phase !== 'idle'" class="vdi-upload-status">
+          <el-radio-group v-model="vdiImportMode" :disabled="vdiUploadBusy || vdiImportRows.some(row => row.status === 'published')">
+            <el-radio :value="false">已整理的 vdi 整包</el-radio>
+            <el-radio :value="true">组件原始日志包</el-radio>
+          </el-radio-group>
+          <template v-if="vdiImportMode">
+            <div v-if="vdiImportRows.length > 1" class="vdi-upload-file-row">
+              <el-select v-model="vdiBatchComponent" aria-label="批量组件" placeholder="批量设置组件">
+                <el-option label="客户端日志" value="client" />
+                <el-option label="虚拟机 OS 日志" value="guest" />
+                <el-option label="VDC 日志" value="vdc" />
+                <el-option label="SBC 服务器日志" value="sbc" />
+                <el-option label="PC 纳管服务器日志" value="pc" />
+                <el-option label="IOM 日志" value="iom" />
+                <el-option label="aspace 日志" value="aspace" />
+                <el-option label="Other 日志" value="other" />
+              </el-select>
+              <el-select v-if="['client', 'guest'].includes(vdiBatchComponent)" v-model="vdiBatchOs" aria-label="批量端类型" placeholder="批量设置端类型">
+                <el-option v-for="osType in (vdiBatchComponent === 'guest' ? VDI_GUEST_TYPES : VDI_CLIENT_TYPES)" :key="osType" :label="osType" :value="osType" />
+              </el-select>
+              <el-button :disabled="vdiUploadBusy" @click="applyVdiBatchType">应用到未发布包</el-button>
+            </div>
+            <div class="vdi-import-list">
+            <div v-for="row in vdiImportRows" :key="row.id" class="vdi-import-row">
+              <div class="vdi-upload-file-row">
+                <strong>{{ row.file.name }}</strong>
+                <el-tag :type="row.status === 'published' ? 'success' : row.error ? 'danger' : 'info'" size="small">
+                  {{ row.status === 'published' ? '已发布' : row.status === 'previewing' ? `预览中 ${row.percent}%` : row.status === 'publishing' ? '发布中' : row.error ? '需处理' : row.preview ? '待发布' : '待预览' }}
+                </el-tag>
+                <el-button v-if="row.status !== 'published'" link type="danger" :disabled="vdiUploadBusy"
+                  @click="removeVdiRow(row.id)">移除</el-button>
+              </div>
+            <el-select v-model="row.spec.component" placeholder="选择组件" :disabled="vdiUploadBusy || row.status === 'published'" @change="changeVdiRowComponent(row)">
+              <el-option label="客户端日志" value="client" />
+              <el-option label="虚拟机 OS 日志" value="guest" />
+              <el-option label="VDC 日志" value="vdc" />
+              <el-option label="SBC 服务器日志" value="sbc" />
+              <el-option label="PC 纳管服务器日志" value="pc" />
+              <el-option label="IOM 日志" value="iom" />
+              <el-option label="aspace 日志" value="aspace" />
+              <el-option label="Other 日志" value="other" />
+            </el-select>
+            <el-select v-if="['client', 'guest'].includes(row.spec.component)" v-model="row.spec.os" placeholder="选择端类型" :disabled="vdiUploadBusy || row.status === 'published'" @change="resetVdiRowPreview(row)">
+              <el-option v-for="osType in (row.spec.component === 'guest' ? VDI_GUEST_TYPES : VDI_CLIENT_TYPES)" :key="osType" :label="osType" :value="osType" />
+            </el-select>
+            <el-alert v-if="row.error" type="error" :closable="false" :title="row.error" />
+            <el-alert v-if="row.preview" type="info" :closable="false"
+              :title="`识别到 ${row.preview.matched.join('、') || 'Other 附件'}，共 ${row.preview.files} 个文件`" />
+            <el-alert v-if="row.preview?.suggestedIp" type="success" :closable="false"
+              :title="`已从${row.preview.ipSources?.[0]?.source ?? '日志目录'}自动识别 IP：${row.preview.suggestedIp}${(row.preview.ipCandidates?.length ?? 0) > 1 ? `（候选：${row.preview.ipCandidates?.join('、')}）` : ''}`" />
+            <template v-if="row.preview && row.preview.groups.length === 1 && row.status !== 'published'">
+              <el-input v-if="row.spec.component !== 'other'" v-model="row.spec.ip" placeholder="实例 IP" :disabled="vdiUploadBusy" />
+            </template>
+            <div v-for="group in row.preview && row.preview.groups.length > 1 ? row.preview.groups : []" :key="group.root" class="vdi-import-group">
+              <div>{{ group.root }}（{{ group.files }} 个文件）</div>
+              <template v-if="row.spec.instances?.[group.root] && row.status !== 'published'">
+                <el-input v-if="row.spec.component !== 'other'" v-model="row.spec.instances[group.root].ip" placeholder="实例 IP" :disabled="vdiUploadBusy" />
+              </template>
+            </div>
+            </div>
+            </div>
+          </template>
+          <div v-else class="upload-sub">压缩包根目录必须为 vdi/，上传后发布到工单号/vdi/。</div>
+          <div v-if="!vdiImportMode && vdiUploadState.phase !== 'idle'" class="vdi-upload-status">
             <div class="vdi-upload-status-head">
               <span>{{ vdiUploadPhaseText() }}</span>
               <span v-if="vdiUploadState.phase === 'uploading'">{{ vdiUploadState.percent }}%</span>
@@ -1645,7 +1859,11 @@ const summaryCells = computed(() => [
         </div>
         <template #footer>
           <el-button :disabled="vdiUploadBusy" @click="vdiUploadDialogVisible = false">取消</el-button>
-          <el-button type="primary" :loading="vdiUploadBusy" @click="handleVdiUpload">上传并解压</el-button>
+          <template v-if="vdiImportMode">
+            <el-button :disabled="vdiUploadBusy || !vdiRowsNeedPreview" @click="handleVdiBatch(true)">{{ vdiRowsCanPublish ? '预览剩余包' : '上传并预览' }}</el-button>
+            <el-button type="primary" :loading="vdiUploadBusy" :disabled="!vdiRowsCanPublish" @click="handleVdiBatch(false)">确认并发布</el-button>
+          </template>
+          <el-button v-else type="primary" :loading="vdiUploadBusy" @click="handleVdiUpload">上传并解压</el-button>
         </template>
       </el-dialog>
 
@@ -2203,6 +2421,22 @@ const summaryCells = computed(() => [
 .vdi-upload-form {
   display: grid;
   gap: 16px;
+}
+
+.vdi-import-row,
+.vdi-import-group {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+}
+
+.vdi-import-list {
+  display: grid;
+  gap: 12px;
+  max-height: 55vh;
+  overflow-y: auto;
 }
 
 .vdi-upload-file-row {

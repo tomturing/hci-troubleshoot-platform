@@ -647,6 +647,9 @@ services:
       # 发布端口回环导致 host.docker.internal 的 IPv6/IPv4 选择和端口转发差异。
       - DSH_UPSTREAM=${DSH_UPSTREAM:-http://dsh:8080}
       - DSH_OFFLINE_UPSTREAM=${DSH_OFFLINE_UPSTREAM:-http://dsh-offline:8080}
+      # macOS/Windows 本地 Compose 中 ticket-sync 运行在宿主机，使用 Docker Desktop
+      # 的宿主机别名。Linux 或集群部署可通过 TICKET_SYNC_UPSTREAM 覆盖。
+      - TICKET_SYNC_UPSTREAM=${TICKET_SYNC_UPSTREAM:-http://host.docker.internal:18080}
       # WeKnora 知识库：本地默认指向 compose 服务名；未启动该服务时
       # /weknora/ 只会在访问时 502，不影响 admin-ui 自身启动。
       # 集群部署由 chart 注入 frontend.hci-weknora.svc.cluster.local:80。

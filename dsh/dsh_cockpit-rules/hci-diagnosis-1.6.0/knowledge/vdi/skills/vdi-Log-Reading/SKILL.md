@@ -40,10 +40,10 @@ description: "日志读取与端类型识别（VDI-Auto-Remediation 日志读取
 │   └── net-packet-ethx_<开始>-<结束>.pcap     平台抓包
 └── vdi/                            ★ VDI 日志（8 大类）
     ├── VDC日志/                    └── vdc_<IP>/（app/appversion + etc/runtime + var/log + sf/log + net-packet）
-    ├── 客户端日志/                 └── {windows|linux|debian-client|android-client|aphone|mac|iphone|tci-client}_<IP>-<用户名>-<计算机名>_<终端SN>/
-    ├── 虚拟机OS日志/               └── {windows|linux}_<VMID>_<IP>-<用户名>-<计算机名>/
-    ├── SBC服务器日志/              └── sbc_<IP>-<windows用户名>-<计算机名>/
-    ├── PC纳管服务器日志/           └── pc_<IP>-<windows用户名>-<计算机名>/
+    ├── 客户端日志/                 └── {windows|linux|debian-client|android-client|aphone|mac|iphone|tci-client}_<IP>/
+    ├── 虚拟机OS日志/               └── {windows|linux}_<IP>/
+    ├── SBC服务器日志/              └── sbc_<IP>/
+    ├── PC纳管服务器日志/           └── pc_<IP>/
     ├── IOM日志/                    └── iom_<IP>/
     ├── aspace日志/                 └── aspace_<IP>/
     ├── Other日志/                  其它无法归类的日志
@@ -82,19 +82,19 @@ description: "日志读取与端类型识别（VDI-Auto-Remediation 日志读取
 
 ### 目录名标识字段解析
 
-端目录名以 `_` 分隔字段（注意：客户端/虚拟机目录的 `IP` 后是 `-` 分隔的用户名/计算机名）：
+端目录名按组件使用不同字段格式：客户端目录只包含端前缀和 IP，虚拟机及 SBC/PC 目录还包含用户名和计算机名。
 
 | 端目录 | 格式 | 可提取字段 |
 |---|---|---|
 | 服务端（aspace/iom/vdc） | `<前缀>_<IP>` | IP |
-| 服务端（pc/sbc） | `<前缀>_<IP>-<用户名>-<计算机名>` | IP、用户名、计算机名 |
-| 客户端 | `<前缀>_<IP>-<用户名>-<计算机名>_<终端SN>` | IP、用户名、计算机名、终端 SN |
-| 虚拟机 | `<前缀>_<VMID>_<IP>-<用户名>-<计算机名>` | 虚机 ID、IP、用户名、计算机名 |
+| 服务端（pc/sbc） | `<前缀>_<IP>` | IP，用户名和计算机名从工单或日志内容核验 |
+| 客户端 | `<前缀>_<IP>` | IP |
+| 虚拟机 | `<前缀>_<IP>` | IP，VMID、用户名和计算机名从工单或日志内容核验 |
 | 运行节点 | `sp_<节点IP>` | 节点 IP |
 
 - **IP / 节点 IP**：前缀 `_` 之后的第 1 段。
-- **终端 SN**：客户端目录末尾最后一段（`_` 之后）。
-- **用户名 / 计算机名**：`-` 分隔的中间两段。
+- **终端 SN**：不从客户端实例目录名提取，需要时从实际日志或经核对的采集信息获取。
+- **用户名 / 计算机名**：仅从 SBC 或 PC 纳管目录的 `-` 分隔字段提取，客户端和虚拟机目录不包含这两个字段。
 - 字段分隔符以实际采集命名为准（`_` 与 `-` 混用），解析时做容错。
 
 ## 主流程：识别日志目录 → 判断读取范围 → 定位关键日志
@@ -147,7 +147,7 @@ description: "日志读取与端类型识别（VDI-Auto-Remediation 日志读取
 
 ## 客户端日志（端目录内部结构）
 
-### windows 客户端（`windows_<IP>-<用户名>-<计算机名>_<终端SN>`）
+### windows 客户端（`windows_<IP>`）
 
 ```
 端目录/
@@ -165,7 +165,7 @@ description: "日志读取与端类型识别（VDI-Auto-Remediation 日志读取
 
 > 关键日志：`ecagent.log`（客户端主日志）、`client_srv.log`、`csclient.log`、`rvlsession_*.log`。5.9.8 及以上客户端自身日志根在 `%LOCALAPPDATA%/sangfor/vdiclient/log/`。
 
-### linux 客户端（`linux_<IP>-<用户名>-<计算机名>_<终端SN>`）
+### linux 客户端（`linux_<IP>`）
 
 ```
 端目录/
@@ -181,27 +181,27 @@ description: "日志读取与端类型识别（VDI-Auto-Remediation 日志读取
 
 > 关键日志：`vdi_session.xx.log`、`vdi_webui_agent.log`、`vdi_usbip.log`（客户端独有特征）。
 
-### mac 客户端（`mac_<IP>-<用户名>-<计算机名>_<终端SN>`）
+### mac 客户端（`mac_<IP>`）
 
 关键日志 `CSAgent.log`。目录含 `crash/`（进程崩溃采样）、`NetStatus/`、`RSessionClient_<资源id>/`、`RVLSession_<资源id>/`、`<username>/`、`root/`。
 
-### android 瘦终端（`android-client_<IP>-<用户名>-<计算机名>_<终端SN>`）
+### android 瘦终端（`android-client_<IP>`）
 
 关键日志 `logcat.txt`。目录含 `dumpsys/`（SurfaceFlinger 常用于黑屏排查）、`history_logs/`（历史备份 tar.gz）、`recovery/`、`kernel/`（dmesg.txt）、`network-log/`、`logcat*.txt`、`debuggerd*.txt`、`prop.txt`（含 ANDROID8 字段则实为 android8）。
 
-### debian 瘦终端（`debian-client_<IP>-<用户名>-<计算机名>_<终端SN>`）
+### debian 瘦终端（`debian-client_<IP>`）
 
 关键日志 `system.log`。目录即打包后的 `var/log/`：`system.log`、`Xorg.0.log`、`syslog`、`kern.log`、`spicec/`、`lightdm/`、`auth.log`、`<日期>.tar.gz`（历史快照）等。
 
-### TCI 胖终端（`tci-client_<IP>-<用户名>-<计算机名>_<终端SN>`）
+### TCI 胖终端（`tci-client_<IP>`）
 
 关键日志 `log/tci.log`。目录含按时间戳命名的 `<时间点>/log/` + 当前 `log/`（tci.log / tci-mount.log / tc-cfgnet.log / bserver.log 等）。
 
-### iphone 客户端（`iphone_<IP>-<用户名>-<计算机名>_<终端SN>`）
+### iphone 客户端（`iphone_<IP>`）
 
 关键日志 `EasyConn.log`。`<App Group 共享存储>/Documents/`：`EasyConn.log`、`EasyConn.bak.log`、`Crash.log`、`L3VPN.log`。
 
-### aphone 客户端（`aphone_<IP>-<用户名>-<计算机名>_<终端SN>`）
+### aphone 客户端（`aphone_<IP>`）
 
 关键日志 `AndroidClient.log`。`sdcard/sangfor/`：`process/`、`history_logs/`、`crash/`、`AndroidClient.log`、`DeviceInfo.log`。
 
@@ -230,7 +230,7 @@ hci/sp_<节点IP>/
 
 ## 虚拟机OS日志（端目录内部结构）
 
-### windows 虚拟机（`windows_<VMID>_<IP>-<用户名>-<计算机名>`）
+### windows 虚拟机（`windows_<IP>`）
 
 ```
 端目录/
@@ -244,7 +244,7 @@ hci/sp_<节点IP>/
 
 > 关键日志：`dvchost.log`（虚拟机桌面组件主日志）、`vdinit.log`（agent 主日志）、`vdagent.log`。
 
-### linux 虚拟机（`linux_<VMID>_<IP>-<用户名>-<计算机名>`）
+### linux 虚拟机（`linux_<IP>`）
 
 ```
 端目录/
@@ -270,11 +270,11 @@ hci/sp_<节点IP>/
 
 宿主机 `/home/iomlog/` 按 Docker 服务分目录：`boot.log`、`web/iom/iom_web_info.log`（Web 后端主业务日志）、`analyser/`、`periodic/`、`cmdb/`、`httpd/`、`nginx/` 等。
 
-### SBC 服务器（`sbc_<IP>-<用户名>-<计算机名>`）
+### SBC 服务器（`sbc_<IP>`）
 
 核心日志 `sflogs/rapp/`（sbc1，关键 `app_init.log`）或 `sflogs/xdesk/`（sbc2，关键 `app_xservice.log`），含用户级/系统级子目录；另有 `sbcv1before556/`、`xdesk/`、`vdi-Logs/`、`Windows-Logs/`、`Environment/`。
 
-### PC 纳管服务器（`pc_<IP>-<用户名>-<计算机名>`）
+### PC 纳管服务器（`pc_<IP>`）
 
 核心日志目录 `sflogs/xdesk/`（与 sbc2 相同），含 SYSTEM/LOCAL SERVICE/sdxdriver/用户级子目录；另有 `xdesk/`、`Windows-Logs/`、`Windows-dump/`、`Environment/`、`devicelog/`。
 

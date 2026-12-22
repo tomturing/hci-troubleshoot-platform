@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -20,6 +22,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app.fetcher import RemoteArchive
 from app.main import app
+from app.vdi_resumable import cleanup_sessions
 
 
 async def _list_archives(cfg, ticket_id):
@@ -74,12 +77,239 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
             headers={"content-type": "application/zip"},
         )
 
-        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.status_code, 201, response.text)
         ticket = Path(self.root) / "Q2026010100020"
         self.assertEqual((ticket / "vdi" / "VDC日志" / "vdc.log").read_text(), "vdc")
         self.assertFalse((ticket / "hci").exists())
         materials = (await self.client.get("/materials/Q2026010100020")).json()
         self.assertEqual(materials["vdi"]["batchCount"], 1)
+
+    async def test_vdi_resumable_upload_skips_received_chunks_and_publishes_once(self) -> None:
+        ticket = "Q2026010100026"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("vdi/VDC日志/vdc.log", "log" * 200)
+        archive = buffer.getvalue()
+        payload = {
+            "ticket_id": ticket,
+            "filename": "bundle.zip",
+            "size": len(archive),
+            "fingerprint": hashlib.sha256(archive).hexdigest(),
+        }
+        with patch("app.vdi_resumable.CHUNK_SIZE", 128):
+            started = await self.client.post("/vdi-upload-sessions", json=payload)
+        self.assertEqual(started.status_code, 200, started.text)
+        session = started.json()
+        self.assertGreater(session["chunkCount"], 1)
+        session_id = session["sessionId"]
+
+        async def send_chunk(index: int, digest: str | None = None):
+            chunk = archive[index * 128 : (index + 1) * 128]
+            return await self.client.put(
+                f"/vdi-upload-sessions/{session_id}/chunks/{index}",
+                content=chunk,
+                headers={"x-chunk-sha256": digest or hashlib.sha256(chunk).hexdigest()},
+            )
+
+        self.assertEqual((await send_chunk(0)).status_code, 200)
+        incomplete = await self.client.post(f"/vdi-upload-sessions/{session_id}/complete")
+        self.assertEqual(incomplete.status_code, 400)
+        self.assertEqual((await send_chunk(1, "0" * 64)).status_code, 400)
+        resumed = await self.client.post("/vdi-upload-sessions", json=payload)
+        self.assertEqual(resumed.json()["sessionId"], session_id)
+        self.assertEqual(resumed.json()["receivedChunks"], [0])
+        for index in reversed(range(1, session["chunkCount"])):
+            self.assertEqual((await send_chunk(index)).status_code, 200)
+        staged = Path(self.root) / ".tmp/.vdi-upload/sessions" / session_id / "archive.part"
+        with staged.open("r+b") as damaged:
+            damaged.seek(128)
+            damaged.write(b"X")
+        corrupt = await self.client.post(f"/vdi-upload-sessions/{session_id}/complete")
+        self.assertEqual(corrupt.status_code, 400)
+        repaired = await self.client.post("/vdi-upload-sessions", json=payload)
+        self.assertNotIn(1, repaired.json()["receivedChunks"])
+        self.assertEqual((await send_chunk(1)).status_code, 200)
+        completed = await self.client.post(f"/vdi-upload-sessions/{session_id}/complete")
+        self.assertEqual(completed.status_code, 200, completed.text)
+        self.assertEqual((Path(self.root) / ticket / "vdi/VDC日志/vdc.log").read_text(), "log" * 200)
+        replay = await self.client.post(f"/vdi-upload-sessions/{session_id}/complete")
+        self.assertEqual(replay.json()["vdi"]["batchId"], completed.json()["vdi"]["batchId"])
+        self.assertEqual((await self.client.get(f"/materials/{ticket}")).json()["vdi"]["batchCount"], 1)
+        session_root = Path(self.root) / ".tmp/.vdi-upload/sessions"
+        metadata = session_root / session_id / "session.json"
+        state = json.loads(metadata.read_text(encoding="utf-8"))
+        state["updatedAt"] = 0
+        metadata.write_text(json.dumps(state), encoding="utf-8")
+        cleanup_sessions(session_root)
+        self.assertFalse((session_root / session_id).exists())
+        self.assertEqual((Path(self.root) / ticket / "vdi/VDC日志/vdc.log").read_text(), "log" * 200)
+
+    async def test_vdi_resumable_preview_then_commit(self) -> None:
+        ticket = "Q2026010100027"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("export/sf/log/agentd/a.log", "a")
+        archive = buffer.getvalue()
+        with patch("app.vdi_resumable.CHUNK_SIZE", 128):
+            started = await self.client.post(
+                "/vdi-upload-sessions",
+                json={
+                    "ticket_id": ticket,
+                    "filename": "vdc.zip",
+                    "size": len(archive),
+                    "fingerprint": hashlib.sha256(archive).hexdigest(),
+                    "preview": True,
+                    "component": "vdc",
+                },
+            )
+        self.assertEqual(started.status_code, 200, started.text)
+        session = started.json()
+        for index in range(session["chunkCount"]):
+            chunk = archive[index * 128 : (index + 1) * 128]
+            headers = {} if index == 0 else {"x-chunk-sha256": hashlib.sha256(chunk).hexdigest()}
+            response = await self.client.put(
+                f"/vdi-upload-sessions/{session['sessionId']}/chunks/{index}",
+                content=chunk,
+                headers=headers,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+        completed = await self.client.post(f"/vdi-upload-sessions/{session['sessionId']}/complete")
+        self.assertEqual(completed.status_code, 200, completed.text)
+        self.assertEqual(completed.json()["previewToken"], session["sessionId"])
+        committed = await self.client.post(
+            "/vdi-import-commit",
+            json={
+                "ticket_id": ticket,
+                "preview_token": session["sessionId"],
+                "filename": "vdc.zip",
+                "import_spec": {"component": "vdc", "ip": "192.0.2.1"},
+            },
+        )
+        self.assertEqual(committed.status_code, 201, committed.text)
+        self.assertEqual(
+            (Path(self.root) / ticket / "vdi/VDC日志/vdc_192.0.2.1/sf/log/agentd/a.log").read_text(), "a"
+        )
+
+    async def test_vdi_import_preview_commit_multiple_instances_and_retry(self) -> None:
+        ticket = "Q2026010100024"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("logs/pc-a/vdi-Logs/ecagent.log", "a")
+            package.writestr("logs/pc-b/vdi-Logs/ecagent.log", "b")
+        spec = {"component": "client", "os": "windows"}
+        response = await self.client.post(
+            "/vdi-upload",
+            params={"ticket_id": ticket, "preview": "true", "import_spec": json.dumps(spec)},
+            content=buffer.getvalue(),
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        preview = response.json()
+        self.assertEqual(
+            [group["root"] for group in preview["preview"]["groups"]], ["logs/pc-a", "logs/pc-b"]
+        )
+        self.assertFalse((Path(self.root) / ticket).exists())
+        token = preview["previewToken"]
+        invalid = await self.client.post(
+            "/vdi-import-commit",
+            json={
+                "ticket_id": ticket,
+                "preview_token": token,
+                "import_spec": spec,
+            },
+        )
+        self.assertEqual(invalid.status_code, 400)
+        duplicate = await self.client.post(
+            "/vdi-import-commit",
+            json={
+                "ticket_id": ticket,
+                "preview_token": token,
+                "import_spec": {**spec, "ip": "192.0.2.1", "username": "alice", "computer": "PC"},
+            },
+        )
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertIn("同一个目标实例", duplicate.json()["message"])
+        spec["instances"] = {
+            "logs/pc-a": {"ip": "192.0.2.1", "username": "alice", "computer": "PC-A"},
+            "logs/pc-b": {"ip": "192.0.2.2", "username": "bob", "computer": "PC-B"},
+        }
+        committed = await self.client.post(
+            "/vdi-import-commit",
+            json={
+                "ticket_id": ticket,
+                "preview_token": token,
+                "filename": "clients.zip",
+                "import_spec": spec,
+            },
+        )
+        self.assertEqual(committed.status_code, 201)
+        root = Path(self.root) / ticket / "vdi" / "客户端日志"
+        self.assertEqual((root / "windows_192.0.2.1/vdi-Logs/ecagent.log").read_text(), "a")
+        self.assertEqual((root / "windows_192.0.2.2/vdi-Logs/ecagent.log").read_text(), "b")
+        self.assertEqual(committed.json()["vdi"]["sourceName"], "clients.zip")
+        self.assertFalse((Path(self.root) / ".tmp/.vdi-upload" / f"{ticket}-{token}.preview").exists())
+        replay = await self.client.post(
+            "/vdi-import-commit",
+            json={
+                "ticket_id": ticket,
+                "preview_token": token,
+                "import_spec": spec,
+            },
+        )
+        self.assertEqual(replay.status_code, 400)
+
+    async def test_vdi_import_multiple_archives_same_and_different_components(self) -> None:
+        ticket = "Q2026010100025"
+        cases = [
+            (
+                "client-a.zip",
+                "client",
+                "windows",
+                "vdi-Logs/a.log",
+                "192.0.2.1",
+                "客户端日志/windows_192.0.2.1/vdi-Logs/a.log",
+            ),
+            (
+                "client-b.zip",
+                "client",
+                "windows",
+                "vdi-Logs/b.log",
+                "192.0.2.2",
+                "客户端日志/windows_192.0.2.2/vdi-Logs/b.log",
+            ),
+            (
+                "vdc.zip",
+                "vdc",
+                None,
+                "sf/log/taskd/c.log",
+                "192.0.2.3",
+                "VDC日志/vdc_192.0.2.3/sf/log/taskd/c.log",
+            ),
+        ]
+        for name, component, os_type, source_path, ip, destination in cases:
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as package:
+                package.writestr(f"export/{source_path}", name)
+            spec = {"component": component, "os": os_type}
+            preview = await self.client.post(
+                "/vdi-upload",
+                params={"ticket_id": ticket, "preview": "true", "import_spec": json.dumps(spec)},
+                content=buffer.getvalue(),
+            )
+            self.assertEqual(preview.status_code, 201, preview.text)
+            spec.update({"ip": ip, "username": "u", "computer": "PC"})
+            committed = await self.client.post(
+                "/vdi-import-commit",
+                json={
+                    "ticket_id": ticket,
+                    "preview_token": preview.json()["previewToken"],
+                    "filename": name,
+                    "import_spec": spec,
+                },
+            )
+            self.assertEqual(committed.status_code, 201, committed.text)
+            self.assertEqual(committed.json()["vdi"]["sourcePaths"][f"export/{source_path}"], destination)
+            self.assertEqual((Path(self.root) / ticket / "vdi" / destination).read_text(), name)
+        self.assertEqual((await self.client.get(f"/materials/{ticket}")).json()["vdi"]["batchCount"], 3)
 
     async def test_guest_batch_upload_keeps_multiple_vms_and_rejects_sp_payload(self) -> None:
         ticket = "Q2026010100023"
@@ -88,8 +318,10 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
             package.writestr("hci/windows_101_10.0.0.1/GuestAppDump/crash.dmp", b"dump")
             package.writestr("hci/linux_102_10.0.0.2/messages", b"guest")
         response = await self.client.post(
-            "/hci-guest-upload", params={"ticket_id": ticket, "filename": "two-vms.zip"},
-            content=buffer.getvalue(), headers={"content-type": "application/zip"},
+            "/hci-guest-upload",
+            params={"ticket_id": ticket, "filename": "two-vms.zip"},
+            content=buffer.getvalue(),
+            headers={"content-type": "application/zip"},
         )
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.json()["guest"]["fileCount"], 2)
@@ -103,7 +335,9 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         with zipfile.ZipFile(rejected, "w") as package:
             package.writestr("hci/sp_10.0.0.3/sf/log/host.log", b"not a guest")
         response = await self.client.post(
-            "/hci-guest-upload", params={"ticket_id": ticket}, content=rejected.getvalue(),
+            "/hci-guest-upload",
+            params={"ticket_id": ticket},
+            content=rejected.getvalue(),
         )
         self.assertEqual(response.status_code, 400)
         self.assertFalse((root / "hci/sp_10.0.0.3").exists())

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.materials import list_materials, ticket_materials
+from app.vdi_import import detect_ip_candidates_from_path, detect_ip_from_filename, plan_import
 from app.vdi_upload import upload, upload_archive
 
 TICKET = "Q2026010100001"
@@ -130,6 +131,149 @@ class VdiUploadTest(unittest.TestCase):
         self.assertEqual((ticket / "vdi" / "客户端日志" / "client.log").read_text(), "client")
         self.assertFalse((ticket / "hci").exists())
         self.assertEqual(ticket_materials(ticket)["vdi"]["batchCount"], 1)
+
+    def test_component_archives_map_into_all_eight_destinations(self) -> None:
+        cases = [
+            (
+                {"component": "client", "os": "debian-client"},
+                "export/var/log/system.log",
+                "客户端日志/debian-client_192.0.2.1/var/log/system.log",
+            ),
+            (
+                {"component": "guest", "os": "linux", "vmid": "42"},
+                "export/agent_log/a.log",
+                "虚拟机OS日志/linux_192.0.2.1/agent_log/a.log",
+            ),
+            ({"component": "vdc"}, "export/sf/log/agentd/a.log", "VDC日志/vdc_192.0.2.1/sf/log/agentd/a.log"),
+            (
+                {"component": "sbc"},
+                "export/sflogs/rapp/a.log",
+                "SBC服务器日志/sbc_192.0.2.1/sflogs/rapp/a.log",
+            ),
+            (
+                {"component": "pc"},
+                "export/sflogs/xdesk/a.log",
+                "PC纳管服务器日志/pc_192.0.2.1/sflogs/xdesk/a.log",
+            ),
+            ({"component": "iom"}, "export/home/iomlog/web/a.log", "IOM日志/iom_192.0.2.1/web/a.log"),
+            ({"component": "aspace"}, "export/sf/cache/a.log", "aspace日志/aspace_192.0.2.1/sf/cache/a.log"),
+            ({"component": "other"}, "export/现场说明.txt", "Other日志/现场说明.txt"),
+        ]
+        for index, (partial, source, target) in enumerate(cases):
+            with self.subTest(component=partial["component"]):
+                spec = {"ip": "192.0.2.1", "username": "u", "computer": "PC", **partial}
+                archive = self.root / f"component-{index}.zip"
+                with zipfile.ZipFile(archive, "w") as package:
+                    package.writestr(source, "log")
+                preview = plan_import([source], spec, allow_missing=True)
+                self.assertEqual(preview["files"], 1)
+                receipt = upload_archive(
+                    self.root, TICKET, archive, batch_id=f"component-{index}", import_spec=spec
+                )
+                self.assertEqual(receipt["sourcePaths"][source], target)
+                self.assertEqual((self.root / TICKET / "vdi" / target).read_text(), "log")
+
+    def test_client_and_guest_type_paths(self) -> None:
+        cases = [
+            ("client", "windows", "export/vdi-Logs/ecagent.log", "vdi-Logs/ecagent.log"),
+            ("client", "linux", "export/client_log/client.log", "client_log/client.log"),
+            ("client", "mac", "export/CSAgent.log", "CSAgent.log"),
+            ("client", "android-client", "export/logcat.txt", "logcat.txt"),
+            ("client", "tci-client", "export/20261221/log/tci.log", "20261221/log/tci.log"),
+            ("client", "iphone", "AppGroup/Documents/EasyConn.log", "AppGroup/Documents/EasyConn.log"),
+            (
+                "client",
+                "aphone",
+                "export/sdcard/sangfor/AndroidClient.log",
+                "sdcard/sangfor/AndroidClient.log",
+            ),
+            ("guest", "windows", "export/vmtools/agent.log", "vmtools/agent.log"),
+        ]
+        for component, os_type, source, relative in cases:
+            with self.subTest(component=component, os=os_type):
+                spec = {
+                    "component": component,
+                    "os": os_type,
+                    "ip": "192.0.2.1",
+                    "vmid": "42",
+                    "username": "u",
+                    "computer": "PC",
+                }
+                prefix = "虚拟机OS日志/windows" if component == "guest" else f"客户端日志/{os_type}"
+                expected = f"{prefix}_192.0.2.1/{relative}"
+                self.assertEqual(plan_import([source], spec)["mapping"][source], expected)
+
+    def test_windows_collection_environment_prefills_ip(self) -> None:
+        archive = self.root / "windows-environment.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("export/Environment/ipconfig.txt", "IPv4 Address . . . : 192.168.10.25\n")
+            package.writestr("export/vdi-Logs/ecagent.log", "log")
+        entries = []
+        with zipfile.ZipFile(archive) as package:
+            entries = [(info.filename, info) for info in package.infolist() if not info.is_dir()]
+        result = detect_ip_candidates_from_path(archive, entries)
+        self.assertEqual(result["suggestedIp"], "192.168.10.25")
+        self.assertEqual(result["ipSources"][0]["source"], "export/Environment/ipconfig.txt")
+
+    def test_linux_collection_network_files_prefill_ip(self) -> None:
+        archive = self.root / "linux-network.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("host/network/ip_addr.txt", "2: eth0    inet 10.20.30.40/24 brd 10.20.30.255\n")
+        with zipfile.ZipFile(archive) as package:
+            entries = [(info.filename, info) for info in package.infolist() if not info.is_dir()]
+        result = detect_ip_candidates_from_path(archive, entries)
+        self.assertEqual(result["suggestedIp"], "10.20.30.40")
+        self.assertEqual(result["ipSources"][0]["source"], "host/network/ip_addr.txt")
+
+    def test_terminal_filename_prefills_ip_for_supported_client_types(self) -> None:
+        for os_type in ("debian-client", "android-client", "tci-client"):
+            with self.subTest(os=os_type):
+                result = detect_ip_from_filename(
+                    "alice-192.168.10.25-5.9.8.777-7AV4450033.zip",
+                    {"component": "client", "os": os_type},
+                )
+                self.assertEqual(result["suggestedIp"], "192.168.10.25")
+                self.assertEqual(result["ipSources"][0]["source"], "文件名")
+
+    def test_import_rejects_wrong_component_and_duplicate_instance_identity(self) -> None:
+        with self.assertRaisesRegex(ValueError, "客户端日志.*Windows.*vdi-Logs.*Windows-Logs"):
+            plan_import(
+                ["export/var/log/system.log"],
+                {
+                    "component": "client",
+                    "os": "windows",
+                    "ip": "192.0.2.1",
+                    "username": "alice",
+                    "computer": "PC",
+                },
+            )
+        paths = ["logs/a/vdi-Logs/a.log", "logs/b/vdi-Logs/b.log"]
+        spec = {
+            "component": "client",
+            "os": "windows",
+            "ip": "192.0.2.1",
+            "username": "alice",
+            "computer": "PC",
+        }
+        with self.assertRaisesRegex(ValueError, "同一个目标实例"):
+            plan_import(paths, spec)
+
+    def test_iphone_groups_keep_app_group_directory(self) -> None:
+        paths = ["export/group-a/Documents/EasyConn.log", "export/group-b/Documents/EasyConn.log"]
+        spec = {
+            "component": "client",
+            "os": "iphone",
+            "instances": {
+                "export/group-a": {"ip": "192.0.2.1", "username": "alice", "computer": "PHONE-A"},
+                "export/group-b": {"ip": "192.0.2.2", "username": "bob", "computer": "PHONE-B"},
+            },
+        }
+        plan = plan_import(paths, spec)
+        self.assertEqual(len(plan["groups"]), 2)
+        self.assertEqual(
+            plan["mapping"][paths[0]],
+            "客户端日志/iphone_192.0.2.1/group-a/Documents/EasyConn.log",
+        )
 
     def test_archive_upload_skips_macos_metadata_and_keeps_vdi_hidden_files(self) -> None:
         archive = self.root / "vdi-hidden-files.zip"

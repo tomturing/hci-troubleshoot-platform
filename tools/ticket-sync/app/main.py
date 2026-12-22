@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -23,6 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request, Response
@@ -93,7 +96,9 @@ from .store import (
     CLEANUP_KIND_WATERLINE,
     Store,
 )
-from .vdi_upload import upload_archive
+from .vdi_import import detect_ip_candidates_from_path, detect_ip_from_filename, plan_import
+from .vdi_resumable import begin_session, cleanup_sessions, finish_session, write_chunk
+from .vdi_upload import _archive_entries, upload_archive
 from .waterline import ensure_waterline, free_bytes
 
 logger = logging.getLogger("ticket-sync")
@@ -730,6 +735,7 @@ class JobRegistry:
 
     def _run_cleanup_guarded(self, now: datetime, active: set[str]) -> CleanupReport:
         with self._maintenance_gate:
+            _cleanup_vdi_previews(self.cfg.tmp_dir() / ".vdi-upload")
             protected = active | self._store.active_analysis_tickets(now.timestamp())
             return run_cleanup_cycle(
                 root=self.cfg.root,
@@ -2009,8 +2015,142 @@ async def get_materials(request: Request) -> dict[str, Any]:
     return {"items": await asyncio.to_thread(list_materials, cfg.root), "root": str(cfg.root)}
 
 
+def _cleanup_vdi_previews(directory: Path) -> None:
+    for stale in directory.glob("Q*.preview"):
+        if stale.is_file() and time.time() - stale.stat().st_mtime > 3600:
+            stale.unlink(missing_ok=True)
+    cleanup_sessions(directory / "sessions")
+
+
+class VdiUploadSessionCreate(BaseModel):
+    ticket_id: str
+    filename: str
+    size: int
+    fingerprint: str
+    preview: bool = False
+    component: str | None = None
+    os: str | None = None
+    import_spec: dict[str, Any] | None = None
+
+
+@app.post("/vdi-upload-sessions")
+async def create_vdi_upload_session(payload: VdiUploadSessionCreate, request: Request):
+    cfg: Config = request.app.state.cfg
+    try:
+        return await asyncio.to_thread(
+            begin_session,
+            cfg.tmp_dir() / ".vdi-upload" / "sessions",
+            payload.ticket_id,
+            payload.filename,
+            payload.size,
+            payload.fingerprint,
+            payload.preview,
+            payload.component,
+            payload.os,
+            cfg.max_archive_bytes,
+            payload.import_spec,
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "vdi-upload-invalid", "message": str(exc)})
+
+
+@app.put("/vdi-upload-sessions/{session_id}/chunks/{index}")
+async def put_vdi_upload_chunk(session_id: str, index: int, request: Request):
+    cfg: Config = request.app.state.cfg
+    parts = []
+    received = 0
+    async for part in request.stream():
+        received += len(part)
+        if received > 8 * 1024 * 1024:
+            return JSONResponse(status_code=413, content={"error": "too-large", "message": "分片超过上限"})
+        parts.append(part)
+    data = b"".join(parts)
+    try:
+        return await asyncio.to_thread(
+            write_chunk,
+            cfg.tmp_dir() / ".vdi-upload" / "sessions",
+            session_id,
+            index,
+            data,
+            request.headers.get("x-chunk-sha256", ""),
+            cfg.min_free_bytes,
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "vdi-upload-invalid", "message": str(exc)})
+    except OSError as exc:
+        logger.warning("VDI 分片写入失败 session=%s error=%s", session_id, exc)
+        return JSONResponse(
+            status_code=507, content={"error": "no-space", "message": "VDI 上传失败，磁盘空间不足"}
+        )
+
+
+@app.post("/vdi-upload-sessions/{session_id}/complete")
+async def complete_vdi_upload_session(session_id: str, request: Request):
+    cfg: Config = request.app.state.cfg
+
+    def publish(source: Path, session: dict) -> dict:
+        ticket_id = session["ticketId"]
+        if session["preview"]:
+            entries = _archive_entries(source, None)
+            expanded = sum(
+                int(getattr(member, "file_size", getattr(member, "size", 0))) for _, member in entries
+            )
+            if len(entries) > 200_000 or expanded > 400 * 1024**3:
+                raise ValueError("VDI 批次超过文件或字节上限")
+            spec = {"component": session["identity"][5], "os": session["identity"][6]}
+            result = plan_import([name for name, _ in entries], spec, allow_missing=True)
+            content_ip = detect_ip_candidates_from_path(source, entries)
+            filename_ip = detect_ip_from_filename(session["filename"], spec)
+            result.update(filename_ip if filename_ip["suggestedIp"] else content_ip)
+            staged = cfg.tmp_dir() / ".vdi-upload" / f"{ticket_id}-{session_id}.preview"
+            if not staged.exists():
+                os.link(source, staged)
+            return {
+                "preview": {key: value for key, value in result.items() if key != "mapping"},
+                "previewToken": session_id,
+            }
+        batch_id = f"resumable-{session_id}"
+        manifest = cfg.root / ticket_id / "vdi" / ".vdi-batches.json"
+        if manifest.is_file():
+            for existing in json.loads(manifest.read_text(encoding="utf-8")):
+                if existing.get("batchId") == batch_id:
+                    return {"ticketId": ticket_id, "vdi": existing}
+        receipt = upload_archive(
+            cfg.root,
+            ticket_id,
+            source,
+            source_name=session["filename"],
+            batch_id=batch_id,
+            max_archive_bytes=cfg.max_archive_bytes,
+            min_free_bytes=cfg.min_free_bytes,
+            import_spec=session.get("importSpec"),
+        )
+        return {"ticketId": ticket_id, "vdi": receipt}
+
+    try:
+        return await asyncio.to_thread(
+            finish_session,
+            cfg.tmp_dir() / ".vdi-upload" / "sessions",
+            session_id,
+            publish,
+        )
+    except (ValueError, BadZipFile, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"error": "vdi-upload-invalid", "message": str(exc)})
+    except OSError as exc:
+        logger.warning("VDI 分片完成失败 session=%s error=%s", session_id, exc)
+        return JSONResponse(
+            status_code=507, content={"error": "no-space", "message": "VDI 上传失败，磁盘空间不足"}
+        )
+
+
 @app.post("/vdi-upload", status_code=201)
-async def upload_vdi_archive(ticket_id: str, request: Request, filename: str | None = None):
+async def upload_vdi_archive(
+    ticket_id: str,
+    request: Request,
+    filename: str | None = None,
+    import_spec: str | None = None,
+    preview: bool = False,
+):
     """流式接收 VDI 压缩包并原子发布到 ``工单/vdi/``。"""
     cfg: Config = request.app.state.cfg
     ticket_id = validate_ticket_id(ticket_id)
@@ -2024,8 +2164,10 @@ async def upload_vdi_archive(ticket_id: str, request: Request, filename: str | N
 
     upload_root = cfg.tmp_dir() / ".vdi-upload"
     upload_root.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(_cleanup_vdi_previews, upload_root)
     temporary = upload_root / f"{ticket_id}-{uuid.uuid4().hex}.archive"
     received = 0
+    retain_temporary = False
     try:
         with temporary.open("wb") as target:
             async for chunk in request.stream():
@@ -2038,6 +2180,29 @@ async def upload_vdi_archive(ticket_id: str, request: Request, filename: str | N
         if received == 0:
             raise TicketError(ErrorCode.ARCHIVE_CORRUPT, "VDI 压缩包为空")
         try:
+            spec = json.loads(import_spec) if import_spec else None
+            if import_spec and not isinstance(spec, dict):
+                raise ValueError("原始日志包参数格式错误")
+            if preview:
+                if not isinstance(spec, dict):
+                    raise ValueError("请选择原始日志包的组件和端类型")
+                entries = await asyncio.to_thread(_archive_entries, temporary, None)
+                expanded_bytes = sum(
+                    int(getattr(member, "file_size", getattr(member, "size", 0))) for _, member in entries
+                )
+                if len(entries) > 200_000 or expanded_bytes > 400 * 1024**3:
+                    raise ValueError("VDI 批次超过文件或字节上限")
+                result = plan_import([name for name, _ in entries], spec, allow_missing=True)
+                content_ip = await asyncio.to_thread(detect_ip_candidates_from_path, temporary, entries)
+                filename_ip = detect_ip_from_filename(filename or "", spec)
+                result.update(filename_ip if filename_ip["suggestedIp"] else content_ip)
+                staged = temporary.with_suffix(".preview")
+                temporary.rename(staged)
+                retain_temporary = True
+                return {
+                    "preview": {key: value for key, value in result.items() if key != "mapping"},
+                    "previewToken": temporary.stem.removeprefix(f"{ticket_id}-"),
+                }
             receipt = await asyncio.to_thread(
                 upload_archive,
                 cfg.root,
@@ -2046,8 +2211,9 @@ async def upload_vdi_archive(ticket_id: str, request: Request, filename: str | N
                 source_name=filename,
                 max_archive_bytes=cfg.max_archive_bytes,
                 min_free_bytes=cfg.min_free_bytes,
+                import_spec=spec,
             )
-        except ValueError as exc:
+        except (ValueError, BadZipFile, RuntimeError) as exc:
             return JSONResponse(status_code=400, content={"error": "vdi-upload-invalid", "message": str(exc)})
         except OSError as exc:
             logger.warning("VDI 上传写入失败 ticket=%s error=%s", ticket_id, exc)
@@ -2057,7 +2223,66 @@ async def upload_vdi_archive(ticket_id: str, request: Request, filename: str | N
             )
         return {"ticketId": ticket_id, "vdi": receipt}
     finally:
-        temporary.unlink(missing_ok=True)
+        if not retain_temporary:
+            temporary.unlink(missing_ok=True)
+
+
+class VdiImportCommit(BaseModel):
+    ticket_id: str
+    preview_token: str
+    filename: str | None = None
+    import_spec: dict[str, Any]
+
+
+@app.post("/vdi-import-commit", status_code=201)
+async def commit_vdi_import(payload: VdiImportCommit, request: Request):
+    cfg: Config = request.app.state.cfg
+    ticket_id = validate_ticket_id(payload.ticket_id)
+    token = payload.preview_token
+    if len(token) != 32 or any(char not in "0123456789abcdef" for char in token):
+        return JSONResponse(
+            status_code=400, content={"error": "vdi-upload-invalid", "message": "预览凭证无效"}
+        )
+    source = cfg.tmp_dir() / ".vdi-upload" / f"{ticket_id}-{token}.preview"
+    if not source.is_file() or source.is_symlink() or time.time() - source.stat().st_mtime > 3600:
+        return JSONResponse(
+            status_code=400, content={"error": "vdi-upload-invalid", "message": "预览已过期，请重新上传"}
+        )
+    processing = source.with_suffix(".processing")
+    committed = False
+    claimed = False
+    try:
+        source.rename(processing)
+        claimed = True
+        receipt = await asyncio.to_thread(
+            upload_archive,
+            cfg.root,
+            ticket_id,
+            processing,
+            source_name=payload.filename,
+            max_archive_bytes=cfg.max_archive_bytes,
+            min_free_bytes=cfg.min_free_bytes,
+            import_spec=payload.import_spec,
+        )
+        committed = True
+        return {"ticketId": ticket_id, "vdi": receipt}
+    except (ValueError, BadZipFile, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"error": "vdi-upload-invalid", "message": str(exc)})
+    except FileNotFoundError:
+        return JSONResponse(
+            status_code=400, content={"error": "vdi-upload-invalid", "message": "预览正在提交或已过期"}
+        )
+    except OSError as exc:
+        logger.warning("VDI 导入提交失败 ticket=%s error=%s", ticket_id, exc)
+        return JSONResponse(
+            status_code=507, content={"error": "no-space", "message": "VDI 上传失败，磁盘空间不足"}
+        )
+    finally:
+        if claimed and processing.exists():
+            if committed:
+                processing.unlink()
+            else:
+                processing.rename(source)
 
 
 @app.post("/hci-guest-upload", status_code=201)
@@ -2078,8 +2303,12 @@ async def upload_hci_guest(ticket_id: str, request: Request, filename: str = "gu
                 writer.write(chunk)
         try:
             receipt = await asyncio.to_thread(
-                upload_guest_archive, cfg.root, ticket_id, temporary,
-                source_name=filename, max_archive_bytes=cfg.max_archive_bytes,
+                upload_guest_archive,
+                cfg.root,
+                ticket_id,
+                temporary,
+                source_name=filename,
+                max_archive_bytes=cfg.max_archive_bytes,
                 min_free_bytes=cfg.min_free_bytes,
             )
         except ValueError as exc:

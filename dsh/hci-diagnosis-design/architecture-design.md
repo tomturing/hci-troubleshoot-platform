@@ -734,7 +734,7 @@ Q2001010100001/
     │       ├── sf/log/...
     │       └── net-packet_<开始时间>-<结束时间>.pcap
     ├── 客户端日志/
-    │   ├── windows_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── windows_<IP>/
     │   │   ├── vdi-Logs/...
     │   │   ├── Windows-gp/...
     │   │   ├── Windows-dump/...
@@ -745,7 +745,7 @@ Q2001010100001/
     │   │   ├── NVDIA/...
     │   │   ├── Environment/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── linux_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── linux_<IP>/
     │   │   ├── <username>_local/...
     │   │   ├── agent_log/...
     │   │   ├── bugreport/...
@@ -754,10 +754,10 @@ Q2001010100001/
     │   │   ├── root_local/...
     │   │   ├── NetStatus/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── debian-client_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── debian-client_<IP>/
     │   │   ├── var/log/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── android-client_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── android-client_<IP>/
     │   │   ├── history_logs/...
     │   │   ├── recovery/...
     │   │   ├── dumpsys/...
@@ -766,39 +766,39 @@ Q2001010100001/
     │   │   ├── logcat*.txt
     │   │   ├── debuggerd*.txt
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── aphone_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── aphone_<IP>/
     │   │   ├── sdcard/sangfor/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── mac_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── mac_<IP>/
     │   │   ├── crash/...
     │   │   ├── RVLSession_<资源id>/...
     │   │   ├── RSessionClient_<资源id>/...
     │   │   ├── NetStatus/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   ├── iphone_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   ├── iphone_<IP>/
     │   │   ├── <App Group 共享存储>/Documents/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   └── tci-client_<IP>-<用户名>-<计算机名>_<终端SN>/
+    │   └── tci-client_<IP>/
     │       ├── <时间点>/log/...
     │       └── net-packet_<开始时间>-<结束时间>.pcap
     ├── 虚拟机OS日志/
-    │   ├── windows_<VMID>_<IP>-<用户名>-<计算机名>/
+    │   ├── windows_<IP>/
     │   │   ├── vdi-Logs/...
     │   │   ├── Windows-Logs/...
     │   │   ├── Windows-dump/...
     │   │   ├── vmtools/...
     │   │   ├── Environment/...
     │   │   └── net-packet_<开始时间>-<结束时间>.pcap
-    │   └── linux_<VMID>_<IP>-<用户名>-<计算机名>/
+    │   └── linux_<IP>/
     │       ├── usr/...
     │       ├── usr/local/...
     │       ├── agent_log/...
     │       ├── client_log/...
     │       └── net-packet_<开始时间>-<结束时间>.pcap
     ├── SBC服务器日志/
-    │   └── sbc_<IP>-<windows用户名>-<计算机名>/...
+    │   └── sbc_<IP>/...
     ├── PC纳管服务器日志/
-    │   └── pc_<IP>-<windows用户名>-<计算机名>/...
+    │   └── pc_<IP>/...
     ├── IOM日志/
     │   └── iom_<IP>/...
     ├── aspace日志/
@@ -825,8 +825,8 @@ Q2001010100001/
 |---|---|
 | `hci/windows_<VMID>_<IP>/` | Windows 虚机相关材料。样例含 GuestAppDump、GuestOsDump 与 QemuGuestMemDump 三类转储命名。 |
 | `hci/linux_<VMID>_<IP>/` | Linux 虚机相关材料，如 `messages`、`kern.log` 和 VMTools 日志。 |
-| `vdi/虚拟机OS日志/windows_<VMID>_<IP>-<用户名>-<计算机名>/` | VDI Windows 虚机 OS 和 Agent 相关材料。 |
-| `vdi/虚拟机OS日志/linux_<VMID>_<IP>-<用户名>-<计算机名>/` | VDI Linux 虚机 OS 和 Agent 相关材料。 |
+| `vdi/虚拟机OS日志/windows_<IP>/` | VDI Windows 虚机 OS 和 Agent 相关材料。VMID、用户名和计算机名从工单或日志内容核验。 |
+| `vdi/虚拟机OS日志/linux_<IP>/` | VDI Linux 虚机 OS 和 Agent 相关材料。VMID、用户名和计算机名从工单或日志内容核验。 |
 
 VDI 目录的真实入口和实例层级如下，路径相对于工单根目录。
 
@@ -840,21 +840,21 @@ vdi/
 │       ├── sf/log/
 │       └── net-packet_<开始时间>-<结束时间>.pcap
 ├── 客户端日志/
-│   ├── windows_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── linux_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── debian-client_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── android-client_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── aphone_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── mac_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   ├── iphone_<IP>-<用户名>-<计算机名>_<终端SN>/
-│   └── tci-client_<IP>-<用户名>-<计算机名>_<终端SN>/
+│   ├── windows_<IP>/
+│   ├── linux_<IP>/
+│   ├── debian-client_<IP>/
+│   ├── android-client_<IP>/
+│   ├── aphone_<IP>/
+│   ├── mac_<IP>/
+│   ├── iphone_<IP>/
+│   └── tci-client_<IP>/
 ├── 虚拟机OS日志/
-│   ├── windows_<VMID>_<IP>-<用户名>-<计算机名>/
-│   └── linux_<VMID>_<IP>-<用户名>-<计算机名>/
+│   ├── windows_<IP>/
+│   └── linux_<IP>/
 ├── SBC服务器日志/
-│   └── sbc_<IP>-<windows用户名>-<计算机名>/
+│   └── sbc_<IP>/
 ├── PC纳管服务器日志/
-│   └── pc_<IP>-<windows用户名>-<计算机名>/
+│   └── pc_<IP>/
 ├── IOM日志/
 │   └── iom_<IP>/
 ├── aspace日志/
@@ -864,20 +864,28 @@ vdi/
 
 这些目录名称和实例命名以 `Q2001010100001/vdi` 为准。每类客户端实例都保留自己的子目录和平台专属日志结构。
 
+VDI 组件原始日志包经 ticket-sync 上传后先按所选组件和端类型识别包内已知相对路径，预览实例分组。客户端、虚拟机、SBC 和 PC 纳管目录只需补齐 IP。VMID、用户名和计算机名作为关联信息从工单或日志内容核验，不写入这些组件目录名。暂存原包随后原子发布到上述目录。同包多个来源实例分别归置，目标实例名重复或无法关联来源的成员阻止发布。回执保留原包成员到发布路径的映射，供后续回读追溯。
+
+Windows 客户端和 Windows 虚拟机使用 `ZIPSflogs.bat` 收集时，预览优先读取包内 `Environment/ipconfig.txt` 自动提取 IPv4，并用 `Environment/set.txt`、`Environment/route.txt` 补充候选。自动值会回填 IP 字段并保留来源，用户可以在发布前修正。
+
+管理端允许同一工单一次选择多个同类或不同类组件原包，每个包独立指定组件、端类型和实例信息，按顺序发布为独立批次。已发布与失败状态逐包展示，失败包可单独重试，已发布包不重复提交。批量选择本身不构成跨包原子事务。
+
+VDI 整包上传和组件原包预览使用持久化分片会话。浏览器按文件指纹恢复会话并补传缺失分片，服务端保存各片摘要，完成前复核全体分片，再进入现有预览或原子发布流程。会话可跨浏览器重试和 ticket-sync 进程重启恢复，超龄会话由维护轮次回收。
+
 | 客户端实例目录 | 实例内主要子目录或文件 |
 |---|---|
-| `windows_<IP>-<用户名>-<计算机名>_<终端SN>/` | `vdi-Logs/`、`Windows-gp/`、`Windows-dump/`、`windebug/`、`Windows-Logs/`、`clientbefore556/`、`devicelog/`、`NVDIA/`、`Environment/`、`net-packet_*.pcap` |
-| `linux_<IP>-<用户名>-<计算机名>_<终端SN>/` | `<username>_local/`、`agent_log/`、`bugreport/`、`client_log/`、`depend_install/`、`root_local/`、`NetStatus/`、`net-packet_*.pcap` |
-| `debian-client_<IP>-<用户名>-<计算机名>_<终端SN>/` | `var/log/`、`net-packet_*.pcap` |
-| `android-client_<IP>-<用户名>-<计算机名>_<终端SN>/` | `history_logs/`、`recovery/`、`dumpsys/`、`kernel/`、`network-log/`、`logcat*.txt`、`debuggerd*.txt`、`net-packet_*.pcap` |
-| `aphone_<IP>-<用户名>-<计算机名>_<终端SN>/` | `sdcard/sangfor/`、`net-packet_*.pcap` |
-| `mac_<IP>-<用户名>-<计算机名>_<终端SN>/` | `crash/`、`RVLSession_<资源id>/`、`RSessionClient_<资源id>/`、`NetStatus/`、用户目录、`net-packet_*.pcap` |
-| `iphone_<IP>-<用户名>-<计算机名>_<终端SN>/` | `<App Group 共享存储>/Documents/`、`net-packet_*.pcap` |
-| `tci-client_<IP>-<用户名>-<计算机名>_<终端SN>/` | 按时间点命名的目录及其 `log/`、`net-packet_*.pcap` |
+| `windows_<IP>/` | `vdi-Logs/`、`Windows-gp/`、`Windows-dump/`、`windebug/`、`Windows-Logs/`、`clientbefore556/`、`devicelog/`、`NVDIA/`、`Environment/`、`net-packet_*.pcap` |
+| `linux_<IP>/` | `<username>_local/`、`agent_log/`、`bugreport/`、`client_log/`、`depend_install/`、`root_local/`、`NetStatus/`、`net-packet_*.pcap` |
+| `debian-client_<IP>/` | `var/log/`、`net-packet_*.pcap` |
+| `android-client_<IP>/` | `history_logs/`、`recovery/`、`dumpsys/`、`kernel/`、`network-log/`、`logcat*.txt`、`debuggerd*.txt`、`net-packet_*.pcap` |
+| `aphone_<IP>/` | `sdcard/sangfor/`、`net-packet_*.pcap` |
+| `mac_<IP>/` | `crash/`、`RVLSession_<资源id>/`、`RSessionClient_<资源id>/`、`NetStatus/`、用户目录、`net-packet_*.pcap` |
+| `iphone_<IP>/` | `<App Group 共享存储>/Documents/`、`net-packet_*.pcap` |
+| `tci-client_<IP>/` | 按时间点命名的目录及其 `log/`、`net-packet_*.pcap` |
 
 客户端、虚拟机 OS、SBC 和 PC 纳管实例内都可能包含 `net-packet_<开始时间>-<结束时间>.pcap`。Windows 实例中的 `Windows-dump/` 可包含 `dump_GuestAppDump-<时间点>.dmp`、`dump_QemuGuestMemDump-<时间点>.dmp` 和 `dump_GuestOsDump-<时间点>.dmp`。同一工单可只包含其中一部分目录。
 
-先按上层路径区分 HCI 宿主机、HCI 虚机相关材料和 VDI 虚机 OS；再提取可识别的 OS、VMID 和虚机 IP，字段来源标记为目录名。旧 VDI 虚机目录 `windows_<IP>-<用户名>-<计算机名>` 和 `linux_<IP>-<用户名>-<计算机名>` 继续识别，VMID 缺失时从经核对的材料获得。字段歧义或样例占位保留未知，原始目录名原样保存。用户名和计算机名按敏感标识处理。实际生产组件与采集位置按清单或文件内容核实。
+先按上层路径区分 HCI 宿主机、HCI 虚机相关材料和 VDI 虚机 OS；再提取可识别的 OS 和虚机 IP，VMID、用户名和计算机名从经核对的材料获得。VDI 虚机目录统一使用 `windows_<IP>` 或 `linux_<IP>`。字段歧义或样例占位保留未知，原始目录名原样保存。用户名和计算机名按敏感标识处理。实际生产组件与采集位置按清单或文件内容核实。
 
 Windows 虚机目录里的转储按文件头与适配器能力路由，文件名用于定位候选。例如 `QemuGuestMemDump` 与应用进程转储分别核验格式、引擎和限制。
 
