@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SOURCE_URL = "http://acli.sangfor.com.cn:6888/commandList"
+SOURCE_URL = "https://acli.sangfor.com.cn:6888/commandList"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CATALOG_PATH = REPO_ROOT / "backend/shared/resolution/catalogs/acli_command_catalog.json"
 OVERRIDES_PATH = REPO_ROOT / "backend/shared/resolution/catalogs/acli_catalog_overrides.json"

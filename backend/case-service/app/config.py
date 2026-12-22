@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     LOG_COLLECT_UPLOAD_SECRET: str = ""
 
     # P2 段③：平台代传日志服务器（与 acli 插件一致，插件只认官方域名白名单）。
-    LOG_COLLECT_RELAY_URL: str = "http://acli.sangfor.com.cn:5888"
+    LOG_COLLECT_RELAY_URL: str = "https://acli.sangfor.com.cn:5888"
     LOG_COLLECT_RELAY_ENABLED: bool = True
     # 5888 的 ACLI_UPLOAD_TOKEN。留空 = 对方未启用鉴权（当前现网），此时不发认证头。
     # 切换顺序（不可颠倒）：先给本项配置真实值并部署平台侧 → 再在 5888 上设置
