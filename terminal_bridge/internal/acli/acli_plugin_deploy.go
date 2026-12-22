@@ -441,11 +441,24 @@ func renderAcliPluginDeployScript(desired acliPluginDesired, deployID string) (s
 		`jq -e 'type == "array"' "$TMP/plugin_register.json" >/dev/null || fail "register_json_invalid"`,
 		`mv "$TMP/plugin_register.json" "$REG" || fail "register_replace_failed"`,
 		`if [ "$ENABLE_COMPLETION" = "1" ] && [ -f "$COMPL" ]; then grep -qx "$NAME" "$COMPL" || printf "\n%s\n" "$NAME" >> "$COMPL"; fi`,
+		// 容器型插件（如 log_collect 的 manifest.container=asv-con）由 acli 转发进 HCI
+		// 容器执行。bridge 的部署脚本走无 PTY 的 SSH exec，acli 进容器失败时会把
+		// 插件入口当成宿主机文件直接 fork/exec（宿主机无 /usr/bin/python → ENOENT），
+		// 使 --help 自检失败并回滚。这里直接复用节点自带的 container_exec -d，
+		// 与日常运行同容器、同解释器，绕开 acli 的 TTY 依赖；非容器插件行为不变。
+		`CONTAINER=$(jq -r '.container // ""' "$BASE/$NAME/manifest.json" 2>/dev/null || true)`,
+		`CONTAINER_EXEC=/sf/debug/container_exec`,
+		`plugin_selfcheck() { if [ -n "$CONTAINER" ] && [ -x "$CONTAINER_EXEC" ]; then "$CONTAINER_EXEC" -n "$CONTAINER" -c "$BASE/$NAME/plugin $*" -d; else `+acliPluginBin+` --timeout 60 "$NAME" "$@"; fi; }`,
 		acliPluginBin+` --formatter json plugin list > "$TMP/plugin_list.json" 2>&1 || fail 'plugin_list_failed'`,
 		`grep -q "\"Name\": \"$NAME\"" "$TMP/plugin_list.json" || fail "plugin_not_registered"`,
-		acliPluginBin+` --timeout 60 "$NAME" --help > "$TMP/help.out" 2>&1 || fail 'plugin_help_failed'`,
-		acliPluginBin+` --timeout 60 "$NAME" $SMOKE_ARGS > "$TMP/smoke.out" 2>&1 || fail "plugin_smoke_failed"`,
+		`plugin_selfcheck --help > "$TMP/help.out" 2>&1 || fail 'plugin_help_failed'`,
+		`[ -s "$TMP/help.out" ] || fail 'plugin_help_empty'`,
+		// container_exec 在容器不可用时仍返回 0，仅靠退出码会误判成功。
+		`if grep -q 'container may not running' "$TMP/help.out"; then fail 'plugin_container_unavailable'; fi`,
+		`if grep -q 'fork/exec ' "$TMP/help.out"; then fail 'plugin_help_failed'; fi`,
+		`plugin_selfcheck $SMOKE_ARGS > "$TMP/smoke.out" 2>&1 || fail "plugin_smoke_failed"`,
 		`[ -s "$TMP/smoke.out" ] || fail "plugin_smoke_empty"`,
+		`if grep -q 'container may not running' "$TMP/smoke.out"; then fail 'plugin_container_unavailable'; fi`,
 		`rm -rf "$BASE/$NAME.old.$DEPLOY_ID"`,
 		`STATUS="success"`,
 		"finish",

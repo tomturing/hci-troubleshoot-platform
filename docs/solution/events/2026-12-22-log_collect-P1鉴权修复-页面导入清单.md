@@ -17,7 +17,7 @@
 |---|---|
 | 更新模式 | **覆盖内置插件**（builtin_override） |
 | 插件名 | `log_collect` |
-| 现场注册项原 id（plugin_uuid） | 从目标节点 `/sf/data/local/acli/plugins/log_collect/manifest.json` 的 `id` 字段读取后填入。**不同环境 id 不同，禁止照抄其它环境**；本清单不硬编码现场值。 |
+| 现场注册项原 id（plugin_uuid） | 填目标节点 `/sf/data/local/acli/plugins/log_collect/manifest.json` 当前的 `id`。该 id 随 acli 包版本/重装变化（实测 24 同一台机器两次读出 `191b0095…` 与 `16cd3f0a…`），**不是机器身份、也不参与部署匹配**：桥侧部署按插件名覆盖注册项（`acli_plugin_deploy.go:440`），因此不必追求跨环境一致；本清单不硬编码现场值。 |
 | 显示名 | `日志收集` |
 | 标题(中) | `日志收集` |
 | 标题(英) | `Log Collect` |
@@ -61,7 +61,7 @@
 - 类型 `内置覆盖`
 - `spec_hash` 前 12 位：`db7e0027acbd`
 
-> 注意：同一 spec_hash 只有在 plugin_uuid 与两份脚本内容完全一致时才成立；不同环境原 id 不同，spec_hash 会变化，这是**正常且正确的**（原 id 必须匹配现场，否则覆盖后注册项关联错乱）。以页面实际生成的 spec_hash 为准，不必强行对齐本清单的数值。
+> 注意：spec_hash 覆盖规范化 spec 与全部编译文件内容；plugin_uuid 或脚本内容变化都会产生新 hash，这是正常且正确的。以页面实际生成的 spec_hash 为准，不必强行对齐本清单数值。plugin_uuid 不影响部署匹配（按插件名覆盖注册项），不要把它当作收敛失败的根因去排查。
 
 ## 交付物索引
 
@@ -84,3 +84,17 @@
 - `remote_transfer.py`：新增 `build_request_kwargs()` 从 `-u` headers / `-H` 全局头 / `basic_auth` 构造请求参数；`upload_init` 与 `chunk_upload` 全部透传；401/403 不误报成功、错误信息含 HTTP 状态与端点且对票据脱敏；失败原因写入 `TransferResult.upload_error`。
 - `sfd_main.py`：`remote_transfer()` 汇总传输失败原因写入 `progress.json.upload_error`；成功才删包（保持原有语义）；异常兜底脱敏。
 - 本地 mock 验收 5/5 通过；401 对抗性验收通过（不误报成功、保留包、票据脱敏）。
+
+## 部署侧修复：容器型插件的自检通道（2026-12-22）
+
+平台 spec 保存成功只写入事实源，节点生效依赖 `acli_sync` 第二阶段。现场实测该阶段对 `log_collect` 连续三次 `plugin_help_failed` 回滚，而 `netdoctor`/`lmt_check` 全部成功。
+
+根因（实测，非推断）：
+
+- bridge 的部署脚本经 `RunQuickCommandStreams`（`internal/sshx/session.go:1391`）在**无 PTY** 的独立 SSH exec session 中执行；
+- `log_collect` 是唯一 `manifest.container=asv-con` 且入口为 `#!/usr/bin/python` 的插件，日常由 `acli` 转发进 `asv-c` 容器（容器内 Python 2.7.13，`/usr/bin/python` 正常）；
+- 部署态 `--help` 无法走日常容器入口，`help.out` 报 `错误：fork/exec /sf/data/local/acli/plugins/log_collect/plugin: no such file or directory`，触发回滚；`container:""` 的 bash/ELF 插件不受影响。
+
+修复：`terminal_bridge/internal/acli/acli_plugin_deploy.go` 的部署脚本从节点 `manifest.json` 读取 `container`，非空时直接用节点自带 `container_exec -n <container> -c "<BASE>/<NAME>/plugin <args>" -d` 做帮助/冒烟自检（无 PTY 下实测可用），否则保留原 `acli` 路径；并针对 `container_exec` 容器缺失时仍返回 0 的缺陷补充输出校验（`container may not running` / `fork/exec`）。回滚、备份、摘要复核等不变量不变。
+
+端到端验收（24 节点，无 PTY 实跑修复后渲染的部署脚本）：`ACP_RESULT status=success`、`ACP_SMOKE` 非空；`remote_transfer.py` sha256 `67d10d5a…`、`sfd_main.py` sha256 `b441bab2…` 与平台定义一致；`manifest.json.hash` 同步更新；`build_request_kwargs` 已出现在节点文件中。
