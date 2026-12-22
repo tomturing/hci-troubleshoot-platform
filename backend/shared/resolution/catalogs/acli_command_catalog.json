@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "source_url": "http://acli.sangfor.com.cn:6888/commandList",
+  "source_url": "https://acli.sangfor.com.cn:6888/commandList",
   "source_updated_at": "2026-10-09",
   "generated_at": "2026-10-22T08:40:18.616668+00:00",
   "hash": "1ca62a5c6cffd41dd801fc0a03b9c6ef31dad3d1c1f218d3505b3ea0e82e5b48",

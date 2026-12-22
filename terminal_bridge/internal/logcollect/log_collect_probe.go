@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	logCollectDefaultLogServer    = "http://acli.sangfor.com.cn:5888/"
+	logCollectDefaultLogServer    = "https://acli.sangfor.com.cn:5888/"
 	logCollectProbeTimeout        = 40 * time.Second
 	logCollectCreateTimeout       = 180 * time.Second
 	logCollectCreateActionTimeout = 900 * time.Second

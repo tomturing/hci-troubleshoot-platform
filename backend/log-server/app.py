@@ -19,9 +19,13 @@ from logging.handlers import RotatingFileHandler
 import archive_index
 import slider_captcha
 from flask import Flask, g, jsonify, render_template, request, send_from_directory
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 # 初始化Flask应用
 app = Flask(__name__, static_url_path='')
+
+# 仅信任来自 127.0.0.1 的一跳代理头，保留真实客户端 IP（供票据与审计使用）
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 
 # 配置日志
 def configure_logging():
