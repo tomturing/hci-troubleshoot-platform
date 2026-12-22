@@ -64,6 +64,16 @@ async def test_detail_uses_internal_token_and_canonical_uuid(upstream):
 
 
 @pytest.mark.asyncio
+async def test_host_results_proxies_to_upstream(upstream):
+    """逐台明细必须经网关注册转发，避免表现为 404 被前端吞成「未上报」。"""
+    response = _app().get(f"/api/v1/log-collect/admin/tasks/{TASK_ID}/host-results")
+
+    assert response.status_code == 200
+    assert upstream["url"].endswith(f"/internal/log-collect/admin/tasks/{TASK_ID}/host-results")
+    assert upstream["headers"]["Authorization"].startswith("Bearer ")
+
+
+@pytest.mark.asyncio
 async def test_transfer_metrics_preserves_query(upstream):
     response = _app().get(f"/api/v1/log-collect/admin/tasks/{TASK_ID}/transfer-metrics?limit=5")
 

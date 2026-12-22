@@ -161,6 +161,7 @@ const evidenceLoading = ref(false)
 const evidenceError = ref('')
 const transferMetrics = ref<TransferMetricsResponse | null>(null)
 const hostResults = ref<HostResultItem[]>([])
+const hostResultsError = ref('')
 const networkInfo = ref<NetworkInfo | null>(null)
 const networkLoaded = ref(false)
 const artifactManifests = ref<ArtifactManifestItem[]>([])
@@ -1326,6 +1327,7 @@ function openDetail(task: AdminLogCollectTask) {
   detailTab.value = 'transfer'
   transferMetrics.value = null
   hostResults.value = []
+  hostResultsError.value = ''
   networkInfo.value = null
   artifactManifests.value = []
   processLogs.value = []
@@ -1336,13 +1338,19 @@ function openDetail(task: AdminLogCollectTask) {
   detailVisible.value = true
   void loadEvidence('transfer')
   const openedTaskId = task.task_id
-  // 逐台明细由桥端在采集完成时上报；查询失败按「无证据」处理，不推断逐台结果。
+  // 逐台明细由桥端在采集完成时上报；请求失败必须显式提示，不能伪装成「旧版桥未上报」。
   void getHostResults(openedTaskId)
     .then((data) => {
       if (!detailVisible.value || detailTask.value?.task_id !== openedTaskId) return
       hostResults.value = data.items
+      hostResultsError.value = ''
     })
-    .catch(() => { hostResults.value = [] })
+    .catch((err) => {
+      if (!detailVisible.value || detailTask.value?.task_id !== openedTaskId) return
+      hostResults.value = []
+      const status = (err as { response?: { status?: number } })?.response?.status
+      hostResultsError.value = status ? `HTTP ${status}` : '请求失败'
+    })
   // 单任务详情带最新传输样本与网络结论；接口不可用时其它页签仍能独立展示。
   void getAdminTask(openedTaskId)
     .then((data) => {
@@ -1945,6 +1953,9 @@ const summaryCells = computed(() => [
                 <span v-if="host.percent" class="upload-sub">进度 {{ host.percent }}</span>
                 <span v-if="host.error" class="upload-sub">{{ host.error }}</span>
               </div>
+            </div>
+            <div v-else-if="hostResultsError" class="upload-sub">
+              逐台明细读取失败（{{ hostResultsError }}），请稍后重试或联系管理员排查网关/后端接口。
             </div>
             <div v-else class="upload-sub">
               该任务未上报逐台明细：需新版本 terminal_bridge 重新采集；旧版桥只回传聚合的
