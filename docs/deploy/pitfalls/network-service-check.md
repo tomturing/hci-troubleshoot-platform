@@ -307,7 +307,7 @@ k3s kubectl exec -n hci-troubleshoot <admin-ui-pod> -- cat /var/log/nginx/error.
 # 快速测试两个 provider
 curl -o /dev/null -w "bigmodel: HTTP:%{http_code} %.2fs\n" --max-time 8 \
   https://open.bigmodel.cn/api/paas/v4/models \
-  -H "Authorization: Bearer 489c764be9644feb9a3c91b73c5698e9.rdZeTEGy0XOZa1DM"
+  -H "Authorization: Bearer <BIGMODEL_API_KEY>"
 
 curl -v --max-time 5 https://api.zai.chat 2>&1 | grep -E "198.18|SSL_ERROR|http_code"
 
