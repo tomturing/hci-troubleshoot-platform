@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""生成 log_collect 插件 P1 直传鉴权修复的 acli 插件 spec（builtin_override）。
+"""生成 log_collect 插件加固 spec（builtin_override）。
 
-背景：工单 Q2026121600687。5888 开启 ACLI_P1_REQUIRE_AUTH=1 后，节点 P1 直传
-在 /init_upload 被 401，根因是 acli log_collect 的 remote_transfer.py 传输层
-丢弃了 -u headers / -H 全局头 / basic_auth，请求不带 Authorization。
+背景：
+  - 工单 Q2026121600687：5888 开启 ACLI_P1_REQUIRE_AUTH=1 后，节点 P1 直传
+    在 /init_upload 被 401，根因是 remote_transfer.py 丢弃了 -u headers /
+    -H 全局头 / basic_auth；同时需要把失败原因脱敏写入 upload_error。
+  - 工单 Q2026122101095：平台两天采集 zip code:14 打包失败，acli 侧 error 字段
+    恒空、打包失败仍写 completed/100%、空转交付日志；同步加固 plugin 入口的
+    headers 隔离与配置合并逻辑。
 
-本脚本把修复后的两个脚本作为 extra_files 覆盖到出厂 log_collect 插件：
+本脚本把三个修复文件作为 extra_files 覆盖到出厂 log_collect 插件：
+  - plugin（入口脚本，显式声明覆盖；桥侧需支持 builtin_override 覆盖 plugin）
   - tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py
   - tools/lmt_collect_info/sfd_main.py
 
 spec 由平台 domain 层 prepare_spec 编译，spec_hash 与服务端算法逐字节一致；
-桥侧 acli_sync 对 builtin_override 先 cp -a 出厂完整树，再只覆盖这两个文件，
-其余 92 个出厂资产原样保留。
+桥侧 acli_sync 对 builtin_override 先 cp -a 出厂完整树，再只覆盖本清单声明的
+文件，其余出厂资产原样保留。
 
 用法（现场 id 必须显式传入，脚本不保存任何现场值）：
     python3 scripts/gen_log_collect_p1_auth_spec.py \
+        --plugin-entry <修复后的 plugin 路径> \
         --remote-transfer <修复后的 remote_transfer.py 路径> \
         --sfd-main <修复后的 sfd_main.py 路径> \
         --plugin-uuid <从目标节点 manifest.json 读取的原 id> \
@@ -37,13 +43,16 @@ DOMAIN_PATH = REPO_ROOT / "backend" / "case-service" / "app" / "domain" / "acli_
 
 # 现场注册项原 id 由命令行 --plugin-uuid 传入：不同环境出厂 id 不同，禁止硬编码现场值。
 PLUGIN_NAME = "log_collect"
-VERSION = "1.0.1"  # 修复版；register_item.version 变化亦触发节点覆盖
+VERSION = "1.0.2"  # 加固版；register_item.version 变化亦触发节点覆盖
 CHANGE_LOG = (
-    "P1直传鉴权修复：remote_transfer.py 传输层透传 -u headers / -H 全局头 / basic_auth "
-    "到 /init_upload 与 /upload_chunk；401/403 不误报成功、失败原因脱敏写入 upload_error；"
-    "sfd_main.py 将上传失败原因写入 progress.json.upload_error 并保持压缩包。"
+    "P1直传鉴权修复 + 打包稳定性与入口加固：remote_transfer.py 传输层透传 -u headers / "
+    "-H 全局头 / basic_auth 到 /init_upload 与 /upload_chunk，401/403 不误报成功、失败原因脱敏写入 upload_error；"
+    "sfd_main.py 写入 upload_error 并保留压缩包，zip 压缩独立捕获 stderr/stdout 尾部写入 error、"
+    "压缩前记录源目录体量、打包失败写 failed+error 不再写 completed/100% 并保留源目录、修正空转上传日志；"
+    "plugin 入口按 URL 隔离 headers、配置与命令行 headers 按字段合并、日志凭据脱敏。"
 )
 
+PLUGIN_ENTRY_REL = "plugin"
 REMOTE_TRANSFER_REL = "tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py"
 SFD_MAIN_REL = "tools/lmt_collect_info/sfd_main.py"
 
@@ -55,7 +64,7 @@ def load_domain():
     return module
 
 
-def build_spec(remote_transfer_src: str, sfd_main_src: str, plugin_uuid: str) -> dict:
+def build_spec(plugin_entry_src: str, remote_transfer_src: str, sfd_main_src: str, plugin_uuid: str) -> dict:
     raw = {
         "update_mode": "builtin_override",
         "plugin_name": PLUGIN_NAME,
@@ -63,8 +72,8 @@ def build_spec(remote_transfer_src: str, sfd_main_src: str, plugin_uuid: str) ->
         "display_name": "日志收集",
         "title_zh": "日志收集",
         "title_en": "Log Collect",
-        "description_zh": "HCI 日志收集（P1 直传鉴权修复版）",
-        "description_en": "HCI log collection (P1 direct-upload auth fix)",
+        "description_zh": "HCI 日志收集（P1 直传鉴权与打包稳定性加固版）",
+        "description_en": "HCI log collection (P1 direct-upload auth and zip stability hardening)",
         "vendor_name": "HTP",
         "change_log": CHANGE_LOG,
         "version": VERSION,
@@ -75,9 +84,10 @@ def build_spec(remote_transfer_src: str, sfd_main_src: str, plugin_uuid: str) ->
         "interpreter": "bash",
         # builtin_override 不写 wrapper/bin，script_content 仅满足契约必填
         "script_filename": "troubleshoot.sh",
-        "script_content": "#!/bin/bash\n# builtin_override：仅覆盖 extra_files 声明的脚本，入口保留出厂原件。\n",
+        "script_content": "#!/bin/bash\n# builtin_override：仅覆盖 extra_files 声明的文件，未声明时入口保留出厂原件。\n",
         "parameters": [],
         "extra_files": [
+            {"path": PLUGIN_ENTRY_REL, "mode": "0755", "content": plugin_entry_src},
             {"path": REMOTE_TRANSFER_REL, "mode": "0644", "content": remote_transfer_src},
             {"path": SFD_MAIN_REL, "mode": "0644", "content": sfd_main_src},
         ],
@@ -113,6 +123,7 @@ def build_spec(remote_transfer_src: str, sfd_main_src: str, plugin_uuid: str) ->
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--plugin-entry", required=True, help="修复后的 log_collect 插件入口 plugin 文件路径")
     ap.add_argument("--remote-transfer", required=True)
     ap.add_argument("--sfd-main", required=True)
     ap.add_argument("--plugin-uuid", required=True,
@@ -121,9 +132,10 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="仅校验并打印 spec_hash，不写文件")
     args = ap.parse_args()
 
+    plugin_src = Path(args.plugin_entry).read_text(encoding="utf-8")
     rt_src = Path(args.remote_transfer).read_text(encoding="utf-8")
     sfd_src = Path(args.sfd_main).read_text(encoding="utf-8")
-    prepared = build_spec(rt_src, sfd_src, args.plugin_uuid)
+    prepared = build_spec(plugin_src, rt_src, sfd_src, args.plugin_uuid)
 
     spec = prepared["spec"]
     print("plugin_name :", prepared["plugin_name"])

@@ -1,13 +1,16 @@
-# log_collect P1 直传鉴权修复 —— 管理页面导入清单
+# log_collect P1 直传鉴权与打包稳定性修复 —— 管理页面导入清单
 
-> 工单：`Q2026121600687`
+> 工单：`Q2026121600687`、`Q2026122101095`
 > 用途：在「工具管理 → acli 插件」页面手工新增/覆盖 `log_collect` 插件规格（测试环境手工导入、生产环境同法导入）。
 > 配套修复说明：`docs/solution/events/2026-12-17-acli-log_collect直传认证头修复说明.md`（已在 main）。
 > 生成来源：`scripts/gen_log_collect_p1_auth_spec.py`（spec 由平台 domain 层编译，spec_hash 与服务端逐字节一致）。
+> 当前版本：`1.0.2`（1.0.1 仅含 P1 鉴权与容器自检修复，已被本版取代）。
 
 ## 为什么是「覆盖内置插件」而不是「新增」
 
-`log_collect` 是 HCI 出厂 7 个内置插件之一（`BUILTIN_PLUGINS` 含 `log_collect`）。平台校验禁止用 `third_party` 新增与内置插件重名，因此页面必须选 **「覆盖内置插件」（builtin_override）**。该模式语义：设备侧收敛时先 `cp -a` 保留出厂完整目录，只覆盖本清单声明的 2 个脚本，其余 92 个出厂资产原样保留，冒烟失败自动回滚。
+`log_collect` 是 HCI 出厂 7 个内置插件之一（`BUILTIN_PLUGINS` 含 `log_collect`）。平台校验禁止用 `third_party` 新增与内置插件重名，因此页面必须选 **「覆盖内置插件」（builtin_override）**。该模式语义：设备侧收敛时先 `cp -a` 保留出厂完整目录，只覆盖本清单声明的 3 个文件（入口 `plugin` + 两个脚本），其余出厂资产原样保留，冒烟失败自动回滚。
+
+> **桥版本前提**：覆盖 `plugin` 入口依赖桥侧 `builtin_override` 支持显式声明的入口文件（`acli_plugin_deploy.go` 不再跳过 `plugin`）。分发版 `v2.40.0-17-ge5dae9f9` 及更早版本会跳过 `plugin` 写入，导致 `plugin` 摘要永远不匹配、每轮同步反复覆盖却无法收敛。必须使用包含该修复的新版 bridge exe（下载后校验 `bridge-version.json` 指纹）。
 
 ## 页面填写字段（逐项照填）
 
@@ -21,27 +24,28 @@
 | 显示名 | `日志收集` |
 | 标题(中) | `日志收集` |
 | 标题(英) | `Log Collect` |
-| 描述(中) | `HCI 日志收集（P1 直传鉴权修复版）` |
-| 描述(英) | `HCI log collection (P1 direct-upload auth fix)` |
+| 描述(中) | `HCI 日志收集（P1 直传鉴权与打包稳定性加固版）` |
+| 描述(英) | `HCI log collection (P1 direct-upload auth and zip stability hardening)` |
 | 厂商 | `HTP` |
-| 版本 | `1.0.1` |
+| 版本 | `1.0.2` |
 | acli 版本 | `>=1.0.0` |
 | source | 选内置覆盖后自动置 1（官方包），通常不可编辑 |
 | status / arch | 1 / 1（默认） |
-| 变更说明(change_log) | `P1直传鉴权修复：remote_transfer.py 传输层透传 -u headers / -H 全局头 / basic_auth 到 /init_upload 与 /upload_chunk；401/403 不误报成功、失败原因脱敏写入 upload_error；sfd_main.py 将上传失败原因写入 progress.json.upload_error 并保持压缩包。` |
+| 变更说明(change_log) | `P1直传鉴权修复 + 打包稳定性与入口加固：remote_transfer.py 传输层透传 -u headers / -H 全局头 / basic_auth 到 /init_upload 与 /upload_chunk，401/403 不误报成功、失败原因脱敏写入 upload_error；sfd_main.py 写入 upload_error 并保留压缩包，zip 压缩独立捕获 stderr/stdout 尾部写入 error、压缩前记录源目录体量、打包失败写 failed+error 不再写 completed/100% 并保留源目录、修正空转上传日志；plugin 入口按 URL 隔离 headers、配置与命令行 headers 按字段合并、日志凭据脱敏。` |
 
 脚本页：
 
 | 字段 | 填写值 |
 |---|---|
-| 原始脚本(script_content) | 任意非空占位脚本即可（builtin_override 不会使用它，入口保留出厂原件）。可填：`#!/bin/bash\n# builtin_override：仅覆盖 extra_files 声明的脚本。` |
+| 原始脚本(script_content) | 任意非空占位脚本即可（builtin_override 不会使用它）。可填：`#!/bin/bash\n# builtin_override：仅覆盖 extra_files 声明的文件。` |
 
-附加文件（点「+ 添加附加文件」两次）：
+附加文件（点「+ 添加附加文件」三次）：
 
 | path | mode | content |
 |---|---|---|
-| `tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py` | 0644 | 复制仓库外交付目录中 remote_transfer.py 全文（见文末「交付物索引」） |
-| `tools/lmt_collect_info/sfd_main.py` | 0644 | 复制仓库外交付目录中 sfd_main.py 全文（见文末「交付物索引」） |
+| `plugin` | 0755 | 复制仓库外交付目录中 plugin 全文（修复后的入口脚本） |
+| `tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py` | 0644 | 复制仓库外交付目录中 remote_transfer.py 全文 |
+| `tools/lmt_collect_info/sfd_main.py` | 0644 | 复制仓库外交付目录中 sfd_main.py 全文 |
 
 参数与选项页：
 
@@ -57,9 +61,9 @@
 
 保存成功后，页面该行应显示：
 
-- 版本 `1.0.1`
+- 版本 `1.0.2`
 - 类型 `内置覆盖`
-- `spec_hash` 前 12 位：`db7e0027acbd`
+- `spec_hash` 前 12 位：`36b24fdd1176`
 
 > 注意：spec_hash 覆盖规范化 spec 与全部编译文件内容；plugin_uuid 或脚本内容变化都会产生新 hash，这是正常且正确的。以页面实际生成的 spec_hash 为准，不必强行对齐本清单数值。plugin_uuid 不影响部署匹配（按插件名覆盖注册项），不要把它当作收敛失败的根因去排查。
 
@@ -69,7 +73,8 @@
 
 | 交付物（仓库外） | 用途 |
 |---|---|
-| `log_collect_p1_auth_fix.json` | 完整 spec 产物（含 descriptor，机器可读/留档） |
+| `log_collect_hardening_v1.0.2.json` | 完整 spec 产物（含 descriptor，机器可读/留档） |
+| `p1_auth_fix/plugin` | 修复版入口脚本 plugin（粘进 extra_files，mode 0755） |
 | `p1_auth_fix/remote_transfer.py` | 修复版 remote_transfer.py（粘进 extra_files） |
 | `p1_auth_fix/sfd_main.py` | 修复版 sfd_main.py（粘进 extra_files） |
 
@@ -111,3 +116,46 @@
 4. **CI 防回退门禁**：`build-terminal-bridge.yml` 增加 U1 步骤，对未压缩构建产物做二进制级标记校验（`plugin_selfcheck`、`CONTAINER_EXEC`、`ACP_HELP_BEGIN`、`plugin_help_no_pty`），杜绝旧版部署脚本被重新分发。
 
 最终端到端验收：`172.28.24.2/.3/.4` 三节点 `remote_transfer.py` = `67d10d5aa5740aaeac78d7cb44934eb3223925f2a1723b142aebb2430b329291`、`sfd_main.py` = `b441bab289043be26aeca70c3b426d5035b5a72ea9bf7efb98de7b5304987ef7`，`build_request_kwargs` / `upload_error` 命中 `2/7`，`manifest.json.container` 均为 `asv-con`。
+
+## v1.0.2 追加修复：打包失败误报与入口层加固（2026-12-22）
+
+### 1. 打包失败（Q2026122101095，zip code:14）
+
+现场三次两天采集全部 `use zip compress dir: ..., code: 14, error:`，`error` 恒空；失败后仍打印 `cluster task collect success!` 并把 `progress.json` 写为 `completed / 100%`。平台 `progress` 命令只有 `error` 字段非空才会显示“任务失败”，否则按“进行中”处理。
+
+修复（`sfd_main.py`）：
+
+- **独立捕获 zip stdout/stderr 尾部**：新增 `_run_cmd_with_stderr_capture()` 用临时文件重定向 stdout/stderr（避免管道阻塞），超时杀进程组；`use zip compress dir` 日志的 `error` 字段写入 stderr 尾部，stderr 为空时回退 stdout 尾部（容器内实测 Info-ZIP 的错误信息会写到 stdout，这正是旧 `error:` 恒空的直接原因）。
+- **失败不写完成态**：压缩失败时 `progress.json` 写 `status: failed` + 非空 `error` + `progress: 90`，不写 `completed/100%`；`main()` 返回非 0 且不打印 `cluster task collect success!`。
+- **保留源目录**：压缩失败不执行 `shutil.rmtree(result_dir)`，便于现场取证与重试；仅成功时清理。
+- **压缩前体量证据**：新增 `_log_zip_source_stats()` 记录 `files/dirs/source_kb/free_kb/du/df`（仅记录、不阻断）。
+- **空转交付日志**：zip 失败跳过上传与 chmod；`remote-urls` 为空或压缩包不存在时记录 `transfer skipped`，不再误打印 `remote file transfer has been executed`。
+- **失败原因写入 upload_error**：压缩包不存在时 `remote_transfer()` 跳过并写 `upload_error`。
+
+### 2. 插件入口层加固（上次复盘发现的非阻塞隐患）
+
+修复（`plugin`）：
+
+- **headers 按 URL 独立副本**：修复多个 `-u` 目标共享同一个 `global_headers` 字典，导致 `-L` 给某个目标设置请求头时污染同一进程内其他目标的问题。
+- **命令行与配置文件按字段合并**：修复 `merge_remote_urls()` 中命令行空 `headers` / `basic_auth` 覆盖配置文件已有认证信息导致丢头的问题；同名键仍以命令行为准。
+- **日志凭据脱敏**：`plugin` 下发命令日志、`sfd_main.py` 的 `Parameters` 与 `remote-urls` 日志不再输出完整 `Authorization` / `basic_auth.password`（Bearer / Basic / `p1.v1.` 票据统一替换为 `******`）。
+
+### 3. 桥侧配套：允许内置覆盖显式声明 plugin
+
+`terminal_bridge/internal/acli/acli_plugin_deploy.go` 原先对 `builtin_override` 无条件跳过 `plugin` 入口写入，导致规格声明覆盖 `plugin` 时节点摘要永远不匹配、同步反复覆盖却无法收敛。现改为：规格在 `extra_files` 中显式声明 `plugin` 时按声明写入并保留 `0755`；未声明时仍保留出厂原件。新增单测覆盖两种分支。
+
+### 4. 离线验收（24 节点容器内 Python 2.7 实测，全部通过）
+
+- `plugin` 双 URL + `-H` + `-L`：`url0` 使用特定头、`url1` 保留全局头且互不污染；配置 headers 不被命令行空 headers 覆盖。
+- `sfd_main.py` 压缩成功：生成 zip、清理源目录；压缩失败（目标父目录不存在）：`code=15`，`error` 捕获到 `zip I/O error: No such file or directory`，源目录保留。
+- 命令捕获：`stderr/stdout/exit code` 均正确返回。
+- 日志脱敏：Bearer 票据与 password 均被掩码。
+- 压缩失败时 `remote_transfer` 与 `change_result_permission` 均被跳过。
+
+### 5. v1.0.2 文件摘要（与交付 spec 一致）
+
+| 文件 | sha256 |
+|---|---|
+| `plugin` | `77778ac502ff06716e1b015eefcdc753f94405a2f5acd6ab5c0457ff89a5db84` |
+| `tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py` | `ecf43e0025889a2da03a70e69c370d099178a217ed36910f6fbb0d782f1e2e34` |
+| `tools/lmt_collect_info/sfd_main.py` | `2446ecde1e9dab89e221a11bc13cc5e52e34bfa4a793d495ba870f12eaa09d4d` |

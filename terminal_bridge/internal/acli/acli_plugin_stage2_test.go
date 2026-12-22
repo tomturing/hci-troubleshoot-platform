@@ -461,9 +461,17 @@ func TestRenderAcliPluginDeployScriptBuiltInKeepsVendorFiles(t *testing.T) {
 	desired.BuiltIn = true
 	desired.Name = "log_collect"
 	desired.RegisterItem["name"] = "log_collect"
+	kept := make([]acliPluginFile, 0, len(desired.Files))
 	for index := range desired.Files {
-		desired.Files[index].Path = strings.Replace(desired.Files[index].Path, "demo/", "log_collect/", 1)
+		path := strings.Replace(desired.Files[index].Path, "demo/", "log_collect/", 1)
+		// 未声明 plugin 覆盖时，规格只含附属文件；入口保留出厂原件。
+		if path == "log_collect/plugin" {
+			continue
+		}
+		desired.Files[index].Path = path
+		kept = append(kept, desired.Files[index])
 	}
+	desired.Files = kept
 	script, err := renderAcliPluginDeployScript(desired, "htp-plugin-log_collect-abc-1")
 	if err != nil {
 		t.Fatalf("渲染失败: %v", err)
@@ -474,9 +482,35 @@ func TestRenderAcliPluginDeployScriptBuiltInKeepsVendorFiles(t *testing.T) {
 			t.Fatalf("内置插件脚本缺少厂商共存片段 %q：\n%s", want, script)
 		}
 	}
-	// 入口脚本保留厂商原件，不重写（只允许 chmod，不允许 printf 重定向）。
+	// 未声明 plugin 时入口保留厂商原件，不重写（只允许 chmod，不允许 printf 重定向）。
 	if strings.Contains(script, `> "$TMP/stage/$NAME/plugin"`) {
-		t.Fatalf("内置插件不应重写入口脚本：\n%s", script)
+		t.Fatalf("内置插件未声明 plugin 时不应重写入口脚本：\n%s", script)
+	}
+}
+
+func TestRenderAcliPluginDeployScriptBuiltInOverridesDeclaredPlugin(t *testing.T) {
+	desired := newTestPluginDesired()
+	desired.BuiltIn = true
+	desired.Name = "log_collect"
+	desired.RegisterItem["name"] = "log_collect"
+	for index := range desired.Files {
+		desired.Files[index].Path = strings.Replace(desired.Files[index].Path, "demo/", "log_collect/", 1)
+	}
+	script, err := renderAcliPluginDeployScript(desired, "htp-plugin-log_collect-abc-2")
+	if err != nil {
+		t.Fatalf("渲染失败: %v", err)
+	}
+	// 规格在 extra_files 中显式声明了 plugin（含哈希校验），部署必须写入入口而不是跳过，
+	// 否则节点入口哈希永远与规格不一致，同步会每次判有修改却永远收敛不了。
+	if !strings.Contains(script, `> "$TMP/stage/$NAME/plugin"`) {
+		t.Fatalf("内置覆盖显式声明 plugin 时必须写入入口脚本：\n%s", script)
+	}
+	if !strings.Contains(script, `chmod 0755 "$TMP/stage/$NAME/plugin"`) {
+		t.Fatalf("入口脚本最终权限必须为 0755：\n%s", script)
+	}
+	// 未声明的厂商文件仍保留（整树复制）。
+	if !strings.Contains(script, `cp -a "$BASE/$NAME/." "$TMP/stage/$NAME/"`) {
+		t.Fatalf("内置覆盖必须保留未声明的出厂文件：\n%s", script)
 	}
 }
 
