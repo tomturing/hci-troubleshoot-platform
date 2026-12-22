@@ -1,0 +1,73 @@
+# client-platform-debian-index（精简模块索引）
+> 从 `client-platform-debian.md` 抽出，仅含「模块名称 / 源码路径 / 日志文件」三列。
+> 详细模块描述、功能列表、业务数据流等保留在原文件，按需深入。
+
+| 模块名称 | 源码路径 | 日志文件 |
+|---|---|---|
+| adesk-spicec | `<终端代码路径>/adesk-spicec` | spicec.log |
+| libsgax | `<终端代码路径>/adesk-spicec/spice-0.12.5/libsgax` | sgax_log |
+| libsrap-transport | `<终端代码路径>/adesk-spicec/spice-0.12.5/transport` | spicec.log |
+| libproxyRequest | `<终端代码路径>/adesk-spicec/spice-0.12.5/ProxyRequest` | spicec.log |
+| libos_apc | `<终端代码路径>/adesk-spicec/spice-0.12.5/libsgax/cross` | spicec.log |
+| librvlprinter | `<终端代码路径>/adesk-spicec/spice-0.12.5/librvlprinter` | spicec.log |
+| libusbredirhost | `<终端代码路径>/adesk-spicec/usbredir-0.7/usbredirhost` | spicec.log |
+| libusbredirparser | `<终端代码路径>/adesk-spicec/usbredir-0.7/usbredirparser` | spicec.log |
+| libusb-1.0 | `<终端代码路径>/adesk-spicec/libusb-1.0.19` | spicec.log |
+| libuvc | `<终端代码路径>/adesk-spicec/libuvc` | spicec.log |
+| libcameraclnt | `<终端代码路径>/adesk-spicec/libcameraclnt` | camera_clnt.log |
+| libmix264clnt | `<终端代码路径>/adesk-spicec/libmix264clnt` | spicec.log |
+| libs264 | `<终端代码路径>/adesk-spicec/libs264/src` | spicec.log |
+| libSpiceUtils | `<终端代码路径>/adesk-spicec/libspiceutil` | spicec.log |
+| libglad | `<终端代码路径>/adesk-spicec/libglad` | spicec.log |
+| libmmr | `<终端代码路径>/adesk-spicec/mmr` | spicec.log |
+| libmmr_backend_player | `<终端代码路径>/adesk-spicec/mmr/src/backend` | spicec.log |
+| libmmr_dummy_player | `<终端代码路径>/adesk-spicec/mmr/src/tsmf_player/dummy` | spicec.log |
+| libredu | `<终端代码路径>/adesk-spicec/redu` | spicec.log |
+| adesk-redu | `<终端代码路径>/adesk-spicec/redu/cmd` | spicec.log |
+| wakeonlan | `<终端代码路径>/adesk-spicec/wakeonlan` | spicec.log |
+| mix264_test | `<终端代码路径>/adesk-spicec/tests/mix264_test` | 无 |
+| s264_vadec_tool | `<终端代码路径>/adesk-spicec/libs264/tests/s264_vadec_tool` | 无 |
+| usbiptool | `<终端代码路径>/adesk-spicec/tests/usbiptool` | 无 |
+| s264_hwdec | `<终端代码路径>/adesk-spicec/libs264/tests/s264_hwdec` | 无 |
+| libyuv | `<终端代码路径>/adesk-spicec/libyuv` | spicec.log |
+| libmd | `<终端代码路径>/adesk-spicec/spice-0.12.5/md` | spicec.log |
+| librc4 | `<终端代码路径>/adesk-spicec/spice-0.12.5/rc4` | spicec.log |
+| libsf_xrandr | `<终端代码路径>/adesk-spicec/spice-0.12.5/sf_xrandr` | spicec.log |
+| libbugreport | `<终端代码路径>/adesk-spicec/spice-0.12.5/bugreport` | 无 |
+| libtinyxml | `<终端代码路径>/adesk-common/tinyxml` | spicec.log |
+| libjemalloc | `<终端代码路径>/adesk-spicec/jemalloc-5.3.0` | spicec.log |
+| adesk-agent | `<终端代码路径>/adesk-agent/src` | system.log |
+| libExUtils | `<终端代码路径>/adesk-agent/src/ExUtils` | system.log |
+| adesk-monitor | `<终端代码路径>/adesk-monitor/src` | system.log |
+| adesk-client | `<终端代码路径>/adesk-client/src` | system.log |
+| adesk-ipconflict | `<终端代码路径>/adesk-ipconflict/src` | system.log |
+| adesk-bar | `<终端代码路径>/adesk-common/adesk-bar` | system.log |
+| adesk-power-manager | `<终端代码路径>/adesk-common/adesk-power-manager` | system.log |
+| adesk-screen-lock | `<终端代码路径>/adesk-common/adesk-screen-lock` | system.log |
+| adesk-lanswitch-frontend | `<终端代码路径>/adesk-common/adesk-lanswitch-frontend` | system.log |
+| adesk-power | `<终端代码路径>/adesk-common` | system.log |
+| adesk-shortcut | `<终端代码路径>/adesk-common` | system.log |
+| adesk-ethwatch | `<终端代码路径>/adesk-common` | system.log |
+| auth_ukey | `<终端代码路径>/adesk-common/adesk-auth` | system.log |
+| libSkfApi | `<终端代码路径>/adesk-common/adesk-auth` | system.log |
+| libauthcertificate | `<终端代码路径>/adesk-common/adesk-auth/auth-certificate` | system.log |
+| libNetwork | `<终端代码路径>/adesk-common/adesk-auth/network/src` | system.log |
+| libsfutils | `<终端代码路径>/adesk-common/libsfutils` | system.log |
+| libsflog | `<终端代码路径>/adesk-common/log` | 无 |
+| adesk-hints-frontend | `<终端代码路径>/adesk-hints/adesk-hints-frontend` | system.log |
+| adesk-update-frontend | `<终端代码路径>/adesk-update/adesk-update-frontend` | system.log |
+| adesk-autotest | `<终端代码路径>/adesk-autotest/adesk-autotest` | system.log |
+| send_msg2unixsock | `<终端代码路径>/adesk-autotest/send_msg2unixsock` | system.log |
+| adesk-kernel | `<终端代码路径>/adesk-kernel/src` | dmesg/kern.log |
+| adesk-ec | `<终端代码路径>/EasyConnect_x86/adesk-ec` | system.log |
+| adesk-nw | `<终端代码路径>/EasyConnect_x86/adesk-nw` | system.log |
+| displaylink-base | `<终端代码路径>/displaylink-base` | displaylink |
+| libmxml | `<终端代码路径>/adesk-agent/mxml-3.2` | system.log |
+| adesk-base | `<终端代码路径>/adesk-base` | system.log |
+| adesk-bootanimation | `<终端代码路径>/adesk-bootanimation` | system.log |
+| adesk-kao | `<终端代码路径>/adesk-kao/kao_tar/src/kao_client` | system.log |
+| libusbmagic_ctrl | `<usbmagic代码>/usbmagic/libusbmagic_ctrl` | — |
+| libusbmagic_redir | `<usbmagic代码>/usbmagic/libusbmagic_redir` | — |
+| libusbmagic_common | `<usbmagic代码>/usbmagic/libusbmagic_common` | — |
+| usbmagicd | `<usbmagic代码>/usbmagic/usbmagicd` | usbmagicd.log |
+

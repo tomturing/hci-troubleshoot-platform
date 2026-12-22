@@ -10,15 +10,15 @@ VDI 日志分析由 DSH 结合当前工单材料与 skill 文档完成：按[专
 
 | 工单内目录 | 实例线索 | 常用日志或关联字段 |
 |---|---|---|
-| `vdi/客户端日志/` | `<端前缀>_<IP>/`，端前缀为 `windows`、`linux`、`mac`、`debian-client`、`android-client`、`tci-client`、`iphone`、`aphone` | 在对应实例的原始子目录内找日志，如 Windows 的 `vdi-Logs/` 或 `clientbefore556/`、Linux 的 `client_log/`、Debian 的 `var/log/`。Android 瘦终端再用系统信息区分 Android4/Android8。 |
-| `vdi/虚拟机OS日志/` | `windows_<IP>/`、`linux_<IP>/` | Windows 的 `vdi-Logs/`、`Windows-Logs/`、`Windows-dump/` 等，Linux 的 `usr/`、`agent_log/`、`client_log/` 等。VMID、用户名和计算机名从工单原文或包内日志建立映射。 |
+| `vdi/客户端日志/` | `<端前缀>_<IP>-<用户名>-<计算机名>_<终端SN>/`，端前缀为 `windows`、`linux`、`mac`、`debian-client`、`android-client`、`tci-client`、`iphone`、`aphone` | 在对应实例的原始子目录内找日志，如 Windows 的 `vdi-Logs/` 或 `clientbefore556/`、Linux 的 `client_log/`、Debian 的 `var/log/`。Android 瘦终端再用系统信息区分 Android4/Android8。 |
+| `vdi/虚拟机OS日志/` | `windows_<VMID>_<IP>-<用户名>-<计算机名>/`、`linux_<VMID>_<IP>-<用户名>-<计算机名>/` | Windows 的 `vdi-Logs/`、`Windows-Logs/`、`Windows-dump/` 等，Linux 的 `usr/`、`agent_log/`、`client_log/` 等。资源 ID 与 VMID 需从工单原文建立映射。 |
 | `vdi/VDC日志/` | `vdc_<IP>` | 版本、认证事务、资源 ID、VMID、平台任务、`sf/log/` 与节点日志。 |
-| `vdi/SBC服务器日志/` | `sbc_<IP>` | 对照 SBC1/SBC2 进程和同会话端日志。 |
-| `vdi/PC纳管服务器日志/` | `pc_<IP>` | 工作站 Agent、管理链路与端侧会话日志。 |
+| `vdi/SBC服务器日志/` | `sbc_<IP>-...` | 对照 SBC1/SBC2 进程和同会话端日志。 |
+| `vdi/PC纳管服务器日志/` | `pc_<IP>-...` | 工作站 Agent、管理链路与端侧会话日志。 |
 | `vdi/IOM日志/`、`vdi/aspace日志/` | `iom_<IP>`、`aspace_<IP>` | IOM 容器组件日志、aSpace 服务日志及请求 ID。 |
 | `vdi/Other日志/` | 外部 AD/LDAP/RADIUS、独立抓包、转储或未归类材料 | 按请求时间、账号标识或事务 ID 与 VDC 所见关联。 |
 
-客户端和 Guest 都可能使用 `windows_` 或 `linux_` 前缀，按所属组件区分。客户端实例目录只使用端前缀和 IP，用户名、计算机名及 SN 从包内日志或工单信息核验。HCI 侧继续按[底座核查](../VDI_HCI_CHECK.md)中的对象与时窗定位 `hci/sp_<节点IP>/sf/log/<日期>/`、控制面、任务及 Guest 资料。
+客户端和 Guest 都可能使用 `windows_` 或 `linux_` 前缀，按所属组件区分。实例名称的用户名、计算机名以及 SN 中可能包含分隔符，保留原始目录名，关键身份通过内容核验。HCI 侧继续按[底座核查](../VDI_HCI_CHECK.md)中的对象与时窗定位 `hci/sp_<节点IP>/sf/log/<日期>/`、控制面、任务及 Guest 资料。
 
 旧 Guest 目录缺 VMID 时从已核对的材料补齐；`PC纳管服务器`、`Other` 仅作为已有材料的读取别名，回读继续使用盘点返回的原始相对路径。
 
