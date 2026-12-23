@@ -41,7 +41,7 @@ def compare_hci_version(version: str, required: str = MIN_SUPPORTED_HCI_VERSION)
     b = _triple(required)
     if a is None or b is None:
         return None
-    for left, right in zip(a, b):
+    for left, right in zip(a, b, strict=True):
         if left < right:
             return -1
         if left > right:

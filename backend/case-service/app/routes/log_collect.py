@@ -23,6 +23,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from ..config import settings
+from ..domain.hci_version import (
+    MIN_SUPPORTED_HCI_VERSION,
+    evaluate_hci_version,
+)
 from ..domain.log_collect_archive import (
     build_p1_upload_check,
     classify_upload_state,
@@ -32,10 +36,6 @@ from ..domain.log_collect_capability import (
     capability_rejection_message,
     supported_modules_from_probe,
     unsupported_modules,
-)
-from ..domain.hci_version import (
-    MIN_SUPPORTED_HCI_VERSION,
-    evaluate_hci_version,
 )
 from ..repositories.environment_repo import EnvironmentRepository
 from ..repositories.log_collect_repo import LogCollectTaskRepository
