@@ -175,6 +175,8 @@
 
 `terminal_bridge/internal/acli/acli_plugin_deploy.go` 原先对 `builtin_override` 无条件跳过 `plugin` 入口写入，导致规格声明覆盖 `plugin` 时节点摘要永远不匹配、同步反复覆盖却无法收敛。现改为：规格在 `extra_files` 中显式声明 `plugin` 时按声明写入并保留 `0755`；未声明时仍保留出厂原件。新增单测覆盖两种分支。
 
+同时，`builtin_override` 不再整份写入平台编译的 `manifest.json`：平台 `build_manifest()` 生成的 `container` 恒为空，整份覆盖会抹掉出厂 manifest 的 `container` 运行属性，使容器型插件的 `acli` 命令无法转发进容器（直接 fork 宿主机入口报 `no such file or directory`）。设备侧从 `cp -a` 继承出厂 manifest 后重算 `.hash`，既保留 `container` 又保证文件摘要与规格一致；第三方插件仍正常写入 `manifest.json`。新增单测覆盖两条分支。
+
 ### 4. 离线验收（目标节点 `asv-c` 容器内 Python 2.7 实测，全部通过）
 
 - `plugin` 双 URL + `-H` + `-L`：`url0` 使用特定头、`url1` 保留全局头且互不污染；配置 headers 不被命令行空 headers 覆盖。

@@ -410,13 +410,21 @@ func renderAcliPluginDeployScript(desired acliPluginDesired, deployID string) (s
 	)
 	if desired.BuiltIn {
 		// 覆盖内置插件：先复制完整文件树（含二进制 .mo），只覆盖规格声明的文件，
-		// 随后由设备侧重算 manifest.hash，保证厂商文件与规格文件共存。
+		// 随后由设备侧重算 manifest.hash，保证厂商文件与规格文件共存，
+		// 并保留出厂 manifest 的运行属性（如 container）。
 		lines = append(lines, `if [ "$BUILTIN" = "1" ]; then`,
 			`  cp -a "$BASE/$NAME/." "$TMP/stage/$NAME/" || fail 'builtin_stage_copy_failed'`,
 			"fi")
 	}
 	for _, file := range desired.Files {
 		rel := strings.TrimPrefix(file.Path, name+"/")
+		// 内置覆盖不写平台编译的 manifest.json：平台 build_manifest 的 container 恒为空，
+		// 整份覆盖会抹掉 log_collect 等容器型插件的 container 运行属性，使 acli 无法把命令
+		// 转发进容器而直接 fork 宿主机入口（ENOENT）。设备侧从 cp -a 继承出厂 manifest，
+		// 再重算 .hash 即可；compareAcliPluginState 亦跳过 manifest 比较，口径一致。
+		if desired.BuiltIn && rel == "manifest.json" {
+			continue
+		}
 		// 内置覆盖默认不写 plugin：只有规格在 extra_files 中显式声明 plugin 时才覆盖入口，
 		// 未声明时由上面的 cp -a 保留厂商原件（见 TestRenderAcliPluginDeployScriptBuiltIn*）。
 		// rel 已过清单校验（^[A-Za-z0-9._/-]{1,255}$ 且不含 ..），因此可以直接双引号内
