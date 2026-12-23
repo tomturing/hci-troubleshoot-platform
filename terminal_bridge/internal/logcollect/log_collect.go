@@ -16,6 +16,7 @@ import (
 	"golang.org/x/net/websocket"
 	"strings"
 	"terminal_bridge/internal/shared/evidence"
+	"terminal_bridge/internal/shared/hciversion"
 	"terminal_bridge/internal/shared/logcontract"
 	"terminal_bridge/internal/shared/models"
 	"terminal_bridge/internal/shared/remote"
@@ -166,6 +167,18 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 			Status: "ok", LogData: probe, TraceID: traceID, CustomUI: cui,
 			TicketNo: msg.TicketNo,
 		})
+		// 版本门禁的三态事实同步落 bridge_execution_logs，供后续运营分析：
+		// 未知保守放行但必须留 WARN，低版本在探测阶段即留下证据。
+		versionGate := hciversion.Evaluate(probe.HciVersion)
+		if versionGate.State == hciversion.StateUnknown {
+			evidence.Emit("WARN", "log_collect.hci_version_unknown", "未读到 HCI 版本，保守放行（请核对版本是否 >= 6.3.0）", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+				"hci_version": versionGate.Version, "required_version": versionGate.Required,
+			})
+		} else if versionGate.State == hciversion.StateUnsupported {
+			evidence.Emit("WARN", "log_collect.hci_version_unsupported", "HCI 版本低于 acli 支持下限", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+				"hci_version": versionGate.Version, "required_version": versionGate.Required,
+			})
+		}
 		evidence.Emit("INFO", "log_collect.probe", "日志收集环境探测完成", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
 			"architecture": probe.Architecture, "acli_installed": probe.AcliInstalled,
 			// HCI 版本来自节点版本文件，与 acli 解耦：acli 未装/装失败时也要能看到。

@@ -212,7 +212,7 @@ var contractErrors = map[string]contractError{
 		Action:    "上传到节点的安装包与本地校验值不一致（残包已自动丢弃），可点击重试重新上传。",
 		Layer:     "INSTALL",
 		Component: "acli",
-		Stage:     "S6",
+		Stage:     "S2",
 	},
 	"LC-INSTALL-008": {
 		Title:     "安装包下载不完整",
@@ -236,7 +236,7 @@ var contractErrors = map[string]contractError{
 		Action:    "节点插件目录缺少本次采集需要的文件（常见为场景清单 spc 目录为空）。继续采集必然失败，请点下方「重新安装」用平台版本覆盖安装后再收集。",
 		Layer:     "INSTALL",
 		Component: "acli",
-		Stage:     "S6",
+		Stage:     "S2",
 	},
 	"LC-INSTALL-011": {
 		Title:     "插件目录空间不足，插件未安装完整",
@@ -250,6 +250,14 @@ var contractErrors = map[string]contractError{
 		Title:     "本机代理或出口网关拦截安装包下载",
 		Problem:   "本机 HTTP 代理或出口网关在请求到达官方下载源之前返回异常状态码，下载源应用没有收到该请求",
 		Action:    "安装包下载被本机代理或出口网关拦截。请先为官方下载域名配置直连（或关闭本机代理），确认后再重试。",
+		Layer:     "INSTALL",
+		Component: "acli",
+		Stage:     "S2",
+	},
+	"LC-INSTALL-013": {
+		Title:     "HCI 版本低于 acli 支持下限",
+		Problem:   "当前 HCI 版本低于 acli 安装所需的最低版本 6.3.0，安装器即使返回成功也无法可靠分发内置插件",
+		Action:    "请先将集群升级至 HCI 6.3.0 及以上版本，再回到本页面执行「重新安装 / 重新采集」或 上升「人工处理」。",
 		Layer:     "INSTALL",
 		Component: "acli",
 		Stage:     "S2",

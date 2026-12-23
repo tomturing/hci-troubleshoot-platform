@@ -1407,7 +1407,7 @@ export const FAULT_CATALOG = {
     "problem": "安装包落盘校验失败",
     "retryable": true,
     "scope": "intranet",
-    "stage": "S6",
+    "stage": "S2",
     "title_zh": "安装包落盘校验失败",
     "tone": "error"
   },
@@ -1490,7 +1490,7 @@ export const FAULT_CATALOG = {
     "problem": "acli 安装器返回成功，但节点上的内置插件文件不完整（缺可执行文件、manifest 或场景清单原件）",
     "retryable": "manual",
     "scope": "intranet",
-    "stage": "S6",
+    "stage": "S2",
     "title_zh": "安装后内置插件不完整",
     "tone": "error"
   },
@@ -1551,6 +1551,35 @@ export const FAULT_CATALOG = {
     "scope": "intranet",
     "stage": "S2",
     "title_zh": "本机代理或出口网关拦截安装包下载",
+    "tone": "error"
+  },
+  "LC-INSTALL-013": {
+    "action": "请先将集群升级至 HCI 6.3.0 及以上版本，再回到本页面执行「重新安装 / 重新采集」或 上升「人工处理」。",
+    "admin_detail": "acli 安装要求 HCI >= 6.3.0；低于该版本时前端弹框、桥侧 acli_sync 与平台 create/ticket 接口三层一致拦截。版本来源按 probe.hci_version → environment.hci_version → 节点只读版本文件 (/sf/version、/etc/version、version.cfg) 顺序取值；三段数值比较忽略 _R 补丁后缀，读不到版本时保守放行并记 warn 日志同步上报。证据看 bridge_execution_logs 的 acli_sync.hci_version_unsupported / hci_version_unknown。",
+    "business_stage": "verify",
+    "check": [
+      "在 SSH 终端执行 cat /sf/version 核对当前 HCI 版本，确认低于 6.3.0。",
+      "在任务进展里查看 acli_sync.hci_version_unsupported 或 hci_version_gate 的 hci_version / required_version 字段。"
+    ],
+    "component": "acli",
+    "evidence": "bridge_execution_logs（acli_sync.hci_version_unsupported / hci_version_unknown）与 detail.probe.hci_version",
+    "fix": [
+      "请先将集群升级至 HCI 6.3.0 及以上版本，再回到本页面执行「重新安装 / 重新采集」或 上升「人工处理」。",
+      "升级完成后重新打开日志收集面板，重新安装 acli 并重新采集；不要在低版本上反复点「重新安装」。"
+    ],
+    "http_status": 503,
+    "kind": "runtime",
+    "layer": "INSTALL",
+    "match_keywords": [
+      "HCI 版本低于",
+      "HCI 版本不支持"
+    ],
+    "owner": "customer",
+    "problem": "当前 HCI 版本低于 acli 安装所需的最低版本 6.3.0，安装器即使返回成功也无法可靠分发内置插件",
+    "retryable": "manual",
+    "scope": "intranet",
+    "stage": "S2",
+    "title_zh": "HCI 版本低于 acli 支持下限",
     "tone": "error"
   },
   "LC-PLATFORM-001": {
@@ -3741,6 +3770,13 @@ export const FAULT_MATCHERS = [
     "keywords": [
       "与 terminal_bridge 的连接已断开",
       "bridge 连接已断开"
+    ]
+  },
+  {
+    "code": "LC-INSTALL-013",
+    "keywords": [
+      "HCI 版本低于",
+      "HCI 版本不支持"
     ]
   }
 ] as const

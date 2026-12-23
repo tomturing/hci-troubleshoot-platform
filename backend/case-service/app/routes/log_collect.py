@@ -23,6 +23,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from ..config import settings
+from ..domain.hci_version import (
+    MIN_SUPPORTED_HCI_VERSION,
+    evaluate_hci_version,
+)
 from ..domain.log_collect_archive import (
     build_p1_upload_check,
     classify_upload_state,
@@ -994,6 +998,27 @@ async def create_task(
     只校验工单存在：允许跨客户端复用同一工单号（方案 A），任务按 created_by 隔离。
     """
     await verify_case_exists(payload.case_id, service.repository.session)
+
+    # HCI 版本硬门禁：acli 1.0.x 要求 HCI >= 6.3.0；低版本安装器 exit 0 也可能
+    # 无法可靠分发内置插件（Q2026122201451：5.8.5_R1_CSSP4.0.12），直接拒绝建任务。
+    # 版本未知保守放行并记 WARN（trace_id 与调用链一致，供后续运营分析）。
+    probe_hci = payload.probe.get("hci_version") if isinstance(payload.probe, Mapping) else None
+    hci_state, hci_version = evaluate_hci_version(payload.hci_version or probe_hci)
+    if hci_state == "unknown":
+        logger.warning(
+            "log_collect.hci_version_unknown case_id=%s hci_version=%s required_version=%s trace_id=%s",
+            payload.case_id, hci_version, MIN_SUPPORTED_HCI_VERSION, payload.trace_id,
+        )
+    elif hci_state == "unsupported":
+        logger.warning(
+            "log_collect.hci_version_unsupported case_id=%s hci_version=%s code=LC-INSTALL-013 trace_id=%s",
+            payload.case_id, hci_version, payload.trace_id,
+        )
+        raise _problem(
+            "LC-INSTALL-013",
+            f"HCI 版本低于 acli 支持下限：当前 {hci_version}，要求 >= {MIN_SUPPORTED_HCI_VERSION}。"
+            "请先将集群升级至 HCI 6.3.0 及以上版本，再回到本页面执行「重新安装 / 重新采集」或 上升「人工处理」。",
+        )
 
     # 自定义场景（acli -c）：平台是配置的唯一生成方。
     # 前端只传 scenario_id，拿到的 config_json 只负责透传给 bridge 写节点，

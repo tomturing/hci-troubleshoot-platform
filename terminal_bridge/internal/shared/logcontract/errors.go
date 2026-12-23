@@ -62,6 +62,9 @@ const (
 	// 没有这条请求，责任在客户机网络配置。必须与 003（下载源自身异常）分开，
 	// 否则「本机 Clash 返回 502」会被记成 platform 侧故障，处置动作也全错。
 	ErrInstallProxyBadStatus = "LC-INSTALL-012"
+	// 集群 HCI 版本低于 acli 支持下限（6.3.0）：安装器 exit 0 也可能无法分发插件，
+	// 必须在安装前拦截；与安装后校验失败（010）分开，避免误导用户反复重装。
+	ErrInstallHciUnsupported = "LC-INSTALL-013"
 
 	// ── ARTIFACT：产物内容体检（按 zip 中央目录事实，不是传输失败）──────────
 	// 与 TRANSFER 区分：TRANSFER-001 是「包不存在」，ARTIFACT 是「包在但内容不可用」。
@@ -249,6 +252,7 @@ var logCollectErrorMeta = map[string]errorMeta{
 	ErrInstallPluginIncomplete: {"INSTALL", "customer", "manual", "verify"},
 	ErrInstallPluginDiskLow:    {"INSTALL", "customer", "manual", "install"},
 	ErrInstallProxyBadStatus:   {"INSTALL", "customer", "true", "install"},
+	ErrInstallHciUnsupported:   {"INSTALL", "customer", "manual", "verify"},
 
 	// 产物体检结论属于客户可处理项（放宽范围/换场景重采），不可自动重试：
 	// 同样的输入再跑一次只会得到同样的空包。

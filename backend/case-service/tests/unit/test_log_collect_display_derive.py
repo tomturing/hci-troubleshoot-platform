@@ -837,6 +837,98 @@ class TestOperationalSignals:
         assert "5888 网络" not in (display["fault_attribution"]["customer_text"] or "")
 
 
+class TestAttributionPriority:
+    """首个异常点必须由真实失败条件决定，不能被拓扑预期的探测快照抢占。"""
+
+    def test_p2_probe_unreachable_never_masks_install_plugin_incomplete(self):
+        """Q2026122201451：P2 下节点直连 5888 不通是设计预期，真正失败是 S2 插件不完整。"""
+        trace = "lc-Q2026122201451-1797990691911"
+        task = make_task(
+            status="failed",
+            upload_mode="bridge_relay",
+            error_code="LC-INSTALL-010",
+            error_message="节点日志收集插件不完整（2 台异常）：172.76.1.1、172.76.1.3 缺 plugin/manifest",
+            trace_id=trace,
+            detail={
+                "probe": {
+                    "log_server_reachable": False,
+                    "acli_installed": True,
+                    "acli_version": "1.0.4",
+                },
+                "request": {"upload_mode": "bridge_relay"},
+            },
+        )
+        display = derive(task, now=NOW)["display"]
+        attribution = display["fault_attribution"]
+
+        assert attribution["code"] == "LC-INSTALL-010"
+        assert attribution["stage"] == "S2"
+        assert attribution["trace_id"] == trace
+        assert "5888 网络" not in (attribution["customer_text"] or "")
+        stages = {item["key"]: item for item in display["customer_stages"]}
+        assert stages["S2"]["status"] == "failed"
+        assert stages["S2"]["fault_code"] == "LC-INSTALL-010"
+        assert stages["S5"]["fault_code"] is None
+
+    def test_p1_probe_unreachable_still_attributed_to_5888(self):
+        """P1 直传拓扑下节点直连 5888 失败仍是 S5 的真实异常，不得被一起抑制。"""
+        task = make_task(
+            status="collecting",
+            upload_mode="acli_direct",
+            detail={"probe": {"log_server_reachable": False, "acli_installed": True}},
+        )
+        display = derive(task, now=NOW)["display"]
+        assert display["fault_attribution"]["code"] == "LC-5888-002"
+        assert display["fault_attribution"]["stage"] == "S5"
+
+    def test_authoritative_log_server_network_probe_still_counts(self):
+        """桥侧仅在 acli_direct 下上报 target=log_server；出现即视为权威探测证据。"""
+        task = make_task(
+            status="collecting",
+            upload_mode="bridge_relay",
+            detail={"probe": {"log_server_reachable": False, "acli_installed": True}},
+        )
+        probes = [{"target": "log_server", "reachable": False, "created_at": NOW}]
+        display = derive(task, probes=probes, now=NOW)["display"]
+        assert display["fault_attribution"]["code"] == "LC-5888-002"
+
+    def test_install_checksum_failure_marks_tool_readiness_failed(self):
+        """INSTALL/verify 码发生在工具就绪阶段，不能与 S6 归档核验混淆。"""
+        task = make_task(
+            status="failed",
+            upload_mode="acli_direct",
+            error_code="LC-INSTALL-007",
+            error_message="落盘校验失败",
+            detail={"probe": {"acli_installed": True, "acli_version": "1.0.4"}},
+        )
+        display = derive(task, now=NOW)["display"]
+        assert display["fault_attribution"]["code"] == "LC-INSTALL-007"
+        assert display["fault_attribution"]["stage"] == "S2"
+        stages = {item["key"]: item for item in display["customer_stages"]}
+        assert stages["S2"]["status"] == "failed"
+        assert stages["S6"]["fault_code"] is None
+
+    def test_hci_version_unsupported_attributed_to_s2(self):
+        """LC-INSTALL-013：低版本 HCI 拦截安装，归因与文案落在工具就绪阶段。"""
+        task = make_task(
+            status="failed",
+            upload_mode="bridge_relay",
+            error_code="LC-INSTALL-013",
+            error_message="HCI 版本低于 acli 支持下限：当前 5.8.5_R1_CSSP4.0.12，要求 >= 6.3.0",
+            detail={"probe": {"log_server_reachable": False, "hci_version": "5.8.5_R1_CSSP4.0.12"}},
+        )
+        display = derive(task, now=NOW)["display"]
+        attribution = display["fault_attribution"]
+        assert attribution["code"] == "LC-INSTALL-013"
+        assert attribution["stage"] == "S2"
+        assert "6.3.0" in attribution["customer_text"]
+        assert "人工处理" in attribution["customer_text"]
+        assert "5888 网络" not in attribution["customer_text"]
+        stages = {item["key"]: item for item in display["customer_stages"]}
+        assert stages["S2"]["status"] == "failed"
+        assert stages["S5"]["fault_code"] is None
+
+
 class TestCollectAlertConditions:
     """打包失败与"漏收几个文件"必须分开表达（Q2026120301306）。
 
