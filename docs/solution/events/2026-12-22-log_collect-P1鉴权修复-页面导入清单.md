@@ -192,3 +192,7 @@
 | `plugin` | `77778ac502ff06716e1b015eefcdc753f94405a2f5acd6ab5c0457ff89a5db84` |
 | `tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py` | `ecf43e0025889a2da03a70e69c370d099178a217ed36910f6fbb0d782f1e2e34` |
 | `tools/lmt_collect_info/sfd_main.py` | `2446ecde1e9dab89e221a11bc13cc5e52e34bfa4a793d495ba870f12eaa09d4d` |
+
+### 6. 指定工单号弹框的插件同步时序约束
+
+`LogCollectCaseDialog` 的「确定」顺序调整为：校验工单号格式 → 探测 bridge → `confirmLogCollectCase`（工单落库）→ 建立 SSH 会话。原因是 `connectSSH` 连接稳定后会立即触发 `checkAndSyncAcli()`，按输入工单号向平台申请插件同步票据；若此时新建工单尚未落库，平台 `verify_case_exists` 返回 404，前端 fail-soft 降级为空凭据，`acli_sync` 阶段二（插件收敛）被静默跳过。先建单再连接即可保证取票时工单已存在，新增工单场景下也能正常收敛到本清单的 v1.0.2 规格。由于工单落库时的 `sync-entry` 入口快检发生在 SSH 连接之前（`ssh_verified=false`），登录成功后会补跑一次 `syncLogCollectCaseEntry`，以维持「已登录同目标 HCI 时自动激活唯一生效客户端」的原有语义。

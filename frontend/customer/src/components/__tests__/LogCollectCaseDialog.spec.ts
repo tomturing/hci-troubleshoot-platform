@@ -3,8 +3,8 @@
  *
  * 覆盖表单校验与「确定」的单入口语义：
  * - 格式非法时本地拦截，不发起服务端校验（避免用无效输入打接口）；
- * - 未登录时「确定」先驱动内嵌登录区登录，登录成功才提交工单；
- * - 登录失败 / bridge 未运行时一律不提交工单；
+ * - 未登录时「确定」先确认工单落库，再驱动内嵌登录区登录（避免取票早于建单 404）；
+ * - bridge 未运行时不登录也不提交工单；登录失败时工单已落库，可重试连接；
  * - 合法输入调用 store.confirmLogCollectCase，错误信息透传到界面；
  * - 内嵌登录区被配置为"无连接按钮、不打开终端抽屉"（登录与提交合并为一步）。
  * 归属校验的服务端行为在 chat.log-collect-case.spec.ts 与 staging 实测中覆盖。
@@ -23,6 +23,7 @@ const { mockStore, mockConnect, mockCheckBridge } = vi.hoisted(() => ({
     // 弹框强依赖 SSH 会话：默认已登录，未登录路径单独用例覆盖
     sshConnectionState: 'connected' as 'disconnected' | 'connecting' | 'connected' | 'error',
     confirmLogCollectCase: vi.fn(),
+    syncLogCollectCaseEntry: vi.fn(),
     closeLogCollectCaseDialog: vi.fn(),
   },
   // 内嵌登录区由「确定」驱动：stub 暴露 connect()，返回值代表登录是否成功
@@ -104,6 +105,8 @@ function clickConfirm(wrapper: any) {
 describe('LogCollectCaseDialog', () => {
   beforeEach(() => {
     mockStore.confirmLogCollectCase.mockReset()
+    mockStore.syncLogCollectCaseEntry.mockReset()
+    mockStore.syncLogCollectCaseEntry.mockResolvedValue(null)
     mockStore.closeLogCollectCaseDialog.mockReset()
     mockStore.logCollectCaseLoading = false
     mockStore.existingCases = []
@@ -166,7 +169,7 @@ describe('LogCollectCaseDialog', () => {
     wrapper.unmount()
   })
 
-  it('未登录时点「确定」先登录 SSH，成功后才提交工单', async () => {
+  it('未登录时点「确定」先确认工单落库，再登录 SSH（避免 acli_sync 取票 404）', async () => {
     mockStore.sshConnectionState = 'disconnected'
     const order: string[] = []
     mockConnect.mockImplementation(async () => {
@@ -176,7 +179,15 @@ describe('LogCollectCaseDialog', () => {
       return true
     })
     mockStore.confirmLogCollectCase.mockImplementation(async () => {
+      // 连接稳定后 checkAndSyncAcli 会按已落库工单号取票，此时工单必须已存在
+      expect(mockConnect).not.toHaveBeenCalled()
       order.push('confirm')
+    })
+    mockStore.syncLogCollectCaseEntry.mockImplementation(async () => {
+      // 补跑入口快检必须在 SSH 连接成功之后，才能带上 ssh_verified
+      expect(mockStore.sshConnectionState).toBe('connected')
+      order.push('sync-entry')
+      return null
     })
 
     const wrapper = await mountDialog()
@@ -186,7 +197,8 @@ describe('LogCollectCaseDialog', () => {
 
     expect(mockConnect).toHaveBeenCalledTimes(1)
     expect(mockStore.confirmLogCollectCase).toHaveBeenCalledWith('Q2026102300001')
-    expect(order).toEqual(['connect', 'confirm'])
+    expect(mockStore.syncLogCollectCaseEntry).toHaveBeenCalledWith('Q2026102300001')
+    expect(order).toEqual(['confirm', 'connect', 'sync-entry'])
     wrapper.unmount()
   })
 
@@ -199,7 +211,7 @@ describe('LogCollectCaseDialog', () => {
     wrapper.unmount()
   })
 
-  it('SSH 登录失败时不提交工单', async () => {
+  it('SSH 登录失败时工单已落库，不重复报错（可重试连接）', async () => {
     mockStore.sshConnectionState = 'disconnected'
     mockConnect.mockResolvedValue(false)
 
@@ -209,7 +221,8 @@ describe('LogCollectCaseDialog', () => {
     await flushPromises()
 
     expect(mockConnect).toHaveBeenCalledTimes(1)
-    expect(mockStore.confirmLogCollectCase).not.toHaveBeenCalled()
+    expect(mockStore.confirmLogCollectCase).toHaveBeenCalledWith('Q2026102300001')
+    expect(wrapper.text()).not.toContain('工单校验失败')
     wrapper.unmount()
   })
 
