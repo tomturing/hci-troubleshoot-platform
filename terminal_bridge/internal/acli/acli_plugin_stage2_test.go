@@ -514,6 +514,58 @@ func TestRenderAcliPluginDeployScriptBuiltInOverridesDeclaredPlugin(t *testing.T
 	}
 }
 
+func TestRenderAcliPluginDeployScriptBuiltInKeepsVendorManifest(t *testing.T) {
+	desired := newTestPluginDesired()
+	desired.BuiltIn = true
+	desired.Name = "log_collect"
+	desired.RegisterItem["name"] = "log_collect"
+	files := make([]acliPluginFile, 0, len(desired.Files)+1)
+	for index := range desired.Files {
+		desired.Files[index].Path = strings.Replace(desired.Files[index].Path, "demo/", "log_collect/", 1)
+		files = append(files, desired.Files[index])
+	}
+	manifestContent := "{\"container\":\"asv-con\"}\n"
+	files = append(files, acliPluginFile{
+		Path: "log_collect/manifest.json", Mode: "0644", Content: manifestContent,
+		SHA256: remote.Sha256Hex([]byte(manifestContent)),
+	})
+	desired.Files = files
+	script, err := renderAcliPluginDeployScript(desired, "htp-plugin-log_collect-abc-3")
+	if err != nil {
+		t.Fatalf("渲染失败: %v", err)
+	}
+	// 平台编译 manifest 的 container 恒为空；内置覆盖整份写入会抹掉容器型插件的运行属性，
+	// 使 acli 无法把命令转发进容器（直接 fork 宿主机入口报 ENOENT）。
+	if strings.Contains(script, `> "$TMP/stage/$NAME/manifest.json"`) {
+		t.Fatalf("内置覆盖不应写入平台 manifest.json：\n%s", script)
+	}
+	for _, want := range []string{
+		`cp -a "$BASE/$NAME/." "$TMP/stage/$NAME/"`,
+		`jq --argjson h "$HASH_JSON" '.hash = $h' manifest.json > manifest.new`,
+		`> "$TMP/stage/$NAME/plugin"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("内置覆盖脚本缺少 %q：\n%s", want, script)
+		}
+	}
+}
+
+func TestRenderAcliPluginDeployScriptThirdPartyWritesManifest(t *testing.T) {
+	desired := newTestPluginDesired()
+	manifestContent := "{\"name\":\"demo\"}\n"
+	desired.Files = append(desired.Files, acliPluginFile{
+		Path: "demo/manifest.json", Mode: "0644", Content: manifestContent,
+		SHA256: remote.Sha256Hex([]byte(manifestContent)),
+	})
+	script, err := renderAcliPluginDeployScript(desired, "htp-plugin-demo-abc-4")
+	if err != nil {
+		t.Fatalf("渲染失败: %v", err)
+	}
+	if !strings.Contains(script, `> "$TMP/stage/$NAME/manifest.json"`) {
+		t.Fatalf("第三方插件没有出厂目录可继承，必须写入 manifest.json：\n%s", script)
+	}
+}
+
 func TestRenderAcliPluginDeployScriptContainerSelfCheck(t *testing.T) {
 	desired := newTestPluginDesired()
 	script, err := renderAcliPluginDeployScript(desired, "htp-plugin-demo-abc-1")
