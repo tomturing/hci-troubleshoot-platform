@@ -11,8 +11,11 @@
  *
  * 交互（2026-10-26 收敛为一步）：弹框内不再有独立的「连接」按钮，也不再弹右侧
  * SSH 终端抽屉。用户填完工单号 + SSH 信息后只点「确定」：
- *   ① 本地校验工单号 → ② 未登录则先登录（内嵌登录区就地反馈进度/失败）
- *   → ③ 登录成功才提交工单 → ④ 直接打开左侧「日志收集」面板。
+ *   ① 本地校验工单号 → ② 确认工单落库（新建工单场景会按该号建档）
+ *   → ③ 未登录则登录（内嵌登录区就地反馈进度/失败）并补跑入口快检
+ *   → ④ 直接打开左侧「日志收集」面板。
+ * 顺序理由：connectSSH 连接稳定即触发 checkAndSyncAcli 取插件同步票据，此时工单必须已存在；
+ * 先建单再连接可避免新建工单取票 404 导致 acli_sync 阶段二被静默跳过。
  */
 import { computed, ref, watch } from 'vue'
 import { useChatStore } from '@/stores/chat'
@@ -101,11 +104,14 @@ watch(
 )
 
 /**
- * 「确定」= 登录 + 提交（单入口）。
+ * 「确定」= 提交工单 + 登录（单入口）。
  *
- * 顺序说明：先校验工单号再登录。bridge 的会话键是 `caseID@nodeIP`，
- * 若带着非法工单号登录，会话会挂在一个服务端不认的键上，后续采日志必然
- * session_missing —— 所以宁可在点下去的第一时间把工单号拦掉。
+ * 顺序说明：先校验工单号格式、探测 bridge，再确认工单落库，最后建立 SSH 会话。
+ * - bridge 的会话键是 `caseID@nodeIP`，非法工单号必须在第一时间拦掉；
+ * - connectSSH 连接稳定后会立刻触发 checkAndSyncAcli() 按本工单号取插件同步票据，
+ *   若此时工单尚未落库（新建工单场景），平台 verify_case_exists 返回 404，
+ *   前端 fail-soft 收敛成空凭据，acli_sync 阶段二会被静默跳过；
+ *   因此必须先 confirmLogCollectCase 再 connect，确保取票时工单已存在。
  */
 async function submit() {
   if (submitting.value) return
@@ -125,11 +131,24 @@ async function submit() {
         errorMessage.value = 'SSH Bridge 未运行：请先下载并启动 terminal_bridge.exe，再点击「确定」'
         return
       }
+    }
+    const hadSshConnection = sshConnected.value
+    // 先让工单落库，再连接 SSH：连接稳定即触发的 acli_sync 取票依赖工单已存在。
+    await chatStore.confirmLogCollectCase(value)
+    if (!sshConnected.value) {
       // 登录失败 / 字段缺失由内嵌登录区就地提示（toast + 区内错误态），这里不重复报错
       const ok = await sshSectionRef.value?.connect()
       if (!ok) return
+      // 入口快检在工单落库时执行，彼时 SSH 尚未连接（ssh_verified=false）；
+      // 连接成功后补一次，恢复"已登录同目标 HCI 时自动激活唯一生效客户端"的语义。
+      if (!hadSshConnection && typeof chatStore.syncLogCollectCaseEntry === 'function') {
+        try {
+          await chatStore.syncLogCollectCaseEntry(value)
+        } catch (e) {
+          console.warn('[log-collect] 连接后同步入口快检失败', e)
+        }
+      }
     }
-    await chatStore.confirmLogCollectCase(value)
   } catch (e: any) {
     errorMessage.value = e?.message || '工单校验失败'
   } finally {
@@ -194,7 +213,7 @@ async function submit() {
         :open-terminal="false"
       />
       <p v-if="!sshConnected" class="lc-ssh-hint">
-        点击「确定」会先登录 SSH，登录成功后再提交并打开日志收集；发起节点取自已连接的 SSH 会话。
+        点击「确定」会先确认工单，再登录 SSH 并打开日志收集；发起节点取自已连接的 SSH 会话。
       </p>
     </div>
 
@@ -205,7 +224,7 @@ async function submit() {
     </p>
     <template #footer>
       <el-button @click="chatStore.closeLogCollectCaseDialog()">取消</el-button>
-      <!-- 不再因"未登录"禁用：点击即先登录再提交（登录失败时区内就地报错，不提交工单） -->
+      <!-- 不再因"未登录"禁用：点击即先确认工单再登录（登录失败时区内就地报错，可重试连接） -->
       <el-button
         type="primary"
         :loading="submitting || chatStore.logCollectCaseLoading"
