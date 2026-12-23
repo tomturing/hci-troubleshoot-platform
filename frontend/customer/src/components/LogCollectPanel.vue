@@ -80,6 +80,7 @@ import {
   validateExtraPath,
 } from '@/utils/logCollectExtraPaths'
 import { checkDateRange } from '@/utils/logCollectDateRange'
+import { assertHciVersionSupported, HCI_VERSION_UNSUPPORTED_CODE } from '@/utils/hciVersionGate'
 import { CLAIM_BLOCKED_REASON_TEXT } from '@/utils/logCollectOwnership'
 import { buildCancelNotice, cancelLogCollectTask } from '@/services/logCollectCancel'
 import { ACLI_SYNC_TIMEOUT_MS, acliRetrySuggestions } from '@/services/acliManager'
@@ -4373,6 +4374,12 @@ async function handleStart() {
       markDeliveryNeedsReauth(error.jobId)
       return
     }
+    // HCI 版本门禁已在强制确认弹框中说明原因；此处静默回到 idle，
+    // 不再叠红色故障条，也不把本次未下发的动作写成 failed。
+    if (error?.code === HCI_VERSION_UNSUPPORTED_CODE) {
+      stage.value = 'idle'
+      return
+    }
     errorMessage.value = normalizeErrorMessage(String(error?.message || error))
     // 必须在改 stage 之前取：stepActive 一旦看到 failed 就会返回 failedStep 本身，
     // 顺序颠倒会让它永远停在第一步。放在这里可同时覆盖"结果未知"与普通失败两条分支。
@@ -4608,7 +4615,26 @@ async function markAcliInstalled() {
   }
 }
 
+/** 当前工单的 HCI 版本：probe 实测优先，回落 SSH 建单环境上下文；非字符串一律忽略。 */
+function currentHciVersion(): string {
+  const fromProbe = probeResult.value?.hci_version
+  if (typeof fromProbe === 'string' && fromProbe.trim()) return fromProbe.trim()
+  const fromEnv = chatStore.environmentContext?.env_info?.hci_version
+  return typeof fromEnv === 'string' ? fromEnv.trim() : ''
+}
+
+/** acli 安装前统一门禁：低版本弹强制确认框并阻断，未知保守放行并留 WARN。 */
+async function runHciVersionGate(action: 'install' | 'reinstall' | 'retry'): Promise<void> {
+  await assertHciVersionSupported(currentHciVersion(), {
+    caseId: props.caseId,
+    nodeIp: nodeIp.value,
+    action,
+  })
+}
+
 async function confirmInstall(ws: WebSocket) {
+  // 版本门禁在「需要安装 acli」确认框之前，低版本只弹必须确认的错误框，不连弹两框。
+  await runHciVersionGate('install')
   await ElMessageBox.confirm(
     `当前节点未检测到 acli（架构 ${probeResult.value?.architecture || '未知'}）。` +
       '安装会向集群所有节点分发插件，约 10–15 秒/节点，属于变更操作。是否继续？',
@@ -4656,6 +4682,12 @@ async function retryAcliSync(retryStage: AcliRetryStage) {
     return
   }
   acliRetrying.value = true
+  try {
+    await runHciVersionGate('retry')
+  } catch {
+    acliRetrying.value = false
+    return // 版本不支持：强制弹框已提示，不发 acli_sync、不落失败态
+  }
   const previousStage = stage.value
   stage.value = 'installing'
   resetAcliPluginSync()
@@ -4703,6 +4735,8 @@ async function handleReinstallAcli() {
   // 确认弹窗期间就上锁：否则连点会叠出两个弹窗，确认后发两次 force 安装。
   reinstalling.value = true
   try {
+    // 版本门禁在重装确认框之前，低版本只弹必须确认的错误框。
+    await runHciVersionGate('reinstall')
     await ElMessageBox.confirm(
       '将强制重装 acli：无论节点当前安装的是哪个版本，都会用平台当前版本直接覆盖安装。' +
         '安装器会清空集群节点的插件目录并重新分发，完成后需重新下发场景清单；约 10–15 秒/节点，属于变更操作。是否继续？',

@@ -69,6 +69,8 @@ ATTRIBUTION_RULES: tuple[tuple[str, str], ...] = (
     ("acli 安装命令失败", "LC-INSTALL-005"),
     ("安装后版本验证失败", "LC-INSTALL-006"),
     ("落盘校验失败", "LC-INSTALL-007"),
+    ("HCI 版本低于", "LC-INSTALL-013"),
+    ("HCI 版本不支持", "LC-INSTALL-013"),
     ("已有进行中的任务", "LC-PLUGIN-007"),
     ("正在执行", "LC-PLUGIN-007"),
     ("已有采集在跑", "LC-PLUGIN-007"),

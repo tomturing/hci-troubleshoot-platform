@@ -1073,6 +1073,53 @@ describe('LogCollectPanel', () => {
     }
   })
 
+  // 回归：HCI < 6.3.0（Q2026122201451 为 5.8.5_R1_CSSP4.0.12）时，
+  // 「重新安装」必须先被强制确认弹框拦住，绝不发送 acli_sync。
+  it('HCI 版本低于 6.3.0 时重新安装被强制确认弹框阻断', async () => {
+    connectSsh()
+    mockStore.environmentContext = { env_info: { hci_version: '5.8.5_R1_CSSP4.0.12' } }
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整，继续采集必然失败',
+          progress: 0,
+          finished_at: '2026-12-01T01:57:00Z',
+        }),
+      ],
+    } as any)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as any)
+    const alertSpy = vi.spyOn(ElMessageBox, 'alert').mockResolvedValue(undefined as any)
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      const reinstallButton = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('重新安装'))
+      expect(reinstallButton).toBeTruthy()
+
+      await reinstallButton!.trigger('click')
+      await flushPromises()
+      expect(alertSpy).toHaveBeenCalledOnce()
+      expect(alertSpy.mock.calls[0][1]).toBe('HCI 版本不支持安装 acli')
+      expect(alertSpy.mock.calls[0][2]).toMatchObject({
+        showCancelButton: false,
+        showClose: false,
+        closeOnClickModal: false,
+        closeOnPressEscape: false,
+        confirmButtonText: '我知道了',
+      })
+      expect(confirmSpy).not.toHaveBeenCalled()
+      expect(sentMessages.map((raw) => JSON.parse(raw)).some((m) => m.type === 'acli_sync')).toBe(false)
+    } finally {
+      wrapper.unmount()
+      confirmSpy.mockRestore()
+      alertSpy.mockRestore()
+    }
+  })
+
   // 对抗审查：强制重装只认 installed。up_to_date 表示桥没执行覆盖安装
   // （旧桥忽略 force、或版本判定走了跳过），此时绝不能谎报"已重装成功"。
   it('强制重装收到 up_to_date 时落成失败，不谎报成功', async () => {
