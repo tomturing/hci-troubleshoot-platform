@@ -27,7 +27,7 @@
 
 该模式语义：设备侧收敛时先 `cp -a` 保留出厂完整目录，只覆盖本清单声明的 3 个文件（入口 `plugin` + 两个脚本），其余出厂资产原样保留，冒烟失败自动回滚。
 
-> **桥版本前提**：覆盖 `plugin` 入口依赖桥侧 `builtin_override` 支持显式声明覆盖入口文件（`terminal_bridge/internal/acli/acli_plugin_deploy.go` 不再跳过 `plugin`）。`v2.40.0-22-geb19fdca`（2026-12-22 合入）及以后的 bridge exe 支持该能力；更早的构建（如 `v2.40.0-17-ge5dae9f9`、`v2.40.0-20-g709e68a0`）会跳过 `plugin` 写入，导致 `plugin` 摘要永远不匹配、每轮同步反复覆盖却无法收敛。请先从页面重新下载 `terminal_bridge.exe`，并确认分发目录 `bridge-version.json` 中的 `version` 不低于 `v2.40.0-22-geb19fdca`。
+> **桥版本前提**：覆盖 `plugin` 入口且保留出厂 `manifest.container` 运行属性，依赖桥侧 `builtin_override` 两项能力（`terminal_bridge/internal/acli/acli_plugin_deploy.go`：显式声明时写入 `plugin`、不写入平台编译的 `manifest.json`）。请使用 `v2.40.0-26-ge3af21c2`（2026-12-23 合入）及以后的 bridge exe；更早的构建存在两类问题：`v2.40.0-17-ge5dae9f9` / `v2.40.0-20-g709e68a0` 会跳过 `plugin` 写入，导致 `plugin` 摘要永远不匹配、每轮同步反复覆盖却无法收敛；`v2.40.0-22-geb19fdca` / `v2.40.0-25-gf2c11c5b` 会整份覆盖平台 `manifest.json`（`container` 为空），抹掉容器型插件运行属性，使 `acli log_collect` 无法转发进容器。请先从页面重新下载 `terminal_bridge.exe`，并确认分发目录 `bridge-version.json` 中的 `version` 不低于 `v2.40.0-26-ge3af21c2`。
 
 ## 页面字段与操作步骤
 
