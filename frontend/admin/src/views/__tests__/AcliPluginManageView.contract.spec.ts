@@ -134,4 +134,13 @@ describe('acli 插件管理页架构契约', () => {
     // 但必须告诉管理员去哪里看真实结果，不能把问题静默掉。
     expect(viewSource).toContain('插件同步')
   })
+
+  // plugin_uuid 进入 spec_hash：第三方插件在编辑态隐藏它，会让跨环境复制后出现
+  // 「脚本一致但 spec_hash 不同」且页面既看不见也改不了（dev/staging lmt_check 实证）。
+  it('插件 UUID 在两种更新模式下均可见，第三方可重置为确定性 UUID', () => {
+    expect(viewSource).toContain("form.update_mode === 'builtin_override' ? '现场注册项原 id' : '插件 UUID'")
+    expect(viewSource).toContain('重置为确定性 UUID')
+    expect(viewSource).toContain('参与 spec_hash 计算')
+    expect(viewSource).toContain("if (spec.update_mode === 'builtin_override' && !spec.plugin_uuid.trim())")
+  })
 })
