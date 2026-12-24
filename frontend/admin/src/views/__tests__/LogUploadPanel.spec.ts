@@ -442,7 +442,7 @@ describe('LogUploadPanel', () => {
     await flushPromises()
     expect(syncApi.commitVdiImport).toHaveBeenCalledTimes(4)
     expect(syncApi.commitVdiImport.mock.calls[3][2]).toBe('vdc.zip')
-    expect(wrapper.findAll('.vdi-import-row')[2].text()).toContain('已发布')
+    expect((wrapper.vm as any).vdiUploadDialogVisible).toBe(false)
     wrapper.unmount()
   })
 
