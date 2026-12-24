@@ -123,9 +123,9 @@ app:
 
   image:
     # -- Image repository（私有 registry 副本，见 weknora/scripts/sync-upstream-images.sh）
-    repository: weknora-app
+    repository: ghcr.io/royinrolland/weknora-app
     # -- Image tag（由 hci-platform-env 注入，必须与上游 tag 一致：v0.9.0）
-    tag: ""
+    tag: "v0.9.0-support-cdcfef3be"
     # -- Image pull policy
     pullPolicy: IfNotPresent
 
@@ -336,8 +336,8 @@ docreader:
 supportAuth:
   enabled: true
   image:
-    repository: weknora-support-auth
-    tag: "v0.9.0-support-b941b507b"
+    repository: ghcr.io/royinrolland/weknora-support-auth
+    tag: "v0.9.0-support-cdcfef3be"
     pullPolicy: IfNotPresent
   statePersistence:
     enabled: true
