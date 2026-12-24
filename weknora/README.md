@@ -77,14 +77,18 @@ Langfuse；这些组件若需要，必须另行做容量和安全评审。
 ### WeKnora 源码与镜像维护
 
 WeKnora 源码独立维护在 `RoyinRolland/WeKnora` fork 的 `codex/support-connector` 分支，
-主项目只通过镜像版本接入，不把 WeKnora 源码作为主项目 submodule。
+该分支始终以 `v0.9.0` 为基线；主项目只通过镜像版本接入，不把 WeKnora 源码作为主项目
+submodule。后续迭代只增加 Support 连接器提交，除非明确要求，否则不跟随 WeKnora
+`main` 或新的上游版本标签。
 
-Support 连接器版本由 WeKnora GitHub Actions 输出以下 Docker Hub 镜像：
+Support 连接器版本由 WeKnora GitHub Actions 输出以下 GHCR 镜像：
 
-- `weknora-app:v0.9.0-support-<commit>`
-- `weknora-support-auth:v0.9.0-support-<commit>`
+- `ghcr.io/royinrolland/weknora-app:v0.9.0-support-<commit>`
+- `ghcr.io/royinrolland/weknora-support-auth:v0.9.0-support-<commit>`
 
-主项目环境文件通过 `WEKNORA_APP_IMAGE` 和 `WEKNORA_SUPPORT_AUTH_IMAGE` 固定这两个镜像。
+其中 `v0.9.0-support` 是便于手工验证的移动别名，主项目必须固定带提交号的不可变
+标签。每次基于 0.9.0 的 Support 迭代都会产生新的 `<commit>` 标签，主项目只需在
+升级时修改两个镜像变量，不需要同步源码。
 
 ### 本地 Docker Compose
 
