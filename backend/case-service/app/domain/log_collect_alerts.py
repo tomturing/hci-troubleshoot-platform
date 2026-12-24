@@ -81,18 +81,30 @@ _INTERRUPTED_ZIP_CODES = frozenset({130, 137, 143})
 
 
 def _zip_evidence_line(raw: str, code: int, reason: str | None) -> str:
-    """打包失败证据行：原文 + 退出码语义 + stderr。
+    """打包失败证据行：保留行首与行尾真实死因 + 退出码语义 + stderr。
 
-    早期插件版本 error 字段为空（stderr 未捕获），必须把这一点显式写出来，
-    否则事后会误以为"没有错误信息"等于"没有错误"。
+    节点 sfd_main.py 的 _tail_text 取 zip 输出尾部 2048 字节，多节点/2 天场景
+    前半段是大量 `adding: sp_*.tgz`，真正的 `zip I/O error` / `zip error` 在行尾。
+    旧实现从头部截 500 字符会把死因整段砍掉，只剩通用 hint，问题仍无法定因
+    （Q2026122101095）。这里同时保留行首（目录/退出码）与行尾（真实死因），
+    省略中间 adding 列表；早期插件 error 字段为空的事实也继续显式留档。
     """
-    line = raw.strip()[:MAX_EVIDENCE_LINE]
+    raw_line = raw.strip()
+    suffix = ""
     hint = _ZIP_EXIT_HINTS.get(code)
     if hint:
-        line = f"{line} | {hint}"
+        suffix += " | " + hint
     if not str(reason or "").strip():
-        line = f"{line} | 插件未捕获 stderr（error 字段为空）"
-    return line[:MAX_EVIDENCE_LINE]
+        suffix += " | 插件未捕获 stderr（error 字段为空）"
+    budget = MAX_EVIDENCE_LINE - len(suffix)
+    if len(raw_line) > budget:
+        head_len = min(160, budget // 3)
+        head = raw_line[:head_len]
+        tail = raw_line[-(budget - head_len - 5):]
+        line = f"{head} ... {tail}"
+    else:
+        line = raw_line
+    return (line + suffix)[:MAX_EVIDENCE_LINE]
 
 
 def is_collect_alert_source(path: object) -> bool:

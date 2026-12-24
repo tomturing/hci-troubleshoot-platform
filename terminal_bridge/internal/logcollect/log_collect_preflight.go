@@ -689,16 +689,19 @@ func reportZipFailureSnapshot(ctx context.Context, s *sshx.SSHSession, cfg Evide
 // shouldReportZipFailureSnapshot 判断是否需要补采打包失败现场。
 //
 // 三个输入状态必须严格区分，否则会把正常任务误当失败取证：
-//   - nodeState != "completed"：采集还在进行，stat 失败是常态，绝不触发；
+//   - nodeState 不是 completed/abnormal：采集还在进行或状态未知，stat 失败是常态，绝不触发；
 //   - archiveExists == nil：探测本身失败（命令不可用/通道异常），是"未知"不是"无包"，不触发；
 //   - archiveExists == &true：包在盘上（P1 上传前/正常产物），不触发；
-//   - nodeState == "completed" 且 archiveExists == &false：插件报完成但确认无包，正是
-//     zip 写盘失败的形态，触发且只触发一次（去重在 reportZipFailureSnapshot 里）。
+//   - nodeState == completed 且 archiveExists == &false：旧插件误报完成但确认无包；
+//   - nodeState == abnormal 且 archiveExists == &false：新插件（P0-2）正确写 failed 并报
+//     任务失败但确认无包。两态都是 zip 写盘失败形态，都必须补采磁盘/inode/只读挂载现场，
+//     否则插件修正误报后反而丢失了 failure_snapshot 与 stderr 互证的唯一窗口
+//     （Q2026122101095）。去重在 reportZipFailureSnapshot 里按任务保证只采一次。
 func shouldReportZipFailureSnapshot(nodeState string, archiveExists *bool) bool {
-	if nodeState != "completed" || archiveExists == nil {
+	if nodeState != logCollectNodeCompleted && nodeState != logCollectNodeAbnormal {
 		return false
 	}
-	return !*archiveExists
+	return archiveExists != nil && !*archiveExists
 }
 
 // detectLogCollectCreateOutputError 识别 acli create 输出中的确定性业务拒绝行。
