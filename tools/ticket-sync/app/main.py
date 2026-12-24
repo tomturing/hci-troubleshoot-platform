@@ -99,6 +99,7 @@ from .store import (
 )
 from .vdi_import import (
     classify_extracted_tree,
+    classify_with_import_spec,
     detect_ip_candidates_from_path,
     detect_ip_from_filename,
     plan_import,
@@ -257,6 +258,8 @@ class Job:
     current_archive: str | None = None
     error_code: ErrorCode | None = None
     message: str | None = None
+    classification: dict[str, Any] | None = None
+    classification_override: dict[str, Any] | None = field(default=None, repr=False)
     task: asyncio.Task | None = field(default=None, repr=False)
 
     def to_payload(self) -> dict[str, Any]:
@@ -271,6 +274,7 @@ class Job:
             "currentArchive": self.current_archive,
             "errorCode": self.error_code.value if self.error_code else None,
             "message": self.message,
+            "classification": self.classification,
             "acceptedAt": self.accepted_at.isoformat(),
             "startedAt": self.started_at.isoformat() if self.started_at else None,
             "updatedAt": self.updated_at.isoformat(),
@@ -398,12 +402,17 @@ class JobRegistry:
             "入队闸门已%s：%s", "关闭" if value else "打开", "暂停接收新任务" if value else "恢复接收新任务"
         )
 
-    async def create(self, ticket_id: str, request_id: str = "-") -> Job:
+    async def create(
+        self,
+        ticket_id: str,
+        request_id: str = "-",
+        classification_override: dict[str, Any] | None = None,
+    ) -> Job:
         """手动触发：代表用户当下的显式判断，直接入队并立即开始。"""
         if self._paused:
             raise ServicePaused
         async with self._lock:
-            job = self._create_locked(ticket_id, ORIGIN_MANUAL)
+            job = self._create_locked(ticket_id, ORIGIN_MANUAL, classification_override)
         self._start(job, request_id)
         return job
 
@@ -518,7 +527,9 @@ class JobRegistry:
         )
         return job
 
-    def _create_locked(self, ticket_id: str, origin: str) -> Job:
+    def _create_locked(
+        self, ticket_id: str, origin: str, classification_override: dict[str, Any] | None = None
+    ) -> Job:
         existing = self.jobs.get(ticket_id)
         if existing is not None and existing.phase in RUNNING_PHASES:
             raise JobConflict
@@ -531,6 +542,7 @@ class JobRegistry:
             accepted_at=now,
             updated_at=now,
             origin=origin,
+            classification_override=classification_override,
         )
         self.jobs[ticket_id] = job
         self._persist(job)
@@ -838,6 +850,11 @@ class JobRegistry:
                     else (job.extracted_bytes if job else None)
                 )
                 completed_at = artifact_row.get("completed_at") if artifact_row else None
+                job_payload = job.to_payload() if job else None
+                if job_payload is not None and not job_payload.get("classification"):
+                    classification = read_sync_meta(self.cfg.root / ticket_id).get("classificationRequired")
+                    if classification:
+                        job_payload["classification"] = classification
                 result.append(
                     {
                         "ticketId": ticket_id,
@@ -850,7 +867,7 @@ class JobRegistry:
                             if isinstance(completed_at, int | float)
                             else None
                         ),
-                        "job": job.to_payload() if job else None,
+                        "job": job_payload,
                         "cleanedAt": None,
                         "cleanupReason": None,
                         # 退避状态对外可见：否则页面显示"失败"但后台不再重试，
@@ -1163,6 +1180,22 @@ class JobRegistry:
                         continue
                     self._accumulate_extract_stats(totals, stats)
                     classification = classify_extracted_tree(archive_extract)
+                    if (
+                        job.classification_override
+                        and classification.get("kind") == "vdi"
+                        and classification.get("status") != "ready"
+                    ):
+                        try:
+                            classification = classify_with_import_spec(
+                                archive_extract, job.classification_override
+                            )
+                        except ValueError as exc:
+                            raise TicketError(
+                                ErrorCode.VDI_CLASSIFICATION_REQUIRED,
+                                f"人工归类信息无法应用：{exc}",
+                                f"archive={archive.path}",
+                            ) from exc
+                    job.classification = classification
                     if classification.get("kind") == "mixed":
                         raise TicketError(
                             ErrorCode.VDI_CLASSIFICATION_REQUIRED,
@@ -1353,6 +1386,7 @@ class JobRegistry:
                         mergedArchives=merged_records,
                         baselineArchives=baseline_records,
                         routedArchives=routed_records,
+                        classificationRequired=None,
                     )
                     # 产物用量单独记账：容量判断只读这张表，不再遍历目录算体积。
                     try:
@@ -1399,6 +1433,19 @@ class JobRegistry:
             job.phase = Phase.FAILED
             job.error_code = error.code
             job.message = error.message
+            if error.code == ErrorCode.VDI_CLASSIFICATION_REQUIRED and job.classification:
+                try:
+                    final_dir.mkdir(parents=True, exist_ok=True)
+                    write_sync_meta(
+                        final_dir,
+                        classificationRequired={
+                            key: value
+                            for key, value in job.classification.items()
+                            if key not in {"mapping", "importSpec"}
+                        },
+                    )
+                except OSError as meta_error:
+                    logger.warning("ticket=%s 保存人工归类预览失败 error=%s", ticket_id, meta_error)
             job.updated_at = _now()
             self._persist(job)
             logger.error("ticket=%s job=%s 失败 %s detail=%s", ticket_id, job.job_id, error, error.detail)
@@ -1790,6 +1837,7 @@ class JobCreatePayload(BaseModel):
     # 不设长度约束：过短或超长同样由 validate_ticket_id 统一判为 400
     # invalid-ticket-id，避免一部分非法输入走 FastAPI 的 422，前端要多判一种。
     ticket_id: str = Field(alias="ticketId")
+    classification: dict[str, Any] | None = None
 
 
 class AnalysisLeasePayload(BaseModel):
@@ -2053,7 +2101,11 @@ async def create_job(payload: JobCreatePayload, request: Request):
     ticket_id = validate_ticket_id(payload.ticket_id)
 
     try:
-        job = await registry.create(ticket_id, request.state.request_id)
+        job = await registry.create(
+            ticket_id,
+            request.state.request_id,
+            classification_override=payload.classification,
+        )
     except JobConflict:
         return JSONResponse(
             status_code=409,
