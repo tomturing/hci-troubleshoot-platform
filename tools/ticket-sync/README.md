@@ -1,8 +1,8 @@
 # HCI 工单日志同步服务（ticket-sync）
 
-宿主机常驻服务：把日志源服务器上的工单归档（`<工单号>.zip`）通过 SSH 拉回、
-逐层解压，并发布到本地目录 `/sf/tickets/<工单号>/hci/`，供 DSH 诊断工作台
-通过 hostPath 只读挂载使用。
+宿主机常驻服务：把日志源服务器上的工单归档（`<工单号>.zip` 或带时间戳的同工单归档）通过 SSH 拉回、
+逐层解压，按包内内容识别为 HCI 或 VDI，再分别发布到 `/sf/tickets/<工单号>/hci/`
+或 `/sf/tickets/<工单号>/vdi/`，供 DSH 诊断工作台通过 hostPath 只读挂载使用。
 
 日志服务器上的 HCI 归档既可能由平台“日志收集”客户端上传，也可能由工程师直接运行 `acli log_collect create` 后人工上传。同步只依据远端工单归档和已合并身份，case-service 任务记录不是同步前提。case-service 可能自动补录 `task_source=manual_log_server` 的人工归档，表中的空模块是“参数未知”。仅在补录任务与远端归档的路径、大小、mtime 对应时标记单包来源；否则保持未知，日志仍可用于按实际内容取证。
 
@@ -37,7 +37,7 @@
       ├─ ① 列出该工单目录内**全部**归档，算出还没合并的那几份
       ├─ ② 逐个 rsync 拉取 → /sf/tickets/.tmp/<工单号>/archives/（失败保留，供续传）
       ├─ ③ 逐个解压到自己的临时目录，再合并进 build/ 树（冲突取最新包）
-      └─ ④ 发布 HCI 子目录 → /sf/tickets/<工单号>/hci/
+      └─ ④ 按完整解压树分流：HCI → hci/；已整理或可识别的 VDI 原始包 → vdi/
       ▼
 /sf/tickets/<工单号>/  ──hostPath(只读)──►  DSH Pod  /data/tickets/<工单号>/
 ```
@@ -104,7 +104,9 @@
 └── .ticket-sync.db           SQLite：任务历史 + 产物用量 + 墓碑 + 清理流水
 ```
 
-- ticket-sync 只写、替换、清理 `hci/` 及根目录同步元数据；`vdi/` 由人工合入，重同步、容量淘汰、过期清理和手动删除均保留它。容量与日志可用性只统计 HCI 内容。替换 HCI 时将旧树暂存到 `.tmp/.publish-backups/<工单号>-hci`，切换失败回滚，进程启动时恢复中断的切换并清理已完成发布的旧树。
+- ticket-sync 对 `hci/` 负责同步、替换和清理；对 `vdi/` 只追加日志服务器识别出的远端 VDI 批次，重同步、容量淘汰、过期清理和手动删除 HCI 副本均保留已有 VDI 内容。容量与日志可用性仍只统计 HCI 内容。替换 HCI 时将旧树暂存到 `.tmp/.publish-backups/<工单号>-hci`，切换失败回滚，进程启动时恢复中断的切换并清理已完成发布的旧树。
+- 日志服务器上的每份归档先完整解压再按内容识别：含 `log_list.json`/`collect_record.txt`/`sp_*` 的归档按 HCI 合并；根为 `vdi/` 的归档按已整理 VDI 合入；命中 VDI 组件锚点且能唯一确认组件、端类型和实例 IP 的原始包，按现有映射合入 `vdi/`。两类特征同时出现或组件、实例信息不唯一时进入 `vdi-classification-required`；完全没有 VDI 特征的历史归档沿用 HCI 合并行为。
+- `hci/` 与 `vdi/` 仍是两条独立产线：HCI 重同步和清理不删除 VDI；远端 VDI 批次写入根目录 `routedArchives` 与 `vdi/.vdi-batches.json`，保存远端包身份、批次号及原始成员到目标路径的映射，避免纯 VDI 工单被自动巡检重复下载。
 - 升级前平铺在工单根目录的 HCI 产物，在下一次同步时迁入 `hci/`；即使没有新增归档也会迁移。迁移过程中保留 `vdi/`。
 - 多次 HCI 采集的每份归档在 `hci/.collection-batches/<mtime微秒>-<字节数>/` 留存本包的 `log_list.json`、`collect_record.txt` 与 `source.json`。原清单缺失或超过保留上限时，`source.json` 明确记录状态。DSH 默认盘点跳过快照目录，需核对旧批次时按确切路径读取。当前发布树仍以较新归档覆盖同名业务日志。
 - 配置 `TICKET_COLLECTION_INTENTS_URL` 为 case-service 的 `/internal/log-collect/admin/tasks` 基础路径，并配置匹配平台 `INTERNAL_API_TOKEN` 的 `TICKET_COLLECTION_INTENTS_TOKEN` 后，ticket-sync 每次同步向 case-service 查询该工单已保存的任务，写入 `hci/.collection-tasks.json`。本地 Compose 将 case-service 仅映射到宿主回环地址 `127.0.0.1:18001`；K3s 部署填宿主机可达的内部服务地址。任务的 `modules`、`task_source`、日期、节点范围和自定义场景快照保留原始记录；接口暂不可用时保留上次成功取得的记录。任务与具体归档之间未有稳定标识时，关联仍标为待核。

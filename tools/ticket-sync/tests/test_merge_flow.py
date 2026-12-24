@@ -414,6 +414,31 @@ class MergeFlowTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(again)
 
+    async def test_remote_vdi_only_then_hci_archive(self) -> None:
+        """远端 VDI 先到、HCI 后到时按来源发布，纯 VDI 工单不重复下载。"""
+        self.remote.add(
+            f"{TICKET}-20261112100000.zip",
+            1000.0,
+            {"vdi/VDC日志/vdc_10.0.0.8/sf/log/vdc.log": "vdi"},
+        )
+
+        first = await self._run()
+
+        self.assertEqual(first.phase.value, "ready")
+        vdi = self.final_dir / "vdi" / "VDC日志" / "vdc_10.0.0.8" / "sf" / "log" / "vdc.log"
+        self.assertEqual(vdi.read_text(encoding="utf-8"), "vdi")
+        self.assertFalse((self.final_dir / "hci").exists())
+        self.assertEqual(len(read_sync_meta(self.final_dir)["routedArchives"]), 1)
+        self.assertIsNone(await self._run())
+
+        self.remote.add(f"{TICKET}.zip", 2000.0, {"log_list.json": "{}", "sp_10.0.0.1/host.log": "hci"})
+        second = await self._run()
+
+        self.assertEqual(second.phase.value, "ready")
+        self.assertEqual(self._read("sp_10.0.0.1/host.log"), "hci")
+        self.assertEqual(vdi.read_text(encoding="utf-8"), "vdi")
+        self.assertEqual(len(self.remote.fetched), 2)
+
     async def test_failed_package_keeps_previous_artifact(self) -> None:
         """中途失败必须保住上一次的产物：删除它等于毁掉客户已有的日志。"""
         self.remote.add(f"{TICKET}.zip", 1000.0, {"a.log": "v1"})

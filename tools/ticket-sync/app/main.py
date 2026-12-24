@@ -65,6 +65,7 @@ from .merge import (
     archive_key,
     build_baseline_records,
     build_merged_records,
+    build_routed_records,
     clone_tree,
     max_merged_archive,
     merge_into,
@@ -96,9 +97,14 @@ from .store import (
     CLEANUP_KIND_WATERLINE,
     Store,
 )
-from .vdi_import import detect_ip_candidates_from_path, detect_ip_from_filename, plan_import
+from .vdi_import import (
+    classify_extracted_tree,
+    detect_ip_candidates_from_path,
+    detect_ip_from_filename,
+    plan_import,
+)
 from .vdi_resumable import begin_session, cleanup_sessions, finish_session, write_chunk
-from .vdi_upload import _archive_entries, upload_archive
+from .vdi_upload import _archive_entries, publish_extracted_vdi, upload_archive
 from .waterline import ensure_waterline, free_bytes
 
 logger = logging.getLogger("ticket-sync")
@@ -137,6 +143,7 @@ TERMINAL_ERROR_CODES: frozenset[ErrorCode] = frozenset(
         # 内层 gzip 流在 1 GiB 边界截断，`unzip -t` 通过、md5 两端一致）。
         # 能降级的截断在 extract 层已消化，走到这里的损坏无法通过重试改善。
         ErrorCode.ARCHIVE_CORRUPT,
+        ErrorCode.VDI_CLASSIFICATION_REQUIRED,
     }
 )
 
@@ -441,6 +448,19 @@ class JobRegistry:
                     archive.mtime,
                     archive.size,
                 )
+            elif final_dir.is_dir() and read_sync_meta(final_dir).get("routedArchives"):
+                # 纯 VDI 工单没有 hci/，不能用 hci_payload_path 判断是否已同步。
+                # routedArchives 与 remoteMtime/remoteSize 一起回答自动巡检是否需要
+                # 继续拉取；新包到达时仍允许进入任务。
+                if not _remote_archive_changed(final_dir, archive):
+                    self._clear_retry(archive.ticket_id)
+                    return None
+                logger.info(
+                    "ticket=%s 纯 VDI 工单发现新远端归档，重新同步 远端mtime=%.3f 远端size=%d",
+                    archive.ticket_id,
+                    archive.mtime,
+                    archive.size,
+                )
             elif archive.ticket_id in self._tombstones:
                 # 同步过、产物已按保留期或容量淘汰删掉的工单：扫描窗口现在覆盖 7 天，
                 # 远端归档很可能还在（保留期也是 7 天），没有墓碑就会删了又拉。
@@ -622,7 +642,7 @@ class JobRegistry:
             row = self._store.get_artifact(ticket_id)
             size = int(row["bytes"]) if row and row.get("bytes") is not None else 0
             synced_at = row.get("completed_at") if row else None
-            if not isinstance(synced_at, (int, float)):
+            if not isinstance(synced_at, int | float):
                 synced_at = final_dir.stat().st_mtime
 
             trash_dir = self.cfg.trash_dir()
@@ -790,17 +810,20 @@ class JobRegistry:
         """合并本地已发布目录、内存任务与已清理墓碑，供 DSH 控制台展示。"""
         async with self._lock:
             local: dict[str, datetime] = {}
+            remote_vdi_ids: set[str] = set()
             for entry in self.cfg.root.iterdir():
                 if not entry.is_dir() or entry.is_symlink() or TICKET_RE.fullmatch(entry.name) is None:
                     continue
                 if hci_payload_path(entry) is None:
+                    if read_sync_meta(entry).get("routedArchives"):
+                        remote_vdi_ids.add(entry.name)
                     continue
                 try:
                     local[entry.name] = datetime.fromtimestamp(entry.stat().st_mtime, TZ)
                 except OSError:
                     logger.warning("读取本地工单目录状态失败 ticket=%s", entry.name)
 
-            ticket_ids = set(local) | set(self.jobs) | set(self._history)
+            ticket_ids = set(local) | remote_vdi_ids | set(self.jobs) | set(self._history)
             result: list[dict[str, Any]] = []
             for ticket_id in sorted(ticket_ids, reverse=True):
                 job = self.jobs.get(ticket_id) or self._history.get(ticket_id)
@@ -824,7 +847,7 @@ class JobRegistry:
                         "extractedBytes": extracted_bytes,
                         "completedAt": (
                             datetime.fromtimestamp(float(completed_at), TZ).isoformat()
-                            if isinstance(completed_at, (int, float))
+                            if isinstance(completed_at, int | float)
                             else None
                         ),
                         "job": job.to_payload() if job else None,
@@ -870,7 +893,7 @@ class JobRegistry:
                 # 目录还在、或有更新的任务/历史：以真实状态为准，不让墓碑盖住。
                 continue
             removed_at = row.get("removed_at")
-            if not isinstance(removed_at, (int, float)):
+            if not isinstance(removed_at, int | float):
                 continue
             reason = row.get("reason") or CLEANUP_KIND_CLEANUP
             display_days = (
@@ -891,7 +914,7 @@ class JobRegistry:
                     # 同步过"，不能用删除时刻顶替。
                     "syncedAt": (
                         datetime.fromtimestamp(float(synced_at), TZ).isoformat()
-                        if isinstance(synced_at, (int, float))
+                        if isinstance(synced_at, int | float)
                         else None
                     ),
                     "job": None,
@@ -971,7 +994,9 @@ class JobRegistry:
                 has_final = payload_dir is not None and not (
                     (final_dir / ".hci-guests").is_dir() and not read_sync_meta(final_dir)
                 )
-                meta = read_sync_meta(final_dir) if has_final else {}
+                # VDI-only 工单也有同步元数据（routedArchives），不能因为没有 hci/
+                # 就丢掉它，否则自动巡检会每轮重复下载同一份 VDI 包。
+                meta = read_sync_meta(final_dir)
                 pending = plan_pending(
                     ticket_id,
                     archives,
@@ -1053,6 +1078,8 @@ class JobRegistry:
                 # 同一句"压缩包已损坏"，而完整包永远不会被合并。
                 corrupt_skipped: list[RemoteArchive] = []
                 first_corrupt: TicketError | None = None
+                routed_processed: list[dict[str, Any]] = []
+                hci_processed = False
                 totals = ExtractStats()
                 extracted_bytes = 0
                 extracted_files = 0
@@ -1135,6 +1162,60 @@ class JobRegistry:
                         )
                         continue
                     self._accumulate_extract_stats(totals, stats)
+                    classification = classify_extracted_tree(archive_extract)
+                    if classification.get("kind") == "mixed":
+                        raise TicketError(
+                            ErrorCode.VDI_CLASSIFICATION_REQUIRED,
+                            "归档同时包含 HCI 和 VDI 内容，无法自动分流",
+                            f"archive={archive.path} reason={classification.get('reason', '')}",
+                        )
+                    if classification.get("kind") == "vdi":
+                        if classification.get("status") != "ready":
+                            raise TicketError(
+                                ErrorCode.VDI_CLASSIFICATION_REQUIRED,
+                                "归档内容无法自动归类，请确认 HCI/VDI 类型并补充组件、端类型或实例信息后重试",
+                                f"archive={archive.path} reason={classification.get('reason', '')}",
+                            )
+                        receipt = publish_extracted_vdi(
+                            self.cfg.root,
+                            ticket_id,
+                            archive_extract,
+                            classification["mapping"],
+                            source_name=archive.name,
+                            batch_id=f"remote-{round(archive.mtime * 1_000_000)}-{archive.size}",
+                            classification=classification,
+                            min_free_bytes=self.cfg.min_free_bytes,
+                        )
+                        routed_processed.append(
+                            {
+                                "mtime": archive.mtime,
+                                "size": archive.size,
+                                "path": archive.path,
+                                "kind": "vdi",
+                                "status": "ready",
+                                "batchId": receipt.get("batchId"),
+                                "component": receipt.get("component"),
+                            }
+                        )
+                        cleanup_workspace(archive_extract)
+                        self._release_archive_path(local_archive)
+                        received_bytes += fetched_size or archive.size
+                        extracted_bytes += stats.bytes
+                        extracted_files += stats.files
+                        job.received_bytes = received_bytes
+                        job.extracted_bytes = extracted_bytes
+                        job.file_count = extracted_files
+                        job.updated_at = _now()
+                        self._persist(job)
+                        logger.info(
+                            "ticket=%s job=%s 归档识别为 VDI 并发布 batch=%s component=%s files=%d",
+                            ticket_id,
+                            job.job_id,
+                            receipt.get("batchId"),
+                            receipt.get("component"),
+                            receipt.get("fileCount", 0),
+                        )
+                        continue
                     # 采集端不能占用同步器的批次快照目录，否则会覆盖其他归档的来源记录。
                     if (archive_extract / ".collection-batches").exists() or (
                         archive_extract / ticket_id / ".collection-batches"
@@ -1145,6 +1226,7 @@ class JobRegistry:
                             f"archive={archive.path}",
                         )
                     save_collection_batch(archive_extract, build_dir, archive, intents)
+                    hci_processed = True
 
                     # 优先级：按 mtime（同 mtime 规范名优先）从旧到新处理，新包覆盖
                     # 旧包。若某个待合并包其实比已合并内容更旧（服务端人工恢复旧包
@@ -1187,19 +1269,25 @@ class JobRegistry:
 
                 # 一个包都没合并成功：保持原来的确定性失败语义，用首个坏包的
                 # 原始错误（含 unzip 的 detail）收尾，不能发布一份空产物。
-                if not processed and corrupt_skipped:
+                if not processed and not routed_processed and corrupt_skipped:
                     assert first_corrupt is not None
                     raise first_corrupt
 
                 # 产物统计以**合并后的最终树**为准：各包 stats 相加会把重复文件
                 # 计算多次，bytes/files 会明显偏大。
                 # Guest 批次与 HCI 发布共用工单锁，避免构建期间上传的新 Guest 被覆盖。
-                with guest_lock(self.cfg.root, ticket_id):
-                    overlay_guests(final_dir, build_dir, work_dir)
-                    final_stats = tree_stats(build_dir, exclude_names={SYNC_META_NAME})
-                    has_logs = has_usable_logs(build_dir)
-                    final_dir.mkdir(parents=True, exist_ok=True)
-                    replaced = publish(build_dir, hci_dir)
+                has_hci_payload = payload_dir is not None or hci_processed
+                if has_hci_payload:
+                    with guest_lock(self.cfg.root, ticket_id):
+                        overlay_guests(final_dir, build_dir, work_dir)
+                        final_stats = tree_stats(build_dir, exclude_names={SYNC_META_NAME})
+                        has_logs = has_usable_logs(build_dir)
+                        final_dir.mkdir(parents=True, exist_ok=True)
+                        replaced = publish(build_dir, hci_dir)
+                else:
+                    final_stats = tree_stats(hci_dir) if hci_dir.is_dir() else tree_stats(build_dir)
+                    has_logs = hci_dir.is_dir() and has_usable_logs(hci_dir)
+                    replaced = False
                 if payload_dir == final_dir:
                     try:
                         remove_legacy_hci_entries(final_dir)
@@ -1241,6 +1329,7 @@ class JobRegistry:
                 processed_keys = {archive_key(item) for item in processed}
                 processed_keys.update(archive_key(item) for item in unusable)
                 merged_records = build_merged_records(meta, processed, unusable)
+                routed_records = build_routed_records(meta, routed_processed)
 
                 baseline_records = build_baseline_records(
                     archives,
@@ -1263,20 +1352,22 @@ class JobRegistry:
                         remoteSize=latest.size,
                         mergedArchives=merged_records,
                         baselineArchives=baseline_records,
+                        routedArchives=routed_records,
                     )
                     # 产物用量单独记账：容量判断只读这张表，不再遍历目录算体积。
                     try:
                         dir_mtime = final_dir.stat().st_mtime
                     except OSError:
                         dir_mtime = None
-                    self._store.upsert_artifact(
-                        ticket_id,
-                        final_stats.bytes,
-                        final_stats.files,
-                        has_logs,
-                        _now().timestamp(),
-                        dir_mtime,
-                    )
+                    if has_hci_payload:
+                        self._store.upsert_artifact(
+                            ticket_id,
+                            final_stats.bytes,
+                            final_stats.files,
+                            has_logs,
+                            _now().timestamp(),
+                            dir_mtime,
+                        )
                 except Exception as error:  # noqa: BLE001 - 收尾失败不能否定已落盘的产物
                     logger.exception("ticket=%s job=%s 产物已就绪但收尾失败 %s", ticket_id, job.job_id, error)
                     suffix = "产物已就绪，但同步元数据写入失败，请检查磁盘与目录权限"
@@ -2401,7 +2492,7 @@ async def list_cleanup_events(request: Request, limit: int = 100) -> dict[str, A
     # 端点（Job.to_payload、/artifacts 等）都是 camelCase，这里必须一致。
     for event in events:
         occurred = event.pop("occurred_at", None)
-        if isinstance(occurred, (int, float)):
+        if isinstance(occurred, int | float):
             event["occurredAt"] = datetime.fromtimestamp(float(occurred), TZ).isoformat()
         else:
             event["occurredAt"] = None
@@ -2670,7 +2761,7 @@ def _remote_is_newer_than_tombstone(archive: RemoteArchive, removed_at: Any) -> 
     `removed_at` 缺失或非法时返回 False（按"没有新内容"处理）：schema 上它是
     NOT NULL，真的缺失说明墓碑行异常，此时宁可维持旧行为也不要凭空重拉。
     """
-    if not isinstance(removed_at, (int, float)) or isinstance(removed_at, bool):
+    if not isinstance(removed_at, int | float) or isinstance(removed_at, bool):
         logger.warning(
             "ticket=%s 墓碑缺少有效的 removed_at，按无新归档处理 removed_at=%r",
             archive.ticket_id,

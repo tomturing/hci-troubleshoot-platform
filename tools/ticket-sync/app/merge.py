@@ -36,6 +36,7 @@ ORIGIN_MANUAL = "manual"
 # 元数据字段：真正合并进本地产物的包 / 升级时有意不回填的历史包。
 MERGED_FIELD = "mergedArchives"
 BASELINE_FIELD = "baselineArchives"
+ROUTED_FIELD = "routedArchives"
 
 ArchiveKey = tuple[float, int]
 
@@ -95,6 +96,11 @@ def baseline_keys(meta: dict[str, Any]) -> set[ArchiveKey]:
     return _key_set(meta, BASELINE_FIELD)
 
 
+def routed_keys(meta: dict[str, Any]) -> set[ArchiveKey]:
+    """已完成 HCI/VDI 分流的远端包集合。"""
+    return _key_set(meta, ROUTED_FIELD)
+
+
 def recorded_identity(ticket_id: str, meta: dict[str, Any]) -> RemoteArchive | None:
     """旧版 meta 里记录的"上次拉到的是哪一版"。
 
@@ -134,13 +140,18 @@ def plan_pending(
       也按手动口径全量回填（盘量代价由运维在窗口期决策）。
     """
     ordered = sorted(archives, key=archive_sort_key)
+    full_backfill = origin == ORIGIN_MANUAL or backfill_legacy
+    routed = routed_keys(meta)
     if not has_final:
+        # VDI-only 工单没有 hci/目录，但已成功分流的归档仍不能每轮重复下载。
+        if not full_backfill and (routed or isinstance(meta.get(MERGED_FIELD), list)):
+            merged = merged_keys(meta) or set()
+            return [archive for archive in ordered if archive_key(archive) not in merged | routed]
         return ordered
 
-    full_backfill = origin == ORIGIN_MANUAL or backfill_legacy
     merged = merged_keys(meta)
     if merged is not None:
-        skip = merged if full_backfill else merged | baseline_keys(meta)
+        skip = merged if full_backfill else merged | baseline_keys(meta) | routed
         pending = [archive for archive in ordered if archive_key(archive) not in skip]
         return pending
 
@@ -183,6 +194,31 @@ def build_merged_records(
             continue
         seen.add(key)
         records.append(record_archive(archive))
+    records.sort(key=lambda item: float(item.get("mtime") or 0))
+    return records
+
+
+def build_routed_records(
+    meta: dict[str, Any],
+    processed: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """保存已分流的 VDI 包及其状态，避免下轮自动巡检重复下载。"""
+    records: list[dict[str, Any]] = []
+    seen: set[ArchiveKey] = set()
+    existing = meta.get(ROUTED_FIELD)
+    if isinstance(existing, list):
+        for record in existing:
+            key = _record_key(record)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            records.append(record)
+    for record in processed:
+        key = _record_key(record)
+        if key is None or key in seen:
+            continue
+        seen.add(key)
+        records.append(record)
     records.sort(key=lambda item: float(item.get("mtime") or 0))
     return records
 
