@@ -8,6 +8,9 @@
   - 工单 Q2026122101095：平台两天采集 zip code:14 打包失败，acli 侧 error 字段
     恒空、打包失败仍写 completed/100%、空转交付日志；同步加固 plugin 入口的
     headers 隔离与配置合并逻辑。
+  - v1.0.3（Q2026122200000 现场实证）：5888 /init_upload 强制要求 sha256 字段，
+    缺失返回 400 sha256_required，导致 P1 直传失败并降级 P2；remote_transfer.py
+    流式计算本地压缩包 sha256 随初始化请求提交。
 
 本脚本把三个修复文件作为 extra_files 覆盖到出厂 log_collect 插件：
   - plugin（入口脚本，显式声明覆盖；桥侧需支持 builtin_override 覆盖 plugin）
@@ -43,10 +46,11 @@ DOMAIN_PATH = REPO_ROOT / "backend" / "case-service" / "app" / "domain" / "acli_
 
 # 现场注册项原 id 由命令行 --plugin-uuid 传入：不同环境出厂 id 不同，禁止硬编码现场值。
 PLUGIN_NAME = "log_collect"
-VERSION = "1.0.2"  # 加固版；register_item.version 变化亦触发节点覆盖
+VERSION = "1.0.3"  # 加固版；register_item.version 变化亦触发节点覆盖
 CHANGE_LOG = (
-    "P1直传鉴权修复 + 打包稳定性与入口加固：remote_transfer.py 传输层透传 -u headers / "
-    "-H 全局头 / basic_auth 到 /init_upload 与 /upload_chunk，401/403 不误报成功、失败原因脱敏写入 upload_error；"
+    "P1直传鉴权修复 + 打包稳定性与入口加固 + 5888 sha256 契约：remote_transfer.py 传输层透传 -u headers / "
+    "-H 全局头 / basic_auth 到 /init_upload 与 /upload_chunk，401/403 不误报成功、失败原因脱敏写入 upload_error，"
+    "upload_init 流式计算压缩包 sha256 随初始化请求提交（修复 400 sha256_required）；"
     "sfd_main.py 写入 upload_error 并保留压缩包，zip 压缩独立捕获 stderr/stdout 尾部写入 error、"
     "压缩前记录源目录体量、打包失败写 failed+error 不再写 completed/100% 并保留源目录、修正空转上传日志；"
     "plugin 入口按 URL 隔离 headers、配置与命令行 headers 按字段合并、日志凭据脱敏。"

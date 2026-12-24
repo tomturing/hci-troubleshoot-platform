@@ -196,3 +196,21 @@
 ### 6. 指定工单号弹框的插件同步时序约束
 
 `LogCollectCaseDialog` 的「确定」顺序调整为：校验工单号格式 → 探测 bridge → `confirmLogCollectCase`（工单落库）→ 建立 SSH 会话。原因是 `connectSSH` 连接稳定后会立即触发 `checkAndSyncAcli()`，按输入工单号向平台申请插件同步票据；若此时新建工单尚未落库，平台 `verify_case_exists` 返回 404，前端 fail-soft 降级为空凭据，`acli_sync` 阶段二（插件收敛）被静默跳过。先建单再连接即可保证取票时工单已存在，新增工单场景下也能正常收敛到本清单的 v1.0.2 规格。由于工单落库时的 `sync-entry` 入口快检发生在 SSH 连接之前（`ssh_verified=false`），登录成功后会补跑一次 `syncLogCollectCaseEntry`，以维持「已登录同目标 HCI 时自动激活唯一生效客户端」的原有语义。
+
+### 7. v1.0.3：补齐 5888 `/init_upload` 的 `sha256` 契约
+
+**现场实证（Q2026122200000）**：dev 平台补配 `p1TicketSecret` 后，P1 票据签发与验签通过，但节点 `remote_transfer.py` 在 `/init_upload` 连续两次收到 `HTTP 400 /init_upload 400 Client Error: BAD REQUEST`，前端提示「直传失败，已自动切到平台中转续传」，最终由 P2 中转归档成功。用同款 P1 票据向 5888 做等价诊断请求，直接拿到响应体 `{"error":"sha256_required"}`；补上 `sha256` 后返回 `409 duplicate_archive`（`reason=sha256_matched`），证明票据与密钥均正确，唯一缺口是初始化请求缺少 `sha256` 字段。
+
+**根因**：5888 `/init_upload` 强制要求 `sha256`（平台 P2 中转 `log_collect_relay_service.py` 已带该字段），而厂商 `remote_transfer.py` 的 `upload_init()` 只提交 `filename` 与 `file_size`。`upload_chunk` 的四个字段两侧一致，无需改动。
+
+**修复（仅 `remote_transfer.py` +13 行，其余两文件与 v1.0.2 逐字节一致）**：新增 `_file_sha256()` 以 1MB 分块流式计算本地压缩包摘要，随 `filename`、`file_size` 一并提交到 `/init_upload`，避免数百 MB 压缩包一次载入内存。
+
+| 文件 | sha256 |
+|---|---|
+| `plugin` | `77778ac502ff06716e1b015eefcdc753f94405a2f5acd6ab5c0457ff89a5db84` |
+| `tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py` | `c47d4c00b098988c338617cbdd04a82fd33fad30d14d8ba052f12b98a4f67191` |
+| `tools/lmt_collect_info/sfd_main.py` | `2446ecde1e9dab89e221a11bc13cc5e52e34bfa4a793d495ba870f12eaa09d4d` |
+
+**页面导入**：编辑已有 `log_collect` 行，将 `version` 升为 `1.0.3`、`change_log` 补入「补齐 5888 /init_upload sha256 契约」，`extra_files` 中仅替换 `remote_transfer.py` 的 content 为 v1.0.3 产物；`plugin` 与 `sfd_main.py` 保持 v1.0.2 内容不变；`plugin_uuid` 仍从目标节点 `manifest.json` 的 `id` 读取。生成脚本 `scripts/gen_log_collect_p1_auth_spec.py` 已同步升版，v1.0.3 产物 `spec_hash=2371c4d9d42ad4308546b205230d083d7289dd2cd40a05f4eb35ef47faf4de71`。
+
+**验收口径**：触发 P1 收集后，节点 `/sf/log/today/acli/plugins/log_collect/collection_log.log` 不再出现 `HTTP 400 /init_upload`，`/init_upload` 直接进入 `/upload_chunk`，归档状态在 5888 上确认成功。
