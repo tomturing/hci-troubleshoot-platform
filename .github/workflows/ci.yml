@@ -1207,6 +1207,7 @@ jobs:
             --set secrets.redisPassword=ci-only \
             --set secrets.jwtSecret=ci-only \
             --set secrets.systemAesKey=ci-only-32-bytes-placeholder-key \
+            --set secrets.supportAuthServiceToken=ci-only \
             >/tmp/hci-platform-weknora-rendered.yaml
 
           if [ ! -s /tmp/hci-platform-weknora-rendered.yaml ]; then

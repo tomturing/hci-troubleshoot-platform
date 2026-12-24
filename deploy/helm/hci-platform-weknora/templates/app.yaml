@@ -217,7 +217,7 @@ spec:
           {{- end }}
         {{- if .Values.supportAuth.enabled }}
         - name: support-auth
-          image: {{ printf "%s%s:%s" .Values.global.imageRegistry .Values.supportAuth.image.repository (required "supportAuth.image.tag is required" .Values.supportAuth.image.tag) | quote }}
+          image: {{ include "weknora.supportAuth.image" . | quote }}
           imagePullPolicy: {{ .Values.supportAuth.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
