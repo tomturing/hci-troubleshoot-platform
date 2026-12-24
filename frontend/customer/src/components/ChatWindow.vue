@@ -94,6 +94,10 @@ function handleQuoteToChat(content: string) {
     /> -->
 
     <!-- 未关闭工单确认对话框 -->
+    <!--
+      append-to-body 必填：终端连接后 App.vue 会用 v-show 隐藏整个 .chat-window，
+      el-dialog 默认就地渲染，遮罩和弹窗会随父级 display:none 一起不可见。
+    -->
     <el-dialog
       v-model="chatStore.showPendingDialog"
       title="发现未关闭的工单"
@@ -101,6 +105,7 @@ function handleQuoteToChat(content: string) {
       :close-on-click-modal="false"
       :close-on-press-escape="false"
       :show-close="false"
+      append-to-body
       align-center
     >
       <div class="pending-dialog-content">
@@ -192,13 +197,18 @@ function handleQuoteToChat(content: string) {
       </div>
     </div>
 
-    <!-- 终端历史回放弹窗：状态放 store，右栏终端与左侧历史工单都能触发 -->
+    <!--
+      终端历史回放弹窗：状态放 store，右栏终端与左侧历史工单都能触发。
+      append-to-body 必填：终端可见时中央会话被 v-show 隐藏，就地渲染的弹窗会跟着消失，
+      表现为点击「终端历史」毫无反应（数据其实已查回）。
+    -->
     <el-dialog
       :model-value="chatStore.showTerminalReplay"
       title="终端历史回放"
       width="80%"
       top="5vh"
       :close-on-click-modal="false"
+      append-to-body
       class="terminal-replay-dialog"
       @close="chatStore.closeTerminalReplay()"
     >
