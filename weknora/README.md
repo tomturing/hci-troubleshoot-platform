@@ -74,6 +74,18 @@ staging 节点已实测可直拉上述六个上游镜像；自建前缀 UI 仍�
 `NEO4J_ENABLE=true`。它不包含上游 Compose 的其他实验性向量库、Dex、SearXNG 或
 Langfuse；这些组件若需要，必须另行做容量和安全评审。
 
+### WeKnora 源码与镜像维护
+
+WeKnora 源码独立维护在 `RoyinRolland/WeKnora` fork 的 `codex/support-connector` 分支，
+主项目只通过镜像版本接入，不把 WeKnora 源码作为主项目 submodule。
+
+Support 连接器版本由 WeKnora GitHub Actions 输出以下 Docker Hub 镜像：
+
+- `weknora-app:v0.9.0-support-<commit>`
+- `weknora-support-auth:v0.9.0-support-<commit>`
+
+主项目环境文件通过 `WEKNORA_APP_IMAGE` 和 `WEKNORA_SUPPORT_AUTH_IMAGE` 固定这两个镜像。
+
 ### 本地 Docker Compose
 
 ```bash

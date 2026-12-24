@@ -152,6 +152,15 @@ spec:
             # Document reader
             - name: DOCREADER_ADDR
               value: {{ printf "%s:50051" (include "weknora.serviceName" (dict "component" "docreader" "context" .)) | quote }}
+            {{- if .Values.supportAuth.enabled }}
+            - name: SUPPORT_AUTH_SOCKET
+              value: /run/support-auth/service.sock
+            - name: SUPPORT_AUTH_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weknora.secretName" . }}
+                  key: SUPPORT_AUTH_SERVICE_TOKEN
+            {{- end }}
             # Processing
             - name: AUTO_RECOVER_DIRTY
               value: {{ .Values.app.env.AUTO_RECOVER_DIRTY | quote }}
@@ -188,6 +197,10 @@ spec:
           volumeMounts:
             - name: data-files
               mountPath: /data/files
+            {{- if .Values.supportAuth.enabled }}
+            - name: support-auth-runtime
+              mountPath: /run/support-auth
+            {{- end }}
             {{- with .Values.app.extraVolumeMounts }}
             # Additional volume mounts
             {{- toYaml . | nindent 12 }}
@@ -202,6 +215,30 @@ spec:
           readinessProbe:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        {{- if .Values.supportAuth.enabled }}
+        - name: support-auth
+          image: {{ printf "%s%s:%s" .Values.global.imageRegistry .Values.supportAuth.image.repository (required "supportAuth.image.tag is required" .Values.supportAuth.image.tag) | quote }}
+          imagePullPolicy: {{ .Values.supportAuth.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+          env:
+            - name: SUPPORT_AUTH_SOCKET
+              value: /run/support-auth/service.sock
+            - name: SUPPORT_AUTH_STATE_DIR
+              value: /data/support-auth
+            - name: SUPPORT_AUTH_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weknora.secretName" . }}
+                  key: SUPPORT_AUTH_SERVICE_TOKEN
+          volumeMounts:
+            - name: support-auth-runtime
+              mountPath: /run/support-auth
+            - name: support-auth-state
+              mountPath: /data/support-auth
+          resources:
+            {{- toYaml .Values.supportAuth.resources | nindent 12 }}
+        {{- end }}
       volumes:
         - name: data-files
           {{- if .Values.dataFiles.persistence.enabled }}
@@ -213,6 +250,17 @@ spec:
         {{- with .Values.app.extraVolumes }}
         # Additional volumes
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.supportAuth.enabled }}
+        - name: support-auth-runtime
+          emptyDir: {}
+        - name: support-auth-state
+          {{- if .Values.supportAuth.statePersistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.supportAuth.statePersistence.existingClaim | default (printf "%s-support-auth" (include "weknora.fullname" .)) }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         {{- end }}
       {{- with .Values.app.nodeSelector }}
       nodeSelector:
