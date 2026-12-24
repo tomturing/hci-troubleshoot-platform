@@ -638,17 +638,22 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 			hostExtra["task_id"] = msg.ExecID
 			evidence.Emit("INFO", "log_collect.host_results", "日志收集逐台明细", traceID, msg.CaseID, msg.NodeIP, cui, hostExtra)
 		}
-		if progress.NodeState == "completed" {
-			// 终态 zip 中央目录探测仍在此处（有 probePath/ArchiveSize 局部变量）；
+		// 终态包含两态：completed（旧插件误报）与 abnormal（P0-2 修复后正确报失败）。
+		// 失败快照补采与终态进程日志都不能只挂在 completed 门里，否则插件修好误报后
+		// 反而拿不到 failure_snapshot 与 zip stderr（Q2026122101095）。
+		if progress.NodeState == logCollectNodeCompleted || progress.NodeState == logCollectNodeAbnormal {
+			// 终态 zip 中央目录探测仍只在 completed 时执行（有 probePath/ArchiveSize 局部变量）；
 			// 进程日志采集统一移到 defer 终态钩子，避免只在成功门触发、失败路径零证据。
 			if evidenceCfg, ok := EvidenceForByCase(msg.ExecID, msg.CaseID); ok {
 				session, evidencePath, evidenceSize := s, probePath, progress.ArchiveSize
-				go func() {
-					evidenceCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-					defer cancel()
-					inspectNodeArchive(evidenceCtx, session, evidenceCfg, evidencePath, evidenceSize)
-				}()
-				// 插件报 completed 但节点上确认无包 = zip 写盘失败（LC-COLLECT-003）的形态。
+				if progress.NodeState == logCollectNodeCompleted {
+					go func() {
+						evidenceCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+						defer cancel()
+						inspectNodeArchive(evidenceCtx, session, evidenceCfg, evidencePath, evidenceSize)
+					}()
+				}
+				// 插件报 completed 或 abnormal 但节点上确认无包 = zip 写盘失败（LC-COLLECT-003）。
 				// 这是磁盘/inode/只读挂载现场唯一的取证窗口：晚于此节点目录会被清理，
 				// 死因将永远停在 ZE_WRITE（Q2026122101095）。异步 + 独立超时 + 每任务只采一次，
 				// 不拖慢进度回包，也不改变主流程结论。
@@ -661,7 +666,11 @@ func HandleLogCollect(b *session.Hub, ws *websocket.Conn, msg models.InMessage, 
 					}()
 				}
 			}
-			collectPhase = processLogPhaseTerminal
+			if progress.NodeState == logCollectNodeAbnormal {
+				collectPhase = processLogPhaseTerminalFail
+			} else {
+				collectPhase = processLogPhaseTerminal
+			}
 		}
 		status := "ok"
 		code := ""

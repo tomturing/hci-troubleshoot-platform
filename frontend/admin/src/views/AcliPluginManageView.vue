@@ -307,8 +307,21 @@ onMounted(() => {
                 覆盖出厂插件需二次确认；客户侧收敛时设备侧会强制备份并在冒烟失败时回滚。
               </div>
             </el-form-item>
-            <el-form-item v-if="form.update_mode === 'builtin_override'" label="现场注册项原 id" required>
-              <el-input v-model="form.plugin_uuid" placeholder="从 HCI plugin_register.json 读取的原 id" />
+            <el-form-item
+              :label="form.update_mode === 'builtin_override' ? '现场注册项原 id' : '插件 UUID'"
+              :required="form.update_mode === 'builtin_override'"
+            >
+              <el-input
+                v-model="form.plugin_uuid"
+                :placeholder="form.update_mode === 'builtin_override' ? '从 HCI plugin_register.json 读取的原 id' : '留空则由后端按插件名生成确定性 UUID'"
+              />
+              <div v-if="form.update_mode === 'builtin_override'" class="field-hint warning">
+                覆盖出厂插件必须沿用现场注册项原 id，平台自动生成的 UUID 会破坏出厂关联。
+              </div>
+              <div v-else class="field-hint">
+                该值参与 spec_hash 计算；跨环境复制规格时须一并携带，否则脚本一致但 spec_hash 不同。
+                <el-button link type="primary" @click="form.plugin_uuid = ''">重置为确定性 UUID（保存时生成）</el-button>
+              </div>
             </el-form-item>
             <el-form-item label="中文标题"><el-input v-model="form.title_zh" /></el-form-item>
             <el-form-item label="英文标题"><el-input v-model="form.title_en" /></el-form-item>
