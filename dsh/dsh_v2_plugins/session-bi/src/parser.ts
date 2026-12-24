@@ -105,8 +105,20 @@ export const SESSION_RECORD_VERSION = 2
 /** 会话运营台账只接收企微群根会话及其同群 successor。 */
 export const WECOM_GROUP_SESSION_PREFIX = 'wecom-v2-group-'
 
+/** 返修转发会话不是真实 Harness Agent 会话，BI 以合成 ID 独立记录。 */
+export const WECOM_REPAIR_SESSION_PREFIX = 'wecom-repair-'
+
 export function isWeComGroupSession(sessionId: string): boolean {
   return sessionId.startsWith(WECOM_GROUP_SESSION_PREFIX)
+}
+
+export function isWeComRepairSession(sessionId: string): boolean {
+  return sessionId.startsWith(WECOM_REPAIR_SESSION_PREFIX)
+}
+
+/** 台账允许留存的会话 ID：日志分析真实群会话与返修合成会话。 */
+export function isRecordedSession(sessionId: string): boolean {
+  return isWeComGroupSession(sessionId) || isWeComRepairSession(sessionId)
 }
 
 export interface TaskEnvelope {

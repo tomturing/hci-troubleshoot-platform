@@ -11,8 +11,11 @@ import {
   baseRecord,
   cloneRecord,
   firstWecomSenderId,
+  isRecordedSession,
   isWeComGroupSession,
   SESSION_RECORD_VERSION,
+  WECOM_GROUP_SESSION_PREFIX,
+  WECOM_REPAIR_SESSION_PREFIX,
   type MutableSessionOpsRecord,
   type SessionRegistration,
   type SessionOpsRecord,
@@ -124,7 +127,7 @@ export class SessionOpsStore {
       if (parsed.version !== 1 || !Array.isArray(parsed.records)) return
       for (const record of parsed.records) {
         if (!isRecord(record)) continue
-        if (!isWeComGroupSession(record.sessionId)) {
+        if (!isRecordedSession(record.sessionId)) {
           this.removed.add(record.sessionId)
           continue
         }
@@ -142,7 +145,7 @@ export class SessionOpsStore {
         if (parsed.version !== 1 || !Array.isArray(parsed.records)) return
         for (const record of parsed.records) {
           if (!isRecord(record)) continue
-          if (!isWeComGroupSession(record.sessionId)) {
+          if (!isRecordedSession(record.sessionId)) {
             this.removed.add(record.sessionId)
             continue
           }
@@ -157,7 +160,7 @@ export class SessionOpsStore {
   }
 
   private getRecord(sessionId: string): MutableSessionOpsRecord | undefined {
-    if (!isWeComGroupSession(sessionId)) return undefined
+    if (!isRecordedSession(sessionId)) return undefined
     const cached = this.records.get(sessionId)
     if (cached) return cached
     const row = this.archive?.prepare('SELECT record_json FROM session_ops WHERE session_id=?').get(sessionId)
@@ -168,7 +171,7 @@ export class SessionOpsStore {
     if (this.archive) {
       for (const row of this.archive.prepare('SELECT session_id,record_json FROM session_ops').iterate()) {
         const id = String(row.session_id)
-        if (!isWeComGroupSession(id)) continue
+        if (!isRecordedSession(id)) continue
         yield this.records.get(id) ?? normalizeRecord(JSON.parse(String(row.record_json)))
       }
     }
@@ -179,7 +182,7 @@ export class SessionOpsStore {
   }
 
   private setRecord(sessionId: string, record: MutableSessionOpsRecord): void {
-    if (!isWeComGroupSession(sessionId)) return
+    if (!isRecordedSession(sessionId)) return
     this.records.set(sessionId, record)
     this.dirty.add(sessionId)
   }
@@ -255,7 +258,7 @@ export class SessionOpsStore {
     status?: 'active' | 'completed' | 'cancelled' | 'error'
     lastError?: string
   }): Promise<SessionOpsRecord | undefined> {
-    if (!isWeComGroupSession(input.sessionId)) return undefined
+    if (!isRecordedSession(input.sessionId)) return undefined
     const now = Date.now()
     const existing = this.getRecord(input.sessionId)
     const record = existing ?? baseRecord(input.sessionId)
@@ -513,7 +516,7 @@ export class SessionOpsStore {
   }
 
   async recordFeedback(sessionId: string, feedback: WeComFeedbackRecord): Promise<SessionOpsRecord> {
-    if (!isWeComGroupSession(sessionId)) throw new Error(`Session not found: ${sessionId}`)
+    if (!isRecordedSession(sessionId)) throw new Error(`Session not found: ${sessionId}`)
     const record = this.getRecord(sessionId) ?? baseRecord(sessionId)
     record.feedbacks = [...record.feedbacks, {
       ...feedback,
@@ -644,7 +647,7 @@ export class SessionOpsStore {
         }
         this.archive.exec('BEGIN IMMEDIATE')
         try {
-          this.archive.exec("DELETE FROM session_ops WHERE session_id NOT LIKE 'wecom-v2-group-%'")
+          this.archive.exec(`DELETE FROM session_ops WHERE session_id NOT LIKE '${WECOM_GROUP_SESSION_PREFIX}%' AND session_id NOT LIKE '${WECOM_REPAIR_SESSION_PREFIX}%'`)
           const save = this.archive.prepare(this.migrating
             ? 'INSERT OR IGNORE INTO session_ops(session_id,record_json) VALUES(?,?)'
             : 'INSERT INTO session_ops(session_id,record_json) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record_json=excluded.record_json')

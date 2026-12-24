@@ -1202,6 +1202,12 @@ async function publishVdiRows(ticketId: string) {
     if (published) {
       ElMessage.success(`已发布 ${published} 个 VDI 压缩包到 ${ticketId}/vdi/`)
       void loadSyncArtifacts()
+      if (vdiImportRows.value.length > 0 && vdiImportRows.value.every(row => row.status === 'published')) {
+        vdiUploadDialogVisible.value = false
+        vdiImportRows.value = []
+        vdiUploadFile.value = null
+        resetVdiUploadState()
+      }
     }
   } finally {
     vdiUploadBusy.value = false
