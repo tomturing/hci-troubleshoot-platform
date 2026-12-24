@@ -87,6 +87,7 @@ def ticket_materials(ticket: Path) -> dict[str, Any]:
                 if isinstance(meta.get("routedArchives"), list) and meta.get("routedArchives")
                 else None
             ),
+            "classificationRequired": meta.get("classificationRequired"),
         },
     }
 

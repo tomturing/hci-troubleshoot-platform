@@ -67,6 +67,41 @@ ANCHORS = {
     "aspace": ("sf/log", "sf/cache", "var/log"),
 }
 
+# 共享路径锚点只能提供候选，以下内容证据用于消除 Linux/macOS 等端类型歧义。
+CONTENT_EVIDENCE = {
+    ("client", "linux"): (
+        (re.compile(r"system\s+type\s*:\s*(?:ubuntu|debian|linux)", re.I), 6, "Linux 系统类型"),
+        (re.compile(r"vdi-linux-client[^\s]*", re.I), 6, "Linux 客户端安装包"),
+        (re.compile(r"os\s*type\s*:\s*(?:ubuntu|debian|linux)", re.I), 6, "Linux 客户端 OS 类型"),
+        (re.compile(r"/usr/local/sangfor/", re.I), 3, "Linux 安装路径"),
+    ),
+    ("client", "mac"): (
+        (re.compile(r"\b(?:macos|mac\s+os|darwin)\b", re.I), 6, "macOS 系统标识"),
+        (re.compile(r"/applications/|\.app(?:/|\\)", re.I), 4, "macOS 应用路径"),
+    ),
+    ("guest", "linux"): (
+        (re.compile(r"\b(?:ubuntu|debian|linux)\b", re.I), 4, "Linux 系统标识"),
+        (re.compile(r"/etc/|/var/log/|/usr/local/", re.I), 2, "Linux 系统路径"),
+    ),
+    ("guest", "windows"): (
+        (re.compile(r"\b(?:windows|win32|win64)\b", re.I), 4, "Windows 系统标识"),
+        (re.compile(r"[a-z]:\\\\|\\\\windows\\\\", re.I), 3, "Windows 路径"),
+    ),
+}
+CONTENT_FILE_NAMES = frozenset(
+    {
+        "vdi_install.log",
+        "sdxc_client.log",
+        "sdxc_agent.log",
+        "csagent.log",
+        "environment/ipconfig.txt",
+        "environment/set.txt",
+        "host/network/ip_addr.txt",
+        "host/network/ifconfig.txt",
+    }
+)
+MAX_CONTENT_EVIDENCE_BYTES = 512 * 1024
+
 
 def _safe_field(value: object, label: str) -> str:
     text = str(value or "").strip()
@@ -185,7 +220,13 @@ def detect_ip_from_filename(filename: str, spec: dict) -> dict[str, object]:
     }
 
 
-def plan_import(paths: list[str], spec: dict, *, allow_missing: bool = False) -> dict:
+def plan_import(
+    paths: list[str],
+    spec: dict,
+    *,
+    allow_missing: bool = False,
+    allow_unmatched_same_instance: bool = False,
+) -> dict:
     """Preview matching paths and compute every archive member's destination."""
     component = spec.get("component")
     if not isinstance(component, str) or component not in COMPONENTS:
@@ -245,7 +286,19 @@ def plan_import(paths: list[str], spec: dict, *, allow_missing: bool = False) ->
             raise ValueError("原包包含非法路径")
         matching = [root for root in roots if parts[: len(root)] == root and len(parts) > len(root)]
         if not matching:
-            raise ValueError(f"包内文件无法关联到已识别实例: {path}")
+            if not (allow_unmatched_same_instance and len(roots) == 1):
+                raise ValueError(f"包内文件无法关联到已识别实例: {path}")
+            root = next(iter(roots))
+            root_name = "/".join(root)
+            groups[root_name]["files"] += 1
+            groups[root_name]["matched"] = sorted(
+                {anchor for candidate_root, anchor in candidates if candidate_root == root}
+            )
+            group_spec = {**spec, **instance_specs.get(root_name, {})}
+            instance = "" if allow_missing else _instance(group_spec)
+            relative = PurePosixPath(*parts)
+            mapping[path] = (PurePosixPath(COMPONENTS[component]) / instance / relative).as_posix()
+            continue
         root = max(matching, key=len)
         root_name = "/".join(root)
         groups[root_name]["files"] += 1
@@ -283,7 +336,13 @@ def _tree_files(root: Path) -> list[str]:
     """列出已安全解压目录中的普通文件相对路径。"""
     files: list[str] = []
     for path in root.rglob("*"):
-        if path.is_file() and not path.is_symlink():
+        if (
+            path.is_file()
+            and not path.is_symlink()
+            and not path.name.lower().endswith(
+                (".zip", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar")
+            )
+        ):
             files.append(path.relative_to(root).as_posix())
     return sorted(files)
 
@@ -292,6 +351,8 @@ def _tree_ip_candidates(root: Path, paths: list[str]) -> list[str]:
     """从路径和常见环境文件提取可用于实例归置的 IPv4。"""
     candidates: list[str] = []
     for path in paths:
+        if path.lower().endswith((".zip", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")):
+            continue
         candidates.extend(IPV4_PATTERN.findall(path))
     for path in paths:
         normalized = path.lower()
@@ -355,6 +416,50 @@ def _component_candidates(paths: list[str]) -> list[tuple[str, str | None, set[t
         return []
     best = max(item[0] for item in scored)
     return [(component, os_type, roots) for score, component, os_type, roots in scored if score == best]
+
+
+def _read_content_evidence(root: Path, paths: list[str], roots: set[tuple[str, ...]]) -> str:
+    """读取候选实例下的少量标识文件，供端类型确定性打分。"""
+    chunks: list[str] = []
+    for path in paths:
+        parts = PurePosixPath(path).parts
+        if not any(parts[: len(candidate)] == candidate for candidate in roots):
+            continue
+        normalized = path.replace("\\", "/").lower()
+        if not any(normalized.endswith(name) for name in CONTENT_FILE_NAMES):
+            continue
+        try:
+            raw = (root / path).read_bytes()[:MAX_CONTENT_EVIDENCE_BYTES]
+        except OSError:
+            continue
+        chunks.append(raw.decode("utf-8", errors="ignore") or raw.decode("utf-16", errors="ignore"))
+    return "\n".join(chunks)
+
+
+def _refine_candidates_by_content(
+    root: Path,
+    paths: list[str],
+    candidates: list[tuple[str, str | None, set[tuple[str, ...]]]],
+) -> tuple[list[tuple[str, str | None, set[tuple[str, ...]]]], list[str]]:
+    """用日志内的 OS 证据消除共享路径锚点造成的候选歧义。"""
+    if len(candidates) <= 1:
+        return candidates, []
+    scored: list[tuple[int, str, str | None, set[tuple[str, ...]], list[str]]] = []
+    for component, os_type, roots in candidates:
+        content = _read_content_evidence(root, paths, roots)
+        score = 0
+        evidence: list[str] = []
+        for pattern, weight, label in CONTENT_EVIDENCE.get((component, os_type), ()):
+            if pattern.search(content):
+                score += weight
+                evidence.append(label)
+        scored.append((score, component, os_type, roots, evidence))
+    best = max(item[0] for item in scored)
+    winners = [item for item in scored if item[0] == best]
+    if best <= 0 or len(winners) != 1:
+        return candidates, []
+    _, component, os_type, roots, evidence = winners[0]
+    return [(component, os_type, roots)], evidence
 
 
 def classify_extracted_tree(root: Path) -> dict:
@@ -427,6 +532,9 @@ def classify_extracted_tree(root: Path) -> dict:
         # 历史 HCI 归档可能没有采集清单，只含普通日志文件；没有任何
         # VDI 特征时沿用既有 HCI 合并行为，避免升级后阻断存量同步。
         return {"kind": "hci", "files": len(paths)}
+    content_evidence: list[str] = []
+    if len(candidates) > 1:
+        candidates, content_evidence = _refine_candidates_by_content(root, paths, candidates)
     if len(candidates) != 1:
         return {
             "kind": "vdi",
@@ -436,6 +544,7 @@ def classify_extracted_tree(root: Path) -> dict:
             "candidates": [
                 {"component": c, "os": o, "roots": ["/".join(r) for r in roots]} for c, o, roots in candidates
             ],
+            "classificationEvidence": content_evidence,
         }
     component, os_type, roots = candidates[0]
     if component == "other":
@@ -470,7 +579,7 @@ def classify_extracted_tree(root: Path) -> dict:
         }
     spec = {"component": component, "os": os_type, "instances": instance_specs}
     try:
-        plan = plan_import(paths, spec)
+        plan = plan_import(paths, spec, allow_unmatched_same_instance=True)
     except ValueError as exc:
         return {
             "kind": "vdi",
@@ -491,4 +600,23 @@ def classify_extracted_tree(root: Path) -> dict:
         "mapping": plan["mapping"],
         "files": plan["files"],
         "matched": plan["matched"],
+        "classificationEvidence": content_evidence,
+    }
+
+
+def classify_with_import_spec(root: Path, spec: dict) -> dict:
+    """使用人工补充的组件、端类型和实例信息生成可发布映射。"""
+    paths = _tree_files(root)
+    plan = plan_import(paths, spec, allow_unmatched_same_instance=True)
+    return {
+        "kind": "vdi",
+        "mode": "raw",
+        "status": "ready",
+        "component": spec.get("component"),
+        "os": spec.get("os"),
+        "importSpec": spec,
+        "mapping": plan["mapping"],
+        "files": plan["files"],
+        "matched": plan["matched"],
+        "classificationEvidence": ["人工补充组件、端类型和实例信息"],
     }

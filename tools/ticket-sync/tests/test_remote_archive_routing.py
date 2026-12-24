@@ -8,7 +8,7 @@ from pathlib import Path
 
 from app.fetcher import RemoteArchive
 from app.merge import plan_pending
-from app.vdi_import import classify_extracted_tree
+from app.vdi_import import classify_extracted_tree, classify_with_import_spec
 from app.vdi_upload import publish_extracted_vdi
 
 TICKET = "Q2026122400123"
@@ -50,6 +50,43 @@ class RemoteArchiveRoutingTest(unittest.TestCase):
             result = classify_extracted_tree(root)
         self.assertEqual(result["status"], "ready")
         self.assertIn("windows_10.0.0.21", next(iter(result["mapping"].values())))
+
+    def test_shared_netstatus_anchor_uses_linux_content_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "sdxc_client"
+            (base / "NetStatus" / "10.191.253.10").mkdir(parents=True)
+            (base / "NetStatus" / "10.191.253.10" / "2026-12-24").write_text("net", encoding="utf-8")
+            (base / "vdi_install.log").write_text(
+                "system type : ubuntu\nvdi-linux-client-amd64-ubuntu-5.9.8.2006-full.deb\n",
+                encoding="utf-8",
+            )
+            (base / "root_local").mkdir()
+            (base / "root_local" / "sdxc_client.log").write_text("osType: ubuntu", encoding="utf-8")
+            (root / "vdiclient" / "vdi_session").mkdir(parents=True)
+            (root / "vdiclient" / "vdi_session" / "session.log").write_text("session", encoding="utf-8")
+            result = classify_extracted_tree(root)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["os"], "linux")
+        self.assertEqual(result["importSpec"]["instances"]["sdxc_client"]["ip"], "10.191.253.10")
+        self.assertIn("Linux 系统类型", result["classificationEvidence"])
+        self.assertTrue(any("vdiclient/vdi_session/session.log" in path for path in result["mapping"]))
+
+    def test_manual_spec_can_resolve_a_failed_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bundle" / "NetStatus").mkdir(parents=True)
+            (root / "bundle" / "NetStatus" / "client.log").write_text("net", encoding="utf-8")
+            result = classify_with_import_spec(
+                root,
+                {
+                    "component": "client",
+                    "os": "linux",
+                    "instances": {"bundle": {"ip": "10.0.0.9"}},
+                },
+            )
+        self.assertEqual(result["status"], "ready")
+        self.assertIn("linux_10.0.0.9", next(iter(result["mapping"].values())))
 
     def test_ambiguous_vdi_anchor_requires_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
