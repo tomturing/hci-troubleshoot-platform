@@ -303,8 +303,9 @@ func TestFailureSnapshotCommandCollectsDiskInodeAndMount(t *testing.T) {
 }
 
 // 补采触发条件必须把"未知"与"无包"分开：探测失败（nil）不是打包失败，
-// 包在盘上（true）更不是。只有 completed + 明确无包才取证，避免把正常任务
-// 和探测异常都当失败现场上报（对抗性审查：误报会淹没真正的死因证据）。
+// 包在盘上（true）更不是。completed（旧插件误报）与 abnormal（P0-2 修复后
+// 正确报失败）只要确认无包都要取证：否则插件不误报之后反而拿不到现场快照，
+// failure_snapshot 与 stderr 互证链断裂（对抗性审查：误报会淹没真正死因）。
 func TestShouldReportZipFailureSnapshot(t *testing.T) {
 	yes, no := true, false
 	cases := []struct {
@@ -317,7 +318,10 @@ func TestShouldReportZipFailureSnapshot(t *testing.T) {
 		{"completed但探测未知", "completed", nil, false},
 		{"completed且包在盘上", "completed", &yes, false},
 		{"completed且确认无包", "completed", &no, true},
-		{"failed态由既有失败快照负责", "failed", &no, false},
+		{"abnormal但探测未知", "abnormal", nil, false},
+		{"abnormal且包在盘上", "abnormal", &yes, false},
+		{"abnormal且确认无包", "abnormal", &no, true},
+		{"未知态不触发", "unknown", &no, false},
 	}
 	for _, item := range cases {
 		t.Run(item.name, func(t *testing.T) {
