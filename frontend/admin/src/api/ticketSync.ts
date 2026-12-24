@@ -331,6 +331,7 @@ const ERROR_TEXT: Record<string, string> = {
   'ssh-failed': '无法连接日志源服务器',
   'extract-failed': '解压失败，请查看服务日志',
   'non-log-payload': '该工单包不是日志包（仅含转储文件），已跳过',
+  'vdi-classification-required': '归档内容无法自动归类，请确认 HCI/VDI 类型并补充组件、端类型或实例信息后重试',
 }
 
 /** 固定文案的"结论主体"：去掉尾部的括号补充，只留一句话的主干。 */

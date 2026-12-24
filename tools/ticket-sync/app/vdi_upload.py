@@ -1,4 +1,4 @@
-"""本机受控合入 VDI 日志。调用方负责把现场资料传到本机后执行此命令。"""
+"""受控合入 VDI 日志，支持人工目录、VDI 压缩包和 ticket-sync 已解压批次。"""
 
 from __future__ import annotations
 
@@ -237,6 +237,149 @@ def upload_archive(
             if import_spec:
                 receipt["importSpec"] = import_spec
                 receipt["sourcePaths"] = plan["mapping"]
+            manifest = stage / MANIFEST_NAME
+            manifest_tmp = stage / f"{MANIFEST_NAME}.{uuid4().hex}.tmp"
+            manifest_tmp.write_text(json.dumps([*batches, receipt], ensure_ascii=False), encoding="utf-8")
+            os.replace(manifest_tmp, manifest)
+            summary = stage / SUMMARY_NAME
+            summary_tmp = stage / f"{SUMMARY_NAME}.{uuid4().hex}.tmp"
+            summary_tmp.write_text(
+                json.dumps(
+                    {
+                        "batchCount": len(batches) + 1,
+                        "latestBatch": {key: value for key, value in receipt.items() if key != "files"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(summary_tmp, summary)
+            publish(stage, vdi)
+            return receipt
+        finally:
+            cleanup_workspace(stage)
+
+
+def publish_extracted_vdi(
+    root: Path,
+    ticket_id: str,
+    source: Path,
+    mapping: dict[str, str],
+    *,
+    source_name: str,
+    batch_id: str,
+    classification: dict | None = None,
+    min_free_bytes: int = 0,
+) -> dict:
+    """把已由 ticket-sync 安全解压的 VDI 文件原子合入 ``工单/vdi``。
+
+    远端工单归档可能使用 ZipCrypto 或多层 tar，不能再次交给标准库按压缩包读取；
+    此入口复用 extractor 已完成的路径安全检查，只处理解压后的普通文件。
+    """
+    validate_ticket_id(ticket_id)
+    if not batch_id or any(
+        char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for char in batch_id
+    ):
+        raise ValueError("批次号只能含字母、数字、下划线和连字符")
+    if not mapping:
+        raise ValueError("VDI 归档没有可发布的文件")
+    source = source.resolve()
+    if not source.is_dir() or source.is_symlink():
+        raise ValueError("VDI 解压目录无效")
+    normalized: dict[str, Path] = {}
+    source_by_target: dict[str, str] = {}
+    for source_name_key, target_name in mapping.items():
+        source_rel = PurePosixPath(source_name_key)
+        target_rel = PurePosixPath(target_name)
+        if (
+            source_rel.is_absolute()
+            or target_rel.is_absolute()
+            or ".." in source_rel.parts
+            or ".." in target_rel.parts
+        ):
+            raise ValueError("VDI 归置路径非法")
+        source_file = source.joinpath(*source_rel.parts)
+        if not source_file.is_file() or source_file.is_symlink():
+            raise ValueError(f"VDI 归置源文件不存在: {source_name_key}")
+        target_key = target_rel.as_posix()
+        if target_key.startswith(".") or target_key in normalized:
+            raise ValueError("VDI 归置后出现重复或保留路径")
+        normalized[target_key] = source_file
+        source_by_target[target_key] = source_rel.as_posix()
+
+    root = root.resolve()
+    ticket = root / ticket_id
+    vdi = ticket / "vdi"
+    staging_root = root / ".tmp" / ".vdi-staging"
+    lock_root = root / ".tmp" / ".vdi-locks"
+    staging_root.mkdir(parents=True, exist_ok=True)
+    lock_root.mkdir(parents=True, exist_ok=True)
+    with (lock_root / f"{ticket_id}.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ticket.mkdir(parents=True, exist_ok=True)
+        recover_publish(vdi)
+        batches = _manifest(vdi) if vdi.is_dir() else []
+        existing = next((batch for batch in batches if batch.get("batchId") == batch_id), None)
+        if existing is not None:
+            # 进程可能在 VDI 原子切换完成后、写入 routedArchives 前退出；
+            # 同一远端包再次处理时返回既有回执，避免重复覆盖或把幂等恢复误报为失败。
+            return existing
+        stage = Path(tempfile.mkdtemp(prefix=f"{ticket_id}-", dir=staging_root))
+        try:
+            clone_tree(vdi, stage)
+            files: list[dict] = []
+            total_bytes = 0
+            for target_name, source_file in sorted(normalized.items()):
+                size = source_file.stat().st_size
+                if shutil.disk_usage(root).free - size < min_free_bytes:
+                    raise OSError("VDI 归档发布已触及本机磁盘安全水位")
+                target = stage / target_name
+                if target.exists() or target.is_symlink():
+                    legacy = stage / ".batches" / "_legacy" / target_name
+                    if not legacy.exists():
+                        legacy.parent.mkdir(parents=True, exist_ok=True)
+                        if target.is_file() and not target.is_symlink():
+                            os.link(target, legacy)
+                        else:
+                            raise ValueError(f"VDI 目标路径不是普通文件: {target_name}")
+                    target.unlink()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_name(f".{target.name}.{uuid4().hex}.uploading")
+                digest = hashlib.sha256()
+                with source_file.open("rb") as reader, temporary.open("wb") as writer:
+                    while block := reader.read(1024 * 1024):
+                        writer.write(block)
+                        digest.update(block)
+                os.replace(temporary, target)
+                size = target.stat().st_size
+                total_bytes += size
+                snapshot = stage / ".batches" / batch_id / target_name
+                snapshot.parent.mkdir(parents=True, exist_ok=True)
+                os.link(target, snapshot)
+                files.append(
+                    {
+                        "path": target_name,
+                        "sourcePath": source_by_target[target_name],
+                        "snapshotPath": f".batches/{batch_id}/{target_name}",
+                        "bytes": size,
+                        "sha256": digest.hexdigest(),
+                    }
+                )
+            receipt = {
+                "batchId": batch_id,
+                "component": (classification or {}).get("component", "remote-archive"),
+                "sourceName": source_name,
+                "sourceArchive": source_name,
+                "uploadedAt": datetime.now(UTC).isoformat(),
+                "fileCount": len(files),
+                "bytes": total_bytes,
+                "files": files,
+                "classification": {
+                    key: value
+                    for key, value in (classification or {}).items()
+                    if key not in {"mapping", "importSpec"}
+                },
+            }
             manifest = stage / MANIFEST_NAME
             manifest_tmp = stage / f"{MANIFEST_NAME}.{uuid4().hex}.tmp"
             manifest_tmp.write_text(json.dumps([*batches, receipt], ensure_ascii=False), encoding="utf-8")

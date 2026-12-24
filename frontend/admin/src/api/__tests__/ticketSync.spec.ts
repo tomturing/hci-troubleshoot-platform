@@ -62,6 +62,12 @@ describe('errorText', () => {
     expect(errorText('new-code', '服务端说明')).toBe('服务端说明')
     expect(errorText(null, '')).toBe('同步失败，请稍后重试')
   })
+
+  it('VDI 内容无法唯一归类时提示补充实例信息', () => {
+    expect(errorText('vdi-classification-required')).toBe(
+      '归档内容无法自动归类，请确认 HCI/VDI 类型并补充组件、端类型或实例信息后重试',
+    )
+  })
 })
 
 describe('formatVdiUploadFailure', () => {
