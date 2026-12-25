@@ -168,3 +168,25 @@ class TestSanitizeErrorMessage:
         _, detail = sanitize_error_message(error)
 
         assert "CustomTimeoutError" in detail
+
+
+class TestAIStreamErrorClientScrub:
+    """SSE 下发给浏览器的错误不得带内部 Pod 地址与凭据片段。"""
+
+    def test_scrubs_internal_url_and_credentials_in_detail(self):
+        error = AIStreamError(
+            code=ErrorCode.AI_UPSTREAM_ERROR,
+            message="AI 服务请求参数错误：Bearer sk-abcdefghijklmnop",
+            detail=(
+                "status=401, type=auth, message=Authorization: Bearer sk-abcdefghijklmnop "
+                "AKIAIOSFODNN7EXAMPLE -----BEGIN PRIVATE KEY-----, "
+                "url=http://10.244.1.23:8000/v1/chat/completions " + "x" * 300
+            ),
+        )
+        data = json.loads(error.to_sse_data())
+        for forbidden in ("10.244.1.23", "sk-abcdefghijklmnop", "AKIAIOSFODNN7EXAMPLE", "BEGIN PRIVATE KEY", "http://"):
+            assert forbidden not in data["detail"]
+            assert forbidden not in data["message"]
+        assert "[URL]" in data["detail"]
+        assert "[REDACTED]" in data["detail"]
+        assert len(data["detail"]) <= 210

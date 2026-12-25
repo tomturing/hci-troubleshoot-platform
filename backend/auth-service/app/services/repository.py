@@ -171,9 +171,29 @@ async def authenticate_by_password(
 
         # 密码校验
         if not verify_password(row["secret"], password):
+            # 同一条 UPDATE 原子完成累加与阈值锁定，避免并发下计数已满却未上锁；
+            # 触发锁定时清零计数，保证锁到期后重新按连续失败次数计数（而非一次错即再锁）。
             await session.execute(
-                text("UPDATE user_credential SET failed_attempts = failed_attempts + 1 WHERE credential_id = :cid"),
-                {"cid": row["credential_id"]},
+                text(
+                    """
+                    UPDATE user_credential
+                       SET failed_attempts = CASE
+                               WHEN failed_attempts + 1 >= :max_attempts THEN 0
+                               ELSE failed_attempts + 1
+                           END,
+                           locked_until = CASE
+                               WHEN failed_attempts + 1 >= :max_attempts
+                               THEN now() + make_interval(mins => :lock_minutes)
+                               ELSE locked_until
+                           END
+                     WHERE credential_id = :cid
+                    """
+                ),
+                {
+                    "cid": row["credential_id"],
+                    "max_attempts": settings.LOGIN_MAX_FAILED_ATTEMPTS,
+                    "lock_minutes": settings.LOGIN_LOCK_MINUTES,
+                },
             )
             await _write_audit(
                 session,

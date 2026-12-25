@@ -10,9 +10,11 @@ from fastapi.responses import JSONResponse
 from shared.observability.logger import get_logger
 
 from app.config import settings
-from app.security.gateway_auth import require_user
+from app.security.gateway_auth import require_admin
 
-router = APIRouter(prefix="/api/audit-logs", tags=["audit"])
+# 审计日志包含全平台工单号、完整对话与工具参数，属跨客户管理数据：
+# 必须收口到管理员身份（4443 匿名自动签发的 client_id 不得读取）。
+router = APIRouter(prefix="/api/audit-logs", tags=["audit"], dependencies=[Depends(require_admin)])
 
 CONVERSATION_SERVICE_URL = settings.CONVERSATION_SERVICE_URL
 logger = get_logger("gateway-audit")
@@ -45,16 +47,16 @@ async def proxy_request(
 
 
 @router.get("")
-async def list_audit_logs(request: Request, _: str = Depends(require_user)):
-    """查询工具调用审计日志（要求服务端签发身份，审计数据不对匿名开放）"""
+async def list_audit_logs(request: Request):
+    """查询工具调用审计日志（router 级 require_admin 收口，仅管理员可读）"""
     params = dict(request.query_params)
     response = await proxy_request("GET", "", params=params)
     return JSONResponse(content=response.json(), status_code=response.status_code)
 
 
 @router.get("/prompts")
-async def list_prompt_audit_logs(request: Request, _: str = Depends(require_user)):
-    """查询 Prompt 审计日志（要求服务端签发身份）"""
+async def list_prompt_audit_logs(request: Request):
+    """查询 Prompt 审计日志（router 级 require_admin 收口，仅管理员可读）"""
     params = dict(request.query_params)
     response = await proxy_request("GET", "/prompts", params=params)
     return JSONResponse(content=response.json(), status_code=response.status_code)

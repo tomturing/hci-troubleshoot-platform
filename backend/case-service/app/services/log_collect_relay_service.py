@@ -533,6 +533,9 @@ class LogCollectRelayService:
                 select(LogCollectTask.task_id)
                 .where(
                     LogCollectTask.archive_path.isnot(None),
+                    # 只接管经过落库字节自证（object_size > 0）的成品，空壳/未合并任务不进代传
+                    LogCollectTask.object_key.isnot(None),
+                    LogCollectTask.object_size > 0,
                     LogCollectTask.relay_status != "success",
                     or_(
                         LogCollectTask.relay_status == "pending",

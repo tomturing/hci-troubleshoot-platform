@@ -30,6 +30,7 @@ def make_task(created_by: str = "client-a") -> SimpleNamespace:
         origin_node_ip="10.0.0.1",
         ips=["10.0.0.2"],
         archive_path="/sf/secret/x.zip",
+        trace_id="tr-test",
     )
 
 
@@ -146,3 +147,36 @@ async def test_create_task_scans_unmodified_default_scenario_scripts():
         {"action": "script", "path": "asyscol.py", "interpreter": "python"}
     ]
     service.create_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_task_registers_client_without_taking_over_active():
+    """建任务只登记客户端，不得借建任务抢占已有 active_client。
+
+    换浏览器/换设备的接管必须走 /takeover 的 SSH 验真路径；首绑仍由
+    upsert_client 在尚无活跃端时自动完成，不影响首次采集。
+    """
+
+    # 用 BaseException 子类中断流程，避免被路由的 except Exception 吞掉
+    class _StopBeforeDatabase(BaseException):
+        pass
+
+    upsert = AsyncMock(side_effect=_StopBeforeDatabase)
+    service = SimpleNamespace(
+        repository=SimpleNamespace(session=AsyncMock()),
+        create_task=AsyncMock(return_value=make_task(created_by="client-b")),
+    )
+
+    with patch("app.routes.log_collect.verify_case_exists", new=AsyncMock()), patch(
+        "app.routes.log_collect.LogCollectDefaultScenarioService"
+    ) as fake_manifest, patch("app.routes.log_collect.LogCollectScriptService") as fake_script, patch(
+        "app.routes.log_collect.LogCollectReconcileService.upsert_client", new=upsert
+    ):
+        fake_manifest.return_value.build_spc_files = AsyncMock(return_value=[])
+        fake_manifest.return_value.effective_items = AsyncMock(return_value=[])
+        fake_script.return_value.build_script_files = AsyncMock(return_value=[])
+        with pytest.raises(_StopBeforeDatabase):
+            await create_task(make_payload(), client_id="client-b", service=service)
+
+    assert upsert.await_args.kwargs["make_active"] is False
+    assert upsert.await_args.kwargs["reason"] == "task_created"

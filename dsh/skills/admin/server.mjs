@@ -79,8 +79,14 @@ function assertVersion(version) {
   }
 }
 
-/** 把用户给的相对路径收敛到技能目录内，拒绝穿越、绝对路径与隐藏临时文件。 */
-function safeJoin(root, relative) {
+/**
+ * 把用户给的相对路径收敛到技能目录内：词法归一化 + 真实路径校验。
+ *
+ * 为什么不能只做 path.resolve + startsWith：词法归一不解析符号链接，
+ * 技能目录内若有 `sub -> /etc`，`sub/passwd` 前缀校验会通过而实际读写落到根外。
+ * 目标不存在时校验其父目录的真实位置，并拒绝目标本身是符号链接。
+ */
+async function safeJoin(root, relative) {
   if (typeof relative !== 'string' || relative.length === 0) {
     throw new HttpError(400, 'invalid_path', '文件路径不能为空')
   }
@@ -92,8 +98,34 @@ function safeJoin(root, relative) {
     throw new HttpError(400, 'invalid_path', '文件路径不能包含隐藏或空目录')
   }
   const absolute = path.resolve(root, normalized)
-  const prefix = `${path.resolve(root)}${path.sep}`
-  if (!absolute.startsWith(prefix)) {
+  const realRoot = await fsp.realpath(root)
+  let realTarget
+  try {
+    const info = await fsp.lstat(absolute)
+    if (info.isSymbolicLink()) {
+      throw new HttpError(400, 'invalid_path', '文件路径不能是符号链接')
+    }
+    realTarget = await fsp.realpath(absolute)
+  } catch (err) {
+    if (err instanceof HttpError) throw err
+    if (err.code !== 'ENOENT') throw err
+    // 新建多层目录文件时祖先目录可能尚不存在：向上找到最近存在的目录做真实路径校验，
+    // 该祖先若经由符号链接指向根外，仍会被下方前缀校验拦住。
+    let parent = path.dirname(absolute)
+    while (true) {
+      try {
+        realTarget = await fsp.realpath(parent)
+        break
+      } catch (parentErr) {
+        if (parentErr.code !== 'ENOENT') throw parentErr
+        const next = path.dirname(parent)
+        if (next === parent) throw parentErr
+        parent = next
+      }
+    }
+  }
+  const prefix = `${realRoot}${path.sep}`
+  if (realTarget !== realRoot && !realTarget.startsWith(prefix)) {
     throw new HttpError(400, 'invalid_path', '文件路径越界')
   }
   return absolute
@@ -617,7 +649,7 @@ async function route(request, response) {
     assertVersion(version)
     const versionDir = path.join(storePaths(name).versions, version)
     if (!(await pathExists(versionDir))) throw new HttpError(404, 'version_not_found', `版本不存在：${version}`)
-    const absolute = safeJoin(versionDir, url.searchParams.get('path') || '')
+    const absolute = await safeJoin(versionDir, url.searchParams.get('path') || '')
     let stat
     try {
       stat = await fsp.stat(absolute)
@@ -654,14 +686,16 @@ async function route(request, response) {
       if (!(await pathExists(skillDir))) {
         throw new HttpError(404, 'skill_absent', `技能 ${name} 尚未播种，无法编辑；请先启用播种`)
       }
-      const absolute = safeJoin(skillDir, relative)
+      const absolute = await safeJoin(skillDir, relative)
       let existingMode = 0o644
       try {
         existingMode = (await fsp.stat(absolute)).mode & 0o777
       } catch {
         existingMode = content.startsWith('#!') || relative.endsWith('.sh') ? 0o755 : 0o644
       }
-      if (relative === 'SKILL.md') {
+      // 与 safeJoin 使用同一归一化口径，防 ./SKILL.md、x/../SKILL.md 绕过 frontmatter 校验
+      const guardPath = path.posix.normalize(relative.replaceAll('\\', '/'))
+      if (guardPath === 'SKILL.md') {
         const parsed = parseFrontmatter(content)
         if (!parsed.name || parsed.name !== name) {
           throw new HttpError(400, 'invalid_frontmatter', `SKILL.md 的 name 必须等于目录名 ${name}`)
@@ -708,7 +742,9 @@ async function route(request, response) {
     requireWritable(name)
     const relative = url.searchParams.get('path') || ''
     // SKILL.md 是 DSH 发现技能的唯一入口，删除等于让技能消失；只能编辑内容。
-    if (relative === 'SKILL.md') {
+    // 必须按 safeJoin 的同一口径归一化后再比较，否则 ./SKILL.md、x/../SKILL.md 可绕过保护。
+    const guardPath = path.posix.normalize(relative.replaceAll('\\', '/'))
+    if (guardPath === 'SKILL.md') {
       throw new HttpError(409, 'skill_md_protected', 'SKILL.md 是技能入口文件，不能删除，请编辑内容')
     }
     const skillDir = path.join(SKILLS_DIR, name)
@@ -718,7 +754,7 @@ async function route(request, response) {
     await ensureStore(name)
 
     const deleted = await withLock(name, async () => {
-      const absolute = safeJoin(skillDir, relative)
+      const absolute = await safeJoin(skillDir, relative)
       let stat
       try {
         stat = await fsp.stat(absolute)

@@ -229,8 +229,42 @@ test('新建多层目录文件会生成版本，删除后清理空目录并再�
   assert.ok(detail.body.versionsDetail.some((item) => item.version === removed.body.deletedVersion))
 })
 
-test('SKILL.md 作为技能入口不能删除', async () => {
-  const removed = await call(server.base, 'DELETE', '/skills/ai-troubleshoot/file?path=SKILL.md')
-  assert.equal(removed.status, 409)
-  assert.equal(removed.body.code, 'skill_md_protected')
+test('SKILL.md 作为技能入口不能删除（含归一化变体）', async () => {
+  for (const variant of ['SKILL.md', './SKILL.md', 'x/../SKILL.md', '././SKILL.md']) {
+    const removed = await call(
+      server.base,
+      'DELETE',
+      `/skills/ai-troubleshoot/file?path=${encodeURIComponent(variant)}`,
+    )
+    assert.equal(removed.status, 409, `删除变体 ${variant} 应被保护`)
+    assert.equal(removed.body.code, 'skill_md_protected')
+  }
+  await assert.doesNotReject(fs.access(path.join(home, 'skills', 'ai-troubleshoot', 'SKILL.md')))
+})
+
+test('技能目录内符号链接不得越界读写删', async () => {
+  const outside = path.join(workdir, 'outside')
+  await fs.mkdir(outside, { recursive: true })
+  const secret = path.join(outside, 'secret.txt')
+  await fs.writeFile(secret, 'original', 'utf8')
+  const link = path.join(home, 'skills', 'ai-troubleshoot', 'escape-link')
+  await fs.symlink(outside, link, 'dir')
+  try {
+    const saved = await call(server.base, 'PUT', '/skills/ai-troubleshoot/file', {
+      path: 'escape-link/secret.txt',
+      content: 'overwritten',
+    })
+    assert.equal(saved.status, 400)
+    assert.equal(await fs.readFile(secret, 'utf8'), 'original')
+
+    const removed = await call(
+      server.base,
+      'DELETE',
+      `/skills/ai-troubleshoot/file?path=${encodeURIComponent('escape-link/secret.txt')}`,
+    )
+    assert.equal(removed.status, 400)
+    await assert.doesNotReject(fs.access(secret))
+  } finally {
+    await fs.rm(link, { force: true })
+  }
 })

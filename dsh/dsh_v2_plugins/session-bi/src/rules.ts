@@ -225,7 +225,9 @@ export class RulePackageStore implements SessionOpsRuntime {
     for (const [relativePath, content] of entries) {
       if (!isAllowedRulePath(relativePath)) continue
       const storedPath = isReferenceFile(relativePath) ? `assets/${relativePath}` : relativePath
-      const targetPath = join(target, storedPath)
+      const targetPath = resolve(target, storedPath)
+      // ZIP Slip 第二道闸：白名单只做字符串前缀判断，必须在解析后确认落点仍在包目录内。
+      if (!isContainedPath(target, targetPath)) continue
       await mkdir(resolve(targetPath, '..'), { recursive: true })
       await writeFile(targetPath, content)
       if (storedPath === 'AGENTS.md' || storedPath.startsWith('workflows/') || storedPath.startsWith('knowledge/')) copiedRules = true
@@ -384,6 +386,19 @@ export class RulePackageStore implements SessionOpsRuntime {
   }
 }
 
+/** 判断 candidate 解析后是否严格位于 rootDir 之内（resolve + relative，而非字符串前缀）。 */
+function isContainedPath(rootDir: string, candidate: string): boolean {
+  const root = resolve(rootDir)
+  const absolute = resolve(root, candidate)
+  const rel = relative(root, absolute)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+/** 条目名不得含 .. 段或绝对路径：ZIP Slip 第一道闸。 */
+function hasParentSegment(relativePath: string): boolean {
+  return relativePath.split('/').some(segment => segment === '..') || isAbsolute(relativePath)
+}
+
 function unzipRuleArchive(zipBytes: Uint8Array): Map<string, Uint8Array> {
   const entries = unzipSync(zipBytes)
   const files = Object.entries(entries).filter(([name, content]) => name && content.length > 0)
@@ -394,7 +409,9 @@ function unzipRuleArchive(zipBytes: Uint8Array): Map<string, Uint8Array> {
   for (const [name, content] of files) {
     const clean = name.replaceAll('\\', '/').replace(/^\.\//u, '')
     const relativePath = root !== undefined && clean.startsWith(`${root}/`) ? clean.slice(root.length + 1) : clean
-    if (relativePath && !relativePath.endsWith('/')) normalized.set(relativePath, content)
+    if (!relativePath || relativePath.endsWith('/')) continue
+    if (hasParentSegment(relativePath)) continue
+    normalized.set(relativePath, content)
   }
   return normalized
 }

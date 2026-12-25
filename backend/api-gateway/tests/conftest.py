@@ -36,3 +36,13 @@ def mock_redis(monkeypatch):
 
     monkeypatch.setattr("shared.database.redis.RedisManager.connect", fake_connect)
     monkeypatch.setattr("shared.database.redis.RedisManager.close", fake_close)
+
+
+@pytest.fixture(autouse=True)
+def allow_shared_token_admin_in_unit_tests(monkeypatch):
+    """单测保持共享令牌兼容模式（生产默认 AUTHN_ENFORCE_ADMIN=True）。
+
+    既有鉴权测试用 settings.INTERNAL_API_TOKEN 模拟 admin 请求；开关默认值
+    本身由专门用例显式 patch 验证，避免掩盖 fail-close 默认值。
+    """
+    monkeypatch.setattr("app.config.settings.AUTHN_ENFORCE_ADMIN", False)

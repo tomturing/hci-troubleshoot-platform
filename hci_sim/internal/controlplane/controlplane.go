@@ -285,7 +285,7 @@ func (r *MemoryRegistry) Compile(actor Actor, input CompileInput, manifest fixtu
 	if _, err := fixture.Parse(raw); err != nil {
 		return BundleRecord{}, fmt.Errorf("manifest lint 失败: %w", err)
 	}
-	if err := scan(raw); err != nil {
+	if err := Scan(raw); err != nil {
 		return BundleRecord{}, err
 	}
 	// Manifest 的 bundle digest 是排除自引用字段后的语义指纹；对象存储则必须校验实际
@@ -637,7 +637,9 @@ func dependsOn(dependencies []Dependency, changed Dependency) bool {
 	return false
 }
 
-func scan(raw []byte) error {
+// Scan 检查 Bundle manifest 是否含明文私钥、Bearer token 或 AKIA 凭据。
+// 导出供 database.BundleRegistry 等其它注册表实现共用，避免门禁遗漏。
+func Scan(raw []byte) error {
 	// 阻断常见私钥、Bearer token 和未参数化 IPv4；生产扫描器须扩展为 DLP/许可证策略。
 	text := string(raw)
 	for _, forbidden := range []string{"-----BEGIN PRIVATE KEY-----", "Authorization: Bearer", "AKIA"} {

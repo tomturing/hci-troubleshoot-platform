@@ -9,9 +9,9 @@ api-gateway 代理路由：/api/bridge-logs -> conversation-service
   - 下游 conversation-service 据此做工单/会话归属校验（防 IDOR）。
 """
 
-import gzip
 import json
 import logging
+import zlib
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -27,6 +27,10 @@ CONVERSATION_SERVICE_URL = settings.CONVERSATION_SERVICE_URL
 
 # 用户可伪造的身份头变体（出口前一律剥离）
 _IDENTITY_HEADERS = ("x-client-id", "x-client-signature")
+
+# gzip 解压后字节上限：正常桥上报错文 < 20KB，取 10MB 留足余量，
+# 阻断高压缩比负载撑爆 256Mi 网关内存（CWE-409 解压炸弹）。
+MAX_DECOMPRESSED_BYTES = 10 * 1024 * 1024
 
 
 def _signed_outbound_headers(passthrough: dict, client_id: str | None) -> dict:
@@ -54,8 +58,15 @@ async def _read_json_body(request: Request) -> dict:
     encoding = (request.headers.get("content-encoding") or "").strip().lower()
     if encoding in {"gzip", "x-gzip"}:
         try:
-            raw = gzip.decompress(raw)
-        except OSError as exc:
+            # 16 + MAX_WBITS 表示只接受 gzip 容器；max_length 限制最大输出，
+            # 不再使用无上限的 gzip.decompress。
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            raw = decompressor.decompress(raw, MAX_DECOMPRESSED_BYTES)
+            if decompressor.unconsumed_tail:
+                raise HTTPException(status_code=413, detail="gzip 请求体解压后过大")
+            if not decompressor.eof or decompressor.unused_data:
+                raise HTTPException(status_code=400, detail="gzip 请求体解压失败")
+        except zlib.error as exc:
             raise HTTPException(status_code=400, detail="gzip 请求体解压失败") from exc
     try:
         payload = json.loads(raw)
