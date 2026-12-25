@@ -148,6 +148,9 @@ class RemoteArchiveRoutingTest(unittest.TestCase):
             (xdesk / "VDAgent.log").write_text("agent copy", encoding="utf-8")
             (guest / "Windows-Logs").mkdir()
             (guest / "Windows-Logs" / "Application.evtx").write_text("evtx", encoding="utf-8")
+            # 7z 把内层 ZIP 的空文件名成员落成与归档同名的 0 字节文件，
+            # 剥离同名包装目录时不能把它剥成空路径。
+            (root / "sangyk_192.168.218.70_5.5.0.3203_7HZ7221462 (2)").write_bytes(b"")
             result = classify_extracted_tree(
                 root,
                 [
@@ -169,6 +172,10 @@ class RemoteArchiveRoutingTest(unittest.TestCase):
         self.assertTrue(any(path.startswith("虚拟机OS日志/windows_192.168.222.99/") for path in destinations))
         self.assertFalse(
             any(path.startswith("虚拟机OS日志/windows_192.168.218.70/") for path in destinations)
+        )
+        self.assertIn(
+            "客户端日志/android-client_192.168.218.70/sangyk_192.168.218.70_5.5.0.3203_7HZ7221462 (2)",
+            destinations,
         )
 
     def test_windows_guest_with_full_ipconfig_picks_host_address(self) -> None:

@@ -503,13 +503,11 @@ export class WeComHarnessBridge {
     const message = frame.body
     if (this.stopping || message === undefined) return
     const allowed = this.allowed(message)
-    // 入站消息只记录元数据，用于区分「未送达机器人」与「已收到但被过滤」。
-    this.log.info(
-      'WeCom inbound msgid=%s chattype=%s msgtype=%s allowed=%s',
-      message.msgid,
-      message.chattype ?? '',
-      message.msgtype ?? '',
-      String(allowed),
+    // 入站消息只记录元数据，用于区分「未送达机器人」与「已收到但被过滤」；
+    // ctx logger 的 info 在容器里不输出到 stdout/stderr，必须走诊断通道。
+    wecomDiagnostic(
+      `inbound msgid=${message.msgid} chattype=${message.chattype ?? ''} `
+      + `msgtype=${message.msgtype ?? ''} allowed=${String(allowed)}`,
     )
     if (!allowed) return
     if (!await this.pendingInbound.enqueue(frame)) return
