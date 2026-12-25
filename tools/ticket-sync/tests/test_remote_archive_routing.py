@@ -123,6 +123,21 @@ class RemoteArchiveRoutingTest(unittest.TestCase):
         )
         self.assertTrue(any(path.startswith("客户端日志/windows_192.168.218.70/") for path in destinations))
 
+    def test_vdagent_without_windows_markers_is_linux_guest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "agent_log").mkdir()
+            (root / "agent_log" / "VDAgent.log").write_text("linux guest", encoding="utf-8")
+            (root / "usr/local/sangfor/vdi/log").mkdir(parents=True)
+            (root / "usr/local/sangfor/vdi/log" / "guest.log").write_text("linux", encoding="utf-8")
+            result = classify_extracted_tree(root, ["guest_192.168.218.70_logs.zip"])
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["component"], "guest")
+        self.assertEqual(result["os"], "linux")
+        self.assertTrue(
+            next(iter(result["mapping"].values())).startswith("虚拟机OS日志/linux_192.168.218.70/")
+        )
+
     def test_ambiguous_vdi_anchor_requires_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
