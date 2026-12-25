@@ -83,6 +83,7 @@ submodule。后续迭代只增加 Support 连接器提交，除非明确要求�
 
 Support 连接器版本由 WeKnora GitHub Actions 输出以下 GHCR 镜像：
 
+- `ghcr.io/royinrolland/weknora-ui:v0.9.0-support-<commit>`
 - `ghcr.io/royinrolland/weknora-app:v0.9.0-support-<commit>`
 - `ghcr.io/royinrolland/weknora-support-auth:v0.9.0-support-<commit>`
 
@@ -90,7 +91,12 @@ Support 连接器版本由 WeKnora GitHub Actions 输出以下 GHCR 镜像：
 标签。每次基于 0.9.0 的 Support 迭代都会产生新的 `<commit>` 标签，主项目只需在
 升级时修改两个镜像变量，不需要同步源码。
 
-### 本地 Docker Compose
+### 主项目本地 Docker Compose（可选联调）
+
+主项目的本地 `make dev-up` 不会默认启动 WeKnora。WeKnora 本地开发应在独立的
+`RoyinRolland/WeKnora` 仓库中执行自己的 Compose，以便直接使用源码、独立数据卷和
+Support 扫码登录。主项目保留下面的 Compose 文件，仅用于需要从主项目目录统一启动
+镜像版 WeKnora 做联调的场景；它不是本地开发默认路径。
 
 ```bash
 cp deploy/env/weknora.env.example deploy/env/weknora.env

@@ -17,7 +17,7 @@ name: hci-weknora
 
 services:
   weknora:
-    image: ${WEKNORA_UI_IMAGE:-ghcr.io/tomturing/hci-troubleshoot-platform/weknora-ui:v0.9.0}
+    image: ${WEKNORA_UI_IMAGE:-ghcr.io/royinrolland/weknora-ui:v0.9.0-support-e61cb9753}
     # 自建前缀版 UI 镜像由 CI 单平台构建，manifest 里只有 linux/amd64。
     # Apple Silicon（arm64）宿主机上若不显式指定平台，Compose 在 manifest 解析阶段就失败：
     #   no matching manifest for linux/arm64/v8 in the manifest list entries

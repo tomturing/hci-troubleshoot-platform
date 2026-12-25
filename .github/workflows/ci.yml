@@ -1214,7 +1214,7 @@ jobs:
             echo "WeKnora chart 渲染结果为空"
             exit 1
           fi
-          if ! grep -q "ghcr.io/example/hci/weknora-ui" /tmp/hci-platform-weknora-rendered.yaml; then
+          if ! grep -q "ghcr.io/royinrolland/weknora-ui:v0.9.0-support-e61cb9753" /tmp/hci-platform-weknora-rendered.yaml; then
             echo "WeKnora 镜像地址未正确拼接 global.imageRegistry"
             exit 1
           fi

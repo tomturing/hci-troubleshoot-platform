@@ -243,9 +243,9 @@ frontend:
     # 自建前缀镜像（VITE_BASE_PATH=/weknora/），不是上游 wechatopenai/weknora-ui：
     # 上游镜像把静态资源与 API base 固定在站点根，无法挂在 /weknora/ 子路径。
     # 构建定义见 weknora/ui/Dockerfile，tag 由 CI 产出、env 仓库注入。
-    repository: weknora-ui
-    # -- Image tag（CI 构建的 date-sha；为空时退回 Chart.appVersion，仅用于本地调试）
-    tag: ""
+    repository: ghcr.io/royinrolland/weknora-ui
+    # -- Image tag（固定 GHCR 不可变版本；后续仍可基于 v0.9.0 产生新的 Support 提交号标签）
+    tag: "v0.9.0-support-e61cb9753"
     # -- Image pull policy
     pullPolicy: IfNotPresent
 
