@@ -625,6 +625,40 @@ describe('WeComHarnessBridge', () => {
     await bridge.stop()
   })
 
+  it('目录缺失时先触发 ticket-sync，完成消息先于排障消息发送', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'hci-wecom-auto-sync-'))
+    const ticket = 'Q2026122400613'
+    const client = new FakeClient()
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') {
+        await mkdir(join(workspace, ticket), { recursive: true })
+        return new Response(JSON.stringify({ ticketId: ticket, phase: 'queued' }), { status: 202 })
+      }
+      expect(url).toBe(`http://ticket-sync/jobs/${ticket}`)
+      return new Response(JSON.stringify({ ticketId: ticket, phase: 'ready', message: '同步完成' }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const bridge = new WeComHarnessBridge(
+      agentContext(),
+      testConfig({ cwd: workspace, ticketSyncUrl: 'http://ticket-sync' }),
+      () => client as never,
+    )
+    try {
+      await bridge.start()
+      await client.message(groupTextMessage(`目录：${ticket}；问题：分析日志`, 'm-auto-sync'))
+      const syncIndex = client.operations.findIndex(operation => operation.includes('日志同步完成'))
+      const thinkingIndex = client.operations.findIndex(operation => operation.includes('当前正在思考分析中'))
+      expect(syncIndex).toBeGreaterThanOrEqual(0)
+      expect(thinkingIndex).toBeGreaterThan(syncIndex)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      await bridge.stop()
+      await rm(workspace, { recursive: true, force: true })
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('starts a fresh Harness conversation for /new without sending it to the model', async () => {
     const client = new FakeClient()
     const bridge = new WeComHarnessBridge(agentContext(), testConfig(), () => client as never)

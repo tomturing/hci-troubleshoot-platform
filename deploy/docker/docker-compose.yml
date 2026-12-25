@@ -495,6 +495,7 @@ services:
       WECOM_BOT_ID: ${WECOM_BOT_ID:-}
       WECOM_BOT_SECRET: ${WECOM_BOT_SECRET:-}
       WECOM_WORKSPACE_ROOT: ${WECOM_WORKSPACE_ROOT:-/data/tickets}
+      DSH_TICKET_SYNC_URL: ${DSH_TICKET_SYNC_URL:-http://host.docker.internal:18080}
     volumes:
       - dsh_home:/home/dsh
       - dsh_workspace:/work
@@ -582,6 +583,7 @@ services:
       WECOM_BOT_ID: ${DSH_OFFLINE_WECOM_BOT_ID:-}
       WECOM_BOT_SECRET: ${DSH_OFFLINE_WECOM_BOT_SECRET:-}
       WECOM_WORKSPACE_ROOT: ${DSH_OFFLINE_WECOM_WORKSPACE_ROOT:-/data/tickets}
+      DSH_TICKET_SYNC_URL: ${DSH_OFFLINE_TICKET_SYNC_URL:-http://host.docker.internal:18080}
       DSH_TICKET_SYNC_LEASE_URL: ${DSH_OFFLINE_TICKET_SYNC_LEASE_URL:-}
       DSH_TICKET_SYNC_LEASE_TOKEN: ${DSH_OFFLINE_TICKET_SYNC_LEASE_TOKEN:-}
       WECOM_AGENT_PRESET: ${DSH_OFFLINE_WECOM_AGENT_PRESET:-hci-weknora}

@@ -37,6 +37,8 @@ import {
   parseGroupTaskEnvelope,
   resolveGroupTaskDirectory,
   stripLeadingBotMention,
+  type GroupTaskBinding,
+  type GroupTaskRequest,
 } from './group-task.js'
 import {
   startRemoteKeepalive,
@@ -47,6 +49,14 @@ import {
 import type { OutboundFile } from './outbound-file.js'
 import { parseQuestionCommand } from './questions.js'
 import { PendingInboundQueue } from './inbound-queue.js'
+import {
+  formatTicketSyncAccepted,
+  formatTicketSyncProgress,
+  formatTicketSyncTerminal,
+  isMissingTicketDirectoryError,
+  isTicketId,
+  syncTicketAndWait,
+} from './ticket-sync.js'
 import { chatTarget, sanitizeWeComText, SeenMessageIds, truncateUtf8, withTimeout } from './util.js'
 
 const OUTBOUND_TEST_PNG = Buffer.from(
@@ -662,18 +672,9 @@ export class WeComHarnessBridge {
       }
       const chatName = extractOptionalChatName(message)
       const task = parsedTask.kind === 'task'
-        ? {
-            ...await resolveGroupTaskDirectory(this.config.cwd, parsedTask.task.directory, {
-              ...(parsedTask.task.region === undefined ? {} : { requestedRegion: parsedTask.task.region }),
-              chatId: chatTarget(message),
-              ...(chatName === undefined ? {} : { chatName }),
-            }),
-            ...(parsedTask.task.rulePackage === undefined ? {} : { rulePackage: parsedTask.task.rulePackage }),
-            ...(parsedTask.task.responsiblePerson === undefined ? {} : { responsiblePerson: parsedTask.task.responsiblePerson }),
-            ...(parsedTask.task.responsibleGroup === undefined ? {} : { responsibleGroup: parsedTask.task.responsibleGroup }),
-            question: parsedTask.task.question,
-          }
+        ? await this.resolveGroupTaskOrSync(frame, parsedTask.task, chatName)
         : undefined
+      if (parsedTask.kind === 'task' && task === undefined) return
       const routedMessage = parsedTask.kind === 'task'
         ? {
             ...message,
@@ -755,6 +756,55 @@ export class WeComHarnessBridge {
       } catch (sendError) {
         this.log.error('WeCom error reply failed: %s', String(sendError))
       }
+    }
+  }
+
+  /** 目录缺失时沿用手动同步接口，完成事件优先于排障启动。 */
+  private async resolveGroupTaskOrSync(
+    frame: WsFrame<BaseMessage>,
+    request: GroupTaskRequest,
+    chatName: string | undefined,
+  ): Promise<GroupTaskBinding | undefined> {
+    const options = {
+      ...(request.region === undefined ? {} : { requestedRegion: request.region }),
+      chatId: chatTarget(frame.body as BaseMessage),
+      ...(chatName === undefined ? {} : { chatName }),
+    }
+    const buildTask = async () => ({
+      ...await resolveGroupTaskDirectory(this.config.cwd, request.directory, options),
+      ...(request.rulePackage === undefined ? {} : { rulePackage: request.rulePackage }),
+      ...(request.responsiblePerson === undefined ? {} : { responsiblePerson: request.responsiblePerson }),
+      ...(request.responsibleGroup === undefined ? {} : { responsibleGroup: request.responsibleGroup }),
+      question: request.question,
+    })
+    try {
+      return await buildTask()
+    } catch (error) {
+      if (!isMissingTicketDirectoryError(error, request.directory) || !isTicketId(request.directory)) throw error
+      let ready: boolean
+      try {
+        ready = await syncTicketAndWait(this.config.ticketSyncUrl, request.directory, {
+          onAccepted: async (snapshot, created) => {
+            await this.sendReply(frame, { text: formatTicketSyncAccepted(snapshot, created), images: [] })
+          },
+          onProgress: async snapshot => {
+            await this.sendReply(frame, { text: formatTicketSyncProgress(snapshot), images: [] })
+          },
+          onTerminal: async snapshot => {
+            await this.sendReply(frame, { text: formatTicketSyncTerminal(snapshot), images: [] })
+          },
+        })
+      } catch (syncError) {
+        this.log.error('自动触发 ticket-sync 失败 ticket=%s: %s', request.directory, String(syncError))
+        await this.sendReply(frame, {
+          text: `【日志同步触发失败：${request.directory}\n${syncError instanceof Error ? syncError.message : String(syncError)}\n本次未开始排障分析，请稍后重试。】`,
+          images: [],
+        })
+        return undefined
+      }
+      if (!ready) return undefined
+      // 同步终态消息已经发送完毕；现在才重新解析目录并进入正常排障链路。
+      return await buildTask()
     }
   }
 
