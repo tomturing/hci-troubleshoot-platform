@@ -9,7 +9,7 @@ metadata:
   annotations:
     # 新 promotion 会同时更新源码 revision 与不可变 digest；旧制品来源无法反推时显式保留 legacy 状态。
     hci-platform.dev/immutable-image-required: "true"
-    hci-platform.dev/image-source-revision: "b63451b7f501c114443dd85b36a3248c357af87f"
+    hci-platform.dev/image-source-revision: "6826ed24367bac831dddc6b01c4d3000c4bf58f6"
 spec:
   project: default
   source:
@@ -28,7 +28,7 @@ spec:
         image:
           repository: ghcr.io/tomturing/hci-troubleshoot-platform/hci-sim
           # 由 CI main 发布产物填充为 immutable manifest digest；禁止 tag/dev-local 漂移。
-          digest: "sha256:0343b9b61ef48e30e9513282bacb090c206d7b548fcf5c3837f06a88939d933c"
+          digest: "sha256:5f0c35ddbaed851fde75e67619d7402e9bd15c97cc1a4fcf26df9d251ddd142c"
         database:
           required: true
           existingSecret: hci-sim-runtime-credentials
