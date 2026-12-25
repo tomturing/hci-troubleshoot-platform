@@ -43,8 +43,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from ..models.log_collect import (
     LogCollectCustomScenario,
@@ -415,8 +416,23 @@ class LogCollectScriptService:
 
     # ---------- 读取 ----------
 
-    async def _latest_rows(self) -> dict[str, LogCollectScript]:
-        result = await self.session.execute(select(LogCollectScript))
+    async def _latest_meta_rows(
+        self, codes: Iterable[str] | None = None
+    ) -> dict[tuple[str, str], LogCollectScript]:
+        """仅查询各 ``(code, arch)`` 最新版本的元数据（**不加载 content 大字段**）。
+
+        为什么必须 defer(content)：脚本库单文件可达 8MiB，保存/列表/启停/校验
+        全都不需要字节正文。旧实现 ``select(LogCollectScript)`` 会把整张表所有
+        历史版本的 bytea 从 PostgreSQL TOAST 全量解压并拉回 Python 内存，
+        保存一次 6MB 二进制（写前查一次 + 写后刷列表一次）动辄耗时数十秒。
+        """
+        stmt = select(LogCollectScript).options(defer(LogCollectScript.content))
+        if codes is not None:
+            code_list = list(dict.fromkeys(str(c) for c in codes if c))
+            if not code_list:
+                return {}
+            stmt = stmt.where(LogCollectScript.code.in_(code_list))
+        result = await self.session.execute(stmt)
         rows = list(result.scalars().all())
         latest: dict[tuple[str, str], LogCollectScript] = {}
         for row in rows:
@@ -425,6 +441,39 @@ class LogCollectScriptService:
             if current is None or int(row.revision) > int(current.revision):
                 latest[key] = row
         return latest
+
+    async def _latest_rows(self) -> dict[tuple[str, str], LogCollectScript]:
+        """兼容入口：保留给旧调用方；内部逻辑统一走 ``_latest_meta_rows``。"""
+        return await self._latest_meta_rows()
+
+    async def _load_contents(
+        self, keys: Iterable[tuple[str, str, int]]
+    ) -> dict[tuple[str, str, int], bytes]:
+        """按 ``(code, arch, revision)`` 精确批量读取 ``content`` 正文。
+
+        仅在真正需要下发字节时调用，杜绝顺带拉取历史版本或未引用脚本的 bytea。
+        """
+        key_list = list(dict.fromkeys(keys))
+        if not key_list:
+            return {}
+        result = await self.session.execute(
+            select(
+                LogCollectScript.code,
+                LogCollectScript.arch,
+                LogCollectScript.revision,
+                LogCollectScript.content,
+            ).where(
+                tuple_(
+                    LogCollectScript.code,
+                    LogCollectScript.arch,
+                    LogCollectScript.revision,
+                ).in_(key_list)
+            )
+        )
+        return {
+            (row.code, row.arch, int(row.revision)): bytes(row.content or b"")
+            for row in result.all()
+        }
 
     async def list_scripts(self, *, full: bool = False) -> list[dict[str, Any]]:
         """基线快照 + 平台覆写/新增合并后的列表。
@@ -436,7 +485,7 @@ class LogCollectScriptService:
         为什么不拆成多行：管理员的心智是「这个脚本有没有配齐两个架构」，
         拆行会让人误以为是两个不同脚本，且场景引用只需要写一个 path。
         """
-        latest = await self._latest_rows()
+        latest = await self._latest_meta_rows()
         baseline = baseline_scripts()
         by_code: dict[str, list[LogCollectScript]] = {}
         for (code, _arch), row in latest.items():
@@ -529,7 +578,7 @@ class LogCollectScriptService:
         if revision is not None:
             arch_value = normalize_arch(arch)
             result = await self.session.execute(
-                select(LogCollectScript)
+                select(LogCollectScript.content)
                 .where(
                     LogCollectScript.code == code,
                     LogCollectScript.arch == arch_value,
@@ -537,20 +586,26 @@ class LogCollectScriptService:
                 )
                 .limit(1)
             )
-            row = result.scalar_one_or_none()
-            if row is not None:
-                return bytes(row.content or b"")
+            content = result.scalar_one_or_none()
+            if content is not None:
+                return bytes(content or b"")
             # 子目录条目没有数据库行，直接回退基线正文。
             return baseline_content(code) if revision == 0 else None
-        latest = await self._latest_rows()
-        if arch is not None:
-            row = latest.get((code, normalize_arch(arch)))
-            return bytes(row.content or b"") if row is not None else baseline_content(code)
-        # 未指定架构：any 优先，其次架构专属变体（平台上只传了二进制时也能看到内容）。
-        for candidate in ARCHES:
-            row = latest.get((code, candidate))
-            if row is not None:
-                return bytes(row.content or b"")
+        # 按 code 精确取最新版本，不再全表扫描拉取所有脚本 bytea。
+        target_arches = (normalize_arch(arch),) if arch is not None else ARCHES
+        for candidate in target_arches:
+            result = await self.session.execute(
+                select(LogCollectScript.content)
+                .where(
+                    LogCollectScript.code == code,
+                    LogCollectScript.arch == candidate,
+                )
+                .order_by(LogCollectScript.revision.desc())
+                .limit(1)
+            )
+            content = result.scalar_one_or_none()
+            if content is not None:
+                return bytes(content or b"")
         return baseline_content(code)
 
     async def _script_id(self, code: str) -> uuid.UUID:
@@ -568,13 +623,28 @@ class LogCollectScriptService:
         ``arch=None`` 返回全部架构的版本，每条带 ``arch`` 字段：
         版本历史的语义是"这个脚本被改过什么"，把架构藏起来会让人找不到自己刚传的那份。
         """
-        stmt = select(LogCollectScript).where(LogCollectScript.code == code)
+        stmt = select(
+            LogCollectScript.code,
+            LogCollectScript.arch,
+            LogCollectScript.revision,
+            LogCollectScript.name,
+            LogCollectScript.interpreter,
+            LogCollectScript.content_sha256,
+            func.md5(LogCollectScript.content).label("content_md5"),
+            LogCollectScript.content_bytes,
+            LogCollectScript.binary,
+            LogCollectScript.change_note,
+            LogCollectScript.source,
+            LogCollectScript.enabled,
+            LogCollectScript.created_by,
+            LogCollectScript.created_at,
+        ).where(LogCollectScript.code == code)
         if arch is not None:
             stmt = stmt.where(LogCollectScript.arch == normalize_arch(arch))
         result = await self.session.execute(
             stmt.order_by(LogCollectScript.arch.asc(), LogCollectScript.revision.desc())
         )
-        rows = list(result.scalars().all())
+        rows = list(result.all())
         return [
             {
                 "code": row.code,
@@ -583,7 +653,7 @@ class LogCollectScriptService:
                 "name": row.name,
                 "interpreter": row.interpreter,
                 "content_sha256": row.content_sha256,
-                "content_md5": md5_of(bytes(row.content or b"")),
+                "content_md5": row.content_md5 or "",
                 "content_bytes": int(row.content_bytes),
                 "binary": bool(row.binary),
                 "change_note": row.change_note,
@@ -670,7 +740,7 @@ class LogCollectScriptService:
         """
         normal_code = validate_code(code)
         normal_arch = normalize_arch(arch)
-        latest = await self._latest_rows()
+        latest = await self._latest_meta_rows(codes=[normal_code])
         if (normal_code, normal_arch) in latest:
             if normal_arch == ARCH_ANY:
                 raise ScriptError(f"脚本已存在：{normal_code}", "conflict")
@@ -707,6 +777,12 @@ class LogCollectScriptService:
         meta = baseline_scripts().get(normal_code)
         if not change_note or not change_note.strip():
             raise ScriptError("请填写本次变更说明", "invalid")
+        # 防御性边界：save 的语义是迭代已有脚本、覆写基线脚本或为已有脚本新增架构变体；
+        # 若 code 既不在基线也没有任何历史行，说明调用方传错了 code（如前端误覆盖文件名），
+        # 必须拒绝而不是静默新建一个新脚本。
+        existing = await self._latest_meta_rows(codes=[normal_code])
+        if meta is None and not existing:
+            raise ScriptError(f"脚本不存在：{normal_code}，请使用「新增/导入脚本」创建", "not_found")
         if meta is not None and normal_arch != ARCH_ANY:
             # 内置脚本的架构变体同样是"平台新增的一份二进制"，不是覆写内置文本，
             # 因此来源记 manual/import，避免恢复默认时把二进制也一起清掉而语义含糊。
@@ -751,7 +827,7 @@ class LogCollectScriptService:
             # 旧实现把"后缀 != 推断值"当成硬错误，导致无后缀脚本与非 .py/.sh 命名
             # 的内置脚本既导不进来也存不下去。
             normalized_interp, _, _ = resolve_interpreter(code, raw.decode("utf-8"), interpreter)
-        latest = await self._latest_rows()
+        latest = await self._latest_meta_rows(codes=[code])
         current = latest.get((code, arch))
         if current is None:
             # script_id 按 code 维度共享：同一脚本的架构变体属于同一个逻辑实体，
@@ -830,7 +906,7 @@ class LogCollectScriptService:
         启停必须能按 code 一次覆盖全部变体：管理员停用一个脚本的意思是
         "别再下发它"，不该要求他记得逐架构各点一次。
         """
-        latest = await self._latest_rows()
+        latest = await self._latest_meta_rows(codes=[code])
         exists = any(row_code == code for (row_code, _arch) in latest) or code in baseline_scripts()
         if not exists:
             raise ScriptError(f"脚本不存在：{code}", "not_found")
@@ -897,7 +973,10 @@ class LogCollectScriptService:
         if not script_items:
             return []
 
-        latest = await self._latest_rows()
+        all_codes = [path for _, path in script_items]
+        for _, path in script_items:
+            all_codes.extend(_script_companion_codes(path))
+        latest = await self._latest_meta_rows(codes=all_codes)
         baseline = baseline_scripts()
         free_inputs: list[str] = []
         for item, path in script_items:
@@ -1005,8 +1084,9 @@ class LogCollectScriptService:
                     continue
                 companion_of[companion] = path
                 paths.append(companion)
-        latest = await self._latest_rows()
-        files: list[dict[str, Any]] = []
+        latest = await self._latest_meta_rows(codes=paths)
+        active_by_path: dict[str, list[LogCollectScript]] = {}
+        content_keys: list[tuple[str, str, int]] = []
         for path in paths:
             rows = sorted(
                 (row for (row_code, _arch), row in latest.items() if row_code == path),
@@ -1027,6 +1107,16 @@ class LogCollectScriptService:
                     row.arch,
                 )
             active = [row for row in rows if row.enabled]
+            active_by_path[path] = active
+            for row in active:
+                content_keys.append((row.code, row.arch, int(row.revision)))
+
+        contents = await self._load_contents(content_keys)
+        files: list[dict[str, Any]] = []
+        for path in paths:
+            active = active_by_path.get(path)
+            if not active:
+                continue
             primary = active[0]
             entry: dict[str, Any] = {
                 "code": primary.code,
@@ -1038,7 +1128,10 @@ class LogCollectScriptService:
                 "arch": primary.arch,
                 "binary": bool(primary.binary),
             }
-            variants = [_variant_payload(row) for row in active]
+            variants = [
+                _variant_payload(row, contents.get((row.code, row.arch, int(row.revision)), b""))
+                for row in active
+            ]
             if primary.binary:
                 # 外层不再重复带 content_b64：每份变体已各带一份，外层那份是
                 # 同一批字节的第二次编码。双架构 8MiB 时省下 ~10.7MiB，把 WS
@@ -1047,7 +1140,8 @@ class LogCollectScriptService:
                 # 二进制；新桥在 variants 非空时只读 variants。故此处留空安全。
                 entry["content"] = ""
             else:
-                entry["content"] = bytes(primary.content or b"").decode("utf-8")
+                primary_bytes = contents.get((primary.code, primary.arch, int(primary.revision)), b"")
+                entry["content"] = primary_bytes.decode("utf-8")
             entry["variants"] = variants
             files.append(entry)
         return files
@@ -1058,13 +1152,14 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
-def _variant_payload(row: LogCollectScript) -> dict[str, Any]:
+def _variant_payload(row: LogCollectScript, content: bytes | None = None) -> dict[str, Any]:
     """一份架构变体的下发载荷。
 
     ``content`` 与 ``content_b64`` 二选一：文本走前者（可直接进 WS JSON 且可读），
     二进制只能走后者。两者都由服务端算好，bridge 不再做编码判断。
     """
     binary = bool(row.binary)
+    raw = bytes(row.content or b"") if content is None else content
     payload: dict[str, Any] = {
         "arch": row.arch,
         "sha256": row.content_sha256,
@@ -1074,9 +1169,9 @@ def _variant_payload(row: LogCollectScript) -> dict[str, Any]:
         "binary": binary,
     }
     if binary:
-        payload["content_b64"] = _b64(bytes(row.content or b""))
+        payload["content_b64"] = _b64(raw)
     else:
-        payload["content"] = bytes(row.content or b"").decode("utf-8")
+        payload["content"] = raw.decode("utf-8")
     return payload
 
 

@@ -138,4 +138,53 @@ describe('收集脚本面板', () => {
     expect(document.body.textContent ?? '').toContain('该版本为二进制脚本，不支持在线查看原文')
     wrapper.unmount()
   })
+
+  it('编辑态选择新二进制文件只更新展示名，不覆盖文件名并按原 code 保存新版本', async () => {
+    api.uploadScriptBinary.mockResolvedValue({ code: 'asyscol', arch: 'x86_64', revision: 2 })
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await findButton(wrapper, '编辑')!.trigger('click')
+    await flushPromises()
+
+    const newFile = new File(
+      [new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00])],
+      'asyscol-2.6.9-1224-linux-amd64',
+      { type: 'application/octet-stream' },
+    )
+    const fileInput = document.body.querySelector('input[type="file"]') as HTMLInputElement
+    Object.defineProperty(fileInput, 'files', { value: [newFile], configurable: true })
+    fileInput.dispatchEvent(new Event('change'))
+    await flushPromises()
+
+    // 文件名保持 asyscol，展示名更新为上传文件名
+    const inputs = Array.from(document.body.querySelectorAll('.el-drawer input.el-input__inner')) as HTMLInputElement[]
+    const values = inputs.map((el) => el.value)
+    expect(values).toContain('asyscol')
+    expect(values).toContain('asyscol-2.6.9-1224-linux-amd64')
+    // 变更说明输入框（placeholder 包含「必填」）
+    const noteInput = inputs.find((el) => el.placeholder.includes('必填'))!
+    noteInput.value = '升级到 2.6.9-1224'
+    noteInput.dispatchEvent(new Event('input'))
+    await flushPromises()
+
+    const saveBtn = Array.from(document.body.querySelectorAll('.el-drawer button')).find(
+      (btn) => btn.textContent?.trim() === '保存新版本',
+    ) as HTMLButtonElement
+    saveBtn.click()
+    await flushPromises()
+
+    expect(api.uploadScriptBinary).toHaveBeenCalledTimes(1)
+    expect(api.uploadScriptBinary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 'asyscol',
+        arch: 'x86_64',
+        mode: 'save',
+        name: 'asyscol-2.6.9-1224-linux-amd64',
+        change_note: '升级到 2.6.9-1224',
+        data: newFile,
+      }),
+    )
+    wrapper.unmount()
+  })
 })
