@@ -1,5 +1,58 @@
 # Changelog
 
+## [2.41.0](https://github.com/tomturing/hci-troubleshoot-platform/compare/v2.40.0...v2.41.0) (2026-12-25)
+
+
+### ✨ 新功能
+
+* **admin-ui:** 日志收集任务详情完整展示客户下发参数 ([#1890](https://github.com/tomturing/hci-troubleshoot-platform/issues/1890)) ([07b4f94](https://github.com/tomturing/hci-troubleshoot-platform/commit/07b4f94671d358ea3ee9c4f1a52e118b9b60c6e5))
+* **admin:** acli 插件页补齐 plugin_uuid 可见与重置入口 [no-ticket] ([#1919](https://github.com/tomturing/hci-troubleshoot-platform/issues/1919)) ([6cc877b](https://github.com/tomturing/hci-troubleshoot-platform/commit/6cc877b8f29bc049f7e226dd3d4b5f314ac89c02))
+* **dsh:** 跨区域马来节点路由加固、SSH长连接保活与可观测性增强 ([#1883](https://github.com/tomturing/hci-troubleshoot-platform/issues/1883)) ([9fbf576](https://github.com/tomturing/hci-troubleshoot-platform/commit/9fbf57669ac5b939827e4675b9192fcba724e9ef))
+* **log-collect:** 新增 P1 鉴权修复 spec 生成工具与页面导入清单 [Q2026121600687] ([#1894](https://github.com/tomturing/hci-troubleshoot-platform/issues/1894)) ([46fed57](https://github.com/tomturing/hci-troubleshoot-platform/commit/46fed57cebe85d700287c64ea1d3583e5f3ae258))
+* **vdi:** normalize component log uploads with resumable transfer ([d81e558](https://github.com/tomturing/hci-troubleshoot-platform/commit/d81e5588e3d81ae03c9d409580dd919af82f030b))
+* 优化 VDI 归类并支持人工预览补充 ([#1920](https://github.com/tomturing/hci-troubleshoot-platform/issues/1920)) ([5a95907](https://github.com/tomturing/hci-troubleshoot-platform/commit/5a95907aab03ac99b215e24931bd2e65b40a9ae6))
+* 按归档内容分流 HCI 与 VDI 日志 ([#1915](https://github.com/tomturing/hci-troubleshoot-platform/issues/1915)) ([a7bb4e5](https://github.com/tomturing/hci-troubleshoot-platform/commit/a7bb4e5e557f8a8511f145e1b515c7123e3c5242))
+* 缺失日志目录自动触发同步 ([#1935](https://github.com/tomturing/hci-troubleshoot-platform/issues/1935)) ([79d9313](https://github.com/tomturing/hci-troubleshoot-platform/commit/79d93138773072ab911e0c75158e6714595a907d))
+
+
+### 🐛 Bug 修复
+
+* **acli-plugin:** 内置覆盖保留出厂 manifest 的 container 运行属性 [no-ticket] ([#1910](https://github.com/tomturing/hci-troubleshoot-platform/issues/1910)) ([e3af21c](https://github.com/tomturing/hci-troubleshoot-platform/commit/e3af21c26fa53cf10c6a6055ff824afed0fcc857))
+* **acli-plugin:** 内置覆盖支持显式 plugin 与 log_collect 打包加固配套 ([#1904](https://github.com/tomturing/hci-troubleshoot-platform/issues/1904)) ([eb19fdc](https://github.com/tomturing/hci-troubleshoot-platform/commit/eb19fdca64cc3ff8f72450dc4208e81931df54a6))
+* **acli-plugin:** 容器型插件部署自检三源兜底与失败自证 ([#1898](https://github.com/tomturing/hci-troubleshoot-platform/issues/1898)) ([e5dae9f](https://github.com/tomturing/hci-troubleshoot-platform/commit/e5dae9f975b5d510f75e31d317d0397af367dce7))
+* **acli-plugin:** 容器型插件部署自检改用 container_exec 绕过无 PTY 通道 ([#1896](https://github.com/tomturing/hci-troubleshoot-platform/issues/1896)) ([4e3c2df](https://github.com/tomturing/hci-troubleshoot-platform/commit/4e3c2df113a7a1a5333d7fe1770cf5f3b1f5f1ee))
+* **api-gateway:** 补齐 /host-results 代理路由并取消前端静默吞错 ([#1893](https://github.com/tomturing/hci-troubleshoot-platform/issues/1893)) ([310afea](https://github.com/tomturing/hci-troubleshoot-platform/commit/310afea6732f795215825aaeab13f12533b62e88))
+* **customer:** 指定工单号弹框先落库再连接 SSH 修复 acli_sync 取票 404 [no-ticket] ([#1912](https://github.com/tomturing/hci-troubleshoot-platform/issues/1912)) ([895eb50](https://github.com/tomturing/hci-troubleshoot-platform/commit/895eb5022314a5daa5f216692af0f2161463c690))
+* **customer:** 终端可见时终端历史回放弹窗不再被隐藏 ([a206a17](https://github.com/tomturing/hci-troubleshoot-platform/commit/a206a1790a862494fed2a9c91b338c55b7f5d576))
+* **log-collect:** 修复失败态快照漏采与告警证据行截断 [Q2026122101095] ([#1916](https://github.com/tomturing/hci-troubleshoot-platform/issues/1916)) ([afefd62](https://github.com/tomturing/hci-troubleshoot-platform/commit/afefd62ae1401fd5a2dda17b87d71df829e0faa4))
+* **log-collect:** 修复收集脚本编辑覆盖文件名及保存拉取全表 bytea 慢问题 ([#1930](https://github.com/tomturing/hci-troubleshoot-platform/issues/1930)) ([55c611e](https://github.com/tomturing/hci-troubleshoot-platform/commit/55c611e953f2a23be7105da0ad1af280d12472c1))
+* **log-collect:** 修复逐台明细查询键错位导致全库空白 ([#1891](https://github.com/tomturing/hci-troubleshoot-platform/issues/1891)) ([a5932a4](https://github.com/tomturing/hci-troubleshoot-platform/commit/a5932a49957c95b1820f8d70f99614c10df62624))
+* **log-collect:** 打包失败现场补采磁盘inode与只读挂载证据 ([#1887](https://github.com/tomturing/hci-troubleshoot-platform/issues/1887)) ([6d86eb4](https://github.com/tomturing/hci-troubleshoot-platform/commit/6d86eb430e24e6fb63de1ed411e3811e4d8c9858))
+* **log-collect:** 纠正 P2 首个异常点归因并新增 HCI 版本门禁 ([#1908](https://github.com/tomturing/hci-troubleshoot-platform/issues/1908)) ([f2c11c5](https://github.com/tomturing/hci-troubleshoot-platform/commit/f2c11c5b6becf859f8731df8dad6f9486f575857))
+* **log-collect:** 细化 LC-SPC-012 根因并纠偏 LC-PLUGIN-015/LC-TRANSFER-008 提示 ([#1885](https://github.com/tomturing/hci-troubleshoot-platform/issues/1885)) ([3991ca4](https://github.com/tomturing/hci-troubleshoot-platform/commit/3991ca49efe8c57a4f593ffeac0e5242fc2a9c5c))
+* **log-collect:** 透出收集专项并将 HCI 版本采集与 acli 解耦 ([#1888](https://github.com/tomturing/hci-troubleshoot-platform/issues/1888)) ([d4fe940](https://github.com/tomturing/hci-troubleshoot-platform/commit/d4fe940e44652cff1ee6310b51765602467c6e62))
+* **log-server:** 5888 手动上传免弹窗允许覆盖并轮询真实归档终态 ([#1884](https://github.com/tomturing/hci-troubleshoot-platform/issues/1884)) ([4b9083f](https://github.com/tomturing/hci-troubleshoot-platform/commit/4b9083f94677037c889aaab0e5b9a29c09e36888))
+* **log-server:** 5888 文件名校验提示不暴露具体位数规则 ([#1881](https://github.com/tomturing/hci-troubleshoot-platform/issues/1881)) ([b19ff5b](https://github.com/tomturing/hci-troubleshoot-platform/commit/b19ff5bad782df882519b7d003de804be9cbbf76))
+* SDL 报告 21 项漏洞核实与无损加固 ([#1924](https://github.com/tomturing/hci-troubleshoot-platform/issues/1924)) ([6826ed2](https://github.com/tomturing/hci-troubleshoot-platform/commit/6826ed24367bac831dddc6b01c4d3000c4bf58f6))
+* **session-bi:** 恢复返修会话 BI 记录并修复 VDI 导入弹窗 ([#1913](https://github.com/tomturing/hci-troubleshoot-platform/issues/1913)) ([b9ce74e](https://github.com/tomturing/hci-troubleshoot-platform/commit/b9ce74edd60d3403623cf7884cbb9bc375ba45e2))
+* **tls:** 四端口 HTTPS 整改收口 HTTP 调用方并补齐 ProxyFix ([#1902](https://github.com/tomturing/hci-troubleshoot-platform/issues/1902)) ([709e68a](https://github.com/tomturing/hci-troubleshoot-platform/commit/709e68a0e41d6c9d6f174c38ef6c58ee3b2f1a9b))
+* 保留 VDI 实例目录与采集包 IP 契约 ([#1923](https://github.com/tomturing/hci-troubleshoot-platform/issues/1923)) ([699c87e](https://github.com/tomturing/hci-troubleshoot-platform/commit/699c87e476f31d5953e2fb58bad550748090ae7a))
+* 修复 DSH 工作区软链接目录浏览 ([#1933](https://github.com/tomturing/hci-troubleshoot-platform/issues/1933)) ([4f17d29](https://github.com/tomturing/hci-troubleshoot-platform/commit/4f17d2997b340b5703f52a2e0e94419d66891cf2))
+* 修复企微同步异常反馈与 VDI 合包自动归类 ([#1937](https://github.com/tomturing/hci-troubleshoot-platform/issues/1937)) ([78a78ff](https://github.com/tomturing/hci-troubleshoot-platform/commit/78a78ff536b152106b375259a6de827381c34dc1))
+* 修复内层空文件名产物导致合包 VDI 归类失败 ([#1938](https://github.com/tomturing/hci-troubleshoot-platform/issues/1938)) ([4b674c7](https://github.com/tomturing/hci-troubleshoot-platform/commit/4b674c75650ce9449a364d96c1220c9ab98d516f))
+* 完善 VDI 组件归类规则并记录矩阵 ([#1936](https://github.com/tomturing/hci-troubleshoot-platform/issues/1936)) ([23317a3](https://github.com/tomturing/hci-troubleshoot-platform/commit/23317a38b328348ca5715e9e27a7bf3bbb3b1964))
+* 展开 VDI 纯压缩包装层 ([#1925](https://github.com/tomturing/hci-troubleshoot-platform/issues/1925)) ([5cda962](https://github.com/tomturing/hci-troubleshoot-platform/commit/5cda96273dc626d06c0e5bb53e20c05e69afe83f))
+* 支持内层 VDI 多组件归档解压 ([#1934](https://github.com/tomturing/hci-troubleshoot-platform/issues/1934)) ([7f4c1c1](https://github.com/tomturing/hci-troubleshoot-platform/commit/7f4c1c12efd459f537909c9ecddf6dc009efdabf))
+* 统一所有 VDI 日志原始目录契约 ([#1928](https://github.com/tomturing/hci-troubleshoot-platform/issues/1928)) ([112e685](https://github.com/tomturing/hci-troubleshoot-platform/commit/112e685ac7400929cb51ae548028720ee6352529))
+
+
+### 📝 文档
+
+* **acli-plugin:** 修正 log_collect 页面导入清单操作路径并脱敏环境信息 ([#1907](https://github.com/tomturing/hci-troubleshoot-platform/issues/1907)) ([26f049c](https://github.com/tomturing/hci-troubleshoot-platform/commit/26f049c717c6ff6339b48cf6b7d71e050758bfa9))
+* **security:** 脱敏网络排查文档中的智谱 API Key ([#1895](https://github.com/tomturing/hci-troubleshoot-platform/issues/1895)) ([55a95b7](https://github.com/tomturing/hci-troubleshoot-platform/commit/55a95b70d7e8bb89e9bbe4672edabe4455bbc8a6))
+* 更新 SDL 加固的 staging 部署生效记录 ([#1929](https://github.com/tomturing/hci-troubleshoot-platform/issues/1929)) ([61a3b5e](https://github.com/tomturing/hci-troubleshoot-platform/commit/61a3b5e8f9f7203a857a5d2880ac2322977b4b15))
+* 补充 ticket-sync 业务评审流程 ([#1932](https://github.com/tomturing/hci-troubleshoot-platform/issues/1932)) ([48ec25b](https://github.com/tomturing/hci-troubleshoot-platform/commit/48ec25b808c2d5ce12f112ba106324f1418cfa88))
+
 ## [2.40.0](https://github.com/tomturing/hci-troubleshoot-platform/compare/v2.39.0...v2.40.0) (2026-12-18)
 
 
