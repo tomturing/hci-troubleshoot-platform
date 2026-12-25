@@ -8,7 +8,7 @@ metadata:
     app.kubernetes.io/component: hci-sim
   annotations:
     hci-platform.dev/immutable-image-required: "true"
-    hci-platform.dev/image-source-revision: "0589499b0ab2fdbcb1d4ba38d6245056b9129290"
+    hci-platform.dev/image-source-revision: "6826ed24367bac831dddc6b01c4d3000c4bf58f6"
 spec:
   project: default
   source:
@@ -19,7 +19,7 @@ spec:
       values: |
         image:
           repository: ghcr.io/tomturing/hci-troubleshoot-platform/hci-sim
-          digest: "sha256:6f93bb2abf31ab57465fd6a84bc120a24a59b86b0ae9b72c6d9c9e56953f8c1b"
+          digest: "sha256:5f0c35ddbaed851fde75e67619d7402e9bd15c97cc1a4fcf26df9d251ddd142c"
         networkPolicy:
           enabled: true
           terminalBridgeNamespace: hci-staging
