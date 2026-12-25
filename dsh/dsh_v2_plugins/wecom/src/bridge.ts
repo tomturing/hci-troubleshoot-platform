@@ -51,13 +51,17 @@ import { parseQuestionCommand } from './questions.js'
 import { PendingInboundQueue } from './inbound-queue.js'
 import {
   formatTicketSyncAccepted,
+  formatTicketSyncClassificationFailure,
   formatTicketSyncProgress,
   formatTicketSyncTerminal,
+  inspectTicketDirectory,
   isMissingTicketDirectoryError,
   isTicketId,
   syncTicketAndWait,
 } from './ticket-sync.js'
 import { chatTarget, sanitizeWeComText, SeenMessageIds, truncateUtf8, withTimeout } from './util.js'
+
+class TicketDirectoryIncompleteError extends Error {}
 
 const OUTBOUND_TEST_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAMgAAABkCAYAAADDhn8LAAAACXBIWXMAAAPoAAAD6AG1e1JrAAACn0lEQVR4nO3XsZFCQRDEUDIhxA28g1gS4JwrCmQ8QwmoR/vh8Ty74MAN7K2DBzHicAP704FABCKQIxBH4CG4/3HgC+JwPB5HII7AQ3B9QRyBh+B81oGfWKIS1RGII/AQXF8QR+AhOH5iOQIPwf2WA/9BHJsH5wjEEXgIri+II/AQHD+xHIGH4PoP4gg8BOf3DvxJD4yAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwApZ1IJDACFjWgUACI2BZBwIJjIBlHQgkMAKWdSCQwAhY1oFAAiNgWQcCCYyAZR0IJDAClnUgkMAIWNaBQAIjYFkHAgmMgGUdCCQwAroOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs60AggRGwrAOBBEbAsg4EEhgByzoQSGAELOtAIIERsKwDgQRGwLIOBBIYAcs6EEhgBCzrQCCBEbCsA4EERsCyDgQSGAHLOhBIYAQs6+AFcF3qQZOWm4IAAAAASUVORK5CYII=',
@@ -497,7 +501,17 @@ export class WeComHarnessBridge {
 
   private async handleMessage(frame: WsFrame<BaseMessage>): Promise<void> {
     const message = frame.body
-    if (this.stopping || message === undefined || !this.allowed(message)) return
+    if (this.stopping || message === undefined) return
+    const allowed = this.allowed(message)
+    // 入站消息只记录元数据，用于区分「未送达机器人」与「已收到但被过滤」。
+    this.log.info(
+      'WeCom inbound msgid=%s chattype=%s msgtype=%s allowed=%s',
+      message.msgid,
+      message.chattype ?? '',
+      message.msgtype ?? '',
+      String(allowed),
+    )
+    if (!allowed) return
     if (!await this.pendingInbound.enqueue(frame)) return
     try {
       await this.processMessage(frame)
@@ -759,7 +773,7 @@ export class WeComHarnessBridge {
     }
   }
 
-  /** 目录缺失时沿用手动同步接口，完成事件优先于排障启动。 */
+  /** 目录缺失或尚无材料时沿用手动同步接口，完成事件优先于排障启动。 */
   private async resolveGroupTaskOrSync(
     frame: WsFrame<BaseMessage>,
     request: GroupTaskRequest,
@@ -777,10 +791,24 @@ export class WeComHarnessBridge {
       ...(request.responsibleGroup === undefined ? {} : { responsibleGroup: request.responsibleGroup }),
       question: request.question,
     })
+    const checkMaterials = async (task: GroupTaskBinding) => {
+      if (!isTicketId(request.directory) || task.region === 'my') return true
+      const state = await inspectTicketDirectory(task.absoluteDirectory)
+      if (state.kind === 'classification-required') {
+        throw new GroupTaskRoutingError(
+          formatTicketSyncClassificationFailure(request.directory, state.classification),
+        )
+      }
+      return state.kind !== 'empty'
+    }
     try {
-      return await buildTask()
+      const task = await buildTask()
+      if (!await checkMaterials(task)) throw new TicketDirectoryIncompleteError(request.directory)
+      return task
     } catch (error) {
-      if (!isMissingTicketDirectoryError(error, request.directory) || !isTicketId(request.directory)) throw error
+      const syncable = isMissingTicketDirectoryError(error, request.directory)
+        || error instanceof TicketDirectoryIncompleteError
+      if (!syncable || !isTicketId(request.directory)) throw error
       let ready: boolean
       try {
         ready = await syncTicketAndWait(this.config.ticketSyncUrl, request.directory, {
@@ -804,7 +832,15 @@ export class WeComHarnessBridge {
       }
       if (!ready) return undefined
       // 同步终态消息已经发送完毕；现在才重新解析目录并进入正常排障链路。
-      return await buildTask()
+      const task = await buildTask()
+      if (!await checkMaterials(task)) {
+        await this.sendReply(frame, {
+          text: `【日志同步未完成：${request.directory}\n原因：工单目录中仍没有可用的 HCI 或 VDI 日志材料\n本次未开始排障分析，请确认日志已上传后重试。】`,
+          images: [],
+        })
+        return undefined
+      }
+      return task
     }
   }
 

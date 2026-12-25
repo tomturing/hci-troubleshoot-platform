@@ -382,44 +382,96 @@ def _tree_files(root: Path) -> list[str]:
     return sorted(files)
 
 
-def _tree_ip_candidates(root: Path, paths: list[str]) -> list[str]:
-    """从路径和常见环境文件提取可用于实例归置的 IPv4。"""
-    candidates: list[str] = []
-    for path in paths:
-        if path.lower().endswith((".zip", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")):
-            continue
-        candidates.extend(IPV4_PATTERN.findall(path))
-    for path in paths:
-        normalized = path.lower()
-        if not normalized.endswith(
-            (
-                "environment/ipconfig.txt",
-                "environment/set.txt",
-                "environment/route.txt",
-                "host/network/ip_addr.txt",
-                "host/network/ifconfig.txt",
-                "host/network/ip_route.txt",
-            )
-        ):
-            continue
-        file = root / path
-        try:
-            raw = file.read_bytes()[: 512 * 1024]
-        except OSError:
-            continue
-        text = raw.decode("utf-8", errors="ignore") or raw.decode("utf-16", errors="ignore")
-        candidates.extend(IPV4_PATTERN.findall(text))
+ARCHIVE_SUFFIXES = (".zip", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")
+PRIMARY_ENV_FILES = (
+    "environment/ipconfig.txt",
+    "host/network/ip_addr.txt",
+    "host/network/ifconfig.txt",
+)
+SECONDARY_ENV_FILES = (
+    "environment/set.txt",
+    "environment/route.txt",
+    "host/network/ip_route.txt",
+)
+INET_PATTERN = re.compile(r"\binet\s+(?:addr:)?(\d{1,3}(?:\.\d{1,3}){3})", re.I)
+
+
+def _dedupe_valid_ipv4(values: list[str]) -> list[str]:
+    """过滤非法/回环/未指定/组播/链路本地地址并按出现顺序去重。"""
     unique: list[str] = []
-    for value in candidates:
+    for value in values:
         try:
             parsed = ipaddress.ip_address(value)
         except ValueError:
             continue
-        if parsed.version != 4 or parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast:
+        if parsed.version != 4 or (
+            parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast or parsed.is_link_local
+        ):
             continue
         if value not in unique:
             unique.append(value)
     return unique
+
+
+def _labeled_environment_ips(path: str, text: str) -> list[str]:
+    """只取主机地址语义行，跳过子网掩码、网关、DNS 与版本号等数字串。"""
+    normalized = path.replace("\\", "/").lower()
+    values: list[str] = []
+    if normalized.endswith("environment/ipconfig.txt"):
+        for line in text.splitlines():
+            lowered = line.lower()
+            if "ipv4" in lowered or "ip address" in lowered:
+                values.extend(IPV4_PATTERN.findall(line))
+    elif normalized.endswith(("host/network/ip_addr.txt", "host/network/ifconfig.txt")):
+        for line in text.splitlines():
+            match = INET_PATTERN.search(line)
+            if match:
+                values.append(match.group(1))
+    return _dedupe_valid_ipv4(values)
+
+
+def _environment_ip_candidates(root: Path, paths: list[str]) -> list[str]:
+    """读取环境文件中的主机 IPv4；主文件命中时不掺入 set/route 的版本号与网关。"""
+    by_priority: dict[int, list[str]] = {0: [], 1: []}
+    for path in paths:
+        normalized = path.replace("\\", "/").lower()
+        if normalized.endswith(PRIMARY_ENV_FILES):
+            priority = 0
+        elif normalized.endswith(SECONDARY_ENV_FILES):
+            priority = 1
+        else:
+            continue
+        try:
+            raw = (root / path).read_bytes()[: 512 * 1024]
+        except OSError:
+            continue
+        text = raw.decode("utf-8", errors="ignore") or raw.decode("utf-16", errors="ignore")
+        ips = _labeled_environment_ips(path, text)
+        if not ips:
+            # 兼容没有标注行的简化环境文件；真实 ipconfig 会有 IPv4 地址行。
+            ips = _dedupe_valid_ipv4(IPV4_PATTERN.findall(text))
+        by_priority[priority].extend(ips)
+    primary = _dedupe_valid_ipv4(by_priority[0])
+    if primary:
+        return primary
+    return _dedupe_valid_ipv4(by_priority[1])
+
+
+def _tree_ip_candidates(root: Path, paths: list[str]) -> list[str]:
+    """从环境文件和路径提取可用于实例归置的 IPv4。
+
+    环境文件里的主机地址优先；路径中的 IP（例如 ``NetStatus/<IP>``）只在缺少
+    环境证据时兜底，避免把日志里的连接目标 IP 当成实例身份。
+    """
+    environment = _environment_ip_candidates(root, paths)
+    if environment:
+        return environment
+    values: list[str] = []
+    for path in paths:
+        if path.lower().endswith(ARCHIVE_SUFFIXES):
+            continue
+        values.extend(IPV4_PATTERN.findall(path))
+    return _dedupe_valid_ipv4(values)
 
 
 def _component_candidates(paths: list[str]) -> list[tuple[str, str | None, set[tuple[str, ...]]]]:
@@ -497,6 +549,71 @@ def _refine_candidates_by_content(
     return [(component, os_type, roots)], evidence
 
 
+def _outermost_roots(roots: set[tuple[str, ...]]) -> set[tuple[str, ...]]:
+    """把同一采集包内嵌套的锚点根目录折叠到最外层。"""
+    return {
+        root
+        for root in roots
+        if not any(len(other) < len(root) and root[: len(other)] == other for other in roots)
+    }
+
+
+def _roots_overlap(left: set[tuple[str, ...]], right: set[tuple[str, ...]]) -> bool:
+    """两个候选是否在争抢同一批路径；空根表示包根层组件，与有根目录的组件互补。"""
+    for left_root in left:
+        for right_root in right:
+            if not left_root and not right_root:
+                return True
+            if not left_root or not right_root:
+                continue
+            shared = min(len(left_root), len(right_root))
+            if left_root[:shared] == right_root[:shared]:
+                return True
+    return False
+
+
+def _candidates_conflict(candidates: list[tuple[str, str | None, set[tuple[str, ...]]]]) -> bool:
+    """只有互斥解释（共享路径锚点歧义）才允许按内容证据收敛候选。"""
+    for index, (_, _, left_roots) in enumerate(candidates):
+        for _, _, right_roots in candidates[index + 1 :]:
+            if _roots_overlap(left_roots, right_roots):
+                return True
+    return False
+
+
+def _archive_name_ip_entries(archive_names: list[str]) -> list[tuple[str, str]]:
+    """列出带 IP 的内层归档：``(stem, ip)``。"""
+    entries: list[tuple[str, str]] = []
+    for name in archive_names:
+        ips = detect_ip_from_archive_names([name])
+        if ips:
+            entries.append((PurePosixPath(name).stem, ips[0]))
+    return entries
+
+
+def _resolved_component_ip(
+    root: Path,
+    root_paths: list[str],
+    roots: set[tuple[str, ...]],
+    archive_entries: list[tuple[str, str]],
+    claimed_archive_stems: set[str],
+) -> str | None:
+    """按组件归属解析唯一实例 IP，避免把一个内层包的 IP 套到另一个组件。"""
+    root_names = {"/".join(root_parts) for root_parts in roots if root_parts}
+    matched = [ip for stem, ip in archive_entries if stem in root_names]
+    if matched:
+        unique = list(dict.fromkeys(matched))
+        return unique[0] if len(unique) == 1 else None
+    environment = _environment_ip_candidates(root, root_paths)
+    if environment:
+        return environment[0] if len(environment) == 1 else None
+    unclaimed = [ip for stem, ip in archive_entries if stem not in claimed_archive_stems]
+    if unclaimed:
+        unique = list(dict.fromkeys(unclaimed))
+        return unique[0] if len(unique) == 1 else None
+    return None
+
+
 def _classify_multiple_candidates(
     root: Path,
     paths: list[str],
@@ -510,7 +627,12 @@ def _classify_multiple_candidates(
     mappings: dict[str, str] = {}
     components: list[dict] = []
     evidence: list[str] = []
-    archive_ips = detect_ip_from_archive_names(archive_names)
+    archive_entries = _archive_name_ip_entries(archive_names)
+    candidate_root_names = {
+        "/".join(root_parts) for _, _, roots in candidates for root_parts in roots if root_parts
+    }
+    archive_stems = {PurePosixPath(name).stem for name in archive_names}
+    claimed_archive_stems = candidate_root_names & archive_stems
     for component, os_type, roots in candidates:
         root_paths = [
             path
@@ -530,10 +652,10 @@ def _classify_multiple_candidates(
         if not root_paths or assigned.intersection(root_paths):
             return None
         assigned.update(root_paths)
-        ip_candidates = archive_ips or _tree_ip_candidates(root, root_paths)
-        if len(ip_candidates) != 1:
+        ip = _resolved_component_ip(root, root_paths, roots, archive_entries, claimed_archive_stems)
+        if ip is None:
             return None
-        instance_specs = {"/".join(item): {"ip": ip_candidates[0]} for item in roots}
+        instance_specs = {"/".join(item): {"ip": ip} for item in roots}
         spec = {"component": component, "os": os_type, "instances": instance_specs}
         try:
             plan = plan_import(
@@ -548,7 +670,7 @@ def _classify_multiple_candidates(
         if set(mappings).intersection(plan["mapping"]):
             return None
         mappings.update(plan["mapping"])
-        components.append({"component": component, "os": os_type, "ip": ip_candidates[0]})
+        components.append({"component": component, "os": os_type, "ip": ip})
         evidence.extend(plan.get("matched", []))
     if assigned != set(paths):
         return None
@@ -596,6 +718,9 @@ def _known_client_component_groups(paths: list[str]) -> list[tuple[str, str, set
                     break
             if not matched:
                 roots.add(parts[:-1])
+        # xdesk/.../VDI/Logs 这类嵌套副本必须折叠到最外层所在实例根，
+        # 否则同一虚机会被当成两个实例根，导致 IP 无法唯一确定。
+        roots = _outermost_roots(roots)
         windows_evidence = any(
             any(
                 part.lower() in {"windows-logs", "windows-gp", "environment"}
@@ -614,7 +739,7 @@ def _known_client_component_groups(paths: list[str]) -> list[tuple[str, str, set
         roots = {
             PurePosixPath(path).parts[:-2] for path in windows_paths if len(PurePosixPath(path).parts) >= 2
         }
-        groups.append(("client", "windows", roots or {()}))
+        groups.append(("client", "windows", _outermost_roots(roots) or {()}))
     return groups
 
 
@@ -658,6 +783,7 @@ def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) 
     if hci and not vdi_root_files:
         return {"kind": "hci", "files": len(paths)}
     candidates = known_groups or _component_candidates(paths)
+    candidates = [(component, os_type, _outermost_roots(roots)) for component, os_type, roots in candidates]
     if hci:
         # HCI 节点目录内部也可能出现 sf/log、xdesk 等通用路径锚点，不能把
         # 它们误判成 VDI。只有不属于 sp_* 节点树的候选才算真正的混合包证据。
@@ -695,7 +821,7 @@ def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) 
         # VDI 特征时沿用既有 HCI 合并行为，避免升级后阻断存量同步。
         return {"kind": "hci", "files": len(paths)}
     content_evidence: list[str] = []
-    if len(candidates) > 1:
+    if len(candidates) > 1 and _candidates_conflict(candidates):
         candidates, content_evidence = _refine_candidates_by_content(root, paths, candidates)
     if len(candidates) != 1:
         multi = _classify_multiple_candidates(

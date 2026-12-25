@@ -123,6 +123,83 @@ class RemoteArchiveRoutingTest(unittest.TestCase):
         )
         self.assertTrue(any(path.startswith("客户端日志/windows_192.168.218.70/") for path in destinations))
 
+    def test_merged_android_and_windows_guest_uses_each_packages_own_ip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "logcat.txt").write_text("android", encoding="utf-8")
+            (root / "dumpsys").mkdir()
+            (root / "dumpsys" / "dumpsys_meminfo.txt").write_text("android", encoding="utf-8")
+            guest = root / "sangyk-SCSANGYK-Logs"
+            environment = guest / "Environment"
+            environment.mkdir(parents=True)
+            ipconfig = (
+                "\r\nWindows IP 配置\r\n\r\n"
+                "   IPv4 地址 . . . . . . . . . . . . : 192.168.222.99(首选) \r\n"
+                "   子网掩码  . . . . . . . . . . . . : 255.255.255.0\r\n"
+                "   默认网关. . . . . . . . . . . . . : 192.168.222.1\r\n"
+                "   DNS 服务器  . . . . . . . . . . . : 192.168.188.5\r\n"
+            )
+            (environment / "ipconfig.txt").write_bytes(ipconfig.encode("gb18030"))
+            (environment / "set.txt").write_text("AgentVersion=5.5.0.128\n", encoding="utf-8")
+            (guest / "vdi-Logs" / "Logs").mkdir(parents=True)
+            (guest / "vdi-Logs" / "Logs" / "VDAgent.log").write_text("agent", encoding="utf-8")
+            xdesk = guest / "xdesk" / "Program Files (x86)" / "Sangfor" / "SSL" / "VDI" / "Logs"
+            xdesk.mkdir(parents=True)
+            (xdesk / "VDAgent.log").write_text("agent copy", encoding="utf-8")
+            (guest / "Windows-Logs").mkdir()
+            (guest / "Windows-Logs" / "Application.evtx").write_text("evtx", encoding="utf-8")
+            result = classify_extracted_tree(
+                root,
+                [
+                    "Q2026121501095.zip",
+                    "sangyk_192.168.218.70_5.5.0.3203_7HZ7221462 (2).zip",
+                    "sangyk-SCSANGYK-Logs.zip",
+                ],
+            )
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["component"], "multi")
+        self.assertEqual(result["mode"], "raw")
+        by_component = {(item["component"], item["os"]): item["ip"] for item in result["components"]}
+        self.assertEqual(by_component[("client", "android-client")], "192.168.218.70")
+        self.assertEqual(by_component[("guest", "windows")], "192.168.222.99")
+        destinations = set(result["mapping"].values())
+        self.assertTrue(
+            any(path.startswith("客户端日志/android-client_192.168.218.70/") for path in destinations)
+        )
+        self.assertTrue(any(path.startswith("虚拟机OS日志/windows_192.168.222.99/") for path in destinations))
+        self.assertFalse(
+            any(path.startswith("虚拟机OS日志/windows_192.168.218.70/") for path in destinations)
+        )
+
+    def test_windows_guest_with_full_ipconfig_picks_host_address(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            environment = root / "guest-bundle" / "Environment"
+            environment.mkdir(parents=True)
+            (environment / "ipconfig.txt").write_text(
+                "   IPv4 Address. . . . . . . . . . . : 192.168.222.99(Preferred)\n"
+                "   Subnet Mask . . . . . . . . . . . : 255.255.255.0\n"
+                "   Default Gateway . . . . . . . . . : 192.168.222.1\n"
+                "   DNS Servers . . . . . . . . . . . : 192.168.188.5\n"
+                "   Physical Address. . . . . . . . . : FE-FC-FE-14-15-6C\n",
+                encoding="utf-8",
+            )
+            (root / "guest-bundle" / "vdi-Logs" / "Logs").mkdir(parents=True)
+            (root / "guest-bundle" / "vdi-Logs" / "Logs" / "VDAgent.log").write_text(
+                "agent", encoding="utf-8"
+            )
+            (root / "guest-bundle" / "Windows-Logs").mkdir()
+            (root / "guest-bundle" / "Windows-Logs" / "Application.evtx").write_text("evtx", encoding="utf-8")
+            result = classify_extracted_tree(root, ["sangyk-SCSANGYK-Logs.zip"])
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["component"], "guest")
+        self.assertEqual(result["os"], "windows")
+        self.assertTrue(
+            any(
+                path.startswith("虚拟机OS日志/windows_192.168.222.99/") for path in result["mapping"].values()
+            )
+        )
+
     def test_vdagent_without_windows_markers_is_linux_guest(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
