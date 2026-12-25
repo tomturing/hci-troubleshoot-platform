@@ -9,11 +9,10 @@ import asyncio
 import base64
 import json
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 
@@ -162,7 +161,7 @@ def test_locked_account_rejected_before_password_check():
         "credential_id": "cred-1",
         "secret": hash_password("correct-password"),
         "failed_attempts": 0,
-        "locked_until": datetime.now(timezone.utc) + timedelta(minutes=10),
+        "locked_until": datetime.now(UTC) + timedelta(minutes=10),
         "user_id": "11111111-1111-1111-1111-111111111111",
         "status": "active",
         "token_version": 1,
