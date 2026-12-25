@@ -41,8 +41,8 @@ owner: team
 | `客户端日志` | iPhone 客户端 | `Documents/EasyConn.log`、`Documents/Crash.log` | `iphone_<IP>/` | App Group 原始目录继续保留 |
 | `客户端日志` | aPhone 安卓手机客户端 | `sdcard/sangfor/AndroidClient.log` | `aphone_<IP>/` | 与 Android 瘦终端使用不同组件类型 |
 | `客户端日志` | TCI 胖终端 | `log/tci.log` | `tci-client_<文件名IP>/` | 文件名 IP 可作为实例目录身份 |
-| `虚拟机OS日志` | Windows 虚机 | `VDAgent.log` 是强判据；也可结合 `vmtools/`、`Windows-dump/`、Windows 系统路径 | `windows_<IP>/` | **存在 `VDAgent.log` 时优先判定为 Windows 虚机**，即使同时有 `vdi-Logs/` |
-| `虚拟机OS日志` | Linux 虚机 | `usr/local/sangfor/vdi/log/`、`agent_log/`、`client_log/`；内容有 Linux 系统路径 | `linux_<IP>/` | 与 Linux 客户端冲突时结合包来源和内容证据 |
+| `虚拟机OS日志` | Windows 虚机 | `VDAgent.log` 是强判据；同时有 `Windows-Logs/`、`Windows-gp/`、`Environment/` 等 Windows 证据时判为 Windows | `windows_<IP>/` | `VDAgent.log` 与 Windows 强证据同时出现时优先判定为 Windows 虚机 |
+| `虚拟机OS日志` | Linux 虚机 | **存在 `VDAgent.log` 且没有 Windows 强证据时直接判为 Linux 虚机**；也可结合 `usr/local/sangfor/vdi/log/`、`agent_log/`、`client_log/` | `linux_<IP>/` | 该规则优先解决 Linux 客户端与 Linux 虚机共享 `agent_log/client_log` 锚点的歧义 |
 | `VDC日志` | VDC 服务端 | `sf/log/`、`app/appversion`、`etc/runtime/`、`var/log/` | `vdc_<IP>/` | `sf/log` 与 aspace 共享时需要其它强锚点 |
 | `SBC服务器日志` | SBC 服务端 | `sflogs/rapp/`、`sflogs/xdesk/`、`sbcv1before556/`、`xdesk/` | `sbc_<IP>/` | `xdesk` 与 PC 纳管服务端共享时不能单独判定 |
 | `PC纳管服务器日志` | PC 纳管服务端 | `sflogs/xdesk/`、`devicelog/`、`xdesk/` | `pc_<IP>/` | 与 SBC 候选冲突时转人工 |
@@ -53,8 +53,11 @@ owner: team
 ### Windows 客户端与 Windows 虚机的判定优先级
 
 ```text
-存在 VDAgent.log
+存在 VDAgent.log，同时存在 Windows-Logs/Windows-gp/Environment
   -> Windows 虚机：虚拟机OS日志/windows_<IP>/
+
+存在 VDAgent.log，但没有 Windows 强证据
+  -> Linux 虚机：虚拟机OS日志/linux_<IP>/
 
 不存在 VDAgent.log，但存在 Environment + vdi-Logs/Windows-Logs/Windows-gp
   -> Windows 客户端：客户端日志/windows_<IP>/
