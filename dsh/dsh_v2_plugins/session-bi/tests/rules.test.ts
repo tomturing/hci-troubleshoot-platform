@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative, sep } from 'node:path'
 import { strToU8, unzipSync, zipSync } from 'fflate'
 import { describe, expect, it } from 'vitest'
 import { RulePackageStore } from '../src/rules.js'
@@ -189,6 +189,30 @@ describe('RulePackageStore', () => {
       expect(await readFile(join(first.materializedPath as string, 'AGENTS.md'), 'utf8')).toContain('# 1.6.1-rc.1')
       expect(await readFile(join(second.materializedPath as string, 'AGENTS.md'), 'utf8')).toContain('# 1.7.0-rc.1')
       expect(await readFile(join(task, 'collector.log'), 'utf8')).toContain('shared collector data')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects ZIP Slip entries that escape the rule package directory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-slip-'))
+    try {
+      const records = new SessionOpsStore(join(root, 'records.json'), 100)
+      await records.initialize()
+      const rules = new RulePackageStore(join(root, 'packages'), join(root, 'workspace'), join(root, 'analysis'), records)
+      await rules.initialize()
+      const target = join(root, 'packages', 'zip-slip', '1.0.0')
+      const escaped = join(root, 'escaped-proof.txt')
+      const escapePrefix = relative(target, root).split(sep).join('/')
+      const zip = zipSync({
+        'AGENTS.md': strToU8('# ok\n'),
+        [`workflows/${escapePrefix}/escaped-proof.txt`]: strToU8('pwn'),
+        [`assets/${escapePrefix}/escaped-proof.txt`]: strToU8('pwn'),
+      })
+      const summary = await rules.importZipRulePackage('zip-slip', '1.0.0', zip)
+      expect(summary.source).toBe('zip-upload')
+      await expect(stat(escaped)).rejects.toThrow()
+      expect(await readFile(join(target, 'AGENTS.md'), 'utf8')).toContain('# ok')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

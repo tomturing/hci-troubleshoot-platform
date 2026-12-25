@@ -8,13 +8,15 @@ JWKS 公钥端点（/.well-known/jwks.json）由网关 JwtVerifier 直接拉取�
 """
 
 import uuid
+from urllib.parse import unquote
 
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from shared.observability.logger import get_logger
 
 from app.config import settings
+from app.security.gateway_auth import require_admin
 
 router = APIRouter(tags=["auth-proxy"])
 logger = get_logger("gateway-auth-proxy")
@@ -52,8 +54,20 @@ def _error_response(request: Request, *, status_code: int, code: str, message: s
     )
 
 
+ALLOWED_AUTH_PREFIX = "/api/platform-auth/"
+
+
 async def _proxy_auth_request(request: Request) -> Response:
     """将认证请求转发到 auth-service 并返回上游响应。"""
+    # 路径穿越防护：{path:path} 可匹配百分号编码的 ..，httpx 解析 URL 时会折叠，
+    # 从而读到 auth-service 的 /health、/metrics 等内部端点。先解码再同时校验
+    # 前缀与路径段，二者缺一不可；统一回固定 404 不泄露路径存在性。
+    decoded_path = unquote(request.url.path)
+    if not decoded_path.startswith(ALLOWED_AUTH_PREFIX):
+        return _error_response(request, status_code=404, code="NOT_FOUND", message="路径不存在")
+    if any(segment in ("..", ".") for segment in decoded_path.split("/")):
+        return _error_response(request, status_code=404, code="NOT_FOUND", message="路径不存在")
+
     headers: dict[str, str] = {}
     for name in FORWARDED_REQUEST_HEADERS:
         if value := request.headers.get(name):
@@ -63,7 +77,7 @@ async def _proxy_auth_request(request: Request) -> Response:
     headers.setdefault("X-Trace-Id", trace_id)
 
     body = await request.body()
-    upstream_url = f"{settings.AUTH_SERVICE_URL.rstrip('/')}{request.url.path}"
+    upstream_url = f"{settings.AUTH_SERVICE_URL.rstrip('/')}{decoded_path}"
     try:
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
             upstream = await client.request(
@@ -93,6 +107,17 @@ async def _proxy_auth_request(request: Request) -> Response:
         status_code=upstream.status_code,
         headers=response_headers,
     )
+
+
+@router.get("/api/internal/authz/admin", dependencies=[Depends(require_admin)])
+async def admin_authz_check() -> Response:
+    """供 admin-ui nginx auth_request 调用的轻量管理鉴权探针。
+
+    只声明 require_admin、不执行任何业务查询：未登录/普通客户 403，
+    持有登录签发 admin JWT 返回 204，用于保护不经 api-gateway 的反代旁路
+    （如 /ticket-sync/）而不改变前端交互。
+    """
+    return Response(status_code=204)
 
 
 @router.api_route(

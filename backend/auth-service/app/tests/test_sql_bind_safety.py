@@ -17,8 +17,10 @@ from pathlib import Path
 # app/tests/ → app/
 _APP_ROOT = Path(__file__).resolve().parents[1]
 
-# 按引号类型分别匹配，允许 SQL 内嵌另一种引号（如 'FROM "user"'）
-_TEXT_CALL_RE = re.compile(r"text\(\s*(?:'([^']*)'|\"([^\"]*)\")")
+# 按引号类型分别匹配，支持三引号多行 SQL，允许 SQL 内嵌另一种引号（如 'FROM "user"'）
+_TEXT_CALL_RE = re.compile(
+    r"text\(\s*(?:'''([^']*)'''|\"\"\"([^\"]*)\"\"\"|'([^']*)'|\"([^\"]*)\")"
+)
 
 # 只认 SQL 片段：包含以下关键字之一，避免把注释里的示例误判为真实 SQL
 _SQL_KEYWORDS = ("SELECT", "INSERT", "UPDATE", "DELETE", "WITH")
@@ -33,7 +35,7 @@ def sql_snippets() -> list[tuple[str, str]]:
             continue
         content = path.read_text(encoding="utf-8")
         for match in _TEXT_CALL_RE.finditer(content):
-            snippet = (match.group(1) or match.group(2) or "").strip()
+            snippet = next((group.strip() for group in match.groups() if group), "")
             if any(word in snippet.upper() for word in _SQL_KEYWORDS):
                 found.append((str(path.relative_to(_APP_ROOT)), snippet))
     return found

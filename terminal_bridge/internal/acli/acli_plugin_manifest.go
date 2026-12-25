@@ -197,18 +197,13 @@ func validatePluginPlatformURL(raw string) (string, error) {
 // 失败一律回原因码，绝不回空清单当"没有插件要装"：那会把一次网络故障
 // 洗成一次成功的同步（B6 同族错误）。
 //
-// 证书策略（第一性原理）：桥跑在客户机上，平台在客户内网普遍用自签证书，
-// 而"前端记得传 tls_insecure"是已经被现场证伪的前提——交付通道 2026-10-27
-// 就是因此每次交付停在「已传 0/N 片」，本通道 2026-11-20 同族复现（Q2026112001180）。
-// 正确模型不是"求前端多传一个布尔位"，而是把它当作可自证的失败类别：
-//   - 先用严格校验发起，这是默认且唯一可信的路径；
-//   - 只有命中「证书不受信」这一确定类别才放宽**本次**调用重试一次，并回报
-//     relaxed=true 供调用方留痕；
-//   - 超时 / DNS / 401 / 5xx / 清单解析失败一律不重试、不放宽——放宽校验
-//     只解决信任链前提不成立，解决不了别的问题，盲目重试只会延迟失败。
+// 证书策略（2026-12-24 收口）：现网证书均为正常受信证书，自动放宽会把
+// 证书过期/换域名/中间人变成静默降权。因此：
+//   - 仅按显式授权位 insecure 构造客户端，默认严格校验；
+//   - 命中「证书不受信」时只由调用方写 WARN 留痕并拒绝降权，不再自动重试；
+//   - 超时 / DNS / 401 / 5xx / 清单解析失败同样不重试。
 //
-// 鉴权不放松：票据仍走 X-Plugin-Ticket，且放宽范围仅限本函数的两次调用，
-// 不写任何全局状态（与 delivery / obslog 通道同口径）。
+// relaxed 返回值保留用于兼容调用签名，正常路径恒为 false。
 func fetchAcliPluginManifest(b *session.Hub,
 	ctx context.Context,
 	platformURL, ticket, caseID string,
@@ -230,16 +225,8 @@ func fetchAcliPluginManifest(b *session.Hub,
 	if err == nil {
 		return manifest, false, nil
 	}
-	// 前端已显式授权过放宽，或失败不属于"证书不受信"：原样上报，不制造第二次请求。
-	if insecure || !uplink.IsUntrustedCertificateError(err) {
-		return nil, false, err
-	}
-	manifest, retryErr := fetchAcliPluginManifestOnce(ctx, endpoint, ticket, caseID, true)
-	if retryErr != nil {
-		// 放宽后仍失败：报放宽后的原因（它更接近真相，例如网络确实不通）。
-		return nil, false, retryErr
-	}
-	return manifest, true, nil
+	// 证书不受信一律拒绝自动降权：只上报原始错误，由调用方记录 tls_rejected
+	return nil, false, err
 }
 
 // fetchAcliPluginManifestOnce 是单次尝试：构造请求 → 校验状态码 → 解析清单。

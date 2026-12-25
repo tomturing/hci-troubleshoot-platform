@@ -141,12 +141,6 @@ type logUploader struct {
 	stopOnce sync.Once
 	stopped  bool
 	wg       sync.WaitGroup
-	// relaxed 记录"已确认平台使用自签证书、允许跳过校验"的 endpoint。
-	//
-	// 只记忆进程生命周期：重启后第一次会多一次握手失败，随后自愈。
-	// 落盘没有必要——放宽的判据是"这个 endpoint 的证书不受信"，
-	// 每次重新判定比持久化一份信任决定更安全（CA 换了能自动回到严格模式）。
-	relaxed map[string]bool
 	// syncFailedLogged 让 fsync 失败只留痕一次：它可能每轮都失败，
 	// 逐轮打印会把真正的问题淹掉。
 	syncFailedLogged bool
@@ -164,7 +158,6 @@ func newLogUploader() *logUploader {
 		stopCh:        make(chan struct{}),
 		maxBytes:      int64(bruntime.EnvIntOrDefault("HCI_BRIDGE_LOG_OUTBOX_MAX_BYTES", defaultLogOutboxMaxBytes)),
 		segmentBytes:  outboxSegmentBytes,
-		relaxed:       make(map[string]bool),
 		persistOK:     true,
 		segEntryIndex: make(map[string]uint64),
 	}
@@ -556,41 +549,18 @@ func (u *logUploader) sendBatch(payload []byte, endpoint, token string) (*http.R
 		return request, nil
 	}
 
-	relaxed := u.isTLSRelaxed(endpoint)
 	request, err := build()
 	if err != nil {
 		return nil, err
 	}
-	response, err := uplink.HttpClientFor(relaxed, logUploadTimeout).Do(request)
-	if err == nil || relaxed || !uplink.IsUntrustedCertificateError(err) {
-		return response, err
+	response, err := uplink.HttpClientFor(false, logUploadTimeout).Do(request)
+	if err != nil && uplink.IsUntrustedCertificateError(err) {
+		// 现网证书均为正常受信证书：命中证书不受信仅留痕，拒绝自动降权重试
+		Emit("WARN", "log_upload.tls_rejected", "平台证书不受信，桥日志直传已拒绝放宽证书校验", "", "", "", "", map[string]any{
+			"endpoint": endpoint, "reason": err.Error(),
+		})
 	}
-
-	// 命中自签证书：放宽一次重试，并记住该 endpoint，避免每一批都先失败一轮。
-	u.markTLSRelaxed(endpoint)
-	Emit("WARN", "log_upload.tls_relaxed", "平台证书不受信，桥日志直传已放宽证书校验", "", "", "", "", map[string]any{
-		"endpoint": endpoint, "reason": "self-signed-certificate",
-	})
-	retry, buildErr := build()
-	if buildErr != nil {
-		return nil, err
-	}
-	return uplink.HttpClientFor(true, logUploadTimeout).Do(retry)
-}
-
-func (u *logUploader) isTLSRelaxed(endpoint string) bool {
-	u.Mu.Lock()
-	defer u.Mu.Unlock()
-	return u.relaxed[endpoint]
-}
-
-func (u *logUploader) markTLSRelaxed(endpoint string) {
-	u.Mu.Lock()
-	defer u.Mu.Unlock()
-	if u.relaxed == nil {
-		u.relaxed = make(map[string]bool)
-	}
-	u.relaxed[endpoint] = true
+	return response, err
 }
 
 // encodeLogBatch 把事件编码为 gzip 压缩的 JSON。

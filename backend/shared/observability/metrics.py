@@ -472,3 +472,10 @@ DSH_SESSIONS_INGEST_DURATION_SECONDS = Histogram(
     labelnames=["outcome"],
     buckets=[0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, float("inf")],
 )
+
+# 4443 客户面自适应滑动验证码判定/核销次数（低基数 outcome 标签）
+CAPTCHA_DECISION_TOTAL = Counter(
+    "hci_captcha_decision_total",
+    "4443 自适应滑动验证码判定与核销次数",
+    labelnames=["outcome"],
+)

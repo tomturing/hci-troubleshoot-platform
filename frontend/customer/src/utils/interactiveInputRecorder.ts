@@ -52,6 +52,10 @@ export interface RecordedInteractiveInput {
 const SENSITIVE_PROMPT_PATTERNS: RegExp[] = [
   /(?:password|passwd|passphrase|pin\s*code|enter\s+pin|verification\s+code|auth(?:entication)?\s+code|secret|token)\b[^\n]*[:：]\s*$/i,
   /(?:密码|口令|密钥短语|验证码)[^\n]*[:：]\s*$/,
+  // 提示行可能带尾随内容或尚未刷新完，不再强依赖以冒号结尾；
+  // 由 isSensitivePromptLine 排除已出现 shell 提示符的普通命令行。
+  /\b(?:enter|input|type|confirm|new|retype|one-time|ssh|sudo|user)\s+(?:[^\n]{0,40}\s)?(?:password|passwd|passphrase|pin|recovery code|verification code|authentication code)\b/i,
+  /(?:请输入|输入|确认|设置|新|旧)(?:[^\n]{0,12})?(?:密码|口令|密钥短语|验证码)/,
 ]
 
 /**
@@ -117,6 +121,8 @@ export function extractActiveLogicalLine(xterm: XtermLike | null | undefined): S
 export function isSensitivePromptLine(line: string): boolean {
   const trimmed = line.trimEnd()
   if (!trimmed) return false
+  // 已出现 shell 提示符的行是用户命令（如 `[root@hci ~]# echo password`），不是口令提示
+  if (SHELL_PROMPT_PREFIX_PATTERNS.some((pattern) => pattern.test(trimmed))) return false
   return SENSITIVE_PROMPT_PATTERNS.some((pattern) => pattern.test(trimmed))
 }
 
@@ -270,8 +276,10 @@ export class InteractiveInputTracker {
   }
 
   private commitCurrentLine(snapshot: ScreenLineSnapshot, canUseScreenSnapshot: boolean): string {
-    // 安全红线：一旦屏幕停留在密码/口令提示行，绝不落库任何明文
+    // 安全红线：一旦屏幕停留在密码/口令提示行，绝不落库任何明文；
+    // 同时清空本地累积的按键，避免残留明文在下一次回车时被当作命令提交。
     if (snapshot.available && isSensitivePromptLine(snapshot.line)) {
+      this.localLine = ''
       return ''
     }
 

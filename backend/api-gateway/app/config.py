@@ -81,8 +81,9 @@ class Settings(BaseSettings):
     AUTH_SERVICE_URL: str = "http://auth-service:8007"
     AUTH_JWT_ISSUER: str = "hci-auth-service"
     AUTH_JWT_AUD_ADMIN: str = "hci-admin"
-    # admin 路径是否强制 JWT 登录（关闭=兼容 INTERNAL_API_TOKEN 现状；开启=共享令牌不再赋予 admin）
-    AUTHN_ENFORCE_ADMIN: bool = False
+    # admin 路径强制登录签发的 JWT：默认 true，共享内部令牌不再赋予 admin 身份，
+    # 避免环境重建漏配 Secret 时静默回退成公开默认值后门。
+    AUTHN_ENFORCE_ADMIN: bool = True
     # admin JWT 验签成功、下游未自报租户时，网关重签身份使用的租户标识（与下游信任模型一致）
     AUTH_DEFAULT_TENANT_ID: str = "hci-platform"
     # JWT 验签时钟偏移容忍（秒）

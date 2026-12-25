@@ -1,12 +1,11 @@
 package acli
 
-// 阶段二 manifest 通道的证书策略单测。
+// 阶段二 manifest 通道的证书策略单测（2026-12-24 收口为「仅记录失败、拒绝降权」）。
 //
-// 要证明的三件事，缺一条这个修复就不成立：
-//  1. 自签平台（默认严格校验必然失败的场景）能在**不放宽授权位**的情况下拿到清单；
-//  2. 放宽只发生在「证书不受信」这一类失败上，401/5xx 不得触发第二次请求；
-//  3. 放宽必须回报 relaxed=true，否则调用方没有留痕依据——"悄悄放宽"等于
-//     把一次中间人风险变成不可观测事件。
+// 要证明的三件事：
+//  1. 自签/不受信证书下绝不自动放宽、绝不重试，由调用方记录 tls_rejected；
+//  2. 401/5xx 不得触发第二次请求；
+//  3. 显式授权位仍按既有契约生效，正常证书路径零变化。
 
 import (
 	"context"
@@ -41,25 +40,20 @@ func newAcliPluginTestTLSServer(t *testing.T, status int, hits *int32) *httptest
 	}))
 }
 
-func TestFetchAcliPluginManifestRelaxesOnSelfSigned(t *testing.T) {
+func TestFetchAcliPluginManifestRejectsAutoRelaxOnSelfSigned(t *testing.T) {
 	var hits int32
 	server := newAcliPluginTestTLSServer(t, http.StatusOK, &hits)
 	defer server.Close()
 
 	manifest, relaxed, err := fetchAcliPluginManifest(nil, context.Background(), server.URL, "ticket-1", tlsTestCaseID, false)
-	if err != nil {
-		t.Fatalf("自签平台应放宽校验后成功，实际失败: %v", err)
+	if err == nil {
+		t.Fatal("证书不受信时必须直接失败，不得自动放宽")
 	}
-	if !relaxed {
-		t.Fatalf("放宽过必须回报 relaxed=true，否则调用方无法留痕")
+	if relaxed || manifest != nil {
+		t.Fatalf("拒绝降权时不得回报 relaxed=true 或返回清单: relaxed=%v manifest=%+v", relaxed, manifest)
 	}
-	if manifest == nil || len(manifest.Plugins) != 1 || manifest.Plugins[0].Name != "demo" {
-		t.Fatalf("清单内容不符: %+v", manifest)
-	}
-	// 严格那次在 TLS 握手阶段就被服务端拒掉（不进入 handler），只有放宽那次
-	// 能落到 handler：因此 handler 只应命中 1 次。命中 2 次说明放宽后又重试了一次。
-	if got := atomic.LoadInt32(&hits); got != 1 {
-		t.Fatalf("放宽后应恰好有 1 次请求落到平台，实际 %d", got)
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("证书握手失败不得自动重试，实际落到平台 %d 次", got)
 	}
 }
 
@@ -133,25 +127,21 @@ func TestFetchAcliPluginManifestDoesNotRelaxOnUnauthorized(t *testing.T) {
 	}
 }
 
-func TestFetchAcliPluginManifestReportsRetryFailureNotHandshake(t *testing.T) {
-	// 放宽后仍失败时，要报**放宽后**的原因：只报第一次的 x509 会把
-	// "平台 5xx" 这类真因藏起来，排查方向会被彻底带偏。
+func TestFetchAcliPluginManifestDoesNotMaskCertificateFailureWithServerError(t *testing.T) {
+	// 拒绝自动降权后，自签 + 502 只会看到首次证书失败，绝不重试出第二次请求。
 	var hits int32
 	server := newAcliPluginTestTLSServer(t, http.StatusBadGateway, &hits)
 	defer server.Close()
 
 	_, relaxed, err := fetchAcliPluginManifest(nil, context.Background(), server.URL, "ticket-1", tlsTestCaseID, false)
 	if err == nil {
-		t.Fatalf("放宽后 502 仍必须报错")
+		t.Fatal("证书不受信时必须报错")
 	}
 	if relaxed {
-		t.Fatalf("最终失败时不得标记 relaxed")
+		t.Fatal("不得标记 relaxed")
 	}
-	if code := acliPluginErrorCode(err); code != "manifest_http_error" {
-		t.Fatalf("原因码应为放宽后的 manifest_http_error，实际 %s", code)
-	}
-	if got := atomic.LoadInt32(&hits); got != 1 {
-		t.Fatalf("只应有放宽那一次请求到达平台，实际 %d", got)
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("证书握手失败不得自动重试，实际请求 %d 次", got)
 	}
 }
 

@@ -1,8 +1,8 @@
 """P1 网关鉴权加固测试。
 
 覆盖 2026-09-22 P1 批次接入 require_user / require_admin 的路由族：
-- assistants / audit-logs（用户级）/ kb 管理家族（admin 级）
-- signal dry-run（用户级）/ hci-sim 控制面（admin 级）
+- assistants（用户级）/ audit-logs、signal dry-run、kb 管理家族（admin 级）
+- hci-sim 控制面（admin 级）
 - WebSocket 握手身份一致性（Cookie 身份必须与路径 client_id 一致）
 
 矩阵：匿名 → 401/403；用户 Cookie → 放行；admin 令牌 → 放行。
@@ -83,19 +83,17 @@ def test_anonymous_first_visit_gets_issued_identity_and_passes_assistants():
     assert "hci_client_id" in response.headers.get("set-cookie", "")
 
 
-def test_anonymous_first_visit_passes_audit_logs():
+def test_anonymous_cannot_read_audit_logs():
+    """审计日志含全平台对话与工具参数，匿名/普通客户一律 403。"""
     client = _anon_client()
-    downstream = httpx.Response(200, json=[])
-    with patch("httpx.AsyncClient.request", new=AsyncMock(return_value=downstream)):
-        response = client.get("/api/audit-logs")
-    assert response.status_code == 200
+    assert client.get("/api/audit-logs").status_code == 403
+    assert client.get("/api/audit-logs/prompts").status_code == 403
 
 
-def test_anonymous_first_visit_reaches_dry_run_validation():
-    """dry-run 匿名请求应越过鉴权到达业务校验（422 缺 dataset），而非 401/403。"""
+def test_anonymous_cannot_reach_dry_run():
+    """dry-run 下游固定以 expert 角色写草稿，匿名/普通客户必须在网关 403。"""
     client = _anon_client()
-    response = client.post("/api/v1/signals/dry-run", json={})
-    assert response.status_code == 422
+    assert client.post("/api/v1/signals/dry-run", json={}).status_code == 403
 
 
 # ============ 合法用户（Cookie）放行：代理正常转发下游 ============
@@ -109,12 +107,33 @@ def test_user_cookie_passes_assistants():
     assert response.status_code == 200
 
 
-def test_user_cookie_passes_audit_logs():
+def test_user_cookie_cannot_read_audit_logs():
+    """普通客户 Cookie 也不得读取全平台审计。"""
     client = _user_client()
+    assert client.get("/api/audit-logs").status_code == 403
+
+
+def test_admin_token_passes_audit_logs():
+    client = TestClient(app)
+    client.headers.update(ADMIN_HEADERS)
     downstream = httpx.Response(200, json=[])
     with patch("httpx.AsyncClient.request", new=AsyncMock(return_value=downstream)):
         response = client.get("/api/audit-logs")
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/platform-auth/%2e%2e%2f..%2fhealth",
+        "/api/platform-auth/x/%2e%2e%2f%2e%2e%2f%2e%2e%2fmetrics",
+    ],
+)
+def test_auth_proxy_rejects_path_traversal(path):
+    """认证代理不得把编码的 .. 折叠成 auth-service 内部端点。"""
+    client = _anon_client()
+    response = client.get(path)
+    assert response.status_code == 404
 
 
 # ============ admin 令牌（无 Cookie）放行 admin 家族 ============
@@ -228,6 +247,23 @@ def test_invalid_admin_token_rejected_on_hci_sim():
     client.headers.update({"Authorization": "Bearer wrong-token"})
     response = client.get("/api/hci-sim/v1/control-plane/bundles")
     assert response.status_code == 403
+
+
+def test_admin_authz_probe_for_nginx_auth_request():
+    """nginx auth_request 探针：匿名/普通客户 403，admin 令牌 204。"""
+    assert _anon_client().get("/api/internal/authz/admin").status_code == 403
+    assert _user_client().get("/api/internal/authz/admin").status_code == 403
+    client = TestClient(app)
+    client.headers.update(ADMIN_HEADERS)
+    assert client.get("/api/internal/authz/admin").status_code == 204
+
+
+def test_production_default_enforces_admin_jwt(monkeypatch):
+    """生产默认 fail-close：共享令牌不得再赋予 admin 身份。"""
+    monkeypatch.setattr("app.config.settings.AUTHN_ENFORCE_ADMIN", True)
+    client = TestClient(app)
+    client.headers.update(ADMIN_HEADERS)
+    assert client.get("/api/internal/authz/admin").status_code == 403
 
 
 # ============ WebSocket 握手身份一致性（P0 漏网通道的回归） ============

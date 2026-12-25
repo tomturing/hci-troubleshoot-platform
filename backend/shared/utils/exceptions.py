@@ -13,6 +13,25 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+# 下发给浏览器前必须清理的内部信息：Pod/Service URL 与上游可能回显的凭据片段。
+_CLIENT_ERROR_SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"https?://[^\s,;)\]]+", re.I), "[URL]"),
+    (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"), "[REDACTED]"),
+    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{6,}", re.I), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+)
+
+
+def _scrub_client_error_text(text: str, *, max_length: int | None = None) -> str:
+    """清理将经 SSE 下发给客户的错误文本，避免泄露内部地址与凭据。"""
+    for pattern, replacement in _CLIENT_ERROR_SCRUB_PATTERNS:
+        text = pattern.sub(replacement, text)
+    if max_length is not None and len(text) > max_length:
+        text = text[:max_length] + "..."
+    return text
+
+
 # ============================================================================
 # ErrorCode 枚举
 # ============================================================================
@@ -245,8 +264,9 @@ class AIStreamError(Exception):
         # 调用父类 Exception 的初始化，确保 args 被正确设置
         super().__init__(self.message)
         # 确保消息不含换行符，避免破坏 SSE 帧结构
-        self.message = self.message.replace("\n", " ").replace("\r", "")
-        self.detail = self.detail.replace("\n", " ").replace("\r", "")
+        self.message = _scrub_client_error_text(self.message.replace("\n", " ").replace("\r", ""))
+        # detail 会经 SSE 原样下发到客户浏览器：脱敏内部 Pod URL 与疑似凭据并限长
+        self.detail = _scrub_client_error_text(self.detail.replace("\n", " ").replace("\r", ""), max_length=200)
 
     def to_sse_data(self) -> str:
         """

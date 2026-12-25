@@ -1188,14 +1188,19 @@ async def create_task(
             service.repository.session,
             audit_session_factory=database_manager.async_session_factory if database_manager else None,
         )
-        _, _, issued_client_epoch = await reconcile_svc.upsert_client(
+        active_client, _, issued_client_epoch = await reconcile_svc.upsert_client(
             payload.case_id,
             client_id,
-            make_active=True,
+            # 建任务只登记客户端，不抢占已有 active_client：
+            # 首次采集时 upsert_client 会自动首绑；跨客户端换设备必须走 SSH 验真接管。
+            make_active=False,
             ssh_host=payload.origin_node_ip,
             reason="task_created",
             trace_id=task.trace_id,
         )
+        # 只有本客户端确实是生效端时才签 v2 证据票据，避免把活跃端 epoch 借给未授权客户端
+        if not active_client or active_client.get("client_id") != client_id:
+            issued_client_epoch = None
     except Exception:  # noqa: BLE001 - 客户端登记失败不阻断任务创建
         logger.warning(
             "log_collect.register_creator_client_failed case_id=%s task_id=%s trace_id=%s",

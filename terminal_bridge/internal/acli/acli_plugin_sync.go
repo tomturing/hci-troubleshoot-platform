@@ -24,6 +24,7 @@ import (
 	"terminal_bridge/internal/shared/evidence"
 	"terminal_bridge/internal/shared/models"
 	"terminal_bridge/internal/shared/remote"
+	"terminal_bridge/internal/shared/uplink"
 	"terminal_bridge/internal/sshx"
 	"terminal_bridge/internal/sshx/session"
 	"time"
@@ -92,7 +93,7 @@ func prepareAcliPluginStage(b *session.Hub, msg models.InMessage, cui, traceID s
 	// 这仍远小于阶段二 30min 与前端等待器（1800s），不会改变任何超时语义。
 	fetchCtx, cancel := context.WithTimeout(context.Background(), 2*acliPluginFetchTimeout)
 	defer cancel()
-	manifest, tlsRelaxed, err := fetchAcliPluginManifest(b,
+	manifest, _, err := fetchAcliPluginManifest(b,
 		fetchCtx,
 		strings.TrimSpace(msg.PlatformURL),
 		strings.TrimSpace(msg.PluginTicket),
@@ -106,15 +107,13 @@ func prepareAcliPluginStage(b *session.Hub, msg models.InMessage, cui, traceID s
 		evidence.Emit("WARN", "acli_plugin_sync.manifest_failed", "拉取插件期望态失败", traceID, caseID, msg.NodeIP, cui, map[string]any{
 			"reason": acliPluginErrorCode(err), "detail": err.Error(),
 		})
+		if uplink.IsUntrustedCertificateError(err) {
+			evidence.Emit("WARN", "acli_plugin_sync.tls_rejected", "平台证书不受信，插件期望态通道已拒绝放宽证书校验", traceID, caseID, msg.NodeIP, cui, map[string]any{
+				"platform_url": strings.TrimSpace(msg.PlatformURL),
+				"reason":       err.Error(),
+			})
+		}
 		return plan
-	}
-	// 放宽过必须留痕：这是"平台证书不受信"的唯一证据，事后排查不能只剩一条成功日志。
-	// 只写桥日志、不上屏——对用户而言插件最终收敛了就是成功，多一条告警只是噪音。
-	if tlsRelaxed {
-		evidence.Emit("WARN", "acli_plugin_sync.tls_relaxed", "平台证书不受信，插件期望态通道已放宽证书校验", traceID, caseID, msg.NodeIP, cui, map[string]any{
-			"platform_url": strings.TrimSpace(msg.PlatformURL),
-			"reason":       "self-signed-certificate",
-		})
 	}
 	plan.manifest = manifest
 	plan.plugins = manifest.Plugins
