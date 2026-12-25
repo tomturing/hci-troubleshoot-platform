@@ -125,7 +125,7 @@ app:
     # -- Image repository（私有 registry 副本，见 weknora/scripts/sync-upstream-images.sh）
     repository: ghcr.io/royinrolland/weknora-app
     # -- Image tag（固定 GHCR 不可变版本；后续仍可基于 v0.9.0 产生新的 Support 提交号标签）
-    tag: "v0.9.0-support-e61cb9753"
+    tag: "v0.9.0-support-4fa3020d1"
     # -- Image pull policy
     pullPolicy: IfNotPresent
 
@@ -245,7 +245,7 @@ frontend:
     # 构建定义见 weknora/ui/Dockerfile，tag 由 CI 产出、env 仓库注入。
     repository: ghcr.io/royinrolland/weknora-ui
     # -- Image tag（固定 GHCR 不可变版本；后续仍可基于 v0.9.0 产生新的 Support 提交号标签）
-    tag: "v0.9.0-support-e61cb9753"
+    tag: "v0.9.0-support-4fa3020d1"
     # -- Image pull policy
     pullPolicy: IfNotPresent
 
@@ -337,7 +337,7 @@ supportAuth:
   enabled: true
   image:
     repository: ghcr.io/royinrolland/weknora-support-auth
-    tag: "v0.9.0-support-e61cb9753"
+    tag: "v0.9.0-support-4fa3020d1"
     pullPolicy: IfNotPresent
   statePersistence:
     enabled: true
