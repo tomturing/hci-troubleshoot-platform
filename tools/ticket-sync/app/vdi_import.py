@@ -220,12 +220,35 @@ def detect_ip_from_filename(filename: str, spec: dict) -> dict[str, object]:
     }
 
 
+def detect_ip_from_archive_names(names: list[str]) -> list[str]:
+    """从已解压层级的归档文件名提取实例 IP。"""
+    candidates: list[str] = []
+    for name in names:
+        if not name.lower().endswith((".zip", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar")):
+            continue
+        for value in IPV4_PATTERN.findall(name):
+            try:
+                parsed = ipaddress.ip_address(value)
+            except ValueError:
+                continue
+            if (
+                parsed.version == 4
+                and not (
+                    parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast or parsed.is_link_local
+                )
+                and value not in candidates
+            ):
+                candidates.append(value)
+    return candidates
+
+
 def plan_import(
     paths: list[str],
     spec: dict,
     *,
     allow_missing: bool = False,
     allow_unmatched_same_instance: bool = False,
+    preserve_source_root: bool = False,
 ) -> dict:
     """Preview matching paths and compute every archive member's destination."""
     component = spec.get("component")
@@ -307,12 +330,12 @@ def plan_import(
         )
         group_spec = {**spec, **instance_specs.get(root_name, {})}
         instance = "" if allow_missing else _instance(group_spec)
-        relative = PurePosixPath(*parts[len(root) :])
-        if component == "client" and os_type == "iphone" and root:
+        relative = PurePosixPath(*(parts if preserve_source_root else parts[len(root) :]))
+        if not preserve_source_root and component == "client" and os_type == "iphone" and root:
             relative = PurePosixPath(root[-1]) / relative
-        if component == "iom" and relative.parts[:2] == ("home", "iomlog"):
+        if not preserve_source_root and component == "iom" and relative.parts[:2] == ("home", "iomlog"):
             relative = PurePosixPath(*relative.parts[2:])
-        elif component == "iom" and relative.parts[:1] == ("iomlog",):
+        elif not preserve_source_root and component == "iom" and relative.parts[:1] == ("iomlog",):
             relative = PurePosixPath(*relative.parts[1:])
         if not relative.parts:
             raise ValueError("原包包含空路径")
@@ -462,7 +485,7 @@ def _refine_candidates_by_content(
     return [(component, os_type, roots)], evidence
 
 
-def classify_extracted_tree(root: Path) -> dict:
+def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) -> dict:
     """根据完整解压树识别 HCI、已整理 VDI 或 VDI 原始组件包。
 
     归类只使用内容证据。无法唯一确定组件、端类型和实例 IP 时返回
@@ -554,7 +577,10 @@ def classify_extracted_tree(root: Path) -> dict:
             "status": "classification_required",
             "reason": "Other 组件无法从路径自动确认",
         }
-    ip_candidates = _tree_ip_candidates(root, paths)
+    archive_ip_candidates = detect_ip_from_archive_names(archive_names or [])
+    ip_candidates = archive_ip_candidates or _tree_ip_candidates(root, paths)
+    if archive_ip_candidates:
+        content_evidence.append(f"采集包文件名 IP：{archive_ip_candidates[0]}")
     instance_specs: dict[str, dict[str, str]] = {}
     unresolved: list[str] = []
     for root_parts in sorted(roots):
@@ -579,7 +605,12 @@ def classify_extracted_tree(root: Path) -> dict:
         }
     spec = {"component": component, "os": os_type, "instances": instance_specs}
     try:
-        plan = plan_import(paths, spec, allow_unmatched_same_instance=True)
+        plan = plan_import(
+            paths,
+            spec,
+            allow_unmatched_same_instance=True,
+            preserve_source_root=True,
+        )
     except ValueError as exc:
         return {
             "kind": "vdi",
@@ -607,7 +638,12 @@ def classify_extracted_tree(root: Path) -> dict:
 def classify_with_import_spec(root: Path, spec: dict) -> dict:
     """使用人工补充的组件、端类型和实例信息生成可发布映射。"""
     paths = _tree_files(root)
-    plan = plan_import(paths, spec, allow_unmatched_same_instance=True)
+    plan = plan_import(
+        paths,
+        spec,
+        allow_unmatched_same_instance=True,
+        preserve_source_root=True,
+    )
     return {
         "kind": "vdi",
         "mode": "raw",

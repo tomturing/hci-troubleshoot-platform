@@ -65,11 +65,18 @@ class RemoteArchiveRoutingTest(unittest.TestCase):
             (base / "root_local" / "sdxc_client.log").write_text("osType: ubuntu", encoding="utf-8")
             (root / "vdiclient" / "vdi_session").mkdir(parents=True)
             (root / "vdiclient" / "vdi_session" / "session.log").write_text("session", encoding="utf-8")
-            result = classify_extracted_tree(root)
+            result = classify_extracted_tree(
+                root,
+                [
+                    "010511_10.191.253.180_5.9.8.2006_9LX4E52398.zip.zip",
+                    "010511_10.191.253.180_5.9.8.2006_9LX4E52398.zip",
+                ],
+            )
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["os"], "linux")
-        self.assertEqual(result["importSpec"]["instances"]["sdxc_client"]["ip"], "10.191.253.10")
+        self.assertEqual(result["importSpec"]["instances"]["sdxc_client"]["ip"], "10.191.253.180")
         self.assertIn("Linux 系统类型", result["classificationEvidence"])
+        self.assertTrue(any("sdxc_client/NetStatus/10.191.253.10" in path for path in result["mapping"]))
         self.assertTrue(any("vdiclient/vdi_session/session.log" in path for path in result["mapping"]))
 
     def test_manual_spec_can_resolve_a_failed_classification(self) -> None:

@@ -1143,6 +1143,7 @@ class JobRegistry:
                     # 每个包解到独立目录，再逐包合并。目录名带序号：同一工单目录里
                     # 的包名理论上唯一，但序号保证即使远端出现同名副本也不会串。
                     archive_extract = extract_root / f"{index:03d}-{Path(archive.name).stem}"
+                    extracted_archive_names: list[str] = []
                     try:
                         stats = await extract(
                             ticket_id,
@@ -1151,7 +1152,7 @@ class JobRegistry:
                             self.cfg,
                             job.job_id,
                             on_progress=self._extract_writer(job, extracted_bytes, extracted_files),
-                            on_archive=self._archive_writer(job),
+                            on_archive=self._archive_writer(job, extracted_archive_names),
                         )
                     except TicketError as error:
                         # 只容忍"归档本身损坏且一条都没解出来"这一种。extractor 对
@@ -1179,7 +1180,7 @@ class JobRegistry:
                         )
                         continue
                     self._accumulate_extract_stats(totals, stats)
-                    classification = classify_extracted_tree(archive_extract)
+                    classification = classify_extracted_tree(archive_extract, extracted_archive_names)
                     if (
                         job.classification_override
                         and classification.get("kind") == "vdi"
@@ -1821,9 +1822,11 @@ class JobRegistry:
 
         return callback
 
-    def _archive_writer(self, job: Job):
+    def _archive_writer(self, job: Job, archive_names: list[str] | None = None):
         def callback(name: str) -> None:
             job.current_archive = name
+            if archive_names is not None:
+                archive_names.append(name)
             job.updated_at = _now()
 
         return callback
