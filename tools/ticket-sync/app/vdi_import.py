@@ -321,7 +321,14 @@ def plan_import(
             group_spec = {**spec, **instance_specs.get(root_name, {})}
             instance = "" if allow_missing else _instance(group_spec)
             relative_parts = parts
-            if preserve_source_root and strip_source_roots and parts and parts[0] in strip_source_roots:
+            # 单段路径与归档同名时不是包装目录（实测 7z 会把内层 ZIP 的空文件名
+            # 成员落成与归档同名的 0 字节文件），剥离后会变成空路径。
+            if (
+                preserve_source_root
+                and strip_source_roots
+                and len(parts) > 1
+                and parts[0] in strip_source_roots
+            ):
                 relative_parts = parts[1:]
             relative = PurePosixPath(*relative_parts)
             mapping[path] = (PurePosixPath(COMPONENTS[component]) / instance / relative).as_posix()
@@ -338,7 +345,7 @@ def plan_import(
         if (
             preserve_source_root
             and strip_source_roots
-            and relative_parts
+            and len(relative_parts) > 1
             and relative_parts[0] in strip_source_roots
         ):
             relative_parts = relative_parts[1:]
