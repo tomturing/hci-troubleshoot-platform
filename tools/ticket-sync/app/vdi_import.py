@@ -249,6 +249,7 @@ def plan_import(
     allow_missing: bool = False,
     allow_unmatched_same_instance: bool = False,
     preserve_source_root: bool = False,
+    strip_source_roots: set[str] | None = None,
 ) -> dict:
     """Preview matching paths and compute every archive member's destination."""
     component = spec.get("component")
@@ -319,7 +320,10 @@ def plan_import(
             )
             group_spec = {**spec, **instance_specs.get(root_name, {})}
             instance = "" if allow_missing else _instance(group_spec)
-            relative = PurePosixPath(*parts)
+            relative_parts = parts
+            if preserve_source_root and strip_source_roots and parts and parts[0] in strip_source_roots:
+                relative_parts = parts[1:]
+            relative = PurePosixPath(*relative_parts)
             mapping[path] = (PurePosixPath(COMPONENTS[component]) / instance / relative).as_posix()
             continue
         root = max(matching, key=len)
@@ -330,7 +334,15 @@ def plan_import(
         )
         group_spec = {**spec, **instance_specs.get(root_name, {})}
         instance = "" if allow_missing else _instance(group_spec)
-        relative = PurePosixPath(*(parts if preserve_source_root else parts[len(root) :]))
+        relative_parts = parts if preserve_source_root else parts[len(root) :]
+        if (
+            preserve_source_root
+            and strip_source_roots
+            and relative_parts
+            and relative_parts[0] in strip_source_roots
+        ):
+            relative_parts = relative_parts[1:]
+        relative = PurePosixPath(*relative_parts)
         if not preserve_source_root and component == "client" and os_type == "iphone" and root:
             relative = PurePosixPath(root[-1]) / relative
         if not preserve_source_root and component == "iom" and relative.parts[:2] == ("home", "iomlog"):
@@ -490,6 +502,7 @@ def _classify_multiple_candidates(
     paths: list[str],
     candidates: list[tuple[str, str | None, set[tuple[str, ...]]]],
     archive_names: list[str],
+    strip_source_roots: set[str],
 ) -> dict | None:
     """把同一外层归档中的互不重叠组件包分别映射到同一 VDI 批次。"""
     non_empty_roots = [root for _, _, roots in candidates for root in roots if root]
@@ -528,6 +541,7 @@ def _classify_multiple_candidates(
                 spec,
                 allow_unmatched_same_instance=True,
                 preserve_source_root=True,
+                strip_source_roots=strip_source_roots,
             )
         except ValueError:
             return None
@@ -563,6 +577,18 @@ def _known_client_component_groups(paths: list[str]) -> list[tuple[str, str, set
         for path in lowered
     ):
         groups.append(("client", "android-client", {()}))
+    guest_windows_paths = [path for path in paths if path.lower().endswith("vdagent.log")]
+    if guest_windows_paths:
+        roots: set[tuple[str, ...]] = set()
+        for path in guest_windows_paths:
+            parts = PurePosixPath(path).parts
+            try:
+                index = next(index for index, value in enumerate(parts) if value.lower() == "vdi-logs")
+                roots.add(parts[:index])
+            except StopIteration:
+                roots.add(parts[:-1])
+        groups.append(("guest", "windows", roots))
+        return groups
     windows_paths = [
         path
         for path in paths
@@ -583,6 +609,11 @@ def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) 
     ``classification_required``，调用方不得猜测目标目录。
     """
     paths = _tree_files(root)
+    strip_source_roots = {
+        PurePosixPath(name).stem
+        for name in archive_names or []
+        if name.lower().endswith(".zip") and PurePosixPath(name).stem
+    }
     known_groups = _known_client_component_groups(paths)
     lowered = [path.lower() for path in paths]
     hci = any(
@@ -651,7 +682,9 @@ def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) 
     if len(candidates) > 1:
         candidates, content_evidence = _refine_candidates_by_content(root, paths, candidates)
     if len(candidates) != 1:
-        multi = _classify_multiple_candidates(root, paths, candidates, archive_names or [])
+        multi = _classify_multiple_candidates(
+            root, paths, candidates, archive_names or [], strip_source_roots
+        )
         if multi is not None:
             return multi
         return {
@@ -705,6 +738,7 @@ def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) 
             spec,
             allow_unmatched_same_instance=True,
             preserve_source_root=True,
+            strip_source_roots=strip_source_roots,
         )
     except ValueError as exc:
         return {
