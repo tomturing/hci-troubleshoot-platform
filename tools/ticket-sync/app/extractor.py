@@ -527,6 +527,10 @@ def _is_single_archive_wrapper(archive: Path, root: Path, excluded: frozenset[Pa
     真实业务目录中的附件误当包装层。
     """
     try:
+        # 现场 VDI 包的包装层是 ZIP；HCI 的 tgz/tar 层本身就是业务采集批次，
+        # 即使目录里只有一个，也必须保留原有批次目录语义。
+        if not archive.name.lower().endswith(".zip"):
+            return False
         root = root.resolve()
         current = archive.resolve()
         excluded_resolved = {path.resolve() for path in excluded}
