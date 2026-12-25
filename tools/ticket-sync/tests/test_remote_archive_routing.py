@@ -95,6 +95,34 @@ class RemoteArchiveRoutingTest(unittest.TestCase):
         self.assertEqual(result["status"], "ready")
         self.assertIn("linux_10.0.0.9", next(iter(result["mapping"].values())))
 
+    def test_outer_archive_with_android_and_windows_packages_splits_components(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "logcat.txt").write_text("android", encoding="utf-8")
+            (root / "dumpsys").mkdir()
+            (root / "dumpsys" / "dumpsys_meminfo.txt").write_text("android", encoding="utf-8")
+            windows = root / "sangyk-SCSANGYK-Logs" / "Environment"
+            windows.mkdir(parents=True)
+            (windows / "ipconfig.txt").write_text("IPv4 192.168.218.70", encoding="utf-8")
+            (root / "sangyk-SCSANGYK-Logs" / "vdi-Logs").mkdir(parents=True)
+            (root / "sangyk-SCSANGYK-Logs" / "vdi-Logs" / "AgentCheckList.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            result = classify_extracted_tree(
+                root,
+                [
+                    "sangyk_192.168.218.70_5.5.0.3203.zip",
+                    "sangyk-SCSANGYK-Logs.zip",
+                ],
+            )
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual({item["os"] for item in result["components"]}, {"android-client", "windows"})
+        destinations = set(result["mapping"].values())
+        self.assertTrue(
+            any(path.startswith("客户端日志/android-client_192.168.218.70/") for path in destinations)
+        )
+        self.assertTrue(any(path.startswith("客户端日志/windows_192.168.218.70/") for path in destinations))
+
     def test_ambiguous_vdi_anchor_requires_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
