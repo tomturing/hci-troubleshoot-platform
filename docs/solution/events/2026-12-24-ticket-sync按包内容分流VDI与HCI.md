@@ -27,6 +27,44 @@ owner: team
 
 所有 VDI 组件统一遵守同一发布契约：平台只增加 `工单/vdi/组件/实例` 前缀；纯 ZIP 包装层可以展开并移除，实际业务目录和文件（例如 `sdxc_client/`、`vdiclient/`）按原始相对层级保留。
 
+## VDI 组件归类规则矩阵
+
+组件归类先使用路径锚点形成候选，再读取有限大小的安装日志、系统标识和环境文件消除歧义。识别结果必须能唯一确定组件、端类型和实例目录；否则进入 `vdi-classification-required`，由人工补充。
+
+| 组件目录 | 端类型/对象 | 主要路径锚点和内容证据 | 目标实例目录 | 备注 |
+|---|---|---|---|---|
+| `客户端日志` | Windows 客户端 | `vdi-Logs/`、`Windows-Logs/`、`Windows-gp/`、`Environment/`、`clientbefore556/` | `windows_<采集包文件名IP>/` | 有 `Environment`、`vdi-Logs` 等客户端强证据时按客户端处理 |
+| `客户端日志` | Linux 客户端 | `client_log/`、`agent_log/`、`bugreport/`、`NetStatus/`；`vdi_install.log` 中有 Ubuntu/Linux、`vdi-linux-client`、`osType` | `linux_<采集包文件名IP>/` | `NetStatus` 同时可能命中 macOS，必须结合内容证据 |
+| `客户端日志` | Debian 瘦终端 | `var/log/`，以及 `<用户名>-<IP>-<版本>-<终端SN>` 文件名 | `debian-client_<IP>/` | 文件名 IP 可作为实例目录身份 |
+| `客户端日志` | Android 客户端 | `logcat.txt`、`dumpsys/`、`prop.txt`、`kernel/`、`recovery/`、`history_logs/` | `android-client_<采集包文件名IP>/` | 与 Windows 客户端同包时分别形成两个组件批次 |
+| `客户端日志` | macOS 客户端 | `CSAgent.log`、`crash/`、`NetStatus/`；内容有 macOS、Darwin 或 `.app` 路径 | `mac_<IP>/` | 只有共享 `NetStatus` 时不能单独判定 macOS |
+| `客户端日志` | iPhone 客户端 | `Documents/EasyConn.log`、`Documents/Crash.log` | `iphone_<IP>/` | App Group 原始目录继续保留 |
+| `客户端日志` | aPhone 安卓手机客户端 | `sdcard/sangfor/AndroidClient.log` | `aphone_<IP>/` | 与 Android 瘦终端使用不同组件类型 |
+| `客户端日志` | TCI 胖终端 | `log/tci.log` | `tci-client_<文件名IP>/` | 文件名 IP 可作为实例目录身份 |
+| `虚拟机OS日志` | Windows 虚机 | `VDAgent.log` 是强判据；也可结合 `vmtools/`、`Windows-dump/`、Windows 系统路径 | `windows_<IP>/` | **存在 `VDAgent.log` 时优先判定为 Windows 虚机**，即使同时有 `vdi-Logs/` |
+| `虚拟机OS日志` | Linux 虚机 | `usr/local/sangfor/vdi/log/`、`agent_log/`、`client_log/`；内容有 Linux 系统路径 | `linux_<IP>/` | 与 Linux 客户端冲突时结合包来源和内容证据 |
+| `VDC日志` | VDC 服务端 | `sf/log/`、`app/appversion`、`etc/runtime/`、`var/log/` | `vdc_<IP>/` | `sf/log` 与 aspace 共享时需要其它强锚点 |
+| `SBC服务器日志` | SBC 服务端 | `sflogs/rapp/`、`sflogs/xdesk/`、`sbcv1before556/`、`xdesk/` | `sbc_<IP>/` | `xdesk` 与 PC 纳管服务端共享时不能单独判定 |
+| `PC纳管服务器日志` | PC 纳管服务端 | `sflogs/xdesk/`、`devicelog/`、`xdesk/` | `pc_<IP>/` | 与 SBC 候选冲突时转人工 |
+| `IOM日志` | IOM 服务端 | `home/iomlog/`、`iomlog/`、`boot.log` | `iom_<IP>/` | `home/iomlog` 发布后保留原始业务层级 |
+| `aspace日志` | aspace 服务端 | `sf/log/`、`sf/cache/`、`var/log/` | `aspace_<IP>/` | 仅命中 `sf/log` 时不能与 VDC 混淆 |
+| `Other日志` | 无法归入已知组件的资料 | 没有可靠组件锚点 | `Other日志/` | 不作为自动归类结果；需要人工明确选择 |
+
+### Windows 客户端与 Windows 虚机的判定优先级
+
+```text
+存在 VDAgent.log
+  -> Windows 虚机：虚拟机OS日志/windows_<IP>/
+
+不存在 VDAgent.log，但存在 Environment + vdi-Logs/Windows-Logs/Windows-gp
+  -> Windows 客户端：客户端日志/windows_<IP>/
+
+两类强证据同时出现且无法区分来源
+  -> vdi-classification-required，人工确认
+```
+
+`vmtools/` 单独出现不能把整份包直接判为 Windows 虚机；`vdi-Logs/` 单独出现也不能把整份包直接判为 Windows 客户端。最终判断要结合强文件、包来源、端类型和实例信息。
+
 ## 目录和幂等
 
 HCI 和 VDI 继续独立维护。HCI 重同步、容量淘汰、过期清理和删除只作用于 `hci/`；VDI 批次保留在 `vdi/.vdi-batches.json` 和 `.batches/` 快照中。远端 VDI 处理结果写入工单根目录 `.sync-meta.json` 的 `routedArchives`，纯 VDI 工单也能据此判断归档已处理，避免自动巡检重复下载。
