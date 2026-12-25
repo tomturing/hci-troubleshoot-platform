@@ -164,6 +164,36 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 		return
 	}
 
+	// 安装流水线单飞门禁：一旦认定架构合法就抢占，直到流程结束（含阶段二插件收敛）
+	// 才释放。第一性原理：版本判定、写同名安装包、--install --force 与集群插件目录
+	// 收敛都是同一份可变状态的读-改-写；锁若只包住上传，并发 force 重装会在阶段二
+	// 清空刚收敛的插件目录。被拒时如实回报在途阶段与调用链，而不是固定报 upload。
+	release, acquired := acquireAcliTransfer(key, traceID)
+	if !acquired {
+		active, _ := snapshotAcliTransfer(key)
+		busyStage := active.stage
+		if busyStage == "" {
+			busyStage = "checking"
+		}
+		busyElapsedMS := int64(0)
+		if !active.startedAt.IsZero() {
+			busyElapsedMS = time.Since(active.startedAt).Milliseconds()
+		}
+		models.SendMsg(ws, models.OutMessage{
+			Type: "acli_sync_result", CaseID: msg.CaseID, Status: "error", TraceID: traceID,
+			Architecture: targetArch, ErrorCode: logcontract.ErrInstallBusy, Stage: busyStage,
+			IntegrityState: active.integrityState,
+			BusyStage:      busyStage, BusyTraceID: active.traceID, BusyElapsedMS: busyElapsedMS,
+			Message: acliBusyMessage(active),
+		})
+		evidence.Emit("WARN", "acli_sync.busy", "acli 安装流水线进行中，拒绝并发", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			"key": key, "active_trace_id": active.traceID, "busy_stage": busyStage,
+			"busy_elapsed_ms": busyElapsedMS, "integrity_state": active.integrityState,
+		})
+		return
+	}
+	defer release()
+
 	// 1.5 HCI 版本硬门禁：acli 1.0.x 要求 HCI >= 6.3.0，低版本安装器即使
 	// exit 0 也可能无法分发内置插件（Q2026122201451：5.8.5_R1_CSSP4.0.12）。
 	// 版本读不到时保守放行，WARN 同步落 bridge_execution_logs 供运营分析。
@@ -302,6 +332,7 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 		// 平台期望态：admin-ui 可能刚改过规格，差量三态必须每台都重算一遍。
 		var pluginReceipt *models.AcliPluginStageReceipt
 		if acliPluginStageRequested(msg) {
+			setAcliTransferStage(key, traceID, "plugins")
 			models.SendMsg(ws, models.OutMessage{
 				Type: "acli_sync_progress", CaseID: msg.CaseID,
 				Status: "plugins", TraceID: traceID,
@@ -369,26 +400,8 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 		return
 	}
 
-	// 6. 传输互斥：同一会话同一时刻只允许一个安装包在上传。
-	//
-	// 并发的两个上传会各自写 tmp 再 mv 到同一个 destPath，谁最后落盘完全取决于时序——
-	// 这正是“上传到 HCI 的包不对”的可行成因之一。宁可显式拒绝（可重试），
-	// 也不要让两次传输互相覆盖。
-	release, acquired := acquireAcliTransfer(key)
-	if !acquired {
-		models.SendMsg(ws, models.OutMessage{
-			Type: "acli_sync_result", CaseID: msg.CaseID, Status: "error", TraceID: traceID,
-			Architecture: targetArch, ErrorCode: logcontract.ErrInstallBusy, Stage: "upload",
-			Message: "上一次 acli 安装包传输仍在进行中，请等其结束后再重试（重复上传会互相覆盖同名文件）",
-		})
-		evidence.Emit("WARN", "acli_sync.busy", "acli 安装包传输进行中，拒绝并发", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
-			"key": key,
-		})
-		return
-	}
-	defer release()
-
-	// 7. 落点：文件名来自远端响应头，必须收敛后才能拼进路径与 shell 命令。
+	// 6. 落点：文件名来自远端响应头，必须收敛后才能拼进路径与 shell 命令。
+	// 单飞互斥已在架构判定后抢占，覆盖本流程全部写操作与阶段二插件收敛。
 	pkgName := sanitizeAcliFilename(remoteFilename, targetArch)
 	destPath := "/sf/data/local/" + pkgName
 
@@ -456,6 +469,7 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 		transferErr error
 	)
 	transferStart := time.Now()
+	setAcliTransferStage(key, traceID, "downloading")
 
 	if !remoteReady {
 		for attempt := 1; attempt <= acliMaxAttempts; attempt++ {
@@ -502,6 +516,7 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 
 			if transferErr == nil {
 				// 9.2 上传：预算独立于下载，避免“链路慢”被读成“下载超时”。
+				setAcliTransferStage(key, traceID, "uploading")
 				models.SendMsg(ws, models.OutMessage{
 					Type: "acli_sync_progress", CaseID: msg.CaseID, Status: "uploading",
 					Architecture: targetArch, TraceID: traceID, Attempts: attempt,
@@ -593,6 +608,9 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 			"integrity_state": integrity,
 		})
 	}
+	// 落盘校验已成立：随单飞状态暴露校验强度，避免并发拒绝时前端误报"尚未完成落盘校验"。
+	setAcliTransferIntegrity(key, traceID, integrity)
+	setAcliTransferStage(key, traceID, "installing")
 
 	// 安装包完整性事实：复用节点已有包时本地没有 pkg（可能是缓存过期），
 	// 此时把远端探测到的摘要回填，保证 UI 与日志里「哪个包被装上」始终有据可查。
@@ -819,6 +837,7 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 		//（B4 根治：判定只看节点事实，不信"上次装过"）。
 		var pluginReceipt *models.AcliPluginStageReceipt
 		if acliPluginStageRequested(msg) {
+			setAcliTransferStage(key, traceID, "plugins")
 			models.SendMsg(ws, models.OutMessage{
 				Type: "acli_sync_progress", CaseID: msg.CaseID,
 				Status: "plugins", TraceID: traceID,
