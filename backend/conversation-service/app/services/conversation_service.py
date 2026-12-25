@@ -3101,6 +3101,16 @@ class ConversationService:
             return False
 
         confirmed = bool(outcome.get("confirmed")) or outcome.get("optionId") == "confirm"
+        # 缺一次性令牌或会话工厂不可用时必须按拒绝处理；此前该条件被放进
+        # 校验分支的与项中，导致不带 wake_token 的请求直接跳过防重放闸门。
+        if confirmed and (not wake_token or self.session_factory is None):
+            logger.warning(
+                event="vm_console_wake_token_rejected",
+                conversation_id=str(conversation_id),
+                capture_id=capture_id,
+                reason="missing_token" if not wake_token else "session_factory_unavailable",
+            )
+            confirmed = False
         if confirmed and wake_token and self.session_factory is not None:
             wake_token_hash = hashlib.sha256(wake_token.encode()).hexdigest()
             try:

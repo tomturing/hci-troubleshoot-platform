@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// 自签 HTTPS 数据面：严格校验必然失败，一比一复刻客户内网 4443 平台。
+// 自签 HTTPS 数据面：严格校验必然失败，用于钉住「仅记录失败、拒绝降权」。
 type fakeEvidencePlatform struct {
 	server     *httptest.Server
 	posts      atomic.Int64
@@ -45,63 +45,50 @@ func evidenceConfigForTLS(url, taskID string) EvidenceConfig {
 	}
 }
 
-func TestEvidencePostAgainstSelfSignedPlatformAutoRelaxesOnce(t *testing.T) {
+func TestEvidencePostAgainstSelfSignedPlatformRejectsAutoRelax(t *testing.T) {
 	fake := newFakeEvidencePlatform(t)
 	cfg := evidenceConfigForTLS(fake.server.URL, "task-evidence-tls-strict")
-	evidenceTLSRelaxed.Delete(cfg.TaskID)
-	t.Cleanup(func() { evidenceTLSRelaxed.Delete(cfg.TaskID) })
 
-	// 前提校验：严格客户端确实被自签证书挡住，否则下面的「自动放宽」没有证明力。
+	// 前提校验：严格客户端确实被自签证书挡住
 	strictReq, _ := http.NewRequest(http.MethodGet, fake.server.URL, nil)
 	if _, err := uplink.HttpClientFor(false, 3*time.Second).Do(strictReq); err == nil || !uplink.IsUntrustedCertificateError(err) {
 		t.Fatalf("测试前提不成立：自签服务端应触发证书不受信，实际 %v", err)
 	}
 
-	out, err := cfg.PostEvidence(context.Background(), "/api/direct/log-collect/tasks/x/network-probe",
-		map[string]any{"target": "platform_data"}, "")
-	if err != nil {
-		t.Fatalf("命中自签证书后应自动放宽并送达证据: %v", err)
+	for i := 0; i < 2; i++ {
+		_, err := cfg.PostEvidence(context.Background(), "/api/direct/log-collect/tasks/x/network-probe",
+			map[string]any{"seq": i}, "")
+		if err == nil || !uplink.IsUntrustedCertificateError(err) {
+			t.Fatalf("第 %d 次必须报证书错误且拒绝自动放宽，实际 %v", i+1, err)
+		}
+		if evidenceTLSInsecure(cfg) {
+			t.Fatal("证书失败不得记住放宽状态")
+		}
 	}
-	if out["ok"] != true {
-		t.Fatalf("响应体未解析: %#v", out)
-	}
-	if !evidenceTLSInsecure(cfg) {
-		t.Fatal("放宽状态必须按 task_id 记住，否则后续每类证据都要先失败一轮")
-	}
-	if fake.posts.Load() != 1 {
-		t.Fatalf("应只有放宽后的那一次 POST 到达平台，实际 %d", fake.posts.Load())
-	}
-	if fake.withTicket.Load() != 1 || fake.without.Load() != 0 {
-		t.Fatalf("放宽 TLS 不得放松鉴权：带票据 %d 无票据 %d", fake.withTicket.Load(), fake.without.Load())
-	}
-
-	// 第二次直接走放宽客户端：不能再出现严格握手失败，也不能丢票据。
-	if _, err := cfg.PostEvidence(context.Background(), "/api/direct/log-collect/tasks/x/metrics",
-		map[string]any{"seq": 2}, ""); err != nil {
-		t.Fatalf("第二次证据上报应直接成功: %v", err)
-	}
-	if fake.posts.Load() != 2 || fake.withTicket.Load() != 2 {
-		t.Fatalf("两次上报都必须带票据：posts=%d ticket=%d", fake.posts.Load(), fake.withTicket.Load())
+	if fake.posts.Load() != 0 {
+		t.Fatalf("拒绝降权时不得有任何证据 POST 到达平台，实际 %d", fake.posts.Load())
 	}
 }
 
-func TestEvidenceTLSRelaxationNeverLeaksAcrossTasks(t *testing.T) {
+func TestEvidenceTLSExplicitAuthorizationStillWorks(t *testing.T) {
+	// 显式授权位保留：现网正常证书下前端不会下发，不改变既有交互
 	fake := newFakeEvidencePlatform(t)
-	first := evidenceConfigForTLS(fake.server.URL, "task-evidence-tls-a")
-	second := evidenceConfigForTLS(fake.server.URL, "task-evidence-tls-b")
-	evidenceTLSRelaxed.Delete(first.TaskID)
-	evidenceTLSRelaxed.Delete(second.TaskID)
-	t.Cleanup(func() {
-		evidenceTLSRelaxed.Delete(first.TaskID)
-		evidenceTLSRelaxed.Delete(second.TaskID)
-	})
-
-	if _, err := first.PostEvidence(context.Background(), "/api/direct/log-collect/tasks/a/network-probe",
-		map[string]any{"target": "platform_data"}, ""); err != nil {
-		t.Fatalf("首个任务应自动放宽: %v", err)
+	cfg := evidenceConfigForTLS(fake.server.URL, "task-evidence-tls-authorized")
+	cfg.TLSInsecure = true
+	if !evidenceTLSInsecure(cfg) {
+		t.Fatal("显式授权必须生效")
 	}
-	if evidenceTLSInsecure(second) {
-		t.Fatal("放宽状态不得跨任务污染，另一任务必须重新严格校验")
+
+	for i := 0; i < 2; i++ {
+		out, err := cfg.PostEvidence(context.Background(), "/api/direct/log-collect/tasks/x/metrics",
+			map[string]any{"seq": i}, "")
+		if err != nil || out["ok"] != true {
+			t.Fatalf("显式授权后第 %d 次上报失败: out=%#v err=%v", i+1, out, err)
+		}
+	}
+	if fake.posts.Load() != 2 || fake.withTicket.Load() != 2 || fake.without.Load() != 0 {
+		t.Fatalf("显式授权不得放松鉴权：posts=%d ticket=%d without=%d",
+			fake.posts.Load(), fake.withTicket.Load(), fake.without.Load())
 	}
 }
 
@@ -111,8 +98,6 @@ func TestEvidencePostDoesNotRelaxOnApplicationError(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	cfg := evidenceConfigForTLS(server.URL, "task-evidence-http-500")
-	evidenceTLSRelaxed.Delete(cfg.TaskID)
-	t.Cleanup(func() { evidenceTLSRelaxed.Delete(cfg.TaskID) })
 
 	if _, err := cfg.PostEvidence(context.Background(), "/api/direct/log-collect/tasks/x/metrics",
 		map[string]any{"seq": 1}, ""); err == nil {

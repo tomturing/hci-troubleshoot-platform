@@ -9,7 +9,10 @@ import asyncio
 import base64
 import json
 import time
-from unittest.mock import AsyncMock, MagicMock
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -112,3 +115,61 @@ def test_get_roles_empty():
     session.execute.return_value = result
 
     assert asyncio.run(get_roles(session, "missing")) == []
+
+
+def _mock_auth_session(row):
+    """构造返回指定 user_credential 行的 SessionLocal 上下文 mock。"""
+    from app.services import repository as repo
+
+    select_res = MagicMock()
+    select_res.mappings.return_value.first.return_value = row
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=select_res)
+    ctx = MagicMock()
+    ctx.__aenter__ = AsyncMock(return_value=session)
+    ctx.__aexit__ = AsyncMock(return_value=None)
+    return repo, session, ctx
+
+
+def test_login_failure_locks_account_at_threshold():
+    """连续失败达阈值时必须在同一条 UPDATE 内写入 locked_until。"""
+    from app.config import settings as auth_settings
+
+    repo, session, ctx = _mock_auth_session({
+        "credential_id": "cred-1",
+        "secret": hash_password("correct-password"),
+        "failed_attempts": auth_settings.LOGIN_MAX_FAILED_ATTEMPTS - 1,
+        "locked_until": None,
+        "user_id": "11111111-1111-1111-1111-111111111111",
+        "status": "active",
+        "token_version": 1,
+        "realm": "admin",
+    })
+    with patch.object(repo, "SessionLocal", return_value=ctx), patch.object(repo, "_write_audit", new=AsyncMock()):
+        with pytest.raises(repo.AuthError, match="invalid_credentials"):
+            asyncio.run(repo.authenticate_by_password(realm="admin", identifier="admin", password="wrong"))
+
+    update_sql = session.execute.await_args_list[1].args[0].text
+    update_params = session.execute.await_args_list[1].args[1]
+    assert "locked_until = CASE" in update_sql
+    assert update_params["max_attempts"] == repo.settings.LOGIN_MAX_FAILED_ATTEMPTS
+    assert update_params["lock_minutes"] == repo.settings.LOGIN_LOCK_MINUTES
+
+
+def test_locked_account_rejected_before_password_check():
+    """锁定期内的登录在验密前即拒绝，且不累加失败计数。"""
+    repo, session, ctx = _mock_auth_session({
+        "credential_id": "cred-1",
+        "secret": hash_password("correct-password"),
+        "failed_attempts": 0,
+        "locked_until": datetime.now(timezone.utc) + timedelta(minutes=10),
+        "user_id": "11111111-1111-1111-1111-111111111111",
+        "status": "active",
+        "token_version": 1,
+        "realm": "admin",
+    })
+    with patch.object(repo, "SessionLocal", return_value=ctx), patch.object(repo, "_write_audit", new=AsyncMock()):
+        with pytest.raises(repo.AuthError, match="locked"):
+            asyncio.run(repo.authenticate_by_password(realm="admin", identifier="admin", password="correct-password"))
+
+    assert session.execute.await_count == 1

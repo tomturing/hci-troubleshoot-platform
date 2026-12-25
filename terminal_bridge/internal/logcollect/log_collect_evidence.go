@@ -62,34 +62,19 @@ type EvidenceConfig struct {
 	ExpectedHosts []string
 }
 
-var EvidenceConfigs sync.Map    // task_id -> EvidenceConfig
-var evidenceOnce sync.Map       // 去重键 -> struct{}（包探测/进程日志只做一次）
-var evidenceTLSRelaxed sync.Map // task_id -> struct{}（命中自签证书后仅本任务放宽）
+var EvidenceConfigs sync.Map // task_id -> EvidenceConfig
+var evidenceOnce sync.Map    // 去重键 -> struct{}（包探测/进程日志只做一次）
 
-// evidenceTLSInsecure 只放宽「本次任务的证据通道」。
-//
-// 客户内网平台普遍自签，客户机系统根证书库不可能预置该 CA；而 P1 场景前端
-// 从不下发 tls_insecure（授权只挂在交付 job 上），严格校验会让 4443 四张证据表
-// 永远 0 行（Q2026111300155）。安全边界：只跳过证书校验，X-Evidence-Ticket
-// 仍绑定 task_id；状态按 task_id 存内存，不落盘、不污染其它任务或交付通道。
+// evidenceTLSInsecure 只认显式授权位；证书握手失败不会自动置位或记住放宽状态。
+// 现网证书均为正常受信证书，自动降权会把证书过期/中间人变成静默放行。
 func evidenceTLSInsecure(cfg EvidenceConfig) bool {
-	if cfg.TLSInsecure {
-		return true
-	}
-	_, relaxed := evidenceTLSRelaxed.Load(cfg.TaskID)
-	return relaxed
+	return cfg.TLSInsecure
 }
 
-func markEvidenceTLSRelaxed(cfg EvidenceConfig, cause error) {
-	if strings.TrimSpace(cfg.TaskID) == "" {
-		return
-	}
-	if _, loaded := evidenceTLSRelaxed.LoadOrStore(cfg.TaskID, struct{}{}); loaded {
-		return
-	}
-	evidence.Emit("WARN", "log_collect.evidence_tls_relaxed", "证据通道命中自签证书，已放宽证书校验", cfg.TraceID, cfg.CaseID, cfg.NodeIP, cfg.CustomUI, map[string]any{
+func reportEvidenceTLSRejected(cfg EvidenceConfig, cause error) {
+	evidence.Emit("WARN", "log_collect.evidence_tls_rejected", "证据通道命中不受信证书，已拒绝放宽证书校验", cfg.TraceID, cfg.CaseID, cfg.NodeIP, cfg.CustomUI, map[string]any{
 		"task_id": cfg.TaskID, "trace_id": cfg.TraceID, "reason": cause.Error(),
-		"scope": "仅本次任务的证据通道", "auth": "X-Evidence-Ticket 鉴权不变",
+		"scope": "证据通道", "auth": "X-Evidence-Ticket 鉴权不变",
 	})
 }
 
@@ -114,8 +99,6 @@ func configureEvidence(msg models.InMessage, customUI string) {
 		LogServerURL: msg.RemoteURL, UploadMode: mode, NodeIP: msg.NodeIP, CustomUI: customUI,
 		ExpectedHosts: expectedHostsFromIPs(msg.IPs),
 	}
-	// 每次新下发都重新严格校验一次：平台换成正式 CA 后不应继续沿用旧的放宽状态。
-	evidenceTLSRelaxed.Delete(cfg.TaskID)
 	EvidenceConfigs.Store(cfg.TaskID, cfg)
 	// 下发前探测是异步的：绝不因为弱网/平台不可达拖延 acli 下发。
 	go runNetworkProbes(cfg)
@@ -227,12 +210,7 @@ func (e EvidenceConfig) PostEvidence(ctx context.Context, path string, payload a
 	}
 	resp, err := uplink.HttpClientFor(insecure, 15*time.Second).Do(req)
 	if err != nil && !insecure && uplink.IsUntrustedCertificateError(err) {
-		markEvidenceTLSRelaxed(e, err)
-		retry, buildErr := e.newEvidenceRequest(ctx, target, body, probeTicket)
-		if buildErr != nil {
-			return nil, buildErr
-		}
-		resp, err = uplink.HttpClientFor(true, 15*time.Second).Do(retry)
+		reportEvidenceTLSRejected(e, err)
 	}
 	if err != nil {
 		return nil, err
@@ -776,8 +754,12 @@ func (e EvidenceConfig) reportEvidenceError(ctx context.Context, kind string, ca
 	if buildErr != nil {
 		return
 	}
-	resp, postErr := uplink.HttpClientFor(true, 10*time.Second).Do(req)
+	// 只按显式授权位决定是否放宽，证书失败仅留痕、不自动降权
+	resp, postErr := uplink.HttpClientFor(e.TLSInsecure, 10*time.Second).Do(req)
 	if postErr != nil {
+		if uplink.IsUntrustedCertificateError(postErr) {
+			reportEvidenceTLSRejected(e, postErr)
+		}
 		evidence.Emit("WARN", "log_collect.evidence_error_report_failed", "证据失败陈述上报失败", e.TraceID, e.CaseID, e.NodeIP, e.CustomUI, map[string]any{
 			"task_id": e.TaskID, "kind": kind, "error": postErr.Error(),
 		})

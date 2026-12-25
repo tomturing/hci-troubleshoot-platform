@@ -33,6 +33,7 @@ from app.routes import (
     audit,
     auth,
     bridge_logs,
+    captcha,
     capabilities,
     cases,
     conversations,
@@ -50,6 +51,7 @@ from app.routes import (
     websocket,
     weknora,
 )
+from app.routes.captcha import CaptchaMiddleware  # 4443 高风险入口自适应滑动验证码
 from app.security.jwt_verify import JwtVerifier  # 阶段1：auth-service JWT 验签
 from app.services.session import SessionManager
 from app.services.shutdown_signal import install_shutdown_signal
@@ -236,6 +238,8 @@ register_exception_handlers(app)
 
 # 中间件 — CORS 使用显式来源列表，避免 allow_origins=["*"] + allow_credentials=True 的 RFC 6454 违规
 # 注意：中间件注册顺序很重要，从下往上执行（最后注册的最先执行）
+# CaptchaMiddleware 必须位于 IdentityMiddleware 内层，才能拿到已签发的 client_id
+app.add_middleware(CaptchaMiddleware)  # 4443 高风险入口自适应滑动验证码
 app.add_middleware(IdentityMiddleware)  # P0 修复：服务端身份 Cookie 签发/校验
 app.add_middleware(RequestSizeLimitMiddleware)  # 安全修复：请求体大小限制
 app.add_middleware(SecureErrorHandlerMiddleware)  # 安全修复：异常处理信息泄漏防护
@@ -288,6 +292,7 @@ app.include_router(dsh.router)
 app.include_router(dsh_skills.router)
 app.include_router(weknora.router)
 app.include_router(auth.router)
+app.include_router(captcha.router)
 
 
 @app.get("/metrics")

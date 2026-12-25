@@ -11,6 +11,13 @@ import PanelShell from '@/components/PanelShell.vue'
 import SftpPanel from '@/components/SftpPanel.vue'
 import SshConnectDialog from '@/components/SshConnectDialog.vue'
 import TerminalPanel from '@/components/TerminalPanel.vue'
+import SliderCaptchaDialog from '@/components/SliderCaptchaDialog.vue'
+import {
+  captchaDialogVisible,
+  finishCaptcha,
+  installCaptchaGate,
+  uninstallCaptchaGate,
+} from '@/utils/captchaGate'
 
 const chatStore = useChatStore()
 const clientId = getClientId()
@@ -115,10 +122,12 @@ onMounted(() => {
   // 首帧就要有正确的视口宽度，否则抽屉会按 SSR 兜底值布局一次再跳变
   chatStore.setViewportWidth(window.innerWidth)
   chatStore.initialize()
+  installCaptchaGate()
   window.addEventListener('resize', handleViewportResize)
 })
 
 onBeforeUnmount(() => {
+  uninstallCaptchaGate()
   if (resizeFrame) cancelAnimationFrame(resizeFrame)
   if (resizeIdleTimer) window.clearTimeout(resizeIdleTimer)
   window.removeEventListener('resize', handleViewportResize)
@@ -412,6 +421,9 @@ onBeforeUnmount(() => {
 
     <!-- 无活跃工单时人工指定归档工单号 -->
     <LogCollectCaseDialog />
+
+    <!-- 4443 高频探测触发的自适应滑动验证（正常操作不会出现） -->
+    <SliderCaptchaDialog v-if="captchaDialogVisible" @done="finishCaptcha" />
 
   </div>
 </template>

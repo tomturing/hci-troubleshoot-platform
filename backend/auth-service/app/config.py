@@ -40,6 +40,10 @@ try:
 
         REDIS_URL: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
+        # 登录爆破防护：连续失败达阈值后锁定账号（与 user_credential.locked_until 对应）
+        LOGIN_MAX_FAILED_ATTEMPTS: int = 5
+        LOGIN_LOCK_MINUTES: int = 15
+
 except ImportError:  # pragma: no cover - 精简环境降级路径
 
     class Settings:
@@ -58,6 +62,8 @@ except ImportError:  # pragma: no cover - 精简环境降级路径
         ADMIN_ROLES = frozenset({"platform_admin", "support_engineer", "diagnosis_worker"})
         CUSTOMER_ROLES = frozenset({"customer"})
         REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        LOGIN_MAX_FAILED_ATTEMPTS = int(os.getenv("LOGIN_MAX_FAILED_ATTEMPTS", "5"))
+        LOGIN_LOCK_MINUTES = int(os.getenv("LOGIN_LOCK_MINUTES", "15"))
 
 
 settings = Settings()

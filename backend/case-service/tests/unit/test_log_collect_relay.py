@@ -1033,8 +1033,13 @@ async def test_claim_stale_sql_requires_artifact_and_stale_lease(storage):
     service = LogCollectRelayService(lambda: _OneShot(), storage, SangforRelayClient("http://relay"), stale_after=60)
     await service.claim_stale()
 
-    sql = str(statements[0].compile(dialect=postgresql.dialect()))
+    compiled = statements[0].compile(dialect=postgresql.dialect())
+    sql = str(compiled)
     assert "archive_path IS NOT NULL" in sql
+    assert "object_key IS NOT NULL" in sql
+    # SQLAlchemy 2.0 把字面量 0 参数化为 %(object_size_1)s，需同时核对 SQL 与参数
+    assert "object_size >" in sql
+    assert 0 in list(compiled.params.values())
     assert "relay_updated_at <" in sql
     assert "relay_status =" in sql
 

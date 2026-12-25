@@ -18,11 +18,11 @@ from fastapi.responses import JSONResponse
 from shared.observability.logger import get_logger
 
 from app.config import settings
-from app.security.gateway_auth import require_user
+from app.security.gateway_auth import require_admin
 
-# Signal 试运行为专家工作流入口：要求服务端签发的身份 Cookie（admin 令牌同样放行），
-# 堵住匿名触发大模型试运行/写验证资产的通道（P1 安全加固）
-router = APIRouter(prefix="/api/v1", tags=["signal-dry-run"], dependencies=[Depends(require_user)])
+# Signal 试运行为专家工作流入口，且下游固定以 expert 角色写入 Bundle 草稿：
+# 必须与同层 hci-sim 控制面对齐管理员鉴权，防止普通客户/匿名身份被升权为专家。
+router = APIRouter(prefix="/api/v1", tags=["signal-dry-run"], dependencies=[Depends(require_admin)])
 logger = get_logger("gateway-signal-dry-run")
 
 

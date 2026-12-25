@@ -993,22 +993,13 @@ func (r *deliveryRunner) upload(ctx context.Context, job *deliveryJob) error {
 	}
 
 	if res.Err != nil {
-		// 自签证书不能靠"前端记得传 tls_insecure"来兜底：前端从未传过该字段，
-		// 于是客户内网自签平台上的每一次交付都停在「已传 0/N 片」。
-		// 与桥日志直传通道保持一致：命中证书不受信就自动放宽一次并留痕，
-		// 鉴权不放松（上传令牌仍绑定 task_id）。
+		// 现网证书均为正常受信证书：证书不受信一律仅记录失败、拒绝自动降权，
+		// 避免证书过期/中间人时把任意自签证书当成放行条件。
 		if !job.TLSInsecure && uplink.IsUntrustedCertificateError(res.Err) {
-			r.mu.Lock()
-			job.TLSInsecure = true
-			job.Phase = phaseUploading
-			job.LastError = "平台证书不受信，已放宽校验并重新上传"
-			r.mu.Unlock()
-			_ = r.saveJob(job)
-			evidence.Emit("WARN", "delivery.tls_relaxed", "平台证书不受信，交付通道已放宽证书校验", "", job.CaseID, job.NodeIP, "", map[string]any{
-				"job_id": job.JobID, "endpoint": job.PlatformURL, "reason": "self-signed-certificate",
+			evidence.Emit("WARN", "delivery.tls_rejected", "平台证书不受信，交付通道已拒绝放宽证书校验", "", job.CaseID, job.NodeIP, "", map[string]any{
+				"job_id": job.JobID, "endpoint": job.PlatformURL, "reason": res.Err.Error(),
 			})
-			// 归为 transient：此刻不需要人，只需要下一轮用放宽后的 client 重传。
-			return &deliveryTransientError{reason: "平台证书不受信，已放宽校验，将自动重试"}
+			return fmt.Errorf("平台证书不受信，已拒绝放宽校验: %w", res.Err)
 		}
 		return fmt.Errorf("上传中断（已传 %d/%d 片）: %w", len(job.UploadedParts), job.PartCount, res.Err)
 	}
@@ -1122,15 +1113,10 @@ func (r *deliveryRunner) complete(ctx context.Context, job *deliveryJob) error {
 	response, err := client.Do(request)
 	if err != nil {
 		if !job.TLSInsecure && uplink.IsUntrustedCertificateError(err) {
-			r.mu.Lock()
-			job.TLSInsecure = true
-			job.Phase = phaseCompleting
-			r.mu.Unlock()
-			_ = r.saveJob(job)
-			evidence.Emit("WARN", "delivery.tls_relaxed", "平台证书不受信，收尾通道已放宽证书校验", "", job.CaseID, job.NodeIP, "", map[string]any{
-				"job_id": job.JobID, "endpoint": job.PlatformURL, "reason": "self-signed-certificate",
+			evidence.Emit("WARN", "delivery.tls_rejected", "平台证书不受信，收尾通道已拒绝放宽证书校验", "", job.CaseID, job.NodeIP, "", map[string]any{
+				"job_id": job.JobID, "endpoint": job.PlatformURL, "reason": err.Error(),
 			})
-			return &deliveryTransientError{reason: "平台证书不受信，已放宽校验，将自动重试"}
+			return fmt.Errorf("平台证书不受信，已拒绝放宽校验: %w", err)
 		}
 		return wrapTransientTransport(err)
 	}

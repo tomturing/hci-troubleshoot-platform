@@ -164,6 +164,19 @@ export interface AuthErrorDetail {
 }
 
 /**
+ * 4443 自适应滑动验证码求解器注册点。
+ *
+ * 只在 4443 网关返回 429 + X-Captcha-Required: 1 时调用；正常请求与
+ * 4888 管理端完全不触发，因此不引入登录、不改变既有交互。
+ */
+type CaptchaSolver = () => Promise<boolean>
+let captchaSolver: CaptchaSolver | null = null
+
+export function registerCaptchaSolver(solver: CaptchaSolver | null): void {
+  captchaSolver = solver
+}
+
+/**
  * 创建带通用拦截器的 Axios 实例
  *
  * @param baseURL  API 基础路径
@@ -214,10 +227,20 @@ export function createApiClient(
           error.message = text
         }
       }
+      const status = error.response?.status
+      // 4443 高频探测触发自适应滑块：求解成功后自动重放原请求一次（只重放一次，避免死循环）
+      const retryConfig = error.config as (AxiosRequestConfig & { __captchaRetried?: boolean }) | undefined
+      const captchaRequired = String(error.response?.headers?.['x-captcha-required'] || '') === '1'
+      if (status === 429 && captchaRequired && captchaSolver && retryConfig && !retryConfig.__captchaRetried) {
+        retryConfig.__captchaRetried = true
+        return captchaSolver().then((ok) => {
+          if (!ok) return Promise.reject(error)
+          return client(retryConfig)
+        })
+      }
       // 管理端（传了 getToken）的 401/403 是「登录失效 / 无管理权限」信号：
       // 统一上抛，由入口清 token 并跳登录。否则页面只能把 403 显示成
       // 「保存失败」这类通用文案，用户会误以为是自己填的内容有错（2026-11-24 现场）。
-      const status = error.response?.status
       if (getToken && (status === 401 || status === 403)) {
         const info: AuthErrorDetail = {
           status,

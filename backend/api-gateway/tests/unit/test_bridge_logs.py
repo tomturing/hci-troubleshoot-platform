@@ -228,3 +228,15 @@ class TestBridgeLogsDirectGzip(unittest.TestCase):
             headers={"Content-Encoding": "gzip", "X-Bridge-Upload-Token": "tok-123"},
         )
         self.assertEqual(response.status_code, 400)
+
+    def test_gzip_bomb_returns_413(self):
+        """高压缩比 gzip（压缩后约 12KB、解压后 12MB）必须被拒，不能撑爆网关内存。"""
+        import gzip
+
+        bomb = gzip.compress(b"\x00" * (12 * 1024 * 1024))
+        response = self.client.post(
+            "/api/bridge-logs/direct",
+            content=bomb,
+            headers={"Content-Encoding": "gzip", "X-Bridge-Upload-Token": "tok-123"},
+        )
+        self.assertEqual(response.status_code, 413)

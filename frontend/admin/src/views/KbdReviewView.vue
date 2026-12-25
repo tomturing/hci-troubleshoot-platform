@@ -575,8 +575,10 @@ const editLoading = ref(false)
 // ──────────────────────────────────────────────────────────────────────────────
 // API
 // ──────────────────────────────────────────────────────────────────────────────
-const internalToken = import.meta.env.VITE_INTERNAL_API_TOKEN || 'hci-dev-internal-token'
-const authHeader = { Authorization: `Bearer ${internalToken}` }
+// 与其余管理页对齐：构建产物不再携带共享内部令牌，Authorization 交给 utils/auth.ts
+// 的全局 fetch 拦截器注入登录签发的 JWT（避免 VITE_INTERNAL_API_TOKEN 被打进公开 JS）。
+const internalToken = ''
+const authHeader = {}
 const diagnosisHeader = {
   ...authHeader,
   'X-Tenant-ID': import.meta.env.VITE_DIAGNOSIS_TENANT_ID || 'default',

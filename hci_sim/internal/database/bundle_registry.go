@@ -90,6 +90,11 @@ func (r *BundleRegistry) compile(actor controlplane.Actor, input controlplane.Co
 	if _, err := fixture.Parse(raw); err != nil {
 		return controlplane.BundleRecord{}, fmt.Errorf("manifest lint 失败: %w", err)
 	}
+	// 与 MemoryRegistry.Compile 对齐：生产 postgres 路径也必须执行敏感信息扫描，
+	// 否则专家误把凭据打进 route stdout 时会无声落库并扩散到客户可读范围。
+	if err := controlplane.Scan(raw); err != nil {
+		return controlplane.BundleRecord{}, err
+	}
 	object, err := r.objectStore.Prepare(raw, digestBytes(raw))
 	if err != nil {
 		return controlplane.BundleRecord{}, err
@@ -304,6 +309,13 @@ func (r *BundleRegistry) Validate(actor controlplane.Actor, digest string, repor
 	}
 	if !report.MutationDetected || !report.SecretScanPassed || !report.IndependentProof {
 		return controlplane.BundleRecord{}, errors.New("validation_failed: mutation、secret scan 与独立证据均为发布前置条件")
+	}
+	// 控制面当前传入固定的 ValidationReport；真实 secret 门禁必须在注册表内
+	// 基于 Bundle 实际内容执行，防止硬编码 SecretScanPassed=true 让校验形同虚设。
+	if record, err := r.Get(digest); err == nil {
+		if err := controlplane.Scan(record.Manifest); err != nil {
+			return controlplane.BundleRecord{}, errors.New("validation_failed: secret material in bundle manifest")
+		}
 	}
 	ctx := context.Background()
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
