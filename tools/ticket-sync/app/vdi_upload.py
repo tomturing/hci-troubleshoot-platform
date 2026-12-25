@@ -135,7 +135,11 @@ def upload_archive(
     if import_spec:
         from .vdi_import import plan_import
 
-        plan = plan_import([name for name, _ in entries], import_spec)
+        plan = plan_import(
+            [name for name, _ in entries],
+            import_spec,
+            preserve_source_root=True,
+        )
         entries = [(plan["mapping"][name], member) for name, member in entries]
         if len({name for name, _ in entries}) != len(entries):
             raise ValueError("原包归置后出现重复路径")

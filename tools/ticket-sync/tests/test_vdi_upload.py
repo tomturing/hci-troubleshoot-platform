@@ -170,8 +170,13 @@ class VdiUploadTest(unittest.TestCase):
                 receipt = upload_archive(
                     self.root, TICKET, archive, batch_id=f"component-{index}", import_spec=spec
                 )
-                self.assertEqual(receipt["sourcePaths"][source], target)
-                self.assertEqual((self.root / TICKET / "vdi" / target).read_text(), "log")
+                target_parts = target.split("/")
+                if len(target_parts) >= 3:
+                    expected = "/".join([*target_parts[:2], "export", *source.split("/")[1:]])
+                else:
+                    expected = "/".join([target_parts[0], "export", *source.split("/")[1:]])
+                self.assertEqual(receipt["sourcePaths"][source], expected)
+                self.assertEqual((self.root / TICKET / "vdi" / expected).read_text(), "log")
 
     def test_client_and_guest_type_paths(self) -> None:
         cases = [

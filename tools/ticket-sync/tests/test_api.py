@@ -187,7 +187,7 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(committed.status_code, 201, committed.text)
         self.assertEqual(
-            (Path(self.root) / ticket / "vdi/VDC日志/vdc_192.0.2.1/sf/log/agentd/a.log").read_text(), "a"
+            (Path(self.root) / ticket / "vdi/VDC日志/vdc_192.0.2.1/export/sf/log/agentd/a.log").read_text(), "a"
         )
 
     async def test_vdi_import_preview_commit_multiple_instances_and_retry(self) -> None:
@@ -243,8 +243,8 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(committed.status_code, 201)
         root = Path(self.root) / ticket / "vdi" / "客户端日志"
-        self.assertEqual((root / "windows_192.0.2.1/vdi-Logs/ecagent.log").read_text(), "a")
-        self.assertEqual((root / "windows_192.0.2.2/vdi-Logs/ecagent.log").read_text(), "b")
+        self.assertEqual((root / "windows_192.0.2.1/logs/pc-a/vdi-Logs/ecagent.log").read_text(), "a")
+        self.assertEqual((root / "windows_192.0.2.2/logs/pc-b/vdi-Logs/ecagent.log").read_text(), "b")
         self.assertEqual(committed.json()["vdi"]["sourceName"], "clients.zip")
         self.assertFalse((Path(self.root) / ".tmp/.vdi-upload" / f"{ticket}-{token}.preview").exists())
         replay = await self.client.post(
@@ -266,7 +266,7 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
                 "windows",
                 "vdi-Logs/a.log",
                 "192.0.2.1",
-                "客户端日志/windows_192.0.2.1/vdi-Logs/a.log",
+                "客户端日志/windows_192.0.2.1/export/vdi-Logs/a.log",
             ),
             (
                 "client-b.zip",
@@ -274,7 +274,7 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
                 "windows",
                 "vdi-Logs/b.log",
                 "192.0.2.2",
-                "客户端日志/windows_192.0.2.2/vdi-Logs/b.log",
+                "客户端日志/windows_192.0.2.2/export/vdi-Logs/b.log",
             ),
             (
                 "vdc.zip",
@@ -282,7 +282,7 @@ class ApiTest(unittest.IsolatedAsyncioTestCase):
                 None,
                 "sf/log/taskd/c.log",
                 "192.0.2.3",
-                "VDC日志/vdc_192.0.2.3/sf/log/taskd/c.log",
+                "VDC日志/vdc_192.0.2.3/export/sf/log/taskd/c.log",
             ),
         ]
         for name, component, os_type, source_path, ip, destination in cases:
