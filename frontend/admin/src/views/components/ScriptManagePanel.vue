@@ -43,6 +43,7 @@ const emit = defineEmits<{ (event: 'changed'): void }>()
 
 // 单脚本上限：与 case-service MAX_SCRIPT_BYTES 和服务端 8MB 口径保持一致。
 const MAX_SCRIPT_BYTES = 8 * 1024 * 1024
+const MAX_NAME_LENGTH = 64
 const ARCH_ANY: LogCollectScriptArch = 'any'
 const ARCH_X86: LogCollectScriptArch = 'x86_64'
 const ARCH_ARM: LogCollectScriptArch = 'aarch64'
@@ -227,6 +228,22 @@ async function sniffBinary(file: File): Promise<boolean> {
   }
 }
 
+/**
+ * 同步上传文件名到表单：
+ * - 新建/导入态：文件名取上传文件名（可继续手动编辑），展示名仅在为空时回填；
+ * - 编辑态：文件名（code）是节点物理路径与引用键且置灰不可改，绝不能被覆盖；
+ *   上传新版本文件时只更新展示名，确保保存的是当前脚本的新 revision 而非静默新增。
+ */
+function applyPickedFileName(fileName: string) {
+  const displayName = fileName.slice(0, MAX_NAME_LENGTH)
+  if (creating.value) {
+    form.fileName = fileName
+    if (!form.name.trim()) form.name = displayName
+    return
+  }
+  form.name = displayName
+}
+
 async function applyFile(file: File) {
   if (file.size > MAX_SCRIPT_BYTES) {
     ElMessage.error('脚本超过 8MB，不支持导入')
@@ -236,8 +253,7 @@ async function applyFile(file: File) {
   // 解释器由 shebang 或手选决定，而不是文件名猜。
   if (await sniffBinary(file)) {
     // 二进制必须保留原始字节：content 留空，提交时走专用二进制通道。
-    form.fileName = file.name
-    if (!form.name.trim()) form.name = file.name
+    applyPickedFileName(file.name)
     form.content = ''
     validation.value = null
     pickedFile.value = null
@@ -248,8 +264,7 @@ async function applyFile(file: File) {
     return
   }
   const text = await file.text()
-  form.fileName = file.name
-  if (!form.name.trim()) form.name = file.name
+  applyPickedFileName(file.name)
   form.content = text
   pickedBinary.value = null
   pickedFile.value = { name: file.name, size: file.size }
@@ -376,12 +391,11 @@ async function submit() {
   saving.value = true
   try {
     if (pickedBinary.value) {
-      // 二进制只能走原始字节通道：base64 走 JSON 会撞上网关请求体上限。
-      const buffer = await pickedBinary.value.file.arrayBuffer()
+      // 二进制只能走原始字节通道：直接传 File/Blob，避免额外的 ArrayBuffer 整块拷贝。
       await uploadScriptBinary({
         code: formCode.value,
         arch: form.arch,
-        data: buffer,
+        data: pickedBinary.value.file,
         mode: creating.value ? 'create' : 'save',
         name: form.name || null,
         change_note: form.change_note || null,
@@ -656,10 +670,14 @@ onMounted(load)
       >
         <template v-if="pickedBinary">
           已选择二进制 <strong>{{ pickedBinary.name }}</strong>（{{ formatBytes(pickedBinary.size) }}），
-          将以原始字节保存为 {{ ARCH_LABEL[form.arch] ?? form.arch }} 变体；点击或拖拽可替换
+          <template v-if="!creating && formCode">将更新 <strong>{{ formCode }}</strong> 的 </template>
+          <template v-else>将以原始字节保存为 </template>
+          {{ ARCH_LABEL[form.arch] ?? form.arch }} 变体；点击或拖拽可替换
         </template>
         <template v-else-if="pickedFile">
-          已选择 <strong>{{ pickedFile.name }}</strong>（{{ formatBytes(pickedFile.size) }}）；点击或拖拽可替换内容
+          已选择 <strong>{{ pickedFile.name }}</strong>（{{ formatBytes(pickedFile.size) }}）
+          <template v-if="!creating && formCode">，将更新 <strong>{{ formCode }}</strong></template>；
+          点击或拖拽可替换内容
         </template>
         <template v-else>点击选择文件，或把脚本/二进制拖到这里（不限后缀，最大 8MB）</template>
       </div>
