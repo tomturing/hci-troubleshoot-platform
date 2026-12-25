@@ -113,7 +113,7 @@ services:
       DSH_PUBLIC_PATH: ${DSH_PUBLIC_PATH:-/dsh/}
       DSH_OFFLINE_SERVICE_URL: ${DSH_OFFLINE_SERVICE_URL:-http://dsh-offline:8080}
       DSH_OFFLINE_PUBLIC_PATH: ${DSH_OFFLINE_PUBLIC_PATH:-/dsh-offline/}
-      WEKNORA_SERVICE_URL: ${WEKNORA_SERVICE_URL:-http://weknora:80}
+      WEKNORA_SERVICE_URL: ${WEKNORA_SERVICE_URL:-http://host.docker.internal:18080}
       WEKNORA_PUBLIC_PATH: ${WEKNORA_PUBLIC_PATH:-/weknora/}
       WEKNORA_EMBED_CHANNEL_ID: ${WEKNORA_EMBED_CHANNEL_ID:-}
       WEKNORA_EMBED_PUBLISH_TOKEN: ${WEKNORA_EMBED_PUBLISH_TOKEN:-}
@@ -132,6 +132,8 @@ services:
       - ../../backend/api-gateway:/app
       - ../../backend/shared:/app/shared
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - hci-troubleshoot-platform_default
 
@@ -599,7 +601,7 @@ services:
       DSH_SESSION_BI_TICKET_OWNER_ICARE_SECRET: ${DSH_OFFLINE_SESSION_BI_TICKET_OWNER_ICARE_SECRET:-}
       DSH_SESSION_BI_TICKET_OWNER_TIMEOUT_MS: ${DSH_OFFLINE_SESSION_BI_TICKET_OWNER_TIMEOUT_MS:-10000}
       # WeKnora bundle 的服务地址和运行范围；Key/智能体 ID 由本地 .env 注入。
-      WEKNORA_BASE_URL: ${DSH_OFFLINE_WEKNORA_BASE_URL:-http://weknora-app:8080/api/v1}
+      WEKNORA_BASE_URL: ${DSH_OFFLINE_WEKNORA_BASE_URL:-http://host.docker.internal:18081/api/v1}
       WEKNORA_API_KEY: ${DSH_OFFLINE_WEKNORA_API_KEY:-}
       WEKNORA_TENANT_ID: ${DSH_OFFLINE_WEKNORA_TENANT_ID:-}
       WEKNORA_KB_CASE_IDS: ${DSH_OFFLINE_WEKNORA_KB_CASE_IDS:-}
@@ -623,6 +625,8 @@ services:
       # 工单宿主机路径挂载到 WECOM_WORKSPACE_ROOT；两者必须保持同一容器路径。
       - ${DSH_OFFLINE_TICKETS_PATH:-../../dsh/data/tickets}:${DSH_OFFLINE_WECOM_WORKSPACE_ROOT:-/data/tickets}:ro
     read_only: true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     tmpfs:
       - /tmp
     networks:
@@ -650,10 +654,10 @@ services:
       # macOS/Windows 本地 Compose 中 ticket-sync 运行在宿主机，使用 Docker Desktop
       # 的宿主机别名。Linux 或集群部署可通过 TICKET_SYNC_UPSTREAM 覆盖。
       - TICKET_SYNC_UPSTREAM=${TICKET_SYNC_UPSTREAM:-http://host.docker.internal:18080}
-      # WeKnora 知识库：本地默认指向 compose 服务名；未启动该服务时
+      # WeKnora 知识库：本地默认访问独立 WeKnora Compose 暴露的宿主机端口；未启动时
       # /weknora/ 只会在访问时 502，不影响 admin-ui 自身启动。
       # 集群部署由 chart 注入 frontend.hci-weknora.svc.cluster.local:80。
-      - WEKNORA_UPSTREAM=${WEKNORA_UPSTREAM:-http://weknora:80}
+      - WEKNORA_UPSTREAM=${WEKNORA_UPSTREAM:-http://host.docker.internal:18080}
       # Admin 仿真页面固定使用同源 /terminal-bridge；Nginx 在本地转发到桌面 Bridge。
       - TERMINAL_BRIDGE_UPSTREAM=http://host.docker.internal:9999
       # 本地管理入口由 Nginx 服务端注入开发身份，禁止把内部令牌打包进浏览器静态资源。

@@ -123,9 +123,9 @@ app:
 
   image:
     # -- Image repository（私有 registry 副本，见 weknora/scripts/sync-upstream-images.sh）
-    repository: weknora-app
-    # -- Image tag（由 hci-platform-env 注入，必须与上游 tag 一致：v0.9.0）
-    tag: ""
+    repository: ghcr.io/royinrolland/weknora-app
+    # -- Image tag（固定 GHCR 不可变版本；后续仍可基于 v0.9.0 产生新的 Support 提交号标签）
+    tag: "v0.9.0-support-4fa3020d1"
     # -- Image pull policy
     pullPolicy: IfNotPresent
 
@@ -243,9 +243,9 @@ frontend:
     # 自建前缀镜像（VITE_BASE_PATH=/weknora/），不是上游 wechatopenai/weknora-ui：
     # 上游镜像把静态资源与 API base 固定在站点根，无法挂在 /weknora/ 子路径。
     # 构建定义见 weknora/ui/Dockerfile，tag 由 CI 产出、env 仓库注入。
-    repository: weknora-ui
-    # -- Image tag（CI 构建的 date-sha；为空时退回 Chart.appVersion，仅用于本地调试）
-    tag: ""
+    repository: ghcr.io/royinrolland/weknora-ui
+    # -- Image tag（固定 GHCR 不可变版本；后续仍可基于 v0.9.0 产生新的 Support 提交号标签）
+    tag: "v0.9.0-support-4fa3020d1"
     # -- Image pull policy
     pullPolicy: IfNotPresent
 
@@ -330,6 +330,26 @@ docreader:
 
   # -- Tolerations
   tolerations: []
+
+# Support 登录会话侧车。只通过 app Pod 内的 Unix Socket 提供服务，
+# 浏览器状态保存到独立持久卷。
+supportAuth:
+  enabled: true
+  image:
+    repository: ghcr.io/royinrolland/weknora-support-auth
+    tag: "v0.9.0-support-4fa3020d1"
+    pullPolicy: IfNotPresent
+  statePersistence:
+    enabled: true
+    size: 1Gi
+    existingClaim: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1
+      memory: 1Gi
 
   # -- Affinity rules
   affinity: {}
@@ -523,6 +543,7 @@ secrets:
   # SYSTEM_AES_KEY exclusively. The Go app no longer reads TENANT_AES_KEY and
   # it has been removed from the Secret.
   systemAesKey: ""
+  supportAuthServiceToken: ""
 
   # -- Use existing secret instead of creating one
   # The secret must contain keys: DB_USER, DB_PASSWORD, DB_NAME, REDIS_USERNAME, REDIS_PASSWORD, JWT_SECRET, SYSTEM_AES_KEY

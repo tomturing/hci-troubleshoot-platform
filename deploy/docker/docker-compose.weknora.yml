@@ -17,7 +17,7 @@ name: hci-weknora
 
 services:
   weknora:
-    image: ${WEKNORA_UI_IMAGE:-ghcr.io/tomturing/hci-troubleshoot-platform/weknora-ui:v0.9.0}
+    image: ${WEKNORA_UI_IMAGE:-ghcr.io/royinrolland/weknora-ui:v0.9.0-support-4fa3020d1}
     # 自建前缀版 UI 镜像由 CI 单平台构建，manifest 里只有 linux/amd64。
     # Apple Silicon（arm64）宿主机上若不显式指定平台，Compose 在 manifest 解析阶段就失败：
     #   no matching manifest for linux/arm64/v8 in the manifest list entries
@@ -48,7 +48,7 @@ services:
       - hci-troubleshoot-platform_default
 
   weknora-app:
-    image: ${WEKNORA_APP_IMAGE:-wechatopenai/weknora-app:v0.9.0}
+    image: ${WEKNORA_APP_IMAGE:-ghcr.io/royinrolland/weknora-app:v0.9.0-support-4fa3020d1}
     container_name: hci-weknora-app
     environment:
       GIN_MODE: release
@@ -76,6 +76,8 @@ services:
       MINIO_PATH_PREFIX: ${WEKNORA_MINIO_PATH_PREFIX:-}
       MINIO_USE_SSL: "false"
       DOCREADER_ADDR: weknora-docreader:50051
+      SUPPORT_AUTH_SOCKET: /run/support-auth/service.sock
+      SUPPORT_AUTH_SERVICE_TOKEN: ${WEKNORA_SUPPORT_AUTH_TOKEN:?请在 deploy/env/weknora.env 中配置 WEKNORA_SUPPORT_AUTH_TOKEN}
       AUTO_RECOVER_DIRTY: "true"
       CONCURRENCY_POOL_SIZE: "5"
       NEO4J_ENABLE: "true"
@@ -90,12 +92,15 @@ services:
     volumes:
       - weknora_data_files:/data/files
       - weknora_docreader_tmp:/tmp/docreader:ro
+      - weknora_support_auth_runtime:/run/support-auth
     depends_on:
       weknora-postgres:
         condition: service_healthy
       weknora-redis:
         condition: service_healthy
       weknora-docreader:
+        condition: service_started
+      weknora-support-auth:
         condition: service_started
       weknora-minio:
         condition: service_healthy
@@ -119,6 +124,20 @@ services:
       STORAGE_TYPE: local
     volumes:
       - weknora_docreader_tmp:/tmp/docreader
+    restart: unless-stopped
+    networks:
+      - hci-troubleshoot-platform_default
+
+  weknora-support-auth:
+    image: ${WEKNORA_SUPPORT_AUTH_IMAGE:-ghcr.io/royinrolland/weknora-support-auth:v0.9.0-support-4fa3020d1}
+    container_name: hci-weknora-support-auth
+    environment:
+      SUPPORT_AUTH_SOCKET: /run/support-auth/service.sock
+      SUPPORT_AUTH_STATE_DIR: /data/support-auth
+      SUPPORT_AUTH_SERVICE_TOKEN: ${WEKNORA_SUPPORT_AUTH_TOKEN:?请在 deploy/env/weknora.env 中配置 WEKNORA_SUPPORT_AUTH_TOKEN}
+    volumes:
+      - weknora_support_auth_runtime:/run/support-auth
+      - weknora_support_auth_data:/data/support-auth
     restart: unless-stopped
     networks:
       - hci-troubleshoot-platform_default
@@ -232,6 +251,8 @@ volumes:
   weknora_redis_data:
   weknora_minio_data:
   weknora_neo4j_data:
+  weknora_support_auth_runtime:
+  weknora_support_auth_data:
 
 networks:
   hci-troubleshoot-platform_default:
