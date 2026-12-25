@@ -117,6 +117,15 @@ const manualSync = reactive({
 const manualSyncBusy = ref(false)
 let manualSyncTimer: number | null = null
 let manualSyncTicks = 0
+const classificationDialogVisible = ref(false)
+const classificationBusy = ref(false)
+const classificationTicketId = ref('')
+const classificationReason = ref('')
+const classificationEvidence = ref<string[]>([])
+const classificationCandidates = ref<Array<{ component?: string; os?: string | null; roots?: string[] }>>([])
+const classificationRoots = ref<string[]>([])
+const classificationInstances = reactive<Record<string, { ip: string }>>({})
+const classificationSpec = reactive<VdiImportSpec>({ component: 'client', os: 'linux', ip: '' })
 const vdiUploadDialogVisible = ref(false)
 const vdiUploadBusy = ref(false)
 const vdiUploadTicketId = ref('')
@@ -861,6 +870,66 @@ function canManualSync(row: AdminLogCollectTask): boolean {
   return !RUNNING_PHASES.includes(item.phase)
 }
 
+function canClassifySync(row: AdminLogCollectTask): boolean {
+  const item = syncOf(row)
+  return !!item && item.phase === 'failed' && item.job?.errorCode === 'vdi-classification-required'
+}
+
+function openClassificationDialog(row: AdminLogCollectTask) {
+  const item = syncOf(row)
+  const classification = item?.job?.classification
+  if (!item || !classification || !row.case_id) return
+  classificationTicketId.value = row.case_id
+  classificationReason.value = classification.reason ?? item.job?.message ?? '归档内容无法自动归类'
+  classificationEvidence.value = classification.classificationEvidence ?? []
+  classificationCandidates.value = classification.candidates ?? []
+  classificationRoots.value = classification.roots ?? classification.candidates?.[0]?.roots ?? []
+  for (const key of Object.keys(classificationInstances)) delete classificationInstances[key]
+  for (const root of classificationRoots.value) classificationInstances[root] = { ip: '' }
+  classificationSpec.component = classification.component ?? classification.candidates?.[0]?.component ?? 'client'
+  classificationSpec.os = classification.os ?? classification.candidates?.[0]?.os ?? undefined
+  classificationSpec.ip = classification.ipCandidates?.length === 1 ? classification.ipCandidates[0] : ''
+  if (classificationRoots.value.length === 1 && classificationSpec.ip) {
+    classificationInstances[classificationRoots.value[0]].ip = classificationSpec.ip
+  }
+  classificationDialogVisible.value = true
+}
+
+async function submitClassification() {
+  const ticketId = classificationTicketId.value
+  if (!ticketId || !classificationSpec.component) return
+  if (['client', 'guest'].includes(classificationSpec.component) && !classificationSpec.os) {
+    ElMessage.warning('请选择端类型')
+    return
+  }
+  if (classificationSpec.component !== 'other' && classificationRoots.value.length > 1) {
+    if (classificationRoots.value.some(root => !classificationInstances[root]?.ip)) {
+      ElMessage.warning('请补充每个实例的 IP')
+      return
+    }
+    classificationSpec.instances = Object.fromEntries(
+      classificationRoots.value.map(root => [root, { ip: classificationInstances[root].ip }]),
+    )
+  } else if (classificationSpec.component !== 'other' && !classificationSpec.ip) {
+    ElMessage.warning('请补充实例 IP')
+    return
+  }
+  classificationBusy.value = true
+  try {
+    await createSyncJob(ticketId, { ...classificationSpec })
+    classificationDialogVisible.value = false
+    manualSync.ticketId = ticketId
+    manualSync.text = '已提交人工归类，等待同步服务接单'
+    manualSync.tone = 'info'
+    ElMessage.success(`已提交工单 ${ticketId} 的人工归类同步`)
+    void trackManualSync(ticketId)
+  } catch (error: any) {
+    ElMessage.error(`人工归类提交失败：${error?.response?.data?.message ?? error?.message ?? error}`)
+  } finally {
+    classificationBusy.value = false
+  }
+}
+
 /** 已被手动删除：本地副本没了，原件仍在日志源服务器上，且不会再被自动拉回。 */
 function isManuallyDeleted(row: AdminLogCollectTask): boolean {
   const item = syncOf(row)
@@ -1202,6 +1271,12 @@ async function publishVdiRows(ticketId: string) {
     if (published) {
       ElMessage.success(`已发布 ${published} 个 VDI 压缩包到 ${ticketId}/vdi/`)
       void loadSyncArtifacts()
+      if (vdiImportRows.value.length > 0 && vdiImportRows.value.every(row => row.status === 'published')) {
+        vdiUploadDialogVisible.value = false
+        vdiImportRows.value = []
+        vdiUploadFile.value = null
+        resetVdiUploadState()
+      }
     }
   } finally {
     vdiUploadBusy.value = false
@@ -1759,6 +1834,51 @@ const summaryCells = computed(() => [
       </el-dialog>
 
       <el-dialog
+        v-model="classificationDialogVisible"
+        title="人工归类远端 VDI 日志"
+        width="560px"
+        :close-on-click-modal="!classificationBusy"
+        :close-on-press-escape="!classificationBusy"
+      >
+        <el-alert type="warning" :closable="false" :title="classificationReason" />
+        <div v-if="classificationEvidence.length" class="upload-sub classification-evidence">
+          识别证据：{{ classificationEvidence.join('、') }}
+        </div>
+        <div class="vdi-upload-form classification-form">
+          <el-select v-model="classificationSpec.component" placeholder="选择组件" :disabled="classificationBusy">
+            <el-option label="客户端日志" value="client" />
+            <el-option label="虚拟机 OS 日志" value="guest" />
+            <el-option label="VDC 日志" value="vdc" />
+            <el-option label="SBC 服务器日志" value="sbc" />
+            <el-option label="PC 纳管服务器日志" value="pc" />
+            <el-option label="IOM 日志" value="iom" />
+            <el-option label="aspace 日志" value="aspace" />
+            <el-option label="Other 日志" value="other" />
+          </el-select>
+          <el-select v-if="['client', 'guest'].includes(classificationSpec.component ?? '')"
+            v-model="classificationSpec.os" placeholder="选择端类型" :disabled="classificationBusy">
+            <el-option v-for="osType in (classificationSpec.component === 'guest' ? VDI_GUEST_TYPES : VDI_CLIENT_TYPES)"
+              :key="osType" :label="osType" :value="osType" />
+          </el-select>
+          <el-input v-if="classificationSpec.component !== 'other' && classificationRoots.length <= 1" v-model="classificationSpec.ip"
+            placeholder="实例 IP" :disabled="classificationBusy" />
+          <template v-if="classificationSpec.component !== 'other' && classificationRoots.length > 1">
+            <div v-for="root in classificationRoots" :key="root">
+              <div class="upload-sub">实例：{{ root }}</div>
+              <el-input v-model="classificationInstances[root].ip" placeholder="实例 IP" :disabled="classificationBusy" />
+            </div>
+          </template>
+          <div v-if="classificationCandidates.length" class="upload-sub">
+            自动候选：{{ classificationCandidates.map(candidate => `${candidate.component ?? '未知'} / ${candidate.os ?? '未区分'}`).join('、') }}
+          </div>
+        </div>
+        <template #footer>
+          <el-button :disabled="classificationBusy" @click="classificationDialogVisible = false">取消</el-button>
+          <el-button type="primary" :loading="classificationBusy" @click="submitClassification">确认并重新同步</el-button>
+        </template>
+      </el-dialog>
+
+      <el-dialog
         v-model="vdiUploadDialogVisible"
         title="上传 VDI 日志压缩包"
         width="720px"
@@ -2018,6 +2138,13 @@ const summaryCells = computed(() => [
               size="small"
               @click="handleDeleteSync(row)"
             >删除副本</el-button>
+            <el-button
+              v-if="canClassifySync(row)"
+              link
+              type="warning"
+              size="small"
+              @click="openClassificationDialog(row)"
+            >人工归类</el-button>
             <el-button
               v-else-if="canManualSync(row)"
               link
@@ -2421,6 +2548,14 @@ const summaryCells = computed(() => [
 .vdi-upload-form {
   display: grid;
   gap: 16px;
+}
+
+.classification-evidence {
+  margin-top: 10px;
+}
+
+.classification-form {
+  margin-top: 16px;
 }
 
 .vdi-import-row,

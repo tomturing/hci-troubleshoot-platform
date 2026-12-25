@@ -16,6 +16,7 @@ import (
 	"terminal_bridge/internal/shared/acliout"
 	"terminal_bridge/internal/shared/cluster"
 	"terminal_bridge/internal/shared/evidence"
+	"terminal_bridge/internal/shared/hciversion"
 	"terminal_bridge/internal/shared/models"
 	"terminal_bridge/internal/shared/remote"
 	"terminal_bridge/internal/sshx"
@@ -497,20 +498,8 @@ func probeLogCollectEnv(s *sshx.SSHSession, ctx context.Context, logServerURL st
 	return result
 }
 
-// HCI 版本文件的三条已知路径，按新旧版本线排列：
-//   - /sf/version：现行版本（首行即产品版本，如 6.11.1_R1）
-//   - /etc/version：6.10 之前的版本
-//   - /sf/version/bin/version.cfg：620 及以下的 key=value 格式
-//
-// 合成一条命令：一次 SSH 往返完成探测，避免为"读一行文本"付三次 PTY 开销；
-// 全部只读，任一文件缺失都只是继续看下一个，不产生副作用。
-const logCollectHciVersionCommand = `if [ -r /sf/version ]; then head -n 1 /sf/version; ` +
-	`elif [ -r /etc/version ]; then head -n 1 /etc/version; ` +
-	`elif [ -r /sf/version/bin/version.cfg ]; then grep -E '^(VERSION|ProductVersion)=' /sf/version/bin/version.cfg | head -n 2; fi`
-
-// logCollectHciVersionMaxLen 与 environment.hci_version 的存放入口对齐（32 字符），
-// 超长一律视为噪声截断，避免把整行欢迎语写进环境上下文。
-const logCollectHciVersionMaxLen = 32
+// 版本探测命令与解析统一由 shared/hciversion 提供，供 probe 与 acli 安装门禁共用。
+const logCollectHciVersionCommand = hciversion.Command
 
 // probeHciVersion 从节点版本文件读取 HCI 产品版本。
 //
@@ -530,47 +519,9 @@ func probeHciVersion(s *sshx.SSHSession, ctx context.Context) string {
 	return parseHciVersionOutput(out)
 }
 
-// hciVersionPattern 只认"数字.数字.数字"开头，后续允许 _R1 这类补丁后缀。
-// 后缀不能丢：6.10.0 与 6.10.0_R2 的缺陷面不同，排障时必须能区分。
-var hciVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+[A-Za-z0-9._-]*`)
-
-// hciVersionMinMajor 是 HCI 产品版本的下界。
-//
-// 这条约束专门用来挡 PTY 噪声：登录横幅、acli 版本（1.0.x）都会出现
-// "数字.数字.数字"，但它们不是 HCI 版本。HCI 历代版本从 5.x 起，5 是安全下界。
-const hciVersionMinMajor = 5
-
-// parseHciVersionOutput 从版本文件原文里取第一个合法版本号。
-//
-// version.cfg 的每行是 `ProductVersion=6.0.0`，必须先剥掉键名；
-// /sf/version 的行首可能带空白或 \r（PTY 输出），统一裁剪后再匹配。
+// parseHciVersionOutput 委托给共享门禁解析，保证 probe 与安装前校验同一口径。
 func parseHciVersionOutput(output string) string {
-	for _, raw := range strings.Split(strings.ReplaceAll(output, "\r", ""), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		// 只剥等号左侧的键名，且键名不能是版本号本身。
-		if idx := strings.Index(line, "="); idx > 0 {
-			key := strings.TrimSpace(line[:idx])
-			if !strings.ContainsAny(key, " .") {
-				line = strings.TrimSpace(line[idx+1:])
-			}
-		}
-		match := hciVersionPattern.FindString(line)
-		if match == "" {
-			continue
-		}
-		major, err := strconv.Atoi(strings.SplitN(match, ".", 2)[0])
-		if err != nil || major < hciVersionMinMajor {
-			continue
-		}
-		if len(match) > logCollectHciVersionMaxLen {
-			match = match[:logCollectHciVersionMaxLen]
-		}
-		return match
-	}
-	return ""
+	return hciversion.Parse(output)
 }
 
 // probeLogCollectCatalog 采集「场景目录」与「节点清单」，供前端准备阶段渲染。

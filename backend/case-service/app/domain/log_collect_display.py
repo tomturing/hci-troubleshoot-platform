@@ -971,14 +971,21 @@ def _build_stages(
     elif archive_state == "mismatch":
         signals.append(("S6", "LC-5888-003", True))
 
-    log_server_down = probe.get("log_server_reachable") is False
-    if not log_server_down and isinstance(network, Mapping):
-        log_server_down = any(
+    # detail.probe.log_server_reachable 是节点直连 5888 的探测快照，只反映 P1 直传
+    # 是否可选：P2 中转拓扑下节点本就不直连 5888，该值恒为 false（Q2026111600624）。
+    # 因此它只在 P1 直传时作为 S5 异常信号，避免过期快照抢占 create 前置校验等
+    # 真正的首个失败点（Q2026122201451）。桥侧 network-probe 的 target=log_server
+    # 仅在 acli_direct 拓扑下上报，一旦出现即为该拓扑下的权威探测证据。
+    upload_mode = str(_get(task, "upload_mode") or "")
+    log_server_down = (
+        upload_mode == "acli_direct" and probe.get("log_server_reachable") is False
+    )
+    if isinstance(network, Mapping):
+        log_server_down = log_server_down or any(
             item.get("target") == "log_server" and item.get("reachable") is False for item in network.get("targets", [])
         )
-    # 日志服务器可达性只决定 P1 直传是否可选：P2 中转拓扑下节点直连 5888 不通
-    # 是设计预期（Q2026111600624）。字节已交付后这条探测快照既过期又误导，
-    # 不再作为异常信号；S5 阶段状态仍由 delivery_status / relay_status 独立判定。
+    # 字节已交付后这条探测快照既过期又误导，不再作为异常信号；
+    # S5 阶段状态仍由 delivery_status / relay_status 独立判定。
     if log_server_down and not delivered:
         signals.append(("S5", "LC-5888-002", True))
     # 节点已明确上报直传失败：直接归因节点直传失败（S5），不再等窗口、不再报
@@ -1013,7 +1020,10 @@ def _build_stages(
     else:
         statuses["S1"] = "unknown"
 
-    if probe.get("acli_installed") is False:
+    # INSTALL 层错误（如 LC-INSTALL-007/010）是工具就绪阶段的确定失败：
+    # 即便 probe 里 acli 二进制存在且版本已知，安装后校验不完整也不能显示为成功。
+    install_failed = error_code in FAULT_CATALOG and FAULT_CATALOG[error_code].get("layer") == "INSTALL"
+    if install_failed or probe.get("acli_installed") is False:
         statuses["S2"] = "failed"
     elif probe.get("acli_version") or probe.get("acli_build_time"):
         statuses["S2"] = "success"

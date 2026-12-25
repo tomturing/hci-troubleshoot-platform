@@ -262,6 +262,17 @@
       "ops_hint": "判据是 proxy_mode=env、响应头含 Proxy-Connection、或目标为公网域名却连到回环地址；三者任一成立即说明请求没到下载源，502 由客户机本机代理或出口网关生成，下载源应用日志无对应请求。target_host 本来就是 localhost/回环地址时排除回环判据，避免把显式配置的本地镜像源误判成代理故障。桥默认对官方源禁用环境代理，只有显式设置 HCI_BRIDGE_ACLI_USE_ENV_PROXY=1 时才恢复使用环境代理。duration_ms 是到响应头的耗时，不含 body 读取。"
     },
     {
+      "code": "LC-INSTALL-013",
+      "layer": "INSTALL",
+      "stage": "verify",
+      "title_zh": "HCI 版本低于 acli 支持下限",
+      "owner": "customer",
+      "retryable": "manual",
+      "http_status": 503,
+      "user_hint": "请先将集群升级至 HCI 6.3.0 及以上版本，再回到本页面执行「重新安装 / 重新采集」或 上升「人工处理」。",
+      "ops_hint": "acli 安装要求 HCI >= 6.3.0；低于该版本时前端弹框、桥侧 acli_sync 与平台 create/ticket 接口三层一致拦截。版本来源按 probe.hci_version → environment.hci_version → 节点只读版本文件 (/sf/version、/etc/version、version.cfg) 顺序取值；三段数值比较忽略 _R 补丁后缀，读不到版本时保守放行并记 warn 日志同步上报。证据看 bridge_execution_logs 的 acli_sync.hci_version_unsupported / hci_version_unknown。"
+    },
+    {
       "code": "LC-EXEC-001",
       "layer": "EXEC",
       "stage": "exec",

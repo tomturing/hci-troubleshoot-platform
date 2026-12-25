@@ -49,12 +49,33 @@ describe('日志分析会话 Excel 导出', () => {
       await store.bindRegistration('wecom-v2-group-log-1', { directory: 'Q2026120500001', problemDescription: '备份失败' })
       await store.onCreated('wecom-v2-group-log-2', header('wecom-v2-group-log-2'))
       await store.bindRegistration('wecom-v2-group-log-2', { directory: 'Q2026120500002', problemDescription: '迁移失败' })
-      await store.recordRepairSession({ sessionId: 'repair-1', ticketId: 'Q2026120500003', groupId: 'wecom-group', message: '返修材料' })
+      await store.recordRepairSession({ sessionId: 'wecom-repair-Q2026120500003', ticketId: 'Q2026120500003', groupId: 'wecom-group', message: '返修材料' })
       const route = createRecordsExportRoute(store)
       const sheet = unzipText(new Uint8Array(await (await route.fetch(new Request('http://localhost/api/session-bi/records/export?ticketId=Q2026120500001'))).arrayBuffer()), 'xl/worksheets/sheet1.xml')
       expect(sheet).toContain('wecom-v2-group-log-1')
       expect(sheet).not.toContain('wecom-v2-group-log-2')
-      expect(sheet).not.toContain('repair-1')
+      expect(sheet).not.toContain('wecom-repair-Q2026120500003')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('按 sessionType=repair 导出返修会话，并与日志分析会话隔离', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-export-repair-'))
+    try {
+      const store = new SessionOpsStore(join(root, 'records.json'), 1000)
+      await store.onCreated('wecom-v2-group-log-1', header('wecom-v2-group-log-1'))
+      await store.bindRegistration('wecom-v2-group-log-1', { directory: 'Q2026120500001', problemDescription: '备份失败' })
+      await store.recordRepairSession({ sessionId: 'wecom-repair-Q2026120500003', ticketId: 'Q2026120500003', groupId: 'wecom-group', message: '返修材料' })
+      const route = createRecordsExportRoute(store)
+      const response = await route.fetch(new Request('http://localhost/api/session-bi/records/export?sessionType=repair'))
+      expect(response.status).toBe(200)
+      expect(response.headers.get('content-disposition')).toContain('attachment; filename="session-bi-repair-')
+      expect(unzipText(new Uint8Array(await response.arrayBuffer()), 'xl/workbook.xml')).toContain('name="返修会话"')
+      const sheet = unzipText(new Uint8Array(await (await route.fetch(new Request('http://localhost/api/session-bi/records/export?sessionType=repair'))).arrayBuffer()), 'xl/worksheets/sheet1.xml')
+      expect(sheet).toContain('wecom-repair-Q2026120500003')
+      expect(sheet).toContain('Q2026120500003')
+      expect(sheet).not.toContain('wecom-v2-group-log-1')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

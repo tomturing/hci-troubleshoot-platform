@@ -27,7 +27,7 @@
 
 该模式语义：设备侧收敛时先 `cp -a` 保留出厂完整目录，只覆盖本清单声明的 3 个文件（入口 `plugin` + 两个脚本），其余出厂资产原样保留，冒烟失败自动回滚。
 
-> **桥版本前提**：覆盖 `plugin` 入口依赖桥侧 `builtin_override` 支持显式声明覆盖入口文件（`terminal_bridge/internal/acli/acli_plugin_deploy.go` 不再跳过 `plugin`）。`v2.40.0-22-geb19fdca`（2026-12-22 合入）及以后的 bridge exe 支持该能力；更早的构建（如 `v2.40.0-17-ge5dae9f9`、`v2.40.0-20-g709e68a0`）会跳过 `plugin` 写入，导致 `plugin` 摘要永远不匹配、每轮同步反复覆盖却无法收敛。请先从页面重新下载 `terminal_bridge.exe`，并确认分发目录 `bridge-version.json` 中的 `version` 不低于 `v2.40.0-22-geb19fdca`。
+> **桥版本前提**：覆盖 `plugin` 入口且保留出厂 `manifest.container` 运行属性，依赖桥侧 `builtin_override` 两项能力（`terminal_bridge/internal/acli/acli_plugin_deploy.go`：显式声明时写入 `plugin`、不写入平台编译的 `manifest.json`）。请使用 `v2.40.0-26-ge3af21c2`（2026-12-23 合入）及以后的 bridge exe；更早的构建存在两类问题：`v2.40.0-17-ge5dae9f9` / `v2.40.0-20-g709e68a0` 会跳过 `plugin` 写入，导致 `plugin` 摘要永远不匹配、每轮同步反复覆盖却无法收敛；`v2.40.0-22-geb19fdca` / `v2.40.0-25-gf2c11c5b` 会整份覆盖平台 `manifest.json`（`container` 为空），抹掉容器型插件运行属性，使 `acli log_collect` 无法转发进容器。请先从页面重新下载 `terminal_bridge.exe`，并确认分发目录 `bridge-version.json` 中的 `version` 不低于 `v2.40.0-26-ge3af21c2`。
 
 ## 页面字段与操作步骤
 
@@ -175,6 +175,8 @@
 
 `terminal_bridge/internal/acli/acli_plugin_deploy.go` 原先对 `builtin_override` 无条件跳过 `plugin` 入口写入，导致规格声明覆盖 `plugin` 时节点摘要永远不匹配、同步反复覆盖却无法收敛。现改为：规格在 `extra_files` 中显式声明 `plugin` 时按声明写入并保留 `0755`；未声明时仍保留出厂原件。新增单测覆盖两种分支。
 
+同时，`builtin_override` 不再整份写入平台编译的 `manifest.json`：平台 `build_manifest()` 生成的 `container` 恒为空，整份覆盖会抹掉出厂 manifest 的 `container` 运行属性，使容器型插件的 `acli` 命令无法转发进容器（直接 fork 宿主机入口报 `no such file or directory`）。设备侧从 `cp -a` 继承出厂 manifest 后重算 `.hash`，既保留 `container` 又保证文件摘要与规格一致；第三方插件仍正常写入 `manifest.json`。新增单测覆盖两条分支。
+
 ### 4. 离线验收（目标节点 `asv-c` 容器内 Python 2.7 实测，全部通过）
 
 - `plugin` 双 URL + `-H` + `-L`：`url0` 使用特定头、`url1` 保留全局头且互不污染；配置 headers 不被命令行空 headers 覆盖。
@@ -190,3 +192,25 @@
 | `plugin` | `77778ac502ff06716e1b015eefcdc753f94405a2f5acd6ab5c0457ff89a5db84` |
 | `tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py` | `ecf43e0025889a2da03a70e69c370d099178a217ed36910f6fbb0d782f1e2e34` |
 | `tools/lmt_collect_info/sfd_main.py` | `2446ecde1e9dab89e221a11bc13cc5e52e34bfa4a793d495ba870f12eaa09d4d` |
+
+### 6. 指定工单号弹框的插件同步时序约束
+
+`LogCollectCaseDialog` 的「确定」顺序调整为：校验工单号格式 → 探测 bridge → `confirmLogCollectCase`（工单落库）→ 建立 SSH 会话。原因是 `connectSSH` 连接稳定后会立即触发 `checkAndSyncAcli()`，按输入工单号向平台申请插件同步票据；若此时新建工单尚未落库，平台 `verify_case_exists` 返回 404，前端 fail-soft 降级为空凭据，`acli_sync` 阶段二（插件收敛）被静默跳过。先建单再连接即可保证取票时工单已存在，新增工单场景下也能正常收敛到本清单的 v1.0.2 规格。由于工单落库时的 `sync-entry` 入口快检发生在 SSH 连接之前（`ssh_verified=false`），登录成功后会补跑一次 `syncLogCollectCaseEntry`，以维持「已登录同目标 HCI 时自动激活唯一生效客户端」的原有语义。
+
+### 7. v1.0.3：补齐 5888 `/init_upload` 的 `sha256` 契约
+
+**现场实证（Q2026122200000）**：dev 平台补配 `p1TicketSecret` 后，P1 票据签发与验签通过，但节点 `remote_transfer.py` 在 `/init_upload` 连续两次收到 `HTTP 400 /init_upload 400 Client Error: BAD REQUEST`，前端提示「直传失败，已自动切到平台中转续传」，最终由 P2 中转归档成功。用同款 P1 票据向 5888 做等价诊断请求，直接拿到响应体 `{"error":"sha256_required"}`；补上 `sha256` 后返回 `409 duplicate_archive`（`reason=sha256_matched`），证明票据与密钥均正确，唯一缺口是初始化请求缺少 `sha256` 字段。
+
+**根因**：5888 `/init_upload` 强制要求 `sha256`（平台 P2 中转 `log_collect_relay_service.py` 已带该字段），而厂商 `remote_transfer.py` 的 `upload_init()` 只提交 `filename` 与 `file_size`。`upload_chunk` 的四个字段两侧一致，无需改动。
+
+**修复（仅 `remote_transfer.py` +13 行，其余两文件与 v1.0.2 逐字节一致）**：新增 `_file_sha256()` 以 1MB 分块流式计算本地压缩包摘要，随 `filename`、`file_size` 一并提交到 `/init_upload`，避免数百 MB 压缩包一次载入内存。
+
+| 文件 | sha256 |
+|---|---|
+| `plugin` | `77778ac502ff06716e1b015eefcdc753f94405a2f5acd6ab5c0457ff89a5db84` |
+| `tools/lmt_collect_info/support_bundle_cluster/lib/remote_transfer.py` | `c47d4c00b098988c338617cbdd04a82fd33fad30d14d8ba052f12b98a4f67191` |
+| `tools/lmt_collect_info/sfd_main.py` | `2446ecde1e9dab89e221a11bc13cc5e52e34bfa4a793d495ba870f12eaa09d4d` |
+
+**页面导入**：编辑已有 `log_collect` 行，将 `version` 升为 `1.0.3`、`change_log` 补入「补齐 5888 /init_upload sha256 契约」，`extra_files` 中仅替换 `remote_transfer.py` 的 content 为 v1.0.3 产物；`plugin` 与 `sfd_main.py` 保持 v1.0.2 内容不变；`plugin_uuid` 仍从目标节点 `manifest.json` 的 `id` 读取。生成脚本 `scripts/gen_log_collect_p1_auth_spec.py` 已同步升版，v1.0.3 产物 `spec_hash=2371c4d9d42ad4308546b205230d083d7289dd2cd40a05f4eb35ef47faf4de71`。
+
+**验收口径**：触发 P1 收集后，节点 `/sf/log/today/acli/plugins/log_collect/collection_log.log` 不再出现 `HTTP 400 /init_upload`，`/init_upload` 直接进入 `/upload_chunk`，归档状态在 5888 上确认成功。

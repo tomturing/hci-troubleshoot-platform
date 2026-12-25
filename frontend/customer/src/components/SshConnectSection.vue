@@ -119,9 +119,9 @@ if (props.mode === 'inline' && chatStore.sshConnectionState === 'connected') {
 /**
  * 建立 SSH 会话，返回是否连通。
  *
- * 为什么要返回结果而不是只 emit connected：日志收集弹框必须"登录成功才继续提交"，
- * 宿主要能 await 到布尔值再决定是否调用 confirmLogCollectCase，否则会出现
- * "未登录也把工单绑上"的错序。字段缺失 / 连接失败的提示仍由本组件负责。
+ * 为什么要返回结果而不是只 emit connected：日志收集弹框需要 await 到布尔值，
+ * 才能决定是否继续补跑登录后的入口快检、并以连接态进入日志收集面板；
+ * 字段缺失 / 连接失败的提示仍由本组件负责。
  */
 async function connect(): Promise<boolean> {
   if (!sshForm.host.trim()) {

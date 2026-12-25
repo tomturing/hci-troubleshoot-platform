@@ -34,6 +34,12 @@ import { createApiClient, createCaseApi, createEnvironmentApi } from '@hci/share
 import { getClientId } from '@/utils/clientId'
 import { parseClusterOutput } from '@/utils/parseCluster'
 import { ensureAcliReady } from '@/services/acliManager'
+import {
+  assertHciVersionSupported,
+  HCI_VERSION_COMMAND,
+  HCI_VERSION_UNSUPPORTED_CODE,
+  parseHciVersionOutput,
+} from '@/utils/hciVersionGate'
 import SshFormSection from './SshFormSection.vue'
 
 const chatStore = useChatStore()
@@ -383,6 +389,20 @@ async function runSshAndCreateCase() {
       }
     })
 
+    // ===== 步骤 1.4: HCI 版本门禁（与 chat.ts 建单链路同口径）=====
+    let earlyHciVersion = ''
+    try {
+      earlyHciVersion = parseHciVersionOutput(
+        await runCommand('hci_version', '读取 HCI 版本', HCI_VERSION_COMMAND, 5000),
+      )
+    } catch (e: any) {
+      addLog('warn', `读取 HCI 版本失败（保守放行）: ${e?.message || e}`)
+    }
+    await assertHciVersionSupported(earlyHciVersion, {
+      nodeIp: sshForm.host.trim(),
+      action: 'case_create',
+    })
+
     // ===== 步骤 1.5: 检查与自动安装 acli 工具 =====
     addLog('info', '正在检查集群 acli 工具链状态...')
     // 此处故意不带阶段二凭据：工单还没建，而票据绑定工单（拿 ssh-create-temp 去取只会
@@ -467,6 +487,14 @@ async function runSshAndCreateCase() {
 
   } catch (e: any) {
     closeTempSocket()
+    // 版本门禁已在强制确认弹框中说明原因，用户确认后回到表单，不叠第二条错误态。
+    if (e?.code === HCI_VERSION_UNSUPPORTED_CODE) {
+      errorMessage.value = ''
+      addLog('warn', 'HCI 版本低于 acli 支持下限，建单已阻断')
+      currentStep.value = 0
+      viewState.value = 'form'
+      return
+    }
     errorMessage.value = e.message || 'SSH 流程失败'
     addLog('error', errorMessage.value)
 

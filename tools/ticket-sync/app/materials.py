@@ -34,7 +34,8 @@ def ticket_materials(ticket: Path) -> dict[str, Any]:
     vdi_files = False
     if vdi.is_dir() and not vdi.is_symlink():
         vdi_files = any(item.name not in {MANIFEST_NAME, SUMMARY_NAME, ".batches"} for item in vdi.iterdir())
-    meta = read_sync_meta(ticket) if hci is not None else {}
+    # 纯 VDI 工单也由 ticket-sync 写入 routedArchives，不能只在存在 hci/ 时读取。
+    meta = read_sync_meta(ticket)
     intents: dict[str, Any] = {}
     if hci is not None:
         try:
@@ -78,6 +79,15 @@ def ticket_materials(ticket: Path) -> dict[str, Any]:
             "batchCount": summary.get("batchCount", 0),
             "latestBatch": summary.get("latestBatch"),
             "receiptStatus": "committed" if summary else ("unregistered" if vdi_files else "absent"),
+            "remoteBatchCount": len(meta.get("routedArchives", []))
+            if isinstance(meta.get("routedArchives"), list)
+            else 0,
+            "remoteLatestBatch": (
+                meta.get("routedArchives", [])[-1]
+                if isinstance(meta.get("routedArchives"), list) and meta.get("routedArchives")
+                else None
+            ),
+            "classificationRequired": meta.get("classificationRequired"),
         },
     }
 

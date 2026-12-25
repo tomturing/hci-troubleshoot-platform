@@ -27,6 +27,52 @@ describe('SessionOpsStore persistence', () => {
     }
   })
 
+  it('返修合成会话写入台账后重启保留，且按 sessionType 与日志分析分开查询', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'session-bi-repair-'))
+    const file = join(root, 'records.json')
+    const store = new SessionOpsStore(file, 100)
+    let restored: SessionOpsStore | undefined
+    try {
+      await store.onCreated('wecom-v2-group-log', header('wecom-v2-group-log'))
+      await store.recordRepairSession({
+        sessionId: 'wecom-repair-Q2026122200096',
+        ticketId: 'Q2026122200096',
+        groupId: 'wecom-group-1',
+        remoteSessionId: 'remote-1',
+        actor: 'repair-user',
+        message: '返修 Q2026122200096',
+      })
+      await store.recordRepairSession({
+        sessionId: 'wecom-repair-Q2026122200096',
+        ticketId: 'Q2026122200096',
+        groupId: 'wecom-group-1',
+        output: 'Windows 已接收返修请求',
+      })
+      expect(store.query({ sessionType: 'repair', limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['wecom-repair-Q2026122200096'])
+      expect(store.query({ sessionType: 'log_analysis', limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['wecom-v2-group-log'])
+      expect(store.get('wecom-repair-Q2026122200096')).toMatchObject({
+        sessionType: 'repair', directory: 'Q2026122200096', repairGroupId: 'wecom-group-1',
+        repairRemoteSessionId: 'remote-1', firstWecomSenderId: 'repair-user',
+        userMessages: 1, assistantMessages: 1,
+      })
+      expect(store.get('wecom-repair-Q2026122200096')?.repairTimeline).toHaveLength(2)
+      await store.close()
+      restored = new SessionOpsStore(file, 100)
+      await restored.initialize()
+      expect(restored.query({ sessionType: 'repair', limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['wecom-repair-Q2026122200096'])
+      expect(restored.query({ sessionType: 'log_analysis', limit: 10, offset: 0 }).records.map(row => row.sessionId)).toEqual(['wecom-v2-group-log'])
+      const persisted = JSON.parse(await readFile(file, 'utf8')) as { records: { sessionId: string; sessionType: string }[] }
+      expect(persisted.records.map(row => [row.sessionId, row.sessionType]).sort()).toEqual([
+        ['wecom-repair-Q2026122200096', 'repair'],
+        ['wecom-v2-group-log', 'log_analysis'],
+      ])
+    } finally {
+      await restored?.close()
+      await store.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('台账按工单 ID 筛选目录末段，支持部分匹配', async () => {
     const root = await mkdtemp(join(tmpdir(), 'session-bi-ticket-search-'))
     const store = new SessionOpsStore(join(root, 'records.json'), 100)

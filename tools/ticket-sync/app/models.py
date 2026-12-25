@@ -50,6 +50,9 @@ class ErrorCode(StrEnum):
     # 归档内容不是日志（实测有工单只含 34.6 GiB 的 vmdumpcore），
     # 按日志包同步只会白占磁盘，因此下载前识别并跳过。
     NON_LOG_PAYLOAD = "non-log-payload"
+    # 归档同时含有 HCI/VDI 内容，或 VDI 原始包缺少可确认的组件/实例信息，
+    # 不能安全自动归置，必须由人工补齐后重新提交。
+    VDI_CLASSIFICATION_REQUIRED = "vdi-classification-required"
 
 
 class TicketError(Exception):

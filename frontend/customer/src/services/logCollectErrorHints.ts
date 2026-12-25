@@ -156,6 +156,11 @@ const HINTS: Record<string, LogCollectErrorHint> = {
     check: ["在任务进展里查看 acli_sync.download_failed 或 acli_sync.probe_failed 的 proxy_mode / target_host / remote_ip / response_headers：proxy_mode=env、公网域名却连到回环地址、或响应头含 Proxy-Connection 即为本机代理链路。", "在发起日志收集的电脑上检查代理软件与 HTTP_PROXY / HTTPS_PROXY 环境变量；确认该域名直连是否正常。"],
     fix: ["为本机代理添加官方下载域名的直连规则，或关闭本机代理后重启桥接程序，再点「从头重试（重新下载并校验）」。", "若现场必须走代理才能出网，联系支持人员为该域名配置可转发的代理规则；不要在配置不变时反复重试。"],
   },
+  "LC-INSTALL-013": {
+    title: "HCI 版本低于 acli 支持下限",
+    check: ["在 SSH 终端执行 cat /sf/version 核对当前 HCI 版本，确认低于 6.3.0。", "在任务进展里查看 acli_sync.hci_version_unsupported 或 hci_version_gate 的 hci_version / required_version 字段。"],
+    fix: ["请先将集群升级至 HCI 6.3.0 及以上版本，再回到本页面执行「重新安装 / 重新采集」或 上升「人工处理」。", "升级完成后重新打开日志收集面板，重新安装 acli 并重新采集；不要在低版本上反复点「重新安装」。"],
+  },
   "LC-PLATFORM-001": {
     title: "身份校验失败",
     check: ["按页面提示里的节点 IP 与错误码，在任务详情中核对原始输出。"],

@@ -39,6 +39,18 @@ export interface SyncJob {
   currentArchive: string | null
   errorCode: string | null
   message: string | null
+  classification?: {
+    kind?: string
+    mode?: string
+    status?: string
+    reason?: string
+    component?: string
+    os?: string | null
+    roots?: string[]
+    candidates?: Array<{ component?: string; os?: string | null; roots?: string[] }>
+    ipCandidates?: string[]
+    classificationEvidence?: string[]
+  } | null
   acceptedAt: string
   startedAt: string | null
   updatedAt: string
@@ -100,6 +112,7 @@ export interface TicketMaterials {
       windowStart?: string | null
       windowEnd?: string | null
     } | null
+    classificationRequired?: Record<string, unknown> | null
   }
 }
 
@@ -331,6 +344,7 @@ const ERROR_TEXT: Record<string, string> = {
   'ssh-failed': '无法连接日志源服务器',
   'extract-failed': '解压失败，请查看服务日志',
   'non-log-payload': '该工单包不是日志包（仅含转储文件），已跳过',
+  'vdi-classification-required': '归档内容无法自动归类，请确认 HCI/VDI 类型并补充组件、端类型或实例信息后重试',
 }
 
 /** 固定文案的"结论主体"：去掉尾部的括号补充，只留一句话的主干。 */
@@ -400,8 +414,8 @@ export function mib(bytes: number): string {
 const client = createApiClient('/ticket-sync', undefined, getAccessToken)
 
 /** 受理同步任务。400/409 由调用方按 error 字段转成提示。 */
-export async function createSyncJob(ticketId: string): Promise<void> {
-  await client.post('/jobs', { ticketId })
+export async function createSyncJob(ticketId: string, classification?: VdiImportSpec): Promise<void> {
+  await client.post('/jobs', { ticketId, classification })
 }
 
 /** 查询任务；服务重启后任务表为空，404 视为「无任务」而不是错误。 */

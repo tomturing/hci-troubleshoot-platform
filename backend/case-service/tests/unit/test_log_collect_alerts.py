@@ -184,6 +184,27 @@ def test_zip_failure_is_detected_with_exit_code_semantics():
     assert "未捕获 stderr" in first["line"]
 
 
+def test_zip_failure_keeps_tail_stderr_when_adding_list_is_long():
+    """长 adding 列表不得把行尾真实死因挤出 500 字符证据窗口（Q2026122101095）。"""
+    adding = " | ".join(f"adding: sp_192_168_0_{i}.tgz (deflated 1%)" for i in range(40))
+    raw = (
+        "2026-12-24 14:59:54,401 - sfd_main.py[line:882] - INFO: use zip compress dir: "
+        "/sf/data/local/acli/tmp/data/log_collect/Q2026122200002, code: 14, error: [stdout] "
+        f"{adding} | zip I/O error: No space left on device | "
+        "zip error: Output file write failure (write error on zip file) |"
+    )
+    assert len(raw) > 500
+    alerts = extract_collect_alerts(PATH, raw, trace_id=TRACE, node_ip="172.28.25.2")
+    assert len(alerts) == 1
+    assert alerts[0]["code"] == CODE_PACKAGE_FAILED
+    assert alerts[0]["exit_code"] == 14
+    assert "use zip compress dir" in alerts[0]["line"]
+    assert "No space left on device" in alerts[0]["line"]
+    assert "Output file write failure" in alerts[0]["line"]
+    assert "ZE_WRITE" in alerts[0]["line"]
+    assert len(alerts[0]["line"]) <= 500
+
+
 def test_zip_failure_suppresses_partial_file_alert():
     """包都没生成时，不能说「本次日志仍可使用」——逐文件的 002 必须让位。"""
     alerts = extract_collect_alerts(PATH, ZIP_FAILURE_LOG)

@@ -13,6 +13,7 @@ import (
 	"terminal_bridge/internal/shared/aclibin"
 	"terminal_bridge/internal/shared/cluster"
 	"terminal_bridge/internal/shared/evidence"
+	"terminal_bridge/internal/shared/hciversion"
 	"terminal_bridge/internal/shared/logcontract"
 	"terminal_bridge/internal/shared/models"
 	"terminal_bridge/internal/shared/reconcile"
@@ -161,6 +162,39 @@ func HandleAcliSync(b *session.Hub, ws *websocket.Conn, msg models.InMessage, cu
 			"architecture": arch,
 		})
 		return
+	}
+
+	// 1.5 HCI 版本硬门禁：acli 1.0.x 要求 HCI >= 6.3.0，低版本安装器即使
+	// exit 0 也可能无法分发内置插件（Q2026122201451：5.8.5_R1_CSSP4.0.12）。
+	// 版本读不到时保守放行，WARN 同步落 bridge_execution_logs 供运营分析。
+	hciOut := remote.Run(ctx, sshx.NewSSHRunner(s), hciversion.Command).Stdout
+	gate := hciversion.Evaluate(hciversion.Parse(hciOut))
+	switch gate.State {
+	case hciversion.StateUnknown:
+		evidence.Emit("WARN", "acli_sync.hci_version_unknown", "未读到 HCI 版本，保守放行安装（请核对版本是否 >= 6.3.0）", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			"hci_version": gate.Version, "required_version": gate.Required, "output_len": len(hciOut),
+		})
+	case hciversion.StateUnsupported:
+		message := fmt.Sprintf(
+			"HCI 版本低于 acli 支持下限：当前 %s，要求 >= %s。请先将集群升级至 HCI 6.3.0 及以上版本，再回到本页面执行「重新安装 / 重新采集」或 上升「人工处理」。",
+			gate.Version, gate.Required,
+		)
+		models.SendMsg(ws, models.OutMessage{
+			Type:      "acli_sync_result",
+			CaseID:    msg.CaseID,
+			Status:    "error",
+			TraceID:   traceID,
+			Message:   message,
+			ErrorCode: logcontract.ErrInstallHciUnsupported,
+		})
+		evidence.Emit("ERROR", "acli_sync.hci_version_unsupported", "HCI 版本低于 acli 支持下限", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			"hci_version": gate.Version, "required_version": gate.Required,
+		})
+		return
+	default:
+		evidence.Emit("INFO", "acli_sync.hci_version_gate", "HCI 版本门禁判定通过", traceID, msg.CaseID, msg.NodeIP, cui, map[string]any{
+			"hci_version": gate.Version, "required_version": gate.Required,
+		})
 	}
 
 	// 2. 检测当前 acli 安装情况

@@ -35,6 +35,11 @@ import { navigateToOfflineDiagnosis } from '@/utils/offlineDiagnosis'
 import { ensureAcliReady, type AcliSyncResult } from '@/services/acliManager'
 import { platformRootUrl, resolveAcliPluginSyncCredentials } from '@/api/acliPluginSync'
 import { isCertificateUntrusted, rememberPlatformCertTrust } from '@/utils/logCollectDelivery'
+import {
+  assertHciVersionSupported,
+  HCI_VERSION_UNSUPPORTED_CODE,
+  parseHciVersionOutput as parseHciVersionFileOutput,
+} from '@/utils/hciVersionGate'
 
 // 开发环境专用日志（生产环境自动禁用）
 const isDev = import.meta.env.DEV
@@ -4288,20 +4293,7 @@ export const useChatStore = defineStore('chat', () => {
    * 形如 1.0.x 的 acli 版本——把它当 HCI 版本比空着更有害。
    */
   function parseHciVersionOutput(output: string): string {
-    for (const raw of output.replace(/\r/g, '').split('\n')) {
-      let line = raw.trim()
-      if (!line) continue
-      const eq = line.indexOf('=')
-      if (eq > 0) {
-        const key = line.slice(0, eq).trim()
-        if (!/[ .]/.test(key)) line = line.slice(eq + 1).trim()
-      }
-      const match = line.match(/^\d+\.\d+\.\d+[A-Za-z0-9._-]*/)
-      if (!match) continue
-      if (Number(match[0].split('.')[0]) < 5) continue
-      return match[0].slice(0, 32)
-    }
-    return ''
+    return parseHciVersionFileOutput(output)
   }
 
   /**
@@ -4671,6 +4663,30 @@ export const useChatStore = defineStore('chat', () => {
               // 版本与 acli 解耦：先读版本，再判 acli；安装失败也不丢版本。
               const earlyHciVersion = await readHciVersionBeforeAcli(caseId)
               if (earlyHciVersion) collectBuffer.hci_version = earlyHciVersion
+              // 版本门禁前置到建单：低于 6.3.0 时弹必须确认的错误框并阻断建单，
+              // 不进入 acli 自动安装与环境采集；未知版本保守放行并记 WARN。
+              try {
+                await assertHciVersionSupported(earlyHciVersion, {
+                  caseId,
+                  nodeIp: sshConfig.host,
+                  action: 'case_create',
+                })
+              } catch (error: any) {
+                if (error?.code === HCI_VERSION_UNSUPPORTED_CODE) {
+                  // 用户已在强制弹框确认；静默收尾，不叠第二条错误态。
+                  flowSettled = true
+                  isLoading.value = false
+                  sshCreationPhase.value = 'idle'
+                  clearAuthTimer()
+                  cleanupSocket()
+                  appendSshCreationLog('warn', 'collect', 'HCI 版本不支持，建单流程已阻断', {
+                    hci_version: earlyHciVersion,
+                  })
+                  resolve()
+                  return
+                }
+                throw error
+              }
               sshCreationPhase.value = 'acli_check'
 
               const acliCheckResult = await runBridgeCommand(

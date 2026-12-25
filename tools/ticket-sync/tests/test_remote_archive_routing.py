@@ -1,0 +1,166 @@
+"""日志服务器归档按内容分流 HCI/VDI 的回归测试。"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.fetcher import RemoteArchive
+from app.merge import plan_pending
+from app.vdi_import import classify_extracted_tree, classify_with_import_spec
+from app.vdi_upload import publish_extracted_vdi
+
+TICKET = "Q2026122400123"
+
+
+class RemoteArchiveRoutingTest(unittest.TestCase):
+    def test_hci_markers_are_classified_as_hci(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "log_list.json").write_text("{}", encoding="utf-8")
+            (root / "sp_10.0.0.1").mkdir()
+            (root / "node" / "sf" / "log").mkdir(parents=True)
+            (root / "node" / "sf" / "log" / "host.log").write_text("host", encoding="utf-8")
+            result = classify_extracted_tree(root)
+        self.assertEqual(result["kind"], "hci")
+
+    def test_organized_vdi_is_mapped_without_vdi_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            file = root / "vdi" / "VDC日志" / "vdc_10.0.0.8" / "sf" / "log" / "vdc.log"
+            file.parent.mkdir(parents=True)
+            file.write_text("vdc", encoding="utf-8")
+            result = classify_extracted_tree(root)
+        self.assertEqual(result["kind"], "vdi")
+        self.assertEqual(
+            result["mapping"]["vdi/VDC日志/vdc_10.0.0.8/sf/log/vdc.log"],
+            "VDC日志/vdc_10.0.0.8/sf/log/vdc.log",
+        )
+
+    def test_windows_raw_vdi_uses_environment_ip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            environment = root / "client-bundle" / "Environment"
+            environment.mkdir(parents=True)
+            (environment / "ipconfig.txt").write_text("IPv4 10.0.0.21", encoding="utf-8")
+            log = root / "client-bundle" / "clientbefore556" / "client.log"
+            log.parent.mkdir()
+            log.write_text("client", encoding="utf-8")
+            result = classify_extracted_tree(root)
+        self.assertEqual(result["status"], "ready")
+        self.assertIn("windows_10.0.0.21", next(iter(result["mapping"].values())))
+
+    def test_shared_netstatus_anchor_uses_linux_content_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "sdxc_client"
+            (base / "NetStatus" / "10.191.253.10").mkdir(parents=True)
+            (base / "NetStatus" / "10.191.253.10" / "2026-12-24").write_text("net", encoding="utf-8")
+            (base / "vdi_install.log").write_text(
+                "system type : ubuntu\nvdi-linux-client-amd64-ubuntu-5.9.8.2006-full.deb\n",
+                encoding="utf-8",
+            )
+            (base / "root_local").mkdir()
+            (base / "root_local" / "sdxc_client.log").write_text("osType: ubuntu", encoding="utf-8")
+            (root / "vdiclient" / "vdi_session").mkdir(parents=True)
+            (root / "vdiclient" / "vdi_session" / "session.log").write_text("session", encoding="utf-8")
+            result = classify_extracted_tree(
+                root,
+                [
+                    "010511_10.191.253.180_5.9.8.2006_9LX4E52398.zip.zip",
+                    "010511_10.191.253.180_5.9.8.2006_9LX4E52398.zip",
+                ],
+            )
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["os"], "linux")
+        self.assertEqual(result["importSpec"]["instances"]["sdxc_client"]["ip"], "10.191.253.180")
+        self.assertIn("Linux 系统类型", result["classificationEvidence"])
+        self.assertTrue(any("sdxc_client/NetStatus/10.191.253.10" in path for path in result["mapping"]))
+        self.assertTrue(any("vdiclient/vdi_session/session.log" in path for path in result["mapping"]))
+
+    def test_manual_spec_can_resolve_a_failed_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bundle" / "NetStatus").mkdir(parents=True)
+            (root / "bundle" / "NetStatus" / "client.log").write_text("net", encoding="utf-8")
+            result = classify_with_import_spec(
+                root,
+                {
+                    "component": "client",
+                    "os": "linux",
+                    "instances": {"bundle": {"ip": "10.0.0.9"}},
+                },
+            )
+        self.assertEqual(result["status"], "ready")
+        self.assertIn("linux_10.0.0.9", next(iter(result["mapping"].values())))
+
+    def test_ambiguous_vdi_anchor_requires_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for anchor in ("sf/log", "home/iomlog"):
+                path = root / "bundle" / anchor
+                path.mkdir(parents=True)
+                (path / "a.log").write_text("x", encoding="utf-8")
+            result = classify_extracted_tree(root)
+        self.assertEqual(result["status"], "classification_required")
+
+    def test_legacy_archive_without_markers_keeps_hci_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "random.log").write_text("unknown", encoding="utf-8")
+            result = classify_extracted_tree(root)
+        self.assertEqual(result["kind"], "hci")
+
+    def test_explicit_hci_and_vdi_roots_are_blocked_as_mixed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "log_list.json").write_text("{}", encoding="utf-8")
+            hci_file = root / "sp_10.0.0.1" / "host.log"
+            hci_file.parent.mkdir()
+            hci_file.write_text("hci", encoding="utf-8")
+            vdi_file = root / "vdi" / "VDC日志" / "vdc_10.0.0.8" / "sf" / "log" / "vdc.log"
+            vdi_file.parent.mkdir(parents=True)
+            vdi_file.write_text("vdi", encoding="utf-8")
+            result = classify_extracted_tree(root)
+        self.assertEqual(result["kind"], "mixed")
+
+    def test_remote_vdi_publish_keeps_batch_snapshot_and_hci_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "extract"
+            file = source / "vdi" / "VDC日志" / "vdc_10.0.0.8" / "sf" / "log" / "vdc.log"
+            file.parent.mkdir(parents=True)
+            file.write_text("vdc", encoding="utf-8")
+            result = classify_extracted_tree(source)
+            receipt = publish_extracted_vdi(
+                root,
+                TICKET,
+                source,
+                result["mapping"],
+                source_name="Q2026122400123-20261224103000.zip",
+                batch_id="remote-1-2",
+                classification=result,
+            )
+            target = root / TICKET / "vdi" / "VDC日志" / "vdc_10.0.0.8" / "sf" / "log" / "vdc.log"
+            self.assertEqual(target.read_text(encoding="utf-8"), "vdc")
+            self.assertEqual(receipt["fileCount"], 1)
+            self.assertTrue((root / TICKET / "vdi" / ".batches" / "remote-1-2").is_dir())
+            self.assertFalse((root / TICKET / "hci").exists())
+
+    def test_routed_archive_is_not_pending_for_automatic_scan(self) -> None:
+        archive = RemoteArchive(TICKET, f"/sf/log/{TICKET}/{TICKET}.zip", 100, 10.0)
+        self.assertEqual(
+            plan_pending(
+                TICKET,
+                [archive],
+                {"routedArchives": [{"mtime": 10.0, "size": 100}]},
+                "auto",
+                has_final=False,
+            ),
+            [],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

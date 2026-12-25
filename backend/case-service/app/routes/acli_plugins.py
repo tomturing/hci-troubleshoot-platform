@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from shared.database.postgres import DatabaseManager
 from shared.observability.logger import get_logger
+from sqlalchemy import text
 
 from ..config import settings
 from ..domain.acli_plugin_spec import (
@@ -38,6 +39,8 @@ from ..domain.acli_plugin_spec import (
     build_descriptor,
     compile_descriptor,
 )
+from ..domain.hci_version import MIN_SUPPORTED_HCI_VERSION, evaluate_hci_version
+from ..schemas.log_collect_errors import build_problem
 from ..security.auth import get_client_id, require_admin_token, verify_case_exists
 from ..services.acli_plugin_admin import (
     AcliPluginAdminStore,
@@ -201,6 +204,42 @@ async def issue_ticket(
     if not case_id:
         raise HTTPException(status_code=400, detail="case_id 不能为空")
     await verify_case_exists(case_id, session)
+
+    # 后端硬门禁：已知 HCI 版本低于 6.3.0 时拒绝签发阶段二票据；
+    # 读不到版本保守放行并记 WARN，与桥侧 / create 接口同口径留痕。
+    hci_version = ""
+    try:
+        raw_version = (
+            await session.execute(
+                text(
+                    "SELECT env_data->>'hci_version' FROM environment "
+                    "WHERE case_id = :case_id AND env_type = 'cluster' "
+                    "ORDER BY created_at DESC LIMIT 1"
+                ),
+                {"case_id": case_id},
+            )
+        ).scalar()
+        hci_version = str(raw_version or "")
+    except Exception:  # noqa: BLE001 - 环境表不可用不能把取票变成 500
+        logger.warning("acli_plugin_ticket.hci_version_read_failed case_id=%s", case_id)
+    hci_state, clean_version = evaluate_hci_version(hci_version)
+    if hci_state == "unsupported":
+        logger.warning(
+            "acli_plugin_ticket.hci_version_unsupported case_id=%s hci_version=%s code=LC-INSTALL-013",
+            case_id, clean_version,
+        )
+        problem = build_problem(
+            "LC-INSTALL-013",
+            f"HCI 版本低于 acli 支持下限：当前 {clean_version}，要求 >= {MIN_SUPPORTED_HCI_VERSION}。"
+            "请先将集群升级至 HCI 6.3.0 及以上版本，再回到本页面执行「重新安装 / 重新采集」或 上升「人工处理」。",
+        )
+        raise HTTPException(status_code=int(problem["status"]), detail=problem)
+    if hci_state == "unknown":
+        logger.warning(
+            "acli_plugin_ticket.hci_version_unknown case_id=%s required_version=%s",
+            case_id, MIN_SUPPORTED_HCI_VERSION,
+        )
+
     token, expires_at = issue_plugin_ticket(case_id, body.ttl_seconds)
     logger.info(
         event="acli_plugin_ticket_issued",
