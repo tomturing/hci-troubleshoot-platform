@@ -577,17 +577,33 @@ def _known_client_component_groups(paths: list[str]) -> list[tuple[str, str, set
         for path in lowered
     ):
         groups.append(("client", "android-client", {()}))
-    guest_windows_paths = [path for path in paths if path.lower().endswith("vdagent.log")]
-    if guest_windows_paths:
+    vdagent_paths = [path for path in paths if path.lower().endswith("vdagent.log")]
+    if vdagent_paths:
         roots: set[tuple[str, ...]] = set()
-        for path in guest_windows_paths:
+        for path in vdagent_paths:
             parts = PurePosixPath(path).parts
-            try:
-                index = next(index for index, value in enumerate(parts) if value.lower() == "vdi-logs")
-                roots.add(parts[:index])
-            except StopIteration:
+            anchors = ("vdi-logs", "agent_log", "client_log", "usr/local/sangfor/vdi/log")
+            matched = False
+            for anchor in anchors:
+                anchor_parts = PurePosixPath(anchor).parts
+                for index in range(len(parts) - len(anchor_parts) + 1):
+                    normalized = tuple(value.lower() for value in parts[index : index + len(anchor_parts)])
+                    if normalized == anchor_parts:
+                        roots.add(parts[:index])
+                        matched = True
+                        break
+                if matched:
+                    break
+            if not matched:
                 roots.add(parts[:-1])
-        groups.append(("guest", "windows", roots))
+        windows_evidence = any(
+            any(
+                part.lower() in {"windows-logs", "windows-gp", "environment"}
+                for part in PurePosixPath(path).parts
+            )
+            for path in paths
+        )
+        groups.append(("guest", "windows" if windows_evidence else "linux", roots))
         return groups
     windows_paths = [
         path
