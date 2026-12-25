@@ -267,10 +267,20 @@ async def test_build_script_files_does_not_duplicate_binary_payload(monkeypatch)
         ("collector", ARCH_ARM): _Row(ARCH_ARM, arm),
     }
 
-    async def _fake_latest(self):
-        return latest
+    async def _fake_latest_meta(self, codes=None):
+        if codes is None:
+            return latest
+        return {k: v for k, v in latest.items() if k[0] in set(codes)}
 
-    monkeypatch.setattr(LogCollectScriptService, "_latest_rows", _fake_latest)
+    async def _fake_load_contents(self, keys):
+        return {
+            (code, arch, rev): latest[(code, arch)].content
+            for (code, arch, rev) in keys
+            if (code, arch) in latest
+        }
+
+    monkeypatch.setattr(LogCollectScriptService, "_latest_meta_rows", _fake_latest_meta)
+    monkeypatch.setattr(LogCollectScriptService, "_load_contents", _fake_load_contents)
     service = LogCollectScriptService(session=object())
     spc = [{"content": '[{"action":"script","path":"collector"}]'}]
 
@@ -312,10 +322,20 @@ async def test_build_script_files_scans_extra_items_and_companion(monkeypatch) -
 
     latest = {("asyscol", ARCH_X86): _Row()}
 
-    async def _fake_latest(self):
-        return latest
+    async def _fake_latest_meta(self, codes=None):
+        if codes is None:
+            return latest
+        return {k: v for k, v in latest.items() if k[0] in set(codes)}
 
-    monkeypatch.setattr(LogCollectScriptService, "_latest_rows", _fake_latest)
+    async def _fake_load_contents(self, keys):
+        return {
+            (code, arch, rev): latest[(code, arch)].content
+            for (code, arch, rev) in keys
+            if (code, arch) in latest
+        }
+
+    monkeypatch.setattr(LogCollectScriptService, "_latest_meta_rows", _fake_latest_meta)
+    monkeypatch.setattr(LogCollectScriptService, "_load_contents", _fake_load_contents)
     service = LogCollectScriptService(session=object())
     files = await service.build_script_files(
         [],
@@ -333,10 +353,10 @@ async def test_assert_scenario_items_rejects_disabled_companion(monkeypatch) -> 
         arch = ARCH_X86
         enabled = False
 
-    async def _fake_latest(self):
+    async def _fake_latest_meta(self, codes=None):
         return {("asyscol", ARCH_X86): _Row()}
 
-    monkeypatch.setattr(LogCollectScriptService, "_latest_rows", _fake_latest)
+    monkeypatch.setattr(LogCollectScriptService, "_latest_meta_rows", _fake_latest_meta)
     service = LogCollectScriptService(session=object())
     with pytest.raises(ScriptError) as exc:
         await service.assert_scenario_items([{"action": "script", "path": "asyscol.py"}])
@@ -487,7 +507,7 @@ async def test_get_revision_without_arch_falls_back_in_arch_order() -> None:
 
 @pytest.mark.asyncio
 async def test_list_revisions_includes_md5_and_sha256_for_every_arch() -> None:
-    """版本历史列表必须同时给出 MD5 与 SHA256，供现场对账。"""
+    """版本历史列表必须同时给出 MD5 与 SHA256，且在 DB 侧计算 md5 不拉回 content 原文。"""
     import uuid as _uuid
 
     x86 = b"\x7fELF-x86"
@@ -496,11 +516,15 @@ async def test_list_revisions_includes_md5_and_sha256_for_every_arch() -> None:
         _FakeRevisionRow(arch=ARCH_X86, revision=1, content=x86, binary=True),
         _FakeRevisionRow(arch=ARCH_ARM, revision=1, content=arm, binary=True),
     ]
+    for row in rows:
+        row.content_md5 = md5_of(row.content)
     session = _FakeRevisionSession(_uuid.uuid4(), rows)
-    # list_revisions 直接返回全部行（不经过 arch/revision 过滤）。
+    captured_sql: list[str] = []
+
     async def _execute_all(stmt):
-        params = stmt.compile().params
-        session.statements.append(params)
+        compiled = stmt.compile()
+        captured_sql.append(str(compiled))
+        session.statements.append(compiled.params)
         return _FakeResult(rows=rows)
 
     session.execute = _execute_all  # type: ignore[method-assign]
@@ -513,3 +537,84 @@ async def test_list_revisions_includes_md5_and_sha256_for_every_arch() -> None:
     assert by_arch[ARCH_X86]["content_sha256"] == sha256_of(x86)
     assert by_arch[ARCH_ARM]["content_md5"] == md5_of(arm)
     assert by_arch[ARCH_ARM]["content_sha256"] == sha256_of(arm)
+    assert captured_sql and "md5(" in captured_sql[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_save_rejects_unknown_code_instead_of_silent_create(monkeypatch) -> None:
+    """编辑保存时若传入的 code 既不在基线也不在库中，必须拒绝而非静默新增。"""
+    async def _fake_latest_meta(self, codes=None):
+        return {}
+
+    monkeypatch.setattr(LogCollectScriptService, "_latest_meta_rows", _fake_latest_meta)
+    service = LogCollectScriptService(session=object())  # type: ignore[arg-type]
+    with pytest.raises(ScriptError) as exc:
+        await service.save(
+            code="asyscol-2.6.9-1224-linux-amd64",
+            content=b"\x7fELF\x02\x01\x01\x00",
+            name="asyscol-2.6.9-1224-linux-amd64",
+            interpreter=None,
+            change_note="更新版本",
+            actor="admin",
+            trace_id="trace-1",
+            arch=ARCH_X86,
+        )
+    assert exc.value.kind == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_save_allows_new_arch_variant_for_existing_code(monkeypatch) -> None:
+    """已有 x86_64 的脚本，在编辑态切到 aarch64 保存新变体必须放行。"""
+    captured: dict = {}
+
+    class _Row:
+        code = "asyscol"
+        arch = ARCH_X86
+        revision = 1
+
+    async def _fake_latest_meta(self, codes=None):
+        return {("asyscol", ARCH_X86): _Row()}
+
+    async def _fake_insert(self, code, **kwargs):
+        captured["code"] = code
+        captured.update(kwargs)
+        return {"code": code, "arch": kwargs["arch"], "revision": 1}
+
+    monkeypatch.setattr(LogCollectScriptService, "_latest_meta_rows", _fake_latest_meta)
+    monkeypatch.setattr(LogCollectScriptService, "_insert", _fake_insert)
+    service = LogCollectScriptService(session=object())  # type: ignore[arg-type]
+    result = await service.save(
+        code="asyscol",
+        content=b"\x7fELF\x02\x01\x01\x00",
+        name="asyscol-2.6.9-1224-linux-arm64",
+        interpreter=None,
+        change_note="新增 arm64 变体",
+        actor="admin",
+        trace_id="trace-2",
+        arch=ARCH_ARM,
+    )
+    assert result["code"] == "asyscol"
+    assert result["arch"] == ARCH_ARM
+    assert captured["code"] == "asyscol"
+
+
+@pytest.mark.asyncio
+async def test_latest_meta_rows_defers_content_and_filters_by_codes() -> None:
+    """元数据查询必须排除 bytea content 列，并支持按 code 过滤避免全表扫描。"""
+    captured_sql: list[str] = []
+
+    class _CaptureSession:
+        async def execute(self, stmt):
+            captured_sql.append(str(stmt.compile()))
+            return _FakeResult(rows=[])
+
+    service = LogCollectScriptService(_CaptureSession())  # type: ignore[arg-type]
+    await service._latest_meta_rows(codes=["asyscol"])
+
+    assert len(captured_sql) == 1
+    sql = captured_sql[0].lower()
+    select_clause = sql.split(" from ", 1)[0].removeprefix("select ").strip()
+    selected_cols = {col.strip() for col in select_clause.split(",")}
+    assert "log_collect_script.content" not in selected_cols
+    assert "log_collect_script.content_sha256" in selected_cols
+    assert "log_collect_script.code in" in sql

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -248,6 +249,7 @@ async def save_script(
     x_admin_user: str | None = Header(default=None, alias="X-Admin-User"),
 ) -> dict[str, Any]:
     """保存新版本。内置脚本 = 覆写（可恢复默认），平台新增脚本 = 迭代。"""
+    started = time.perf_counter()
     try:
         result = await service.save(
             code=payload.code,
@@ -261,6 +263,7 @@ async def save_script(
         )
     except ScriptError as exc:
         raise _http_error(exc) from exc
+    duration_ms = round((time.perf_counter() - started) * 1000, 1)
     await _audit(
         "log_collect.script.save",
         result["code"],
@@ -270,6 +273,7 @@ async def save_script(
             "sha256": result["content_sha256"],
             "bytes": result["content_bytes"],
             "change_note": result.get("change_note"),
+            "duration_ms": duration_ms,
         },
         x_admin_user,
     )
@@ -280,6 +284,8 @@ async def save_script(
         arch=result["arch"],
         revision=result["revision"],
         sha256=result["content_sha256"],
+        bytes=result["content_bytes"],
+        duration_ms=duration_ms,
         updated_by=x_admin_user,
     )
     return result
@@ -320,6 +326,7 @@ async def upload_binary(
             status_code=422,
             detail="内容不是二进制（既非 ELF 也没有非法 UTF-8/空字符）：文本脚本请走「导入脚本」",
         )
+    started = time.perf_counter()
     try:
         if mode == "save":
             result = await service.save(
@@ -346,6 +353,7 @@ async def upload_binary(
             )
     except ScriptError as exc:
         raise _http_error(exc) from exc
+    duration_ms = round((time.perf_counter() - started) * 1000, 1)
     await _audit(
         "log_collect.script.binary",
         result["code"],
@@ -355,6 +363,7 @@ async def upload_binary(
             "sha256": result["content_sha256"],
             "bytes": result["content_bytes"],
             "mode": mode,
+            "duration_ms": duration_ms,
         },
         x_admin_user,
     )
@@ -367,6 +376,7 @@ async def upload_binary(
         sha256=result["content_sha256"],
         bytes=result["content_bytes"],
         mode=mode,
+        duration_ms=duration_ms,
         updated_by=x_admin_user,
     )
     return result
