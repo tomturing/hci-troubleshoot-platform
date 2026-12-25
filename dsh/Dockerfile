@@ -54,6 +54,11 @@ RUN npm install -g --registry="${NPM_REGISTRY}" "@deepseek-ai/dsh@${DSH_VERSION}
 COPY dsh/patch-inflight-fork.mjs /tmp/patch-inflight-fork.mjs
 RUN node /tmp/patch-inflight-fork.mjs && rm /tmp/patch-inflight-fork.mjs
 
+# DSH 0.2.1-rc.3 的工作区文件浏览器按真实路径拒绝工作区内软链接；
+# 离线实例的 logs 等目录是有意建立的软链接，构建期回灌兼容补丁后保留安全边界。
+COPY dsh/patch-workspace-files.mjs /tmp/patch-workspace-files.mjs
+RUN node /tmp/patch-workspace-files.mjs && rm /tmp/patch-workspace-files.mjs
+
 # 单独成层：DSH 版本不变时，安装 pnpm 的调整不会重新下载 DSH 的完整依赖树。
 RUN npm install -g --registry="${NPM_REGISTRY}" "pnpm@${PNPM_VERSION}" \
     && npm cache clean --force
