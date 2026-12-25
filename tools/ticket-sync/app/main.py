@@ -2244,7 +2244,12 @@ async def complete_vdi_upload_session(session_id: str, request: Request):
             if len(entries) > 200_000 or expanded > 400 * 1024**3:
                 raise ValueError("VDI 批次超过文件或字节上限")
             spec = {"component": session["identity"][5], "os": session["identity"][6]}
-            result = plan_import([name for name, _ in entries], spec, allow_missing=True)
+            result = plan_import(
+                [name for name, _ in entries],
+                spec,
+                allow_missing=True,
+                preserve_source_root=True,
+            )
             content_ip = detect_ip_candidates_from_path(source, entries)
             filename_ip = detect_ip_from_filename(session["filename"], spec)
             result.update(filename_ip if filename_ip["suggestedIp"] else content_ip)
@@ -2338,7 +2343,12 @@ async def upload_vdi_archive(
                 )
                 if len(entries) > 200_000 or expanded_bytes > 400 * 1024**3:
                     raise ValueError("VDI 批次超过文件或字节上限")
-                result = plan_import([name for name, _ in entries], spec, allow_missing=True)
+                result = plan_import(
+                    [name for name, _ in entries],
+                    spec,
+                    allow_missing=True,
+                    preserve_source_root=True,
+                )
                 content_ip = await asyncio.to_thread(detect_ip_candidates_from_path, temporary, entries)
                 filename_ip = detect_ip_from_filename(filename or "", spec)
                 result.update(filename_ip if filename_ip["suggestedIp"] else content_ip)
