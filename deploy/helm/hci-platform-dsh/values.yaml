@@ -144,7 +144,9 @@ dsh:
     # DSH 镜像已经携带的插件；外部 npm bundle 仍需先放入 packages。
     entries: []
   # 非敏感插件运行参数，直接渲染为 dsh 容器环境变量。
-  pluginEnv: {}
+  pluginEnv:
+    # ticket-sync 与平台部署在同一节点，环境仓可按实际节点地址覆盖。
+    DSH_TICKET_SYNC_URL: "http://192.168.0.4:18080"
   # 会话工作区与规则源由环境仓显式注入：工作区位于 home 持久卷，规则源位于镜像只读层。
   # 普通实例使用 DSH_SESSION_WORKSPACE_ROOT + DSH_DEFAULT_RULE_ROOT；offline 只使用前者，
   # 规则直接链接到 .dsh/session-bi/rule-packages/<package>/<version>，旧的 analysisRoot 仅兼容历史会话。

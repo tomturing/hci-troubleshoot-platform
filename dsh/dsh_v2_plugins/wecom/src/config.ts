@@ -26,6 +26,8 @@ export interface Config {
   secretRef: string
   accountId: string
   cwd: string
+  /** ticket-sync 服务地址；为空时不自动触发缺失工单同步。 */
+  ticketSyncUrl: string
   /** 会话工作区根目录，按工单和 session 分层。 */
   sessionWorkspaceRoot?: string
   agentPreset?: string
@@ -65,6 +67,7 @@ export const Config: z<Config> = z.object({
   secretRef: z.string().default('WECOM_BOT_SECRET'),
   accountId: z.string().default('default'),
   cwd: z.string().required(),
+  ticketSyncUrl: z.string().default(process.env.DSH_TICKET_SYNC_URL ?? process.env.TICKET_SYNC_UPSTREAM ?? ''),
   sessionWorkspaceRoot: z.string().default(process.env.DSH_SESSION_WORKSPACE_ROOT ?? ''),
   agentPreset: z.string(),
   websocketUrl: z.string().default('wss://openws.work.weixin.qq.com'),
