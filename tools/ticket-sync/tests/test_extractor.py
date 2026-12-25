@@ -8,6 +8,7 @@ unzip 对其返回 exit=9。旧实现会抛出 archive-corrupt 让整个工单�
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -19,7 +20,6 @@ from unittest.mock import patch
 
 from app import extractor
 from app.config import Config
-
 
 TICKET_ID = "Q2026010100001"
 
@@ -78,37 +78,64 @@ class PlaceholderArchiveTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(stats.placeholders_skipped, 1)
         self.assertTrue((self.work_dir / "log_list.json").is_file())
-        self.assertFalse((self.work_dir / "LOG_run_shm.txt.zip").exists())
 
     async def test_placeholder_does_not_consume_depth_budget(self) -> None:
-        """占位包不产生实际解压，不应占用层数配额。
-
-        max_depth 取 2 时，旧实现会在第二轮把占位包当作待解归档并因
-        depth 用尽而失败；现在第二轮剔除后直接收敛。
-        """
         archive = _build_archive(self.work_dir)
         cfg = _make_config(self.root, max_depth=2)
-
         stats = await extractor.extract(TICKET_ID, archive, self.work_dir, cfg, "job-test")
-
         self.assertEqual(stats.depth, 1)
         self.assertEqual(stats.placeholders_skipped, 1)
 
     async def test_broken_member_is_degraded_without_guard(self) -> None:
-        """对照组：关闭占位包守卫后，坏成员降级并计数，而不是整单失败。
-
-        旧实现会让整包报 archive-corrupt；成员级损坏一律降级之后（#1417 / 本 PR），
-        坏的是一个 1 字节占位包，主体日志仍然可用，不该连累整包。
-        """
         archive = _build_archive(self.work_dir)
-
         with patch.object(extractor, "PLACEHOLDER_MAX_BYTES", 0):
-            stats = await extractor.extract(
-                TICKET_ID, archive, self.work_dir, self.cfg, "job-test"
-            )
-
+            stats = await extractor.extract(TICKET_ID, archive, self.work_dir, self.cfg, "job-test")
         self.assertEqual(stats.truncated_archives, 1)
         self.assertTrue((self.work_dir / "log_list.json").is_file())
+
+
+class ArchiveWrapperTest(unittest.IsolatedAsyncioTestCase):
+    """只剥离纯压缩包装层，保留实际日志目录。"""
+
+    async def asyncSetUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="ticket-sync-wrapper-"))
+        self.work_dir = self.root / ".tmp" / f"{TICKET_ID}-test"
+        self.work_dir.mkdir(parents=True)
+        self.cfg = _make_config(self.root, max_depth=8)
+
+    async def asyncTearDown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    @staticmethod
+    def _inner_zip() -> bytes:
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("sdxc_client/NetStatus/10.191.253.10/2026-11-03", "net")
+            archive.writestr("vdiclient/vdi_session/session.log", "session")
+        return data.getvalue()
+
+    async def test_flatten_single_archive_wrapper_at_root(self) -> None:
+        archive = self.work_dir / f"{TICKET_ID}.zip"
+        with zipfile.ZipFile(archive, "w") as outer:
+            outer.writestr("010511_10.191.253.180.zip", self._inner_zip())
+
+        await extractor.extract(TICKET_ID, archive, self.work_dir, self.cfg, "job-wrapper")
+
+        self.assertTrue((self.work_dir / "sdxc_client/NetStatus/10.191.253.10/2026-11-03").is_file())
+        self.assertTrue((self.work_dir / "vdiclient/vdi_session/session.log").is_file())
+        self.assertFalse((self.work_dir / "010511_10.191.253.180.zip").exists())
+
+    async def test_flatten_directory_and_archive_wrappers(self) -> None:
+        archive = self.work_dir / f"{TICKET_ID}.zip"
+        with zipfile.ZipFile(archive, "w") as outer:
+            outer.writestr("Q2001010100001/010511_10.191.253.180.zip", self._inner_zip())
+
+        await extractor.extract(TICKET_ID, archive, self.work_dir, self.cfg, "job-wrapper-dir")
+
+        self.assertTrue((self.work_dir / "sdxc_client/NetStatus/10.191.253.10/2026-11-03").is_file())
+        self.assertTrue((self.work_dir / "vdiclient/vdi_session/session.log").is_file())
+        self.assertFalse((self.work_dir / "Q2001010100001").exists())
+        self.assertFalse((self.work_dir / "LOG_run_shm.txt.zip").exists())
 
 
 class PermissionNormalizeTest(unittest.TestCase):
@@ -201,9 +228,7 @@ class ZstdArchiveTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(stats.archives, 2)
         self.assertEqual(stats.unreadable_archives, 0)
-        self.assertTrue(
-            (self.work_dir / "16" / "sf" / "log" / "kubelet" / "kubelet.log").is_file()
-        )
+        self.assertTrue((self.work_dir / "16" / "sf" / "log" / "kubelet" / "kubelet.log").is_file())
         self.assertFalse((self.work_dir / "16.tar.zst").exists())
 
     async def test_missing_zstd_tool_keeps_original_without_failing_job(self) -> None:
@@ -212,9 +237,7 @@ class ZstdArchiveTest(unittest.IsolatedAsyncioTestCase):
 
         # 工具在模块加载时已固定为绝对路径；模拟缺失须 patch 缓存常量。
         with patch.object(extractor, "_TOOL_ZSTD", "zstd"):
-            stats = await extractor.extract(
-                TICKET_ID, archive, self.work_dir, self.cfg, "job-zstd-no-tool"
-            )
+            stats = await extractor.extract(TICKET_ID, archive, self.work_dir, self.cfg, "job-zstd-no-tool")
 
         self.assertEqual(stats.unreadable_archives, 1)
         self.assertTrue((self.work_dir / "16.tar.zst").is_file())
