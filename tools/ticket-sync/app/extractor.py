@@ -141,6 +141,7 @@ def detect_archive_format(path: Path) -> tuple[str | None, str]:
     # 魔数无法识别（分卷 zip、加密容器、采集端半成品等）时才回退扩展名。
     return _format_from_suffix(path), "suffix"
 
+
 # 占位包阈值：合法 zip 的最小体积是空归档的 22 字节（EOCD 记录），
 # 合法 tar.gz 至少含 10 字节 gzip 头 + 1024 字节 tar 结束块。
 # 低于该值只可能是采集端写坏的占位文件（生产实测有 1 字节的 LOG_run_shm.txt.zip，
@@ -169,9 +170,7 @@ async def extract(
     # 实测归档根就是 log_list.json，套一层会让用户在选择器里多点一次。
     # 先做水位自查再动手：解压是唯一会往磁盘写几十 GiB 的动作，
     # 而 `_audit` 里的余量检查发生在**写完一层之后**，那时已经晚了。
-    ensure_waterline(
-        work_dir, cfg.min_free_bytes, stage="depth=1", ticket_id=ticket_id, job_id=job_id
-    )
+    ensure_waterline(work_dir, cfg.min_free_bytes, stage="depth=1", ticket_id=ticket_id, job_id=job_id)
     logger.info("ticket=%s job=%s phase=extracting depth=1 开始解压顶层归档", ticket_id, job_id)
     _notify_archive(on_archive, archive.name)
     # 顶层同样走魔数判定：工单包被采集端命名为 .zip 而实际是 tar 的情况真实存在。
@@ -180,7 +179,11 @@ async def extract(
     before = _tree_stats(work_dir, staged)[1]
     try:
         await _extract_any(
-            archive, work_dir, cfg.archive_password, ticket_id=ticket_id, job_id=job_id,
+            archive,
+            work_dir,
+            cfg.archive_password,
+            ticket_id=ticket_id,
+            job_id=job_id,
             root=work_dir,
         )
     except TicketError as error:
@@ -219,9 +222,7 @@ async def extract(
         # 更不能因为留在原地而在下一轮被反复扫到。
         pending = [
             path
-            for path in _drop_placeholders(
-                _find_archives(work_dir, staged), ticket_id, job_id, stats
-            )
+            for path in _drop_placeholders(_find_archives(work_dir, staged), ticket_id, job_id, stats)
             if path not in skipped_archives
         ]
         if not pending:
@@ -249,7 +250,8 @@ async def extract(
             work_dir, cfg.min_free_bytes, stage=f"depth={depth}", ticket_id=ticket_id, job_id=job_id
         )
         for nested in pending:
-            target = _target_for(nested)
+            flatten_wrapper = _is_single_archive_wrapper(nested, work_dir, staged)
+            target = work_dir if flatten_wrapper else _target_for(nested)
             relative = str(nested.relative_to(work_dir))
             logger.info(
                 "ticket=%s job=%s depth=%d 解压 %s",
@@ -261,7 +263,11 @@ async def extract(
             _notify_archive(on_archive, relative)
             try:
                 await _extract_any(
-                    nested, target, cfg.archive_password, ticket_id=ticket_id, job_id=job_id,
+                    nested,
+                    target,
+                    cfg.archive_password,
+                    ticket_id=ticket_id,
+                    job_id=job_id,
                     root=work_dir,
                 )
             except TicketError as error:
@@ -318,6 +324,8 @@ async def extract(
                 )
                 continue
             nested.unlink(missing_ok=True)
+            if flatten_wrapper:
+                _remove_empty_wrapper_dirs(nested.parent, work_dir)
             stats.archives += 1
             stats.permissions_fixed += _normalize_permissions(target)
 
@@ -361,9 +369,7 @@ def _find_archives(root: Path, exclude: frozenset[Path] = frozenset()) -> list[P
     """
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [
-            name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))
-        ]
+        dirnames[:] = [name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))]
         for name in filenames:
             path = os.path.join(dirpath, name)
             if os.path.islink(path):
@@ -511,6 +517,47 @@ def _target_for(archive: Path) -> Path:
         index += 1
     logger.warning("归档目录与已有文件（或符号链接）同名，改用 %s", candidate.name)
     return candidate
+
+
+def _is_single_archive_wrapper(archive: Path, root: Path, excluded: frozenset[Path] = frozenset()) -> bool:
+    """判断归档是否处于仅由单个归档组成的包装层链中。
+
+    采集工具常见三种形式：直接改名、外层 zip 包一个 zip、外层目录再包一个
+    zip。只有整条链从 root 到当前归档都没有其它成员时才展开到 root，避免把
+    真实业务目录中的附件误当包装层。
+    """
+    try:
+        root = root.resolve()
+        current = archive.resolve()
+        excluded_resolved = {path.resolve() for path in excluded}
+        if root not in current.parents:
+            return False
+        parent = current.parent
+        while parent != root:
+            children = [item for item in parent.iterdir() if not item.is_symlink()]
+            if children != [current]:
+                return False
+            current = parent
+            parent = current.parent
+        root_children = [
+            item
+            for item in root.iterdir()
+            if not item.is_symlink() and item.resolve() not in excluded_resolved
+        ]
+        return root_children == [current]
+    except OSError:
+        return False
+
+
+def _remove_empty_wrapper_dirs(directory: Path, root: Path) -> None:
+    """展开包装层后，从内向外清理空目录，不触碰 root。"""
+    current = directory
+    while current != root and root in current.parents:
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        current = current.parent
 
 
 async def _extract_any(
