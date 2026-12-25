@@ -105,8 +105,11 @@ make weknora-up
 make weknora-status
 ```
 
-独立 Compose 加入主平台 external network，服务名 `weknora` 可被 admin-ui 与
-api-gateway 直接解析；因此本地管理台仍从 `http://localhost:3002/weknora/` 同源访问。
+独立 WeKnora Compose 默认通过宿主机端口 `18080`（前端）和 `18081`（后端）提供服务；
+主项目本地 Compose 通过 `host.docker.internal` 访问这两个端口，因此两套 Compose 可以
+完全独立启动、停止和维护数据卷。本地管理台仍从 `http://localhost:3002/weknora/`
+同源访问。主项目保留的可选 WeKnora Compose 也可以统一启动镜像版服务，但不属于默认
+开发路径。
 
 本地有两个只在 Compose 生效的适配，Helm 部署不受影响：
 
