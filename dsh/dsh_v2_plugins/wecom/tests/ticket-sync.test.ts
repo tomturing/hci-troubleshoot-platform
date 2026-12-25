@@ -1,7 +1,12 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  formatTicketSyncClassificationFailure,
   formatTicketSyncProgress,
   formatTicketSyncTerminal,
+  inspectTicketDirectory,
   isMissingTicketDirectoryError,
   syncTicketAndWait,
 } from '../src/ticket-sync.js'
@@ -94,5 +99,57 @@ describe('ticket-sync 自动补同步', () => {
     expect(text).toContain('当前状态：同步失败')
     expect(text).toContain('archive-corrupt：压缩包损坏')
     expect(text).toContain('本次未开始排障分析')
+  })
+
+  it('自动归类失败时回复具体归类原因与候选信息', () => {
+    const classification = {
+      reason: '无法为每个 VDI 实例唯一确定 IP',
+      component: 'guest',
+      os: 'windows',
+      roots: ['sangyk-SCSANGYK-Logs'],
+      ipCandidates: ['192.168.218.70'],
+    }
+    const text = formatTicketSyncTerminal({
+      ticketId: 'Q2026121501095',
+      phase: 'failed',
+      errorCode: 'vdi-classification-required',
+      message: '归档内容无法自动归类',
+      classification,
+    })
+    expect(text).toContain('归类失败：无法为每个 VDI 实例唯一确定 IP')
+    expect(text).toContain('候选组件：虚拟机OS日志 / Windows')
+    expect(text).toContain('候选根目录：sangyk-SCSANGYK-Logs')
+    expect(text).toContain('候选 IP：192.168.218.70')
+    expect(text).toContain('本次未开始排障分析')
+    expect(formatTicketSyncClassificationFailure('Q2026121501095', classification)).toBe(text)
+  })
+
+  it('识别只有同步元数据的工单目录状态', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'wecom-ticket-state-'))
+    try {
+      const failed = join(parent, 'failed')
+      await mkdir(failed)
+      await writeFile(join(failed, '.sync-meta.json'), JSON.stringify({
+        classificationRequired: { reason: '无法为每个 VDI 实例唯一确定 IP', component: 'guest', os: 'windows' },
+      }))
+      const empty = join(parent, 'empty')
+      await mkdir(empty)
+      await writeFile(join(empty, '.sync-meta.json'), JSON.stringify({ completedAt: 1 }))
+      const emptyWithoutMeta = join(parent, 'empty-without-meta')
+      await mkdir(emptyWithoutMeta)
+      const ready = join(parent, 'ready')
+      await mkdir(join(ready, 'hci'), { recursive: true })
+      await writeFile(join(ready, 'hci', 'log_list.json'), '{}')
+
+      await expect(inspectTicketDirectory(failed)).resolves.toEqual({
+        kind: 'classification-required',
+        classification: expect.objectContaining({ reason: '无法为每个 VDI 实例唯一确定 IP' }),
+      })
+      await expect(inspectTicketDirectory(empty)).resolves.toEqual({ kind: 'empty' })
+      await expect(inspectTicketDirectory(emptyWithoutMeta)).resolves.toEqual({ kind: 'empty' })
+      await expect(inspectTicketDirectory(ready)).resolves.toEqual({ kind: 'ready' })
+    } finally {
+      await rm(parent, { recursive: true, force: true })
+    }
   })
 })

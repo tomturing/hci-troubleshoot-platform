@@ -1,3 +1,5 @@
+import { readFile, readdir } from 'node:fs/promises'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const TICKET_ID_PATTERN = /^Q\d{13}$/u
@@ -5,6 +7,45 @@ const RUNNING_PHASES = new Set(['queued', 'fetching', 'extracting'])
 const TERMINAL_PHASES = new Set(['ready', 'failed', 'cancelled', 'interrupted'])
 const INTERNAL_POLL_INTERVAL_MS = 2_000
 const USER_PROGRESS_INTERVAL_MS = 3 * 60 * 1_000
+const SYNC_META_FILE = '.sync-meta.json'
+
+const COMPONENT_LABELS: Record<string, string> = {
+  client: '客户端日志',
+  guest: '虚拟机OS日志',
+  vdc: 'VDC日志',
+  sbc: 'SBC服务器日志',
+  pc: 'PC纳管服务器日志',
+  iom: 'IOM日志',
+  aspace: 'aspace日志',
+  other: 'Other日志',
+}
+
+const OS_LABELS: Record<string, string> = {
+  windows: 'Windows',
+  linux: 'Linux',
+  mac: 'macOS',
+  'debian-client': 'Debian 瘦终端',
+  'android-client': 'Android 瘦终端',
+  'tci-client': 'TCI 胖终端',
+  iphone: 'iPhone 客户端',
+  aphone: '安卓手机客户端',
+}
+
+export interface TicketClassificationRequired {
+  reason?: string
+  component?: string
+  os?: string
+  roots?: string[]
+  ipCandidates?: string[]
+  candidates?: Array<{ component?: string; os?: string; roots?: string[] }>
+  classificationEvidence?: string[]
+  [key: string]: unknown
+}
+
+export type TicketDirectoryState =
+  | { kind: 'ready' }
+  | { kind: 'empty' }
+  | { kind: 'classification-required'; classification: TicketClassificationRequired }
 
 export interface TicketSyncJobSnapshot {
   ticketId: string
@@ -16,6 +57,7 @@ export interface TicketSyncJobSnapshot {
   fileCount?: number
   currentArchive?: string | null
   errorCode?: string | null
+  classification?: TicketClassificationRequired | null
 }
 
 export interface TicketSyncCallbacks {
@@ -74,10 +116,81 @@ export function formatTicketSyncAccepted(snapshot: TicketSyncJobSnapshot, create
   return `【日志同步${action}：${snapshot.ticketId}\n当前阶段：${phaseLabel(snapshot.phase)}\n已开始跟踪同步和解压进度；同步完成后将立即开始排障分析。】`
 }
 
+export function formatTicketSyncClassificationFailure(
+  ticketId: string,
+  classification: TicketClassificationRequired,
+): string {
+  const lines = [
+    `【日志同步未完成：${ticketId}`,
+    '当前状态：同步失败',
+    '原因：归档内容无法自动归类，请确认 HCI/VDI 类型并补充组件、端类型或实例信息后重试',
+  ]
+  if (typeof classification.reason === 'string' && classification.reason.trim()) {
+    lines.push(`归类失败：${classification.reason.trim()}`)
+  }
+  const component = typeof classification.component === 'string' ? classification.component : undefined
+  const osType = typeof classification.os === 'string' ? classification.os : undefined
+  if (component !== undefined || osType !== undefined) {
+    const label = [component === undefined ? undefined : COMPONENT_LABELS[component] ?? component,
+      osType === undefined ? undefined : OS_LABELS[osType] ?? osType].filter(Boolean).join(' / ')
+    lines.push(`候选组件：${label}`)
+  }
+  const candidates = Array.isArray(classification.candidates) ? classification.candidates : []
+  if (candidates.length > 0) {
+    const formatted = candidates.map(item => {
+      const name = item.component === undefined
+        ? ''
+        : COMPONENT_LABELS[item.component] ?? item.component
+      const os = item.os === undefined ? '' : OS_LABELS[item.os] ?? item.os
+      const parts = [name, os].filter(Boolean).join(' / ')
+      return parts || '未知组件'
+    })
+    lines.push(`候选组合：${formatted.join('；')}`)
+  }
+  if (Array.isArray(classification.roots) && classification.roots.length > 0) {
+    lines.push(`候选根目录：${classification.roots.join('、')}`)
+  }
+  if (Array.isArray(classification.ipCandidates) && classification.ipCandidates.length > 0) {
+    lines.push(`候选 IP：${classification.ipCandidates.join('、')}`)
+  }
+  lines.push('本次未开始排障分析，请到日志平台（http://acli.sangfor.com.cn:5888/）补充归类后重新发送原排障消息。')
+  return `${lines.join('\n')}】`
+}
+
+/** 读取工单目录状态：只有 .sync-meta.json（尤其带 classificationRequired）时不能直接进入排障。 */
+export async function inspectTicketDirectory(directory: string): Promise<TicketDirectoryState> {
+  let entries: string[]
+  try {
+    entries = (await readdir(directory, { withFileTypes: true })).map(entry => entry.name)
+  } catch {
+    return { kind: 'empty' }
+  }
+  if (entries.some(name => name !== SYNC_META_FILE && !name.startsWith(`${SYNC_META_FILE}.`))) {
+    return { kind: 'ready' }
+  }
+  try {
+    const raw = await readFile(join(directory, SYNC_META_FILE), 'utf8')
+    const parsed = JSON.parse(raw) as { classificationRequired?: unknown }
+    if (typeof parsed === 'object' && parsed !== null
+      && typeof parsed.classificationRequired === 'object' && parsed.classificationRequired !== null) {
+      return {
+        kind: 'classification-required',
+        classification: parsed.classificationRequired as TicketClassificationRequired,
+      }
+    }
+  } catch {
+    // 元数据缺失或损坏时按空目录处理，交由 ticket-sync 重新确认。
+  }
+  return { kind: 'empty' }
+}
+
 export function formatTicketSyncTerminal(snapshot: TicketSyncJobSnapshot): string {
   if (snapshot.phase === 'ready') {
     const detail = snapshot.message ? `\n${snapshot.message}` : ''
     return `【日志同步完成：${snapshot.ticketId}${detail}\n日志目录已就绪，现开始按照原问题进行排障分析。】`
+  }
+  if (snapshot.errorCode === 'vdi-classification-required' && snapshot.classification) {
+    return formatTicketSyncClassificationFailure(snapshot.ticketId, snapshot.classification)
   }
   if (snapshot.errorCode === 'not-found') {
     return `【日志同步失败：${snapshot.ticketId}
@@ -150,6 +263,7 @@ async function readJson(response: Response): Promise<Record<string, unknown>> {
 }
 
 function snapshot(payload: Record<string, unknown>, ticketId: string): TicketSyncJobSnapshot {
+  const classification = payload.classification
   return {
     ticketId: typeof payload.ticketId === 'string' ? payload.ticketId : ticketId,
     phase: typeof payload.phase === 'string' ? payload.phase : 'unknown',
@@ -160,6 +274,9 @@ function snapshot(payload: Record<string, unknown>, ticketId: string): TicketSyn
     ...(typeof payload.fileCount === 'number' ? { fileCount: payload.fileCount } : {}),
     ...(typeof payload.currentArchive === 'string' ? { currentArchive: payload.currentArchive } : {}),
     ...(typeof payload.errorCode === 'string' ? { errorCode: payload.errorCode } : {}),
+    ...(typeof classification === 'object' && classification !== null
+      ? { classification: classification as TicketClassificationRequired }
+      : {}),
   }
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -632,7 +632,8 @@ describe('WeComHarnessBridge', () => {
     const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input)
       if (init?.method === 'POST') {
-        await mkdir(join(workspace, ticket), { recursive: true })
+        await mkdir(join(workspace, ticket, 'hci'), { recursive: true })
+        await writeFile(join(workspace, ticket, 'hci', 'log_list.json'), '{}')
         return new Response(JSON.stringify({ ticketId: ticket, phase: 'queued' }), { status: 202 })
       }
       expect(url).toBe(`http://ticket-sync/jobs/${ticket}`)
@@ -647,6 +648,78 @@ describe('WeComHarnessBridge', () => {
     try {
       await bridge.start()
       await client.message(groupTextMessage(`目录：${ticket}；问题：分析日志`, 'm-auto-sync'))
+      const syncIndex = client.operations.findIndex(operation => operation.includes('日志同步完成'))
+      const thinkingIndex = client.operations.findIndex(operation => operation.includes('当前正在思考分析中'))
+      expect(syncIndex).toBeGreaterThanOrEqual(0)
+      expect(thinkingIndex).toBeGreaterThan(syncIndex)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally {
+      await bridge.stop()
+      await rm(workspace, { recursive: true, force: true })
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('已有归类失败元数据时立即回复异常原因，不进入排障模型', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'hci-wecom-classification-'))
+    const ticket = 'Q2026121501095'
+    const client = new FakeClient()
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    await mkdir(join(workspace, ticket), { recursive: true })
+    await writeFile(join(workspace, ticket, '.sync-meta.json'), JSON.stringify({
+      classificationRequired: {
+        reason: '无法为每个 VDI 实例唯一确定 IP',
+        component: 'guest',
+        os: 'windows',
+        roots: ['sangyk-SCSANGYK-Logs'],
+        ipCandidates: ['192.168.218.70'],
+      },
+    }))
+    const bridge = new WeComHarnessBridge(
+      agentContext(),
+      testConfig({ cwd: workspace, ticketSyncUrl: 'http://ticket-sync' }),
+      () => client as never,
+    )
+    try {
+      await bridge.start()
+      await client.message(groupTextMessage(`目录：${ticket}；问题：分析日志`, 'm-classification-required'))
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(client.operations.some(operation => operation.includes('当前正在思考分析中'))).toBe(false)
+      expect(client.replies[0]?.content).toContain('归类失败：无法为每个 VDI 实例唯一确定 IP')
+      expect(client.replies[0]?.content).toContain('候选 IP：192.168.218.70')
+      expect(client.replies[0]?.content).toContain('本次未开始排障分析')
+    } finally {
+      await bridge.stop()
+      await rm(workspace, { recursive: true, force: true })
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('工单目录为空时也触发同步，完成后再开始排障', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'hci-wecom-empty-dir-'))
+    const ticket = 'Q2026122400614'
+    const client = new FakeClient()
+    await mkdir(join(workspace, ticket))
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') {
+        await mkdir(join(workspace, ticket, 'hci'), { recursive: true })
+        await writeFile(join(workspace, ticket, 'hci', 'log_list.json'), '{}')
+        return new Response(JSON.stringify({ ticketId: ticket, phase: 'queued' }), { status: 202 })
+      }
+      expect(url).toBe(`http://ticket-sync/jobs/${ticket}`)
+      return new Response(JSON.stringify({ ticketId: ticket, phase: 'ready', message: '同步完成' }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const bridge = new WeComHarnessBridge(
+      agentContext(),
+      testConfig({ cwd: workspace, ticketSyncUrl: 'http://ticket-sync' }),
+      () => client as never,
+    )
+    try {
+      await bridge.start()
+      await client.message(groupTextMessage(`目录：${ticket}；问题：分析日志`, 'm-empty-dir'))
       const syncIndex = client.operations.findIndex(operation => operation.includes('日志同步完成'))
       const thinkingIndex = client.operations.findIndex(operation => operation.includes('当前正在思考分析中'))
       expect(syncIndex).toBeGreaterThanOrEqual(0)
@@ -702,7 +775,8 @@ describe('WeComHarnessBridge', () => {
   ])('在已绑定工单的原群拦截 %s 并主动回传远端终态', async confirmation => {
     const workspace = await mkdtemp(join(tmpdir(), 'hci-wecom-repair-'))
     const ticket = 'Q2026120400001'
-    await mkdir(join(workspace, ticket))
+    await mkdir(join(workspace, ticket, 'hci'), { recursive: true })
+    await writeFile(join(workspace, ticket, 'hci', 'log_list.json'), '{}')
     const claimRepair = vi.fn(() => ({ status: 'accepted', id: '550e8400-e29b-41d4-a716-446655440000', ticket }))
     const runRepair = vi.fn(async () => ({ status: 'abnormal', reason: 'interaction', ticket }))
     const context = Object.assign(agentContext() as object, {

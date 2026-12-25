@@ -2136,7 +2136,13 @@ async def get_job(ticket_id: str, request: Request):
             status_code=404,
             content={"error": "not-found", "message": "没有该工单的同步任务"},
         )
-    return job.to_payload()
+    payload = job.to_payload()
+    if not payload.get("classification"):
+        cfg: Config = request.app.state.cfg
+        classification = read_sync_meta(cfg.root / ticket_id).get("classificationRequired")
+        if classification:
+            payload["classification"] = classification
+    return payload
 
 
 @app.get("/artifacts")
