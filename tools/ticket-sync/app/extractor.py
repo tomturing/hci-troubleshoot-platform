@@ -14,10 +14,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import posixpath
 import shutil
 import stat
+import tarfile
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import Config
 from .models import ErrorCode, ExtractStats, TicketError
@@ -227,6 +229,7 @@ async def extract(
         ]
         if not pending:
             break
+        wrapper_archives = _wrapper_archive_batch(pending, work_dir, staged)
         if depth >= cfg.max_depth:
             # 深度上限是「停止下钻」的护栏，不是「整单失败」的判据：
             # 主体日志在浅层已经解出，为几个深层附件丢掉全部产物并不划算
@@ -250,7 +253,9 @@ async def extract(
             work_dir, cfg.min_free_bytes, stage=f"depth={depth}", ticket_id=ticket_id, job_id=job_id
         )
         for nested in pending:
-            flatten_wrapper = _is_single_archive_wrapper(nested, work_dir, staged)
+            flatten_wrapper = nested in wrapper_archives or _is_single_archive_wrapper(
+                nested, work_dir, staged
+            )
             target = work_dir if flatten_wrapper else _target_for(nested)
             relative = str(nested.relative_to(work_dir))
             logger.info(
@@ -553,6 +558,36 @@ def _is_single_archive_wrapper(archive: Path, root: Path, excluded: frozenset[Pa
         return False
 
 
+def _wrapper_archive_batch(pending: list[Path], root: Path, excluded: frozenset[Path]) -> set[Path]:
+    """找出同一外层包中的多个纯 ZIP 包装成员。"""
+    pending_set = set(pending)
+    try:
+        excluded_resolved = {path.resolve() for path in excluded}
+        root_children = [
+            item
+            for item in root.iterdir()
+            if not item.is_symlink() and item.resolve() not in excluded_resolved
+        ]
+        direct = [item for item in root_children if item in pending_set]
+        if (
+            direct
+            and len(direct) == len(root_children)
+            and all(item.is_file() and item.name.lower().endswith(".zip") for item in direct)
+        ):
+            return set(direct)
+        directories = [item for item in root_children if item.is_dir()]
+        if len(root_children) == 1 and len(directories) == 1:
+            children = [item for item in directories[0].iterdir() if not item.is_symlink()]
+            if children and all(
+                item in pending_set and item.is_file() and item.name.lower().endswith(".zip")
+                for item in children
+            ):
+                return set(children)
+    except OSError:
+        return set()
+    return set()
+
+
 def _remove_empty_wrapper_dirs(directory: Path, root: Path) -> None:
     """展开包装层后，从内向外清理空目录，不触碰 root。"""
     current = directory
@@ -650,6 +685,12 @@ async def _unzip(archive: Path, target: Path, password: str) -> None:
     # 非 -q 场景下错误信息可能落在任一管道，因此两者都保留。
     text = (stdout + b"\n" + stderr).decode("utf-8", errors="replace")
     error_code = _classify_unzip(code, text)
+    if code == 2 and 'mismatching "local" filename' in text.lower():
+        # 某些采集工具生成的 ZIP 仅有 local header/central directory 文件名
+        # 不一致，7z 可以无损读取；只要回退解压成功，就把它视为可用归档。
+        logger.warning("unzip 元数据告警，回退 7z 解压 archive=%s", archive.name)
+        await _seven_zip(archive, target, password)
+        return
     raise TicketError(
         error_code,
         _unzip_message(error_code),
@@ -792,6 +833,8 @@ async def _untar(archive: Path, target: Path, fmt: str = "tar.gz") -> None:
     tar_mode = _TAR_MODE.get(fmt, ("-xf",))
     if fmt == "tar.zst":
         tar_mode = (f"--use-compress-program={_TOOL_ZSTD}", "-xf")
+    if await asyncio.to_thread(_extract_safe_parent_tar, archive, target, fmt):
+        return
     # --no-same-owner / --no-same-permissions：非 root 用户下避免 chown 失败。
     # GNU tar 默认拒绝 ../ 路径，但我们仍在解压后做一次符号链接审查，双保险。
     proc = await asyncio.create_subprocess_exec(
@@ -832,6 +875,61 @@ async def _untar(archive: Path, target: Path, fmt: str = "tar.gz") -> None:
         "解压归档失败",
         f"tar exit={code} archive={archive.name} stderr={text[:800]}",
     )
+
+
+def _extract_safe_parent_tar(archive: Path, target: Path, fmt: str) -> bool:
+    """安全处理采集端常见的统一 ``../last_log`` 前缀。
+
+    macOS 的 BSD tar 不支持 GNU ``--transform``，这里仅对所有成员都带一个
+    统一 ``../`` 前缀的归档手工去掉这一层；其它路径穿越形态继续交给 tar
+    拒绝，不能扩大解压权限边界。
+    """
+    if fmt == "tar.zst":
+        return False
+    try:
+        with tarfile.open(archive, mode="r:*") as readable:
+            members = readable.getmembers()
+    except (OSError, tarfile.TarError):
+        return False
+    names = [member.name.replace("\\", "/") for member in members]
+    unsafe = [name for name in names if posixpath.isabs(name) or posixpath.normpath(name).startswith("../")]
+    if not unsafe or not all(name.startswith("../") and not name.startswith("../../") for name in unsafe):
+        return False
+    target.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, mode="r:*") as readable:
+        for member in readable.getmembers():
+            name = member.name.replace("\\", "/")
+            if not name.startswith("../"):
+                raise TicketError(
+                    ErrorCode.EXTRACT_FAILED, "归档路径安全校验失败", f"archive={archive.name} path={name}"
+                )
+            relative = PurePosixPath(name[3:])
+            if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                raise TicketError(
+                    ErrorCode.EXTRACT_FAILED, "归档路径安全校验失败", f"archive={archive.name} path={name}"
+                )
+            destination = target.joinpath(*relative.parts)
+            if member.isdir():
+                destination.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                reader = readable.extractfile(member)
+                if reader is None:
+                    raise TicketError(
+                        ErrorCode.EXTRACT_FAILED, "归档成员无法读取", f"archive={archive.name} path={name}"
+                    )
+                with reader, destination.open("wb") as writer:
+                    shutil.copyfileobj(reader, writer)
+            elif member.issym() or member.islnk():
+                raise TicketError(
+                    ErrorCode.EXTRACT_FAILED, "归档包含链接文件", f"archive={archive.name} path={name}"
+                )
+            else:
+                raise TicketError(
+                    ErrorCode.EXTRACT_FAILED, "归档包含特殊文件", f"archive={archive.name} path={name}"
+                )
+    logger.warning("tar 统一父路径已安全归一 archive=%s", archive.name)
+    return True
 
 
 async def _communicate(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:

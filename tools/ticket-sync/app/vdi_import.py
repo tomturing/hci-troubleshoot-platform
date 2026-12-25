@@ -485,6 +485,97 @@ def _refine_candidates_by_content(
     return [(component, os_type, roots)], evidence
 
 
+def _classify_multiple_candidates(
+    root: Path,
+    paths: list[str],
+    candidates: list[tuple[str, str | None, set[tuple[str, ...]]]],
+    archive_names: list[str],
+) -> dict | None:
+    """把同一外层归档中的互不重叠组件包分别映射到同一 VDI 批次。"""
+    non_empty_roots = [root for _, _, roots in candidates for root in roots if root]
+    assigned: set[str] = set()
+    mappings: dict[str, str] = {}
+    components: list[dict] = []
+    evidence: list[str] = []
+    archive_ips = detect_ip_from_archive_names(archive_names)
+    for component, os_type, roots in candidates:
+        root_paths = [
+            path
+            for path in paths
+            if (
+                any(
+                    PurePosixPath(path).parts[: len(candidate)] == candidate
+                    for candidate in roots
+                    if candidate
+                )
+                or (
+                    not any(roots)
+                    and not any(PurePosixPath(path).parts[: len(other)] == other for other in non_empty_roots)
+                )
+            )
+        ]
+        if not root_paths or assigned.intersection(root_paths):
+            return None
+        assigned.update(root_paths)
+        ip_candidates = archive_ips or _tree_ip_candidates(root, root_paths)
+        if len(ip_candidates) != 1:
+            return None
+        instance_specs = {"/".join(item): {"ip": ip_candidates[0]} for item in roots}
+        spec = {"component": component, "os": os_type, "instances": instance_specs}
+        try:
+            plan = plan_import(
+                root_paths,
+                spec,
+                allow_unmatched_same_instance=True,
+                preserve_source_root=True,
+            )
+        except ValueError:
+            return None
+        if set(mappings).intersection(plan["mapping"]):
+            return None
+        mappings.update(plan["mapping"])
+        components.append({"component": component, "os": os_type, "ip": ip_candidates[0]})
+        evidence.extend(plan.get("matched", []))
+    if assigned != set(paths):
+        return None
+    return {
+        "kind": "vdi",
+        "mode": "raw",
+        "status": "ready",
+        "component": "multi",
+        "components": components,
+        "mapping": mappings,
+        "files": len(mappings),
+        "matched": sorted(set(evidence)),
+        "classificationEvidence": [
+            "同一外层归档内的多个 VDI 组件分别识别",
+            *[f"{item['component']}/{item.get('os') or 'generic'}/{item['ip']}" for item in components],
+        ],
+    }
+
+
+def _known_client_component_groups(paths: list[str]) -> list[tuple[str, str, set[tuple[str, ...]]]]:
+    """识别常见客户端采集包组合，避免 Android/Windows 被合成一个候选。"""
+    lowered = [path.lower() for path in paths]
+    groups: list[tuple[str, str, set[tuple[str, ...]]]] = []
+    if any(
+        path.rsplit("/", 1)[-1] in {"logcat.txt", "logcat-easyconnect.txt", "dumpsys_meminfo.txt"}
+        for path in lowered
+    ):
+        groups.append(("client", "android-client", {()}))
+    windows_paths = [
+        path
+        for path in paths
+        if path.lower().endswith(("environment/ipconfig.txt", "vdi-logs/agentchecklist.json"))
+    ]
+    if windows_paths:
+        roots = {
+            PurePosixPath(path).parts[:-2] for path in windows_paths if len(PurePosixPath(path).parts) >= 2
+        }
+        groups.append(("client", "windows", roots or {()}))
+    return groups
+
+
 def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) -> dict:
     """根据完整解压树识别 HCI、已整理 VDI 或 VDI 原始组件包。
 
@@ -492,6 +583,7 @@ def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) 
     ``classification_required``，调用方不得猜测目标目录。
     """
     paths = _tree_files(root)
+    known_groups = _known_client_component_groups(paths)
     lowered = [path.lower() for path in paths]
     hci = any(
         path.rsplit("/", 1)[-1] in {"log_list.json", "collect_record.txt"}
@@ -518,7 +610,7 @@ def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) 
     # log_collect 清单优先作为 HCI 证据。只有同时出现显式 vdi/ 根目录时才判混合。
     if hci and not vdi_root_files:
         return {"kind": "hci", "files": len(paths)}
-    candidates = _component_candidates(paths)
+    candidates = known_groups or _component_candidates(paths)
     if hci:
         # HCI 节点目录内部也可能出现 sf/log、xdesk 等通用路径锚点，不能把
         # 它们误判成 VDI。只有不属于 sp_* 节点树的候选才算真正的混合包证据。
@@ -559,6 +651,9 @@ def classify_extracted_tree(root: Path, archive_names: list[str] | None = None) 
     if len(candidates) > 1:
         candidates, content_evidence = _refine_candidates_by_content(root, paths, candidates)
     if len(candidates) != 1:
+        multi = _classify_multiple_candidates(root, paths, candidates, archive_names or [])
+        if multi is not None:
+            return multi
         return {
             "kind": "vdi",
             "mode": "raw",

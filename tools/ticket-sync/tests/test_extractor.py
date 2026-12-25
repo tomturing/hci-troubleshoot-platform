@@ -137,6 +137,25 @@ class ArchiveWrapperTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.work_dir / "Q2001010100001").exists())
         self.assertFalse((self.work_dir / "LOG_run_shm.txt.zip").exists())
 
+    async def test_flatten_multiple_zip_wrappers_in_one_outer_archive(self) -> None:
+        archive = self.work_dir / f"{TICKET_ID}.zip"
+        first = io.BytesIO()
+        with zipfile.ZipFile(first, "w") as inner:
+            inner.writestr("android/logcat.txt", "android")
+        second = io.BytesIO()
+        with zipfile.ZipFile(second, "w") as inner:
+            inner.writestr("windows/vdi.log", "windows")
+        with zipfile.ZipFile(archive, "w") as outer:
+            outer.writestr("android.zip", first.getvalue())
+            outer.writestr("windows.zip", second.getvalue())
+
+        await extractor.extract(TICKET_ID, archive, self.work_dir, self.cfg, "job-wrapper-multi")
+
+        self.assertTrue((self.work_dir / "android/logcat.txt").is_file())
+        self.assertTrue((self.work_dir / "windows/vdi.log").is_file())
+        self.assertFalse((self.work_dir / "android.zip").exists())
+        self.assertFalse((self.work_dir / "windows.zip").exists())
+
 
 class PermissionNormalizeTest(unittest.TestCase):
     """产物权限归一：源端目录缺执行位会让整棵子树对 DSH 不可读。"""
