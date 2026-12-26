@@ -1167,6 +1167,102 @@ describe('LogCollectPanel', () => {
     }
   })
 
+  // Q2026122500188：在途安装已过落盘校验、正收敛插件时误点「重新安装」，
+  // 并发拒绝必须只落一张诊断卡，报真实在途阶段，且不给重传按钮。
+  it('并发单飞拒绝 LC-INSTALL-009：只落一张诊断卡，不显示强制重装失败与重传按钮', async () => {
+    connectSsh()
+    resolveAcliPluginSyncCredentialsMock.mockResolvedValue({ credentials: {}, error: '' })
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({
+      total: 1,
+      items: [
+        taskFixture({
+          status: 'failed',
+          error_code: 'LC-INSTALL-010',
+          error_message: '节点内置插件不完整',
+          progress: 0,
+          finished_at: '2026-12-01T01:57:00Z',
+        }),
+      ],
+    } as any)
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue(undefined as any)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const wrapper = mountPanel()
+    try {
+      await vi.advanceTimersByTimeAsync(5)
+      await flushPromises()
+      replyProbe({ status: 'ok', log_data: probePayload({ acli_version: '1.0.0' }) })
+      await flushPromises()
+      sentMessages.length = 0
+      const reinstallButton = wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('重新安装'))
+      await reinstallButton!.trigger('click')
+      await vi.advanceTimersByTimeAsync(10)
+      await flushPromises()
+
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'acli_sync_result',
+          status: 'error',
+          error_code: 'LC-INSTALL-009',
+          error_retryable: 'true',
+          stage: 'plugins',
+          busy_stage: 'plugins',
+          busy_trace_id: 'acli-sync-Q2026122500188',
+          busy_elapsed_ms: 42000,
+          integrity_state: 'sha256',
+          message: '上一次 acli 安装流程仍在进行中（当前阶段：收敛集群插件）',
+        }),
+      })
+      await flushPromises()
+
+      const fail = wrapper.find('.lc-acli-fail')
+      expect(fail.exists()).toBe(true)
+      expect(fail.text()).toContain('在途阶段 收敛集群插件')
+      expect(fail.text()).toContain('在途调用链 acli-sync-Q2026122500188')
+      expect(fail.text()).toContain('无需重新上传安装包')
+      expect(fail.text()).not.toContain('尚未完成落盘校验')
+      expect(fail.text()).not.toContain('重试上传')
+      expect(fail.text()).not.toContain('从头重试')
+      expect(wrapper.find('.lc-reinstall-status').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      confirmSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  // 迟到/无等待者的安装成功回包也必须触发强制重探，否则页面永久停在旧版本快照。
+  it('无等待者的安装成功回包会绕过探测去重强制刷新版本', async () => {
+    connectSsh()
+    vi.mocked(logCollectApi.listTasks).mockResolvedValue({ total: 0, items: [] } as any)
+    const wrapper = mountPanel()
+    try {
+      await flushPromises()
+      replyProbe({ status: 'ok', log_data: probePayload({ acli_version: '1.0.0' }) })
+      await flushPromises()
+      sentMessages.length = 0
+      const before = probeCount()
+
+      fakeSocket.onmessage?.({
+        data: JSON.stringify({
+          type: 'acli_sync_result',
+          status: 'installed',
+          trace_id: 'trace-late-installed',
+          current_version: '1.0.4',
+        }),
+      })
+      await flushPromises()
+
+      expect(probeCount()).toBe(before + 1)
+      replyProbe({ status: 'ok', log_data: probePayload({ acli_version: '1.0.4' }) })
+      await flushPromises()
+      expect(wrapper.text()).toContain('1.0.4')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   // 回归：安装期间必须有常驻进度，完成后必须在页面上直接读到新版本，
   // 不能让用户去 HCI 后台敲 acli --version，也不能把历史 failed 误读成"没装好"。
   it('强制重装：安装中显示进度，完成后显示新版本与历史记录说明', async () => {
