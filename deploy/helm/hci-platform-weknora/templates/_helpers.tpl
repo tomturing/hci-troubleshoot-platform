@@ -120,9 +120,22 @@ Secret name - supports existing secret
 Return the app image with tag.
 Defaults to Chart.appVersion if tag is not specified.
 */}}
+{{/*
+拼接镜像地址：repository 已经是完整 registry 地址时，不再重复添加全局前缀。
+*/}}
+{{- define "weknora.imageRef" -}}
+{{- $registry := .registry | default "" -}}
+{{- $repository := .repository -}}
+{{- if and $registry (not (regexMatch "^[^/]+\\.[^/]+/" $repository)) -}}
+{{- printf "%s%s" $registry $repository -}}
+{{- else -}}
+{{- $repository -}}
+{{- end -}}
+{{- end }}
+
 {{- define "weknora.app.image" -}}
 {{- $tag := default .Chart.AppVersion .Values.app.image.tag }}
-{{- printf "%s%s:%s" .Values.global.imageRegistry .Values.app.image.repository $tag }}
+{{- printf "%s:%s" (include "weknora.imageRef" (dict "registry" .Values.global.imageRegistry "repository" .Values.app.image.repository)) $tag }}
 {{- end }}
 
 {{/*
@@ -131,7 +144,7 @@ Defaults to Chart.appVersion if tag is not specified.
 */}}
 {{- define "weknora.frontend.image" -}}
 {{- $tag := default .Chart.AppVersion .Values.frontend.image.tag }}
-{{- printf "%s%s:%s" .Values.global.imageRegistry .Values.frontend.image.repository $tag }}
+{{- printf "%s:%s" (include "weknora.imageRef" (dict "registry" .Values.global.imageRegistry "repository" .Values.frontend.image.repository)) $tag }}
 {{- end }}
 
 {{/*
@@ -140,35 +153,41 @@ Defaults to Chart.appVersion if tag is not specified.
 */}}
 {{- define "weknora.docreader.image" -}}
 {{- $tag := default .Chart.AppVersion .Values.docreader.image.tag }}
-{{- printf "%s%s:%s" .Values.global.imageRegistry .Values.docreader.image.repository $tag }}
+{{- printf "%s:%s" (include "weknora.imageRef" (dict "registry" .Values.global.imageRegistry "repository" .Values.docreader.image.repository)) $tag }}
 {{- end }}
 
 {{/*
 Return the PostgreSQL image with tag.
 */}}
 {{- define "weknora.postgresql.image" -}}
-{{- printf "%s%s:%s" .Values.global.imageRegistry .Values.postgresql.image.repository .Values.postgresql.image.tag }}
+{{- printf "%s:%s" (include "weknora.imageRef" (dict "registry" .Values.global.imageRegistry "repository" .Values.postgresql.image.repository)) .Values.postgresql.image.tag }}
 {{- end }}
 
 {{/*
 Return the Redis image with tag.
 */}}
 {{- define "weknora.redis.image" -}}
-{{- printf "%s%s:%s" .Values.global.imageRegistry .Values.redis.image.repository .Values.redis.image.tag }}
+{{- printf "%s:%s" (include "weknora.imageRef" (dict "registry" .Values.global.imageRegistry "repository" .Values.redis.image.repository)) .Values.redis.image.tag }}
 {{- end }}
 
 {{/*
 Return the Neo4j image with tag.
 */}}
 {{- define "weknora.neo4j.image" -}}
-{{- printf "%s%s:%s" .Values.global.imageRegistry .Values.neo4j.image.repository .Values.neo4j.image.tag }}
+{{- printf "%s:%s" (include "weknora.imageRef" (dict "registry" .Values.global.imageRegistry "repository" .Values.neo4j.image.repository)) .Values.neo4j.image.tag }}
 {{- end }}
 
 {{/*
 返回带固定 tag 的 MinIO 镜像地址。
 */}}
 {{- define "weknora.minio.image" -}}
-{{- printf "%s%s:%s" .Values.global.imageRegistry .Values.minio.image.repository .Values.minio.image.tag }}
+{{- printf "%s:%s" (include "weknora.imageRef" (dict "registry" .Values.global.imageRegistry "repository" .Values.minio.image.repository)) .Values.minio.image.tag }}
+{{- end }}
+
+{{/* 返回 Support 登录侧车镜像地址。 */}}
+{{- define "weknora.supportAuth.image" -}}
+{{- $tag := required "supportAuth.image.tag is required" .Values.supportAuth.image.tag -}}
+{{- printf "%s:%s" (include "weknora.imageRef" (dict "registry" .Values.global.imageRegistry "repository" .Values.supportAuth.image.repository)) $tag }}
 {{- end }}
 
 {{/*

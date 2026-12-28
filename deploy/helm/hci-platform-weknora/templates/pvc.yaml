@@ -24,6 +24,25 @@ spec:
 ---
 {{- end }}
 
+{{/* Support auth browser state PVC */}}
+{{- if and .Values.supportAuth.enabled .Values.supportAuth.statePersistence.enabled (not .Values.supportAuth.statePersistence.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "weknora.fullname" . }}-support-auth
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weknora.componentLabels" (dict "component" "support-auth" "context" .) | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.supportAuth.statePersistence.size }}
+  {{- include "weknora.storageClass" . | nindent 2 }}
+{{- end }}
+
 {{/* Redis PVC */}}
 {{- if and .Values.redis.enabled .Values.redis.persistence.enabled (not .Values.redis.persistence.existingClaim) }}
 apiVersion: v1

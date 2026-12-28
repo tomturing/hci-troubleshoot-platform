@@ -74,7 +74,29 @@ staging 节点已实测可直拉上述六个上游镜像；自建前缀 UI 仍�
 `NEO4J_ENABLE=true`。它不包含上游 Compose 的其他实验性向量库、Dex、SearXNG 或
 Langfuse；这些组件若需要，必须另行做容量和安全评审。
 
-### 本地 Docker Compose
+### WeKnora 源码与镜像维护
+
+WeKnora 源码独立维护在 `RoyinRolland/WeKnora` fork 的 `codex/support-connector` 分支，
+该分支始终以 `v0.9.0` 为基线；主项目只通过镜像版本接入，不把 WeKnora 源码作为主项目
+submodule。后续迭代只增加 Support 连接器提交，除非明确要求，否则不跟随 WeKnora
+`main` 或新的上游版本标签。
+
+Support 连接器版本由 WeKnora GitHub Actions 输出以下 GHCR 镜像：
+
+- `ghcr.io/royinrolland/weknora-ui:v0.9.0-support-<commit>`
+- `ghcr.io/royinrolland/weknora-app:v0.9.0-support-<commit>`
+- `ghcr.io/royinrolland/weknora-support-auth:v0.9.0-support-<commit>`
+
+其中 `v0.9.0-support` 是便于手工验证的移动别名，主项目必须固定带提交号的不可变
+标签。每次基于 0.9.0 的 Support 迭代都会产生新的 `<commit>` 标签，主项目只需在
+升级时修改两个镜像变量，不需要同步源码。
+
+### 主项目本地 Docker Compose（可选联调）
+
+主项目的本地 `make dev-up` 不会默认启动 WeKnora。WeKnora 本地开发应在独立的
+`RoyinRolland/WeKnora` 仓库中执行自己的 Compose，以便直接使用源码、独立数据卷和
+Support 扫码登录。主项目保留下面的 Compose 文件，仅用于需要从主项目目录统一启动
+镜像版 WeKnora 做联调的场景；它不是本地开发默认路径。
 
 ```bash
 cp deploy/env/weknora.env.example deploy/env/weknora.env
@@ -83,8 +105,11 @@ make weknora-up
 make weknora-status
 ```
 
-独立 Compose 加入主平台 external network，服务名 `weknora` 可被 admin-ui 与
-api-gateway 直接解析；因此本地管理台仍从 `http://localhost:3002/weknora/` 同源访问。
+独立 WeKnora Compose 默认通过宿主机端口 `18080`（前端）和 `18081`（后端）提供服务；
+主项目本地 Compose 通过 `host.docker.internal` 访问这两个端口，因此两套 Compose 可以
+完全独立启动、停止和维护数据卷。本地管理台仍从 `http://localhost:3002/weknora/`
+同源访问。主项目保留的可选 WeKnora Compose 也可以统一启动镜像版服务，但不属于默认
+开发路径。
 
 本地有两个只在 Compose 生效的适配，Helm 部署不受影响：
 
