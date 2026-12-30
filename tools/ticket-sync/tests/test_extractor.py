@@ -12,6 +12,7 @@ import io
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -92,6 +93,59 @@ class PlaceholderArchiveTest(unittest.IsolatedAsyncioTestCase):
             stats = await extractor.extract(TICKET_ID, archive, self.work_dir, self.cfg, "job-test")
         self.assertEqual(stats.truncated_archives, 1)
         self.assertTrue((self.work_dir / "log_list.json").is_file())
+
+
+class TruncatedInnerTgzTest(unittest.IsolatedAsyncioTestCase):
+    """内层节点 tgz 被截断时不能让整单变成 extract-failed。
+
+    生产事故（2026-12-30，Q2026123001512）：节点 acli 打包产出缺尾部的
+    sp_192.168.1.252.tgz，ticket-sync 的安全父路径预扫描用 Python tarfile
+    读取流时抛 EOFError（不属于 TarError/OSError），冒泡成未预期异常，
+    整单判 extract-failed；本该走截断降级、保留可读内容。
+    """
+
+    async def asyncSetUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="ticket-sync-truncated-"))
+        self.work_dir = self.root / ".tmp" / f"{TICKET_ID}-test"
+        self.work_dir.mkdir(parents=True)
+        self.cfg = _make_config(self.root)
+
+    async def asyncTearDown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    @staticmethod
+    def _truncated_tgz() -> bytes:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tf:
+            for name, content in (
+                ("last_log/early.log", b"early-line\n" * 32),
+                ("last_log/late.log", b"x" * 2_000_000),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        raw = buffer.getvalue()
+        return raw[: len(raw) * 2 // 3]
+
+    async def test_truncated_inner_tgz_degrades_and_keeps_rest(self) -> None:
+        archive = self.work_dir / f"{TICKET_ID}.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("log_list.json", "{}")
+            zf.writestr("sp_192.168.1.252.tgz", self._truncated_tgz())
+
+        stats = await extractor.extract(TICKET_ID, archive, self.work_dir, self.cfg, "job-test")
+
+        self.assertEqual(stats.truncated_archives, 1)
+        self.assertTrue((self.work_dir / "log_list.json").is_file())
+        self.assertTrue((self.work_dir / "sp_192.168.1.252" / "last_log" / "early.log").is_file())
+        self.assertFalse((self.work_dir / "sp_192.168.1.252.tgz").exists())
+
+    def test_safe_parent_scan_returns_false_on_truncated_tgz(self) -> None:
+        path = self.work_dir / "truncated.tgz"
+        path.write_bytes(self._truncated_tgz())
+        target = self.work_dir / "out"
+        self.assertFalse(extractor._extract_safe_parent_tar(path, target, "tar.gz"))
+        self.assertFalse(target.exists())
 
 
 class ArchiveWrapperTest(unittest.IsolatedAsyncioTestCase):

@@ -18,6 +18,7 @@ import posixpath
 import shutil
 import stat
 import tarfile
+import zlib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
@@ -889,45 +890,65 @@ def _extract_safe_parent_tar(archive: Path, target: Path, fmt: str) -> bool:
     try:
         with tarfile.open(archive, mode="r:*") as readable:
             members = readable.getmembers()
-    except (OSError, tarfile.TarError):
+    except (OSError, tarfile.TarError, EOFError, zlib.error):
+        # 截断的 gzip 在 getmembers() 抛 EOFError（不属于 TarError/OSError）。
+        # 这里不能让它冒泡成未预期异常（会把整单判成 extract-failed，实测
+        # Q2026123001512 的 sp_192.168.1.252.tgz）；返回 False 交给下方 tar
+        # 子进程，由它解出可读内容并按 stderr 归为截断降级。
         return False
     names = [member.name.replace("\\", "/") for member in members]
     unsafe = [name for name in names if posixpath.isabs(name) or posixpath.normpath(name).startswith("../")]
     if not unsafe or not all(name.startswith("../") and not name.startswith("../../") for name in unsafe):
         return False
     target.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive, mode="r:*") as readable:
-        for member in readable.getmembers():
-            name = member.name.replace("\\", "/")
-            if not name.startswith("../"):
-                raise TicketError(
-                    ErrorCode.EXTRACT_FAILED, "归档路径安全校验失败", f"archive={archive.name} path={name}"
-                )
-            relative = PurePosixPath(name[3:])
-            if relative.is_absolute() or ".." in relative.parts or not relative.parts:
-                raise TicketError(
-                    ErrorCode.EXTRACT_FAILED, "归档路径安全校验失败", f"archive={archive.name} path={name}"
-                )
-            destination = target.joinpath(*relative.parts)
-            if member.isdir():
-                destination.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                reader = readable.extractfile(member)
-                if reader is None:
+    try:
+        with tarfile.open(archive, mode="r:*") as readable:
+            for member in readable.getmembers():
+                name = member.name.replace("\\", "/")
+                if not name.startswith("../"):
                     raise TicketError(
-                        ErrorCode.EXTRACT_FAILED, "归档成员无法读取", f"archive={archive.name} path={name}"
+                        ErrorCode.EXTRACT_FAILED,
+                        "归档路径安全校验失败",
+                        f"archive={archive.name} path={name}",
                     )
-                with reader, destination.open("wb") as writer:
-                    shutil.copyfileobj(reader, writer)
-            elif member.issym() or member.islnk():
-                raise TicketError(
-                    ErrorCode.EXTRACT_FAILED, "归档包含链接文件", f"archive={archive.name} path={name}"
-                )
-            else:
-                raise TicketError(
-                    ErrorCode.EXTRACT_FAILED, "归档包含特殊文件", f"archive={archive.name} path={name}"
-                )
+                relative = PurePosixPath(name[3:])
+                if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                    raise TicketError(
+                        ErrorCode.EXTRACT_FAILED,
+                        "归档路径安全校验失败",
+                        f"archive={archive.name} path={name}",
+                    )
+                destination = target.joinpath(*relative.parts)
+                if member.isdir():
+                    destination.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    reader = readable.extractfile(member)
+                    if reader is None:
+                        raise TicketError(
+                            ErrorCode.EXTRACT_FAILED,
+                            "归档成员无法读取",
+                            f"archive={archive.name} path={name}",
+                        )
+                    with reader, destination.open("wb") as writer:
+                        shutil.copyfileobj(reader, writer)
+                elif member.issym() or member.islnk():
+                    raise TicketError(
+                        ErrorCode.EXTRACT_FAILED, "归档包含链接文件", f"archive={archive.name} path={name}"
+                    )
+                else:
+                    raise TicketError(
+                        ErrorCode.EXTRACT_FAILED, "归档包含特殊文件", f"archive={archive.name} path={name}"
+                    )
+    except (EOFError, zlib.error) as error:
+        # 手工归一这条路径绕过了 tar 子进程，截断需自行归类为可降级档，
+        # 否则已复制的部分文件会随整单一起丢掉。
+        raise TicketError(
+            ErrorCode.ARCHIVE_CORRUPT,
+            _unzip_message(ErrorCode.ARCHIVE_CORRUPT),
+            f"tarfile 父路径归一中截断 archive={archive.name} truncated=1 error={error}",
+            degradable=True,
+        ) from error
     logger.warning("tar 统一父路径已安全归一 archive=%s", archive.name)
     return True
 
