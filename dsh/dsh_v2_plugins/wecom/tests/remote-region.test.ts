@@ -86,9 +86,14 @@ describe('跨区域（深圳/马来）工单目录路由', () => {
     // 客户名包含 GQ 或非边界字符时不误判
     expect(extractTicketRegionFromText('XX公司-GQ问题排查')).toEqual({})
     expect(extractTicketRegionFromText('AGQ2026121801063-测试')).toEqual({})
-    // 目录名优先级高于群名
+    // 群名命中同号 GQ 或显式含马来标识时，目录为无 G 的 Q 号也判定为马来（马来落盘目录常去掉 G 前缀）
     expect(inferTicketRegion('custom-dir', '前缀-GQ2026121801063-群名')).toBe('my')
-    expect(inferTicketRegion('Q2026121801063', '前缀-GQ2026121801063-群名')).toBe('sz')
+    expect(inferTicketRegion('Q2026121801063', '前缀-GQ2026121801063-群名')).toBe('my')
+    expect(inferTicketRegion('Q2026122800011', 'GQ2026122800011【马来 Unimas】虚拟机业务无法访问')).toBe('my')
+    expect(inferTicketRegion('Q2026122800011', '【马来 Unimas】虚拟机业务无法访问')).toBe('my')
+    // 群名是不同号 GQ 且不含马来地域标识时，仍按目录 Q 判定为国内
+    expect(inferTicketRegion('Q2026121899999', '前缀-GQ2026121801063-群名')).toBe('sz')
+    expect(inferTicketRegion('Q2026121801063', 'Q2026121801063-国内某客户-CPU爆满')).toBe('sz')
   })
 
   it('两地均存在同一工单时，默认优先走深圳本地且不触发远端探测', async () => {
@@ -218,6 +223,21 @@ describe('跨区域（深圳/马来）工单目录路由', () => {
     expect(prom).toContain('dsh_remote_region_healthy 0')
   })
 
+  it('国内 Q 开头工单在同号 GQ 马来群下本地不存在时，不跳过马来探测并命中远端', async () => {
+    const prober = vi.fn<RemoteTicketProber>(async () => ({ exists: true, latencyMs: 120 }))
+    const binding = await resolveGroupTaskDirectory(root, 'Q2026122800011', {
+      chatName: 'GQ2026122800011【马来 Unimas】虚拟机业务无法访问',
+      remoteConfig: remoteConfig(),
+      remoteProber: prober,
+      chatId: 'group-my',
+    })
+    expect(binding.region).toBe('my')
+    expect(binding.remoteDirectory).toBe('/sf/tickets/Q2026122800011')
+    expect(prober).toHaveBeenCalledTimes(1)
+    expect(getRemoteRegionMetrics().remoteSkipped).toBe(0)
+    expect(getRemoteRegionMetrics().remoteHits).toBe(1)
+  })
+
   it('配置 metadataUrl 时通过 HTTP 元数据接口毫秒级探测', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({
       ok: true,
@@ -230,5 +250,31 @@ describe('跨区域（深圳/马来）工单目录路由', () => {
     })
     expect(binding.region).toBe('my')
     expect(binding.remoteDirectory).toBe('/sf/tickets/GQ2026121800001')
+  })
+
+  it('HTTP 元数据探测返回非 2xx 时记录 status 与响应体摘要便于定位 TLS/400 问题', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      vi.stubGlobal('fetch', vi.fn(async () => ({
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        text: async () => '<html><title>400 The plain HTTP request was sent to HTTPS port</title></html>',
+      })))
+      const cfg = remoteConfig({ metadataUrl: 'http://my.internal:5888/tickets/exists', metadataToken: 'tok-1' })
+      await expect(resolveGroupTaskDirectory(root, 'GQ2026121800002', {
+        remoteConfig: cfg,
+        chatId: 'group-1',
+      })).rejects.toThrow(/马来分析节点连接异常/u)
+      const probeErrorLog = infoSpy.mock.calls
+        .map(args => String(args[0]))
+        .find(line => line.includes('"event":"probe_error"'))
+      expect(probeErrorLog).toBeDefined()
+      const parsed = JSON.parse(probeErrorLog!) as { status?: number; responseBody?: string }
+      expect(parsed.status).toBe(400)
+      expect(parsed.responseBody).toContain('plain HTTP request was sent to HTTPS port')
+    } finally {
+      infoSpy.mockRestore()
+    }
   })
 })
