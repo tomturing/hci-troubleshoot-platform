@@ -247,10 +247,12 @@ export async function resolveGroupTaskDirectory(
     if (code === 'EACCES' || code === 'EPERM') {
       throw unavailable(`无权限读取 ${JSON.stringify(requestedDirectory)}`)
     }
-    // 深圳未找到且未显式限定深圳：根据工单号/群名特征精确判断是否允许回落马来节点
+    // 深圳未找到且未显式限定深圳：根据工单号/群名特征及探测能力决定是否回落马来节点。
+    // 企微 AI Bot WebSocket 消息体通常不带群名，且马来落盘目录本身常不带 G 前缀（如 Q2026122800011）；
+    // 因此当配置了轻量 HTTPS 元数据探测（DSH_MY_METADATA_URL）时，禁止按 Q 前缀短路跳过马来探测。
     const inferredRegion = inferTicketRegion(requestedDirectory, options.chatName)
     if (options.requestedRegion !== 'sz' && remoteEnabled) {
-      if (inferredRegion === 'sz') {
+      if (inferredRegion === 'sz' && !remoteConfig.metadataUrl) {
         recordRemoteRouteSkipped(requestedDirectory, 'domestic_ticket_prefix', traceId)
       } else {
         const remote = await resolveRemoteTicketDirectory(requestedDirectory, {

@@ -238,6 +238,35 @@ describe('跨区域（深圳/马来）工单目录路由', () => {
     expect(getRemoteRegionMetrics().remoteHits).toBe(1)
   })
 
+  it('配置 metadataUrl 时即使没有群名且目录为 Q 开头，本地缺失也会执行毫秒级马来探测', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ exists: true }),
+    })))
+    const cfg = remoteConfig({ metadataUrl: 'https://acli.sea.sangfor.com:5888/tickets/exists', metadataToken: 'tok-1' })
+    const binding = await resolveGroupTaskDirectory(root, 'Q2026122800011', {
+      remoteConfig: cfg,
+      chatId: 'group-my-no-chatname',
+    })
+    expect(binding.region).toBe('my')
+    expect(binding.remoteDirectory).toBe('/sf/tickets/Q2026122800011')
+    expect(getRemoteRegionMetrics().remoteSkipped).toBe(0)
+    expect(getRemoteRegionMetrics().remoteHits).toBe(1)
+  })
+
+  it('配置 metadataUrl 时若马来元数据返回 exists=false，则正常回落本地未找到', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ exists: false }),
+    })))
+    const cfg = remoteConfig({ metadataUrl: 'https://acli.sea.sangfor.com:5888/tickets/exists', metadataToken: 'tok-1' })
+    await expect(resolveGroupTaskDirectory(root, 'Q2026123009999', {
+      remoteConfig: cfg,
+      chatId: 'group-sz',
+    })).rejects.toThrow(/找不到 "Q2026123009999"/u)
+    expect(getRemoteRegionMetrics().remoteMisses).toBe(1)
+  })
+
   it('配置 metadataUrl 时通过 HTTP 元数据接口毫秒级探测', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({
       ok: true,
