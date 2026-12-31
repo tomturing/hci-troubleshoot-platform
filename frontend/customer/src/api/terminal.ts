@@ -780,6 +780,10 @@ export interface AcliSyncFacts {
   installMs: number
   installOutput: string
   installStderr: string
+  /** 并发拒绝（LC-INSTALL-009）时在途流程的真实阶段/调用链/已用时 */
+  busyStage: string
+  busyTraceId: string
+  busyElapsedMs: number
   /**
    * 安装是否降级（install_degraded）：工具装上了，但磁盘空间未验证或
    * 部分节点内置插件未落盘。降级不是失败，也绝不能当完全成功展示。
@@ -824,6 +828,9 @@ export function parseAcliSyncFacts(message: unknown): AcliSyncFacts {
     installMs: asNumber(data.install_ms),
     installOutput: asText(data.install_output),
     installStderr: asText(data.install_stderr),
+    busyStage: asText(data.busy_stage),
+    busyTraceId: asText(data.busy_trace_id),
+    busyElapsedMs: asNumber(data.busy_elapsed_ms),
     degraded: data.degraded === true,
   }
 }

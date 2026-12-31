@@ -1056,35 +1056,121 @@ func verifyReusedRemotePackage(pkg *acliPackage, size int64, algo, digest string
 	return nil
 }
 
-// ── 传输互斥 ────────────────────────────────────────────────────────────────
+// ── 安装流水线单飞互斥 ──────────────────────────────────────────────────────
 
-// acquireAcliTransfer 抢占同一会话的安装包传输权。
+// acliTransferState 是同一会话在途安装流水线的可观测状态。
 //
-// 返回的 release 必须 defer 调用；ok=false 表示已有同会话传输在进行，
+// 第一性原理：互斥要保护的不只是"写同一个 destPath"，还包括随后对 destPath
+// 的 `--install --force` 读取，以及阶段二对集群插件目录的收敛。因此锁范围覆盖
+// 整个安装流水线（含 up_to_date 但执行插件收敛的分支）；被拒时必须如实回报
+// 在途阶段与调用链，不能固定报"上传中"诱导用户重传已校验通过的包。
+type acliTransferState struct {
+	traceID        string
+	stage          string
+	startedAt      time.Time
+	integrityState string
+}
+
+// acquireAcliTransfer 抢占同一会话的 acli 安装流水线单飞权。
+//
+// 返回的 release 必须 defer 调用；ok=false 表示已有同会话流程在进行，
 // 调用方应直接回 LC-INSTALL-009（可重试），而不是排队——排队会让用户
-// 连点变成串行重传，同一 destPath 仍可能被后来的旧字节覆盖。
-// acliStore 是 acli 域自有状态：安装包传输互斥 + 包缓存。
+// 连点变成串行重传，同一 destPath / 插件目录仍可能被后来的旧字节覆盖。
+// acliStore 是 acli 域自有状态：安装流水线单飞 + 包缓存。
 //
 // 阶段 2 前这两项寄存在 app.Bridge 上（AcliBusy map / AcliCache any），
 // 既让 acli 反向依赖装配层，又把类型错误推迟到运行期断言 panic。
 var acliStore = struct {
 	mu    sync.Mutex
-	busy  map[string]bool
+	busy  map[string]acliTransferState
 	cache *acliPackageCache
-}{busy: make(map[string]bool)}
+}{busy: make(map[string]acliTransferState)}
 
-func acquireAcliTransfer(key string) (release func(), ok bool) {
+func acquireAcliTransfer(key, traceID string) (release func(), ok bool) {
 	acliStore.mu.Lock()
 	defer acliStore.mu.Unlock()
-	if acliStore.busy[key] {
+	if _, exists := acliStore.busy[key]; exists {
 		return nil, false
 	}
-	acliStore.busy[key] = true
+	acliStore.busy[key] = acliTransferState{
+		traceID:   traceID,
+		stage:     "checking",
+		startedAt: time.Now(),
+	}
 	return func() {
 		acliStore.mu.Lock()
 		delete(acliStore.busy, key)
 		acliStore.mu.Unlock()
 	}, true
+}
+
+// snapshotAcliTransfer 读取在途流程的当前事实快照，用于并发拒绝时如实告知阶段。
+func snapshotAcliTransfer(key string) (acliTransferState, bool) {
+	acliStore.mu.Lock()
+	defer acliStore.mu.Unlock()
+	state, ok := acliStore.busy[key]
+	return state, ok
+}
+
+// setAcliTransferStage 更新在途流程阶段；只接受占用者自己的 traceID，
+// 防止迟到协程在锁释放并被别的流程复用后污染新流程的状态。
+func setAcliTransferStage(key, traceID, stage string) {
+	acliStore.mu.Lock()
+	defer acliStore.mu.Unlock()
+	state, ok := acliStore.busy[key]
+	if !ok || state.traceID != traceID {
+		return
+	}
+	state.stage = stage
+	acliStore.busy[key] = state
+}
+
+// setAcliTransferIntegrity 记录在途流程已完成落盘校验的强度（sha256/md5/size_only）。
+func setAcliTransferIntegrity(key, traceID, integrity string) {
+	acliStore.mu.Lock()
+	defer acliStore.mu.Unlock()
+	state, ok := acliStore.busy[key]
+	if !ok || state.traceID != traceID {
+		return
+	}
+	state.integrityState = integrity
+	acliStore.busy[key] = state
+}
+
+// acliBusyStageLabel 返回用户可读的在途阶段名；未知阶段保守回落为"检测环境"。
+func acliBusyStageLabel(stage string) string {
+	switch stage {
+	case "downloading":
+		return "下载安装包"
+	case "uploading":
+		return "上传安装包"
+	case "installing":
+		return "执行安装与集群分发"
+	case "plugins":
+		return "收敛集群插件"
+	default:
+		return "检测环境"
+	}
+}
+
+// acliBusyMessage 用真实在途事实生成并发拒绝文案，杜绝"上传中"与"尚未落盘校验"的假象。
+func acliBusyMessage(state acliTransferState) string {
+	stage := state.stage
+	if stage == "" {
+		stage = "checking"
+	}
+	elapsed := int64(0)
+	if !state.startedAt.IsZero() {
+		elapsed = time.Since(state.startedAt).Milliseconds() / 1000
+	}
+	activeTrace := state.traceID
+	if activeTrace == "" {
+		activeTrace = "unknown"
+	}
+	return fmt.Sprintf(
+		"上一次 acli 安装流程仍在进行中（当前阶段：%s，已用时 %d 秒，在途调用链 %s），请等待其结束后再点「重新探测」确认结果；重复执行会互相覆盖同名安装包或插件目录。",
+		acliBusyStageLabel(stage), elapsed, activeTrace,
+	)
 }
 
 // packageCache 惰性初始化缓存（Bridge 可能在测试中零值构造）。

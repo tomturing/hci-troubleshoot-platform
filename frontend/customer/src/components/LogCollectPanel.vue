@@ -83,7 +83,7 @@ import { checkDateRange } from '@/utils/logCollectDateRange'
 import { assertHciVersionSupported, HCI_VERSION_UNSUPPORTED_CODE } from '@/utils/hciVersionGate'
 import { CLAIM_BLOCKED_REASON_TEXT } from '@/utils/logCollectOwnership'
 import { buildCancelNotice, cancelLogCollectTask } from '@/services/logCollectCancel'
-import { ACLI_SYNC_TIMEOUT_MS, acliRetrySuggestions } from '@/services/acliManager'
+import { ACLI_SYNC_TIMEOUT_MS, acliBusyStageLabel, acliRetrySuggestions } from '@/services/acliManager'
 import { pickDisplayTask } from '@/services/logCollectHistory'
 import {
   computeOverallPercent,
@@ -2464,10 +2464,17 @@ async function probeOnce(targetNode: string, token: number): Promise<ProbeResult
  * 参数：
  * - `silent`：不弹 ElMessage（打开面板/复查时用），失败仍会在表单上方留告警；
  * - `retries`：false 表示只探一次（复查链路用，避免「重试×复查」指数放大）；
- * - `resetRecheck`：false 表示不归零复查计数（复查自己触发的探测必须保留计数）。
+ * - `resetRecheck`：false 表示不归零复查计数（复查自己触发的探测必须保留计数）；
+ * - `forceRefresh`：安装成功后的重探必须绕过"复用进行中探测"去重，否则页面会
+ *   永久停在安装前的旧快照（Q2026122500188：1.0.0 旧版本诱发误点强制重装）。
  */
 async function prepare(
-  options: { silent?: boolean; retries?: boolean; resetRecheck?: boolean } = {},
+  options: {
+    silent?: boolean
+    retries?: boolean
+    resetRecheck?: boolean
+    forceRefresh?: boolean
+  } = {},
 ): Promise<boolean> {
   const targetNode = nodeIp.value
   if (!targetNode) {
@@ -2481,7 +2488,7 @@ async function prepare(
   // 按钮 disabled（手动）+ scheduleFactRecheck（自动复查）。
   const stalled =
     prepareState.value === 'probing' && Date.now() - probingStartedAt.value > PROBE_STALL_MS
-  if (prepareState.value === 'probing' && !stalled) {
+  if (prepareState.value === 'probing' && !stalled && !options.forceRefresh) {
     // 复用进行中的那次：并发探测会让两个请求抢同一个 waiter（后到者覆盖前者，
     // 前者只能空等到 90s 超时）。但静默返回会让用户以为按钮失灵——
     // 这正是 2026-10-30「点了没反应、只能 F5」的直接成因，必须给出可见反馈。
@@ -2489,6 +2496,7 @@ async function prepare(
     return false
   }
 
+  // 安装成功后强制重探会让旧探测的迟到回包作废，避免旧版本快照盖回新版本。
   const token = ++prepareToken
   prepareState.value = 'probing'
   probingStartedAt.value = Date.now()
@@ -2827,10 +2835,15 @@ function handleMessage(event: MessageEvent) {
       waiter(data)
       return
     }
-    // 无等待者的回包（前端已超时、或重试期间的迟到结果）：仍然要把失败落成
-    // 可重试的界面状态，否则 bridge 已经在节点上校验过的结论就彻底丢了；
-    // 用户会误以为“什么也没发生”而重头再点一次。
-    if (data.status && data.status !== 'installed' && data.status !== 'up_to_date') {
+    // 无等待者的回包（前端已超时、页面重连或重试期间的迟到结果）：
+    // 成功回包同样必须触发强制重探，否则页面会永久停在安装前的旧版本快照。
+    if (data.status === 'installed' || data.status === 'up_to_date') {
+      void markAcliInstalled(String(data?.trace_id || ''))
+      return
+    }
+    // 失败回包仍要落成可重试的界面状态，否则 bridge 已经在节点上校验过的结论
+    // 就彻底丢了；用户会误以为“什么也没发生”而重头再点一次。
+    if (data.status) {
       // 迟到回包没有调用方会再弹红条：只落卡片，不留下永远等不到 toast 的 pending。
       recordAcliFailure(data, 'acli 安装失败', { expectToast: false })
     }
@@ -4588,8 +4601,13 @@ function showAcliFailureToast(message: string) {
   attachAcliFailureToast(toast)
 }
 
-/** 安装/重试成功后清空失败态，并把 acli 标记为可用 + 重探集群能力。 */
-async function markAcliInstalled() {
+/** 已处理的安装成功调用链：迟到/重复回包不得反复触发重探或覆盖新结论。 */
+let lastAcliSuccessTrace = ''
+
+/** 安装/重试成功后清空失败态，并把 acli 标记为可用 + 强制重探集群能力。 */
+async function markAcliInstalled(traceId = '') {
+  if (traceId && traceId === lastAcliSuccessTrace) return
+  if (traceId) lastAcliSuccessTrace = traceId
   clearAcliFailure()
   resetAcliLive()
   probeResult.value = { ...(probeResult.value as ProbeResult), acli_installed: true }
@@ -4597,11 +4615,11 @@ async function markAcliInstalled() {
   // 的失败复查耗光时，下面即使安排了复查也会被 `>= PROBE_RECHECK_MAX` 直接拦住，
   // 用户装成功了却永远看不到新快照。
   probeRecheckCount.value = 0
-  // 安装成功后必须重探：节点清单与场景目录只有 acli 可用后才读得到，
-  // 不重探会让用户"装完 acli 仍看到读不到节点清单"，误判为安装无效。
+  // 安装成功后必须强制重探（forceRefresh）：节点版本/清单/插件目录都变了，
+  // 复用安装前那次探测会留下陈旧快照，直接诱发 Q2026122500188 的误点强制重装。
   // 只探一次（retries: false）：安装已经成功，重探失败不该再拖住用户等待；
   // 真没探到会由事实复查在几秒后自动补读。
-  const refreshed = await prepare({ silent: true, retries: false })
+  const refreshed = await prepare({ silent: true, retries: false, forceRefresh: true })
   if (!refreshed) {
     if (prepareState.value === 'failed') {
       // 重探失败不改写安装结果，也不让面板停在红色错误态：采集仍可继续（-i all 合法）
@@ -4657,7 +4675,7 @@ async function confirmInstall(ws: WebSocket) {
     recordAcliFailure(result, 'acli 安装失败')
     throw new Error(result.message || 'acli 安装失败')
   }
-  await markAcliInstalled()
+  await markAcliInstalled(String(result?.trace_id || ''))
 }
 
 /**
@@ -4699,7 +4717,7 @@ async function retryAcliSync(retryStage: AcliRetryStage) {
       showAcliFailureToast(result.message || 'acli 安装重试失败')
       return
     }
-    await markAcliInstalled()
+    await markAcliInstalled(String(result?.trace_id || ''))
     ElMessage.success(
       retryStage === 'install' ? 'acli 已用节点上校验通过的安装包重装成功' : 'acli 安装包重传并校验通过',
     )
@@ -4793,6 +4811,17 @@ async function handleReinstallAcli() {
       status: result?.status,
       errorCode: result?.error_code,
     })
+    // 并发单飞拒绝不是"强制重装失败"：同一次回包只落一张诊断卡，
+    // 避免同错双卡 + 重复红条误导用户继续点重装或重传（Q2026122500188）。
+    if (result.error_code === 'LC-INSTALL-009') {
+      reinstallStatus.value = null
+      recordAcliFailure(
+        { ...result, trace_id: result?.trace_id || traceId },
+        'acli 强制重装失败',
+        { expectToast: false },
+      )
+      return
+    }
     // 强制重装只认 installed：up_to_date 说明桥没执行覆盖（旧桥忽略 force、
     // 或版本判定走了跳过分支），此时点按钮什么都没发生，绝不能显示成"重装成功"。
     if (result.status !== 'installed') {
@@ -4832,7 +4861,7 @@ async function handleReinstallAcli() {
     // 重装改变了插件落盘事实，必须重探才能刷新 S2 状态，否则用户看到的还是旧结论。
     // prepare 失败不推翻"安装已成功"这个事实：只记下没能当场读到版本，引导用户重探。
     try {
-      await prepare({ silent: true, retries: false })
+      await prepare({ silent: true, retries: false, forceRefresh: true })
     } catch (probeError: any) {
       console.warn('[acli] 重装成功但重探失败:', probeError)
       reinstallStatus.value = {
@@ -7283,7 +7312,21 @@ onBeforeUnmount(() => {
           <span v-if="acliFailure.facts.errorCode" class="lc-acli-chip">
             错误码 {{ acliFailure.facts.errorCode }}
           </span>
-          <span v-if="acliFailure.stage" class="lc-acli-chip">失败环节 {{ acliFailure.stage }}</span>
+          <span
+            v-if="acliFailure.facts.errorCode === 'LC-INSTALL-009'"
+            class="lc-acli-chip"
+          >
+            在途阶段 {{ acliBusyStageLabel(acliFailure.facts.busyStage) }}
+            <template v-if="acliFailure.facts.busyElapsedMs >= 1000">
+              · 已用时 {{ Math.round(acliFailure.facts.busyElapsedMs / 1000) }} 秒
+            </template>
+          </span>
+          <span v-else-if="acliFailure.stage" class="lc-acli-chip">
+            失败环节 {{ acliFailure.stage }}
+          </span>
+          <span v-if="acliFailure.facts.busyTraceId" class="lc-acli-chip">
+            在途调用链 {{ acliFailure.facts.busyTraceId }}
+          </span>
           <span v-if="acliFailure.facts.attempts" class="lc-acli-chip">
             已尝试 {{ acliFailure.facts.attempts }} 次
           </span>
@@ -7293,7 +7336,12 @@ onBeforeUnmount(() => {
           <span v-if="formatAcliBytes(acliFailure.facts.packageSize)" class="lc-acli-chip">
             {{ formatAcliBytes(acliFailure.facts.packageSize) }}
           </span>
-          <span class="lc-acli-chip">{{ acliIntegrityText(acliFailure.facts) }}</span>
+          <span
+            v-if="acliFailure.facts.errorCode !== 'LC-INSTALL-009'"
+            class="lc-acli-chip"
+          >
+            {{ acliIntegrityText(acliFailure.facts) }}
+          </span>
           <span v-if="acliFailure.facts.installExitCode" class="lc-acli-chip">
             安装退出码 {{ acliFailure.facts.installExitCode }}
           </span>
@@ -7313,6 +7361,9 @@ onBeforeUnmount(() => {
         }}</pre>
         <div v-if="acliFailure.facts.packagePath" class="lc-acli-path">
           节点路径：{{ acliFailure.facts.packagePath }}
+        </div>
+        <div v-if="acliFailure.facts.errorCode === 'LC-INSTALL-009'" class="lc-acli-recheck">
+          等待在途安装结束后，点上方「重新探测」核对版本与插件状态，无需重新上传安装包。
         </div>
         <div v-if="acliFailure.autoRecheckExhausted" class="lc-acli-recheck">
           已自动复查 {{ PROBE_RECHECK_MAX }} 次仍未恢复，请确认节点环境后重试。

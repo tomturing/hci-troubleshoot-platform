@@ -90,8 +90,30 @@ export class AcliSyncFailure extends Error {
  *  - install 阶段失败 → 包已校验通过，直接重装；
  *  - 不可重试（如磁盘不足）→ 不给按钮，避免诱导无效重试。
  */
+/** 并发拒绝时在途阶段的中文名；旧版桥未上报 busy_stage 时如实标注未知。 */
+export function acliBusyStageLabel(stage: string): string {
+  switch (stage) {
+    case 'downloading':
+      return '下载安装包'
+    case 'uploading':
+      return '上传安装包'
+    case 'installing':
+      return '执行安装与集群分发'
+    case 'plugins':
+      return '收敛集群插件'
+    case 'checking':
+      return '检测环境'
+    default:
+      return '进行中（旧版桥未上报阶段）'
+  }
+}
+
 export function acliRetrySuggestions(facts: AcliSyncFacts): AcliRetryStage[] {
   if (!facts.retryable) return []
+  // LC-INSTALL-009 是并发单飞拒绝，不是某个安装阶段失败：包可能早已落盘校验通过，
+  // 给出「重试上传 / 从头重试」按钮会诱导用户重传并覆盖正确包。正确动作是等待
+  // 在途流程结束后重新探测（Q2026122500188）。
+  if (facts.errorCode === 'LC-INSTALL-009') return []
   if (facts.installSuccess) return ['install', 'all']
   switch (facts.stage) {
     case 'install':

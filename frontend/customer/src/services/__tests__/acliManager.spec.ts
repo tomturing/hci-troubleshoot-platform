@@ -4,6 +4,7 @@ import {
   ACLI_STAGE1_TIMEOUT_MS,
   ACLI_SYNC_TIMEOUT_MS,
   AcliSyncFailure,
+  acliBusyStageLabel,
   acliRetrySuggestions,
   ensureAcliReady,
 } from '../acliManager'
@@ -236,6 +237,28 @@ describe('acliManager', () => {
     ])
     // 不可重试：不给按钮
     expect(acliRetrySuggestions({ ...base, retryable: false, stage: 'upload' })).toEqual([])
+  })
+
+  it('并发单飞拒绝不给重传按钮，在途阶段如实映射（Q2026122500188）', () => {
+    const busy = parseAcliSyncFacts({
+      status: 'error',
+      error_code: 'LC-INSTALL-009',
+      error_retryable: 'true',
+      stage: 'plugins',
+      busy_stage: 'plugins',
+      busy_trace_id: 'acli-sync-Q2026122500188',
+      busy_elapsed_ms: 42000,
+      integrity_state: 'sha256',
+    })
+    expect(busy.busyStage).toBe('plugins')
+    expect(busy.busyTraceId).toBe('acli-sync-Q2026122500188')
+    expect(busy.busyElapsedMs).toBe(42000)
+    expect(busy.integrityState).toBe('sha256')
+    // 在途流程可能已过落盘校验，按钮会把用户推向重传覆盖正确包
+    expect(acliRetrySuggestions(busy)).toEqual([])
+    expect(acliBusyStageLabel('plugins')).toBe('收敛集群插件')
+    expect(acliBusyStageLabel('uploading')).toBe('上传安装包')
+    expect(acliBusyStageLabel('')).toContain('旧版桥')
   })
 
   it('失败结果携带可重试信息（界面据此渲染兜底按钮）', async () => {

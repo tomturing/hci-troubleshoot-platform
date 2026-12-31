@@ -294,7 +294,12 @@ type OutMessage struct {
 	RemoteDigest   string `json:"remote_digest,omitempty"`
 	Attempts       int    `json:"attempts,omitempty"`
 	RetryStage     string `json:"retry_stage,omitempty"`
-	Stage          string `json:"stage,omitempty"` // download | upload | verify | install
+	Stage          string `json:"stage,omitempty"` // download | upload | verify | install | plugins
+	// 并发拒绝（LC-INSTALL-009）的在途事实：让前端如实展示"上一次流程进行到哪一步"，
+	// 而不是固定按 upload 阶段误导用户重传已校验通过的安装包。
+	BusyStage     string `json:"busy_stage,omitempty"`
+	BusyTraceID   string `json:"busy_trace_id,omitempty"`
+	BusyElapsedMS int64  `json:"busy_elapsed_ms,omitempty"`
 	// 安装命令的完整事实：退出码 0 在 omitempty 下会被吞掉，因此用 InstallSuccess
 	// 表达「成功」这一结论，退出码只作为附加信息。
 	InstallSuccess  bool   `json:"install_success,omitempty"`

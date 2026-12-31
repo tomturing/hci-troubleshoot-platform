@@ -461,27 +461,61 @@ func TestAcliPackageCache(t *testing.T) {
 }
 
 func TestAcquireAcliTransfer(t *testing.T) {
-	release, ok := acquireAcliTransfer("case@1.1.1.1")
+	release, ok := acquireAcliTransfer("case@1.1.1.1", "trace-first")
 	if !ok {
 		t.Fatal("首次抢占应成功")
 	}
 
 	// 同一会话重复抢占必须被拒：并发写同一 destPath 会互相覆盖。
-	if _, second := acquireAcliTransfer("case@1.1.1.1"); second {
+	if _, second := acquireAcliTransfer("case@1.1.1.1", "trace-second"); second {
 		t.Fatal("并发抢占应被拒绝")
 	}
 
 	// 不同会话互不影响。
-	releaseOther, okOther := acquireAcliTransfer("case@2.2.2.2")
+	releaseOther, okOther := acquireAcliTransfer("case@2.2.2.2", "trace-other")
 	if !okOther {
 		t.Fatal("不同会话应可并行")
 	}
 	releaseOther()
 
 	release()
-	_, again := acquireAcliTransfer("case@1.1.1.1")
+	_, again := acquireAcliTransfer("case@1.1.1.1", "trace-again")
 	if !again {
 		t.Fatal("释放后应可再次抢占")
+	}
+}
+
+func TestAcliTransferBusyFacts(t *testing.T) {
+	key := "Q2026122500188@172.26.75.200"
+	release, ok := acquireAcliTransfer(key, "trace-active")
+	if !ok {
+		t.Fatal("首次抢占应成功")
+	}
+	defer release()
+
+	setAcliTransferStage(key, "trace-active", "uploading")
+	setAcliTransferIntegrity(key, "trace-active", "sha256")
+	active, found := snapshotAcliTransfer(key)
+	if !found || active.stage != "uploading" || active.integrityState != "sha256" || active.traceID != "trace-active" {
+		t.Fatalf("在途快照应如实反映阶段与校验强度: %+v", active)
+	}
+	if msg := acliBusyMessage(active); !strings.Contains(msg, "上传安装包") || !strings.Contains(msg, "trace-active") {
+		t.Fatalf("拒绝文案应携带真实在途阶段与调用链: %s", msg)
+	}
+
+	// 阶段二收敛插件时同样持有单飞锁，文案必须说"收敛集群插件"而非"上传中"。
+	setAcliTransferStage(key, "trace-active", "plugins")
+	active, _ = snapshotAcliTransfer(key)
+	if msg := acliBusyMessage(active); !strings.Contains(msg, "收敛集群插件") {
+		t.Fatalf("阶段二拒绝文案应指向插件收敛: %s", msg)
+	}
+
+	// 对抗性审查：非占用者的迟到状态更新不得污染在途流程。
+	setAcliTransferStage(key, "trace-stale", "uploading")
+	setAcliTransferIntegrity(key, "trace-stale", "")
+	active, _ = snapshotAcliTransfer(key)
+	if active.stage != "plugins" || active.integrityState != "sha256" {
+		t.Fatalf("非占用者不得改写单飞状态: %+v", active)
 	}
 }
 
