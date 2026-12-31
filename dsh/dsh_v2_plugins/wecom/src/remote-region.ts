@@ -174,12 +174,38 @@ export function extractTicketRegionFromText(text: string | undefined): {
   return {}
 }
 
-/** 综合目录名与可选群名推断工单区域（目录名优先级高于群名）。 */
+/** 群名显式包含马来地域标识（如【马来 Unimas】、马来西亚、Malaysia）。 */
+const MY_REGION_HINT_PATTERN = /(?:马来|马来西亚|\bmalaysia\b)/iu
+
+/** 综合目录名与可选群名推断工单区域。
+ *
+ * 规则：
+ * 1. 目录名显式为 GQ 开头（马来工单）时直接判定为 'my'。
+ * 2. 目录名为 Q 开头时，若群名命中同号 GQ 工单（马来实际落盘目录常去掉 G 前缀），
+ *    或群名显式包含马来地域标识，优先判定为 'my'，避免 domestic_ticket_prefix 短路误路由国内。
+ * 3. 其余场景沿用目录名优先、群名兜底的原有逻辑。
+ */
 export function inferTicketRegion(requestedDirectory: string, chatName?: string): TicketRegion | undefined {
   const fromDirectory = extractTicketRegionFromText(requestedDirectory)
-  if (fromDirectory.region !== undefined) return fromDirectory.region
   const fromChatName = extractTicketRegionFromText(chatName)
-  return fromChatName.region
+  if (fromDirectory.region === 'my') return 'my'
+  if (fromDirectory.region === 'sz') {
+    if (
+      fromChatName.region === 'my'
+      && fromChatName.ticketId !== undefined
+      && fromDirectory.ticketId !== undefined
+      && fromChatName.ticketId === `G${fromDirectory.ticketId}`
+    ) {
+      return 'my'
+    }
+    if (chatName && MY_REGION_HINT_PATTERN.test(chatName)) {
+      return 'my'
+    }
+    return 'sz'
+  }
+  if (fromChatName.region !== undefined) return fromChatName.region
+  if (chatName && MY_REGION_HINT_PATTERN.test(chatName)) return 'my'
+  return undefined
 }
 
 /** 判断指定企微群是否允许走马来远端路由（支持灰度白名单隔离）。 */
@@ -297,13 +323,16 @@ async function probeViaHttpMetadata(
     })
     const latencyMs = Date.now() - startedAt
     if (!resp.ok) {
+      const responseBody = (await resp.text().catch(() => '')).replace(/\s+/gu, ' ').trim().slice(0, 200)
       const error = `HTTP ${resp.status} ${resp.statusText}`
       logRemoteEvent('probe_error', {
         traceId,
         probeMethod: 'http',
         remotePath,
         latencyMs,
+        status: resp.status,
         error,
+        ...(responseBody ? { responseBody } : {}),
         consecutiveFailures: metrics.consecutiveFailures + 1,
       })
       return { exists: false, latencyMs, error, probeMethod: 'http' }
